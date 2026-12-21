@@ -144,12 +144,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._image_event_ids: deque[str] = deque(maxlen=64)
         # A create rejection can outlive its turn, even after another ACK.
         self._response_turns: deque[tuple[str, int]] = deque(maxlen=64)
-        self._pending_create_id: str | None = None
+        # response.created has no request ID. Keep every send in wire order.
+        self._pending_create_ids: deque[str] = deque()
         self._active_create_id: str | None = None
         self._next_image_at = 0.0
         self._manual_commit_generation: int | None = None
         self._image_commit_generation: int | None = None
-        # None means no image response. An empty ID awaits response.created.
+        # A manual image turn tracks its create ID until the response ID
+        # arrives. Server VAD has no client request and uses an empty ID.
         self._image_response_id: str | None = None
         # Each manual commit consumes one ACK, even after interruption.
         self._commits: deque[asyncio.Future[str | None]] = deque()
@@ -420,7 +422,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._advance_input_buffer()
         self._image_event_ids.clear()
         self._response_turns.clear()
-        self._pending_create_id = None
+        self._pending_create_ids.clear()
         self._active_create_id = None
         self._next_image_at = 0.0
         self._fail_commits("Session closed during commit.")
@@ -460,11 +462,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         if self._item_id:
             await self.cancel_response()
         if self._ws is websocket and valid():
-            if self._image_commit_generation == self.input_buffer_generation:
-                self._image_response_id = ""
-            self._image_commit_generation = None
             event_id = f"event_{uuid.uuid4().hex}"
-            self._pending_create_id = None
+            if self._image_commit_generation == self.input_buffer_generation:
+                self._image_response_id = event_id
+            self._image_commit_generation = None
             if (
                 submitted is not None
                 and submitted == self._manual_commit_generation
@@ -472,9 +473,22 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 # Register before send. Follow-up tool requests must not
                 # inherit the user turn that triggered the first response.
                 self._response_turns.append((event_id, submitted))
-                self._pending_create_id = event_id
                 self._manual_commit_generation = None
-            await self._send({"type": "response.create", "event_id": event_id})
+            self._pending_create_ids.append(event_id)
+            try:
+                await self._send(
+                    {"type": "response.create", "event_id": event_id},
+                )
+            except (Exception, asyncio.CancelledError):
+                self._discard_create(event_id)
+                raise
+
+    def _discard_create(self, event_id: str) -> None:
+        """Remove only the failed send or rejected request."""
+        if event_id in self._pending_create_ids:
+            self._pending_create_ids.remove(event_id)
+            if self._image_response_id == event_id:
+                self._image_response_id = None
 
     async def cancel_response(self) -> None:
         """Cancel the reply in flight, if any."""
@@ -575,7 +589,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     def _may_be_image_error(self) -> bool:
         """Fallback for errors without a rejected request ID or parameter."""
-        if self._image_response_id == "":
+        if (
+            self._image_response_id == ""
+            or self._image_response_id in self._pending_create_ids
+        ):
             # A rejected response.create may never receive response.done.
             return False
         if self._buffer_has_image:
@@ -609,6 +626,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         elif param == "input_audio_buffer.commit":
             self._fail_commits(message)
         elif event_id:
+            self._discard_create(event_id)
             if server_error and event_id == self._active_create_id:
                 # A terminal fault need not be followed by response.done.
                 done = me.ResponseDoneEvent(item_id=self._item_id)
@@ -621,10 +639,6 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             for request_id, submitted in reversed(self._response_turns):
                 if request_id != event_id:
                     continue
-                if request_id == self._pending_create_id:
-                    self._pending_create_id = None
-                    if self._image_response_id == "":
-                        self._image_response_id = None
                 return me.ModelErrorEvent(
                     code=code,
                     message=message,
@@ -645,6 +659,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             and param in (None, "")
             and self._may_be_image_error()
         )
+        untagged_create = not event_id and (
+            param == "response.create" or (not param and not self._item_id)
+        )
+        if untagged_create and not recoverable and self._pending_create_ids:
+            # An untagged rejection before creation consumes the next slot.
+            self._discard_create(self._pending_create_ids[0])
         generation = None
         if ready and not recoverable and "image/jpeg" in self.card.input_types:
             # The ACK can wake the response task before downlink sees this
@@ -681,9 +701,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
             case "response.created":
                 self._item_id = data.get("response", {}).get("id", "")
-                self._active_create_id = self._pending_create_id
-                self._pending_create_id = None
-                if self._image_response_id == "":
+                self._active_create_id = (
+                    self._pending_create_ids.popleft()
+                    if self._pending_create_ids
+                    else None
+                )
+                if self._image_response_id == (self._active_create_id or ""):
                     self._image_response_id = self._item_id or None
                 return me.ResponseCreatedEvent(item_id=self._item_id)
 

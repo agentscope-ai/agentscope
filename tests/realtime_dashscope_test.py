@@ -1382,6 +1382,82 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
         await self._response_event(agent, "response.created", item_id)
         return request
 
+    async def _two_requests(self, agent: RealtimeAgent) -> tuple[str, str]:
+        await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+        first = await self._commit(agent)
+        await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+        second = await self._commit(agent)
+        self.assertNotEqual(first, second)
+        return first, second
+
+    async def _fail_response(
+        self,
+        agent: RealtimeAgent,
+        item_id: str,
+        request: str,
+    ) -> None:
+        await self._reject(agent, request, type="server_error")
+        self.assertEqual(
+            [
+                (e.reply_id, e.finished_reason)
+                for e in agent.drain_events()
+                if isinstance(e, ReplyEndEvent) and e.reply_id in ("r1", "r2")
+            ],
+            [(item_id, ReplyFinishedReason.ERROR)],
+        )
+
+    async def test_overlapping_creates_follow_send_order(self) -> None:
+        """Each untagged creation confirms one request in wire order."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            first, second = await self._two_requests(agent)
+            await self._response_event(agent, "response.created", "r1")
+            await self._fail_response(agent, "r1", first)
+            await self._response_event(agent, "response.created", "r2")
+            await self._fail_response(agent, "r2", second)
+
+    async def test_pending_failure_preserves_active_response(self) -> None:
+        """A fault for the second request cannot end the first reply."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            first, second = await self._two_requests(agent)
+            await self._response_event(agent, "response.created", "r1")
+            await self._reject(agent, second, type="server_error")
+            self.assertEqual(agent._reply_id, "r1")
+            await self._fail_response(agent, "r1", first)
+
+    async def test_rejected_first_create_preserves_second(self) -> None:
+        """A rejected queue head never consumes a creation event."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            first, second = await self._two_requests(agent)
+            await self._reject(agent, first)
+            await self._response_event(agent, "response.created", "r2")
+            await self._fail_response(agent, "r2", second)
+
+    async def test_rejected_second_create_preserves_first(self) -> None:
+        """An out-of-order rejection removes only its own request."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            first, second = await self._two_requests(agent)
+            await self._reject(agent, second)
+            await self._response_event(agent, "response.created", "r1")
+            await self._fail_response(agent, "r1", first)
+
+    async def test_failed_send_preserves_pending_create(self) -> None:
+        """An unsent request must not shift subsequent confirmations."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            first = await self._commit(agent)
+            with patch.object(self.socket, "send", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    await self.model.request_response()
+            await self._response_event(agent, "response.created", "r1")
+            await self._fail_response(agent, "r1", first)
+            second = await self._start_response(agent, "r2")
+            await self._fail_response(agent, "r2", second)
+
     async def test_tagged_server_failure_ends_reply_once(self) -> None:
         """Fail immediately even if a terminal frame arrives much later."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
@@ -1449,8 +1525,10 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
             await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
             request = await self._commit(agent)
             agent._mark_disconnected()
-            self.connect.return_value = _OpenSocket()
+            self.socket = self.connect.return_value = _OpenSocket()
             await agent.connect()
+            current = await self._start_response(agent, "r2")
+            await self._fail_response(agent, "r2", current)
             generation = self.model.input_buffer_generation
             self.assertEqual(
                 self.model._parse_error({"event_id": request}),
@@ -2872,6 +2950,20 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
             )
             self.assertEqual(agent._pending_user_turns, {})
             self.assertEqual(self._response_count(), 2)
+            self.model._parse(
+                {"type": "response.created", "response": {"id": "r2"}},
+            )
+            self.assertEqual(
+                self.model._parse_error(
+                    {
+                        "type": "server_error",
+                        "event_id": self._sent()[-1]["event_id"],
+                    },
+                ),
+                me.ModelErrorEvent(
+                    response=me.ResponseDoneEvent(item_id="r2"),
+                ),
+            )
 
     async def test_image_id_before_response_created(self) -> None:
         """A delayed rejection must leave the original transcript open."""
