@@ -112,9 +112,20 @@ class ChannelService:
         record = await self._require(channel_id)
         updates.pop("credentials", None)
         updates.pop("channel_type", None)
+        # Older clients can update the model without sending access flags.
+        session = updates.get("session")
         # model_copy(update=...) skips validation; reject invalid updates
         # before they reach storage.
         try:
+            if isinstance(session, (SessionSettings, dict)):
+                session = SessionSettings.model_validate(session)
+                patch = session.model_dump(exclude_unset=True)
+                updates["legacy_permission_limit"] = session.resolve_limits(
+                    patch,
+                    record.legacy_permission_limit,
+                    record.session,
+                )
+                updates["session"] = {**record.session.model_dump(), **patch}
             updated = ChannelRecord.model_validate(
                 {
                     **record.model_dump(),

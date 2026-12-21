@@ -786,6 +786,75 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
                     {"channel_id": self.record.id},
                 )
 
+    async def _patch_session(self, **settings: Any) -> SessionSettings:
+        response = await update_channel(
+            self.record.id,
+            UpdateChannelRequest.model_validate(
+                {
+                    "session": {
+                        "chat_model_config": {"type": "new"},
+                        **settings,
+                    },
+                },
+            ),
+            storage=self.storage,
+            service=self.service,
+            registry=self.registry,
+            user_id=self.record.user_id,
+        )
+        self.assertEqual(self.storage.record.session, response.session)
+        return response.session
+
+    async def test_session_patch_preserves_omitted_permissions(self) -> None:
+        """Changing the channel model must not lift session restrictions."""
+        self.record.session = SessionSettings(
+            chat_model_config={"type": "old"},
+            permission_mode="bypass",
+            read_only=True,
+            allow_workspace_edits=True,
+            interactive=False,
+        )
+        changes: list[dict[str, Any]] = [
+            {"permission_mode": "bypass"},
+            {"allow_workspace_edits": False},
+            {"read_only": False, "interactive": True},
+        ]
+        for change in changes:
+            with self.subTest(change=change):
+                expected = {
+                    **self.storage.record.session.model_dump(mode="json"),
+                    "chat_model_config": {"type": "new"},
+                    **change,
+                }
+                updated = await self._patch_session(**change)
+                self.assertEqual(updated.model_dump(mode="json"), expected)
+
+    async def test_legacy_channel_preset_switches(self) -> None:
+        """Reset only limits introduced by the previous legacy mode."""
+        cases: list[tuple[str, dict[str, bool], tuple[bool, bool, bool]]] = [
+            ("accept_edits", {}, (False, True, True)),
+            ("default", {}, (False, False, True)),
+            ("explore", {}, (True, False, True)),
+            ("dont_ask", {}, (False, True, False)),
+            ("default", {}, (False, False, True)),
+            ("explore", {"read_only": True}, (True, False, True)),
+            ("default", {}, (True, False, True)),
+        ]
+        for mode, extra, expected in cases:
+            with self.subTest(mode=mode, extra=extra):
+                settings = await self._patch_session(
+                    permission_mode=mode,
+                    **extra,
+                )
+                self.assertEqual(
+                    (
+                        settings.read_only,
+                        settings.allow_workspace_edits,
+                        settings.interactive,
+                    ),
+                    expected,
+                )
+
     async def test_router_maps_invalid_update_to_422(self) -> None:
         """The route translates service validation errors to HTTP errors."""
         with self.assertRaises(HTTPException) as caught:
