@@ -1898,7 +1898,40 @@ class ChatService:
             reply_msgs: list[Msg] = []
             checkpoint_cursor: str | None = None
             interrupted_reply: Msg | None = None
+            terminal_cancel: asyncio.CancelledError | None = None
             released = False
+
+            async def _publish(event: AgentEvent) -> None:
+                # Record the cursor inside the write so cancellation of
+                # the caller cannot separate it from the published event.
+                nonlocal checkpoint_cursor
+                checkpoint_cursor = await publish_session_event(
+                    self._message_bus,
+                    session_id,
+                    event.model_dump(mode="json"),
+                )
+                await self._project_event(
+                    user_id,
+                    session_record,
+                    agent_record,
+                    event,
+                )
+
+            async def _deliver(event: AgentEvent) -> None:
+                nonlocal terminal_cancel
+                if not isinstance(event, ReplyEndEvent):
+                    await _publish(event)
+                    return
+                if self._run_registry is not None:
+                    self._run_registry.set_reply(session_id, None)
+                # The message already has its final reason. Finish the
+                # original log append and live delivery even if Stop races.
+                try:
+                    await _finish_under_lock(_publish(event))
+                except asyncio.CancelledError as exc:
+                    # Let the completed stream unwind. Re-arming cancellation
+                    # here could deliver it to the next inbox turn instead.
+                    terminal_cancel = exc
 
             # Text of the user turn that opened this run, captured
             # before the loop reassigns ``input_msg``; auto-naming
@@ -2019,14 +2052,6 @@ class ChatService:
                                         pending_bindings.append(msg)
                                 elif reply_msg is not None:
                                     audio.append_event(reply_msg, event)
-                                if (
-                                    isinstance(event, ReplyEndEvent)
-                                    and self._run_registry is not None
-                                ):
-                                    self._run_registry.set_reply(
-                                        session_id,
-                                        None,
-                                    )
                                 try:
                                     if isinstance(event, ReplyStartEvent):
                                         if submission_id is not None:
@@ -2062,19 +2087,7 @@ class ChatService:
                                             session_id,
                                             event.reply_id,
                                         )
-                                    checkpoint_cursor = (
-                                        await publish_session_event(
-                                            self._message_bus,
-                                            session_id,
-                                            event.model_dump(mode="json"),
-                                        )
-                                    )
-                                    await self._project_event(
-                                        user_id,
-                                        session_record,
-                                        agent_record,
-                                        event,
-                                    )
+                                    await _deliver(event)
                                 except asyncio.CancelledError:
                                     # Interrupt landed here, not at
                                     # ``__anext__``. Re-arm it so it is
@@ -2192,28 +2205,8 @@ class ChatService:
                                 # see Case A above.
                                 if reply_msg is not None:
                                     audio.append_event(reply_msg, event)
-                                if (
-                                    isinstance(event, ReplyEndEvent)
-                                    and self._run_registry is not None
-                                ):
-                                    self._run_registry.set_reply(
-                                        session_id,
-                                        None,
-                                    )
                                 try:
-                                    checkpoint_cursor = (
-                                        await publish_session_event(
-                                            self._message_bus,
-                                            session_id,
-                                            event.model_dump(mode="json"),
-                                        )
-                                    )
-                                    await self._project_event(
-                                        user_id,
-                                        session_record,
-                                        agent_record,
-                                        event,
-                                    )
+                                    await _deliver(event)
                                 except asyncio.CancelledError:
                                     # See Case A: redirect an interrupt
                                     # landing here back into the agent
@@ -2266,6 +2259,9 @@ class ChatService:
 
                     if reply_msg is not None:
                         reply_msgs.append(reply_msg)
+
+                    if terminal_cancel is not None:
+                        raise terminal_cancel
 
                     # Still holding the session lock: anything that
                     # landed in the inbox after this turn's last drain

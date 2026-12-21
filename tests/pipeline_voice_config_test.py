@@ -304,6 +304,88 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(await self.bus.log_read(key, since=cursor), [])
 
+    async def test_stop_during_reply_end(self) -> None:
+        """Deliver a completed reply once even if Stop races publication."""
+        for resume in (False, True):
+            for stage in ("append", "publish"):
+                with self.subTest(resume=resume, stage=stage):
+                    await self._check_stop_during_reply_end(resume, stage)
+
+    async def _check_stop_during_reply_end(
+        self,
+        resume: bool,
+        stage: str,
+    ) -> None:
+        """Stop a new or resumed reply before log append or live delivery."""
+        sid = self.session.id
+        registry = ChatRunRegistry()
+        self.service._run_registry = registry
+        dispatcher = CancelDispatcher(self.bus, registry, object())
+        reply_id = f"{stage}-reply"
+        inputs: Msg | UserConfirmResultEvent
+        if resume:
+            self.session.state.reply_id = reply_id
+            await self.storage.upsert_message(
+                "user-1",
+                sid,
+                AssistantMsg(id=reply_id, name="agent", content=[]),
+            )
+            inputs = UserConfirmResultEvent(
+                reply_id=reply_id,
+                confirm_results=[],
+            )
+        else:
+            inputs = UserMsg("user", "hello", id=stage)
+
+        append = self.bus.log_append
+        publish = self.bus.publish
+        logged = []
+        live = []
+
+        async def log(key: str, event: dict, **kwargs: Any) -> str:
+            if event.get("type") == "REPLY_END" and stage == "append":
+                dispatcher._interrupt_session(sid)
+                await asyncio.sleep(0)
+            cursor = await append(key, event, **kwargs)
+            if event.get("type") == "REPLY_END":
+                logged.append((cursor, event))
+            return cursor
+
+        async def send(key: str, event: dict) -> None:
+            if event.get("type") == "REPLY_END" and stage == "publish":
+                dispatcher._interrupt_session(sid)
+                await asyncio.sleep(0)
+            await publish(key, event)
+            if event.get("type") == "REPLY_END":
+                live.append((event["_entry_id"], event["id"]))
+
+        with (
+            patch.object(self.bus, "log_append", log),
+            patch.object(self.bus, "publish", send),
+            patch(
+                "agentscope.app._service._chat.has_pending_inbox_or_release",
+                side_effect=[True, False],
+            ),
+        ):
+            task = registry.spawn(self._run(inputs), session_id=sid)
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        reply = await self.storage.get_message("user-1", sid, reply_id)
+        cursor = await self.bus.registry_get(
+            MessageBusKeys.session_event_checkpoint(sid),
+            MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+        )
+        self.assertEqual(
+            [
+                (c, e["reply_id"], e["finished_reason"], e["created_at"])
+                for c, e in logged
+            ],
+            [(cursor, reply_id, "completed", reply.finished_at)],
+        )
+        self.assertEqual(live, [(cursor, logged[0][1]["id"])])
+        self.assertEqual(reply.finished_reason, "completed")
+
     async def test_interrupt_during_tts(self) -> None:
         """End the visible reply when cancelled while draining speech."""
         await self._check_interrupt_during_tts(repeated=False)
