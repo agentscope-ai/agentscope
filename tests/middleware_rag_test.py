@@ -768,6 +768,7 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
                             "type": "hint",
                             "hint": _EXPECTED_HINT,
                             "source": _HINT_SOURCE,
+                            "source_role": None,
                             "id": AnyString(),
                             "created_at": AnyString(),
                             "finished_at": AnyString(),

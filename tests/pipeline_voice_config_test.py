@@ -71,7 +71,13 @@ from agentscope.event import (
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
-from agentscope.message import AssistantMsg, Msg, ToolCallBlock, UserMsg
+from agentscope.message import (
+    AssistantMsg,
+    Msg,
+    ToolCallBlock,
+    ToolResultBlock,
+    UserMsg,
+)
 from agentscope.state import AgentState
 from agentscope.tts import TTSModelBase
 from agentscope.model import ChatModelBase
@@ -105,6 +111,7 @@ class _ReplyAgent:
         self.model = model
         self.model_config = model_config
         self.models_used = []
+        self.prepare_external_results = AsyncMock()
         self.speech = next(
             mw for mw in middlewares if isinstance(mw, ChatTTSMiddleware)
         )
@@ -795,11 +802,31 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             UserConfirmResultEvent(reply_id=reply_id, confirm_results=[]),
         )
         self.session.config.tts_model_config = None
-        await self._run(
-            ExternalExecutionResultEvent(
-                reply_id=reply_id,
-                execution_results=[],
-            ),
+        # Park the reply on a submitted call before returning its result.
+        tool = ToolCallBlock(
+            id="tool",
+            name="lookup",
+            input="{}",
+            state="submitted",
+        )
+        reply.content = [tool]
+        reply.finished_reason = None
+        self.session.state.context = [reply.model_copy(deep=True)]
+        await self.storage.upsert_message("user-1", "session-1", reply)
+        result = ExternalExecutionResultEvent(
+            reply_id=reply_id,
+            execution_results=[
+                ToolResultBlock(
+                    id=tool.id,
+                    name=tool.name,
+                    output="done",
+                    state="success",
+                ),
+            ],
+        )
+        await self._run(result)
+        self.agents[-1].prepare_external_results.assert_awaited_once_with(
+            result,
         )
         await self._run(UserMsg("user", "next", id="next"))
         self.assertEqual(
