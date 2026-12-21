@@ -242,6 +242,57 @@ class ScheduleHttpEndTimeTest(TestCase):
                     expected,
                 )
 
+    def test_stateful_auto_after_legacy_reload(self) -> None:
+        """Only a matching unsplit preset proves schedule inheritance."""
+        cases: list[tuple[str, str, dict[str, bool], str]] = [
+            ("dont_ask", "dont_ask", {}, "auto"),
+            ("accept_edits", "accept_edits", {}, "auto"),
+            ("default", "default", {}, "auto"),
+            ("dont_ask", "default", {}, "ask"),
+            ("dont_ask", "ask", {}, "ask"),
+            ("default", "default", {"read_only": True}, "ask"),
+            ("explore", "explore", {"allow_workspace_edits": False}, "ask"),
+        ]
+        for original, local, extra, expected in cases:
+            with self.subTest(original=original, local=local, extra=extra):
+                raw = _record().model_dump(mode="json")
+                raw["data"].pop("read_only")
+                raw["data"].pop("allow_workspace_edits")
+                raw["data"].update(permission_mode=original, stateful=True)
+                record = ScheduleRecord.model_validate(raw)
+                self.storage.existing = ScheduleRecord.model_validate_json(
+                    record.model_dump_json(),
+                )
+                context: dict[str, object] = {"mode": local, **extra}
+                state = AgentState.model_validate(
+                    {"permission_context": context},
+                )
+                state = AgentState.model_validate_json(state.model_dump_json())
+                response = self.client.patch(
+                    f"/schedule/{record.id}",
+                    json={
+                        "permission_mode": "auto",
+                        "allow_workspace_edits": True,
+                    },
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.storage.upserted[-1].apply_to_session(state)
+                policy = state.effective_permission_context
+                self.assertEqual(
+                    (
+                        policy.mode.value,
+                        policy.read_only,
+                        policy.allow_workspace_edits,
+                        policy.interactive,
+                    ),
+                    (
+                        expected,
+                        local == "explore" or extra.get("read_only", False),
+                        expected == "auto",
+                        False,
+                    ),
+                )
+
     def test_legacy_schedule_patches(self) -> None:
         """Legacy modes switch grants without lifting independent limits."""
         payload = _request("0 9 * * *").model_dump(exclude_unset=True)

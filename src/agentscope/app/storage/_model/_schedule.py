@@ -110,27 +110,27 @@ class ScheduleData(AccessSettings):
     )
     """Read-only restriction owned by the legacy explore preset."""
 
-    legacy_stateful_explore: bool = Field(
-        default=False,
-        exclude_if=lambda value: not value,
+    legacy_stateful_mode: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
     )
     """Remember the original shared session preset across schedule edits."""
 
     @model_validator(mode="before")
     @classmethod
-    def _track_legacy_explore(cls, data: Any) -> Any:
-        """Capture explore before AccessSettings normalizes the mode."""
+    def _track_legacy_mode(cls, data: Any) -> Any:
+        """Remember the preset copied into pre-upgrade shared sessions."""
         preset = legacy_preset(data)
-        if (
-            preset
-            and preset.limit == "read_only"
-            and "legacy_permission_limit" not in data
-        ):
+        if preset and "legacy_permission_limit" not in data:
             return {
                 **data,
                 **preset.updates,
-                "legacy_permission_limit": preset.limit,
-                "legacy_stateful_explore": data.get("stateful", False),
+                "legacy_permission_limit": (
+                    "read_only" if preset.limit == "read_only" else None
+                ),
+                "legacy_stateful_mode": (
+                    preset.unsplit_mode if data.get("stateful") else None
+                ),
             }
         return data
 
@@ -219,8 +219,8 @@ class ScheduleRecord(_RecordBase):
         if state.schedule_session_limits is not None:
             return state.schedule_session_limits
         if new_session or (
-            self.data.legacy_stateful_explore
-            and state.legacy_permission_limit == "read_only"
+            self.data.legacy_stateful_mode is not None
+            and state.legacy_permission_mode == self.data.legacy_stateful_mode
         ):
             return ScheduleSessionLimits()
         return ScheduleSessionLimits.from_context(state.permission_context)

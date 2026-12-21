@@ -499,8 +499,12 @@ class AgentState(BaseModel):
         if not isinstance(data, dict) or "legacy_permission_limit" in data:
             return data
         preset = legacy_preset(data.get("permission_context"), "mode")
-        if preset and preset.limit:
-            return {**data, "legacy_permission_limit": preset.limit}
+        if preset:
+            return {
+                **data,
+                "legacy_permission_limit": preset.limit,
+                "legacy_permission_mode": preset.unsplit_mode,
+            }
         return data
 
     @model_validator(mode="before")
@@ -564,6 +568,12 @@ class AgentState(BaseModel):
         exclude_if=lambda value: value is None,
     )
     """Local restriction owned by a legacy permission preset."""
+
+    legacy_permission_mode: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Unmodified legacy preset for matching a stateful schedule."""
 
     schedule_session_limits: ScheduleSessionLimits | None = Field(
         default=None,

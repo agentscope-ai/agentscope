@@ -13,6 +13,7 @@ class LegacyPreset(NamedTuple):
 
     updates: dict[str, Any]
     limit: str | None
+    unsplit_mode: str | None
 
 
 def legacy_preset(
@@ -46,7 +47,10 @@ def legacy_preset(
     elif patch:
         # Switching presets revokes an earlier edit grant.
         updates["allow_workspace_edits"] = False
-    return LegacyPreset(updates, limit)
+    # Explicit switches are independent limits, even at their default values.
+    switches = {"read_only", "allow_workspace_edits", "interactive"}
+    unsplit_mode = mode if switches.isdisjoint(data) else None
+    return LegacyPreset(updates, limit, unsplit_mode)
 
 
 class AdditionalWorkingDirectory(BaseModel):
