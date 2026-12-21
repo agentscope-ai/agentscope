@@ -2217,10 +2217,25 @@ class ChatService:
                                     if current is not None:
                                         current.cancel()
 
+                    except asyncio.CancelledError:
+                        # Cancellation during TTS can bypass the suspended
+                        # agent loop and its normal interruption cleanup.
+                        if (
+                            reply_msg is not None
+                            and reply_msg.finished_reason is None
+                            and reply_msg.id == agent.state.reply_id
+                        ):
+                            checkpoint_cursor = await self._interrupt_reply(
+                                user_id,
+                                session_record,
+                                agent_record,
+                                agent.state,
+                                reply_msg,
+                            )
+                        raise
                     except Exception as e:  # pylint: disable=broad-except
-                        # CancelledError is a BaseException, so interrupts are
-                        # unaffected. The lock is already held here, so the
-                        # reporter is called directly.
+                        # The lock is already held here, so the reporter
+                        # is called directly.
                         if reply_msg is None:
                             # Failed before REPLY_START: nothing to close, so a
                             # fresh reply carries the failure instead.
@@ -2432,17 +2447,13 @@ class ChatService:
             ).model_dump(mode="json"),
             require_live_delivery=False,
         )
-        cursor = start_cursor
-        for event in Agent.interrupt_reply(state, agent.data.name):
-            if reply is not None:
-                reply.append_event(event)
-            cursor = await publish_session_event(
-                self._message_bus,
-                session.id,
-                event.model_dump(mode="json"),
-                require_live_delivery=False,
-            )
-            await self._project_event(user_id, session, agent, event)
+        cursor = await self._interrupt_reply(
+            user_id,
+            session,
+            agent,
+            state,
+            reply,
+        )
         await self._save_checkpoint(
             user_id,
             session,
@@ -2459,6 +2470,27 @@ class ChatService:
             ReplyFinishedReason.INTERRUPTED,
             "The turn stopped before it finished.",
         )
+
+    async def _interrupt_reply(
+        self,
+        user_id: str,
+        session: SessionRecord,
+        agent: AgentRecord,
+        state: AgentState,
+        reply: Msg | None,
+    ) -> str:
+        """Close pending tools and publish the interrupted reply end."""
+        for event in Agent.interrupt_reply(state, agent.data.name):
+            if reply is not None:
+                reply.append_event(event)
+            cursor = await publish_session_event(
+                self._message_bus,
+                session.id,
+                event.model_dump(mode="json"),
+                require_live_delivery=False,
+            )
+            await self._project_event(user_id, session, agent, event)
+        return cursor
 
     async def _save_checkpoint(
         self,

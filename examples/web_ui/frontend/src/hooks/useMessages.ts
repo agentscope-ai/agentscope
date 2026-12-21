@@ -31,7 +31,7 @@ import { sessionSearchKey } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n';
 import { ASK_USER_TOOL_NAME, formatAskUserOutput, parseAskUserResult } from '@/lib/ask-user';
 import type { ClientExternalToolResult } from '@/lib/client-external-tools';
-import { appendMessageEvent, audioDeltaUrl } from '@/lib/message-events';
+import { appendMessageEvent, audioDeltaUrl, STEERING_HINT_SOURCE } from '@/lib/message-events';
 import { getPendingHitlCalls } from '@/lib/pendingToolCalls';
 import type { VoicePlayback, VoiceSubmissionObserver } from '@/lib/pipelineVoiceSession';
 
@@ -246,6 +246,7 @@ export function useMessages(
 	const [subagentHitl, setSubagentHitl] = useState<SubagentHitlEntry[]>([]);
 	const msgsRef = useRef<Msg[]>([]);
 	const currentReplyRef = useRef<Msg | null>(null);
+	const mutedReplyRef = useRef<string | null>(null);
 	const startingQueueRef = useRef<string | null>(null);
 	const replyQueueRef = useRef<string | null>(null);
 	const ttsConfigurationWarningsRef = useRef(new Set<string>());
@@ -538,14 +539,27 @@ export function useMessages(
 			// manager so it can show progress and offer replay on completion.
 			// Voice sessions own playback, but still need this stream state.
 			if (audioManager) {
-				if (event.type === EventType.DATA_BLOCK_START) {
+				if (
+					event.type === EventType.HINT_BLOCK &&
+					event.source === STEERING_HINT_SOURCE &&
+					event.reply_id === currentReplyRef.current?.id
+				) {
+					// Steering starts new speech under the same reply ID. A replayed
+					// hint can precede the next block's saved playback position.
+					audioManager.stopAllPlayback(true);
+				} else if (event.type === EventType.DATA_BLOCK_START) {
 					const e = event as DataBlockStartEvent;
 					if (e.media_type.startsWith('audio/')) {
 						const autoplay =
 							typeof voicePlayback === 'object' && 'autoplay' in voicePlayback
 								? voicePlayback.autoplay
 								: !voicePlayback;
-						audioManager.start(e.block_id, e.media_type, autoplay, e.reply_id);
+						audioManager.start(
+							e.block_id,
+							e.media_type,
+							e.reply_id === mutedReplyRef.current ? false : autoplay,
+							e.reply_id,
+						);
 					}
 				} else if (event.type === EventType.DATA_BLOCK_DELTA) {
 					const e = event as DataBlockDeltaEvent;
@@ -595,6 +609,7 @@ export function useMessages(
 		setStartingInputId(null);
 		msgsRef.current = [];
 		currentReplyRef.current = null;
+		mutedReplyRef.current = null;
 		startingQueueRef.current = null;
 		replyQueueRef.current = null;
 		setMsgs([]);
@@ -1203,6 +1218,9 @@ export function useMessages(
 	 */
 	const interrupt = useCallback(async () => {
 		if (!agentId || !sessionId) return;
+		// Silence queued audio now and any new blocks racing the server's reply end.
+		mutedReplyRef.current = currentReplyRef.current?.id ?? null;
+		audioManager?.stopAllPlayback();
 		// Only escalate to ``interrupting`` if a reply is actually in
 		// flight; if we're already idle (SSE completed just before the
 		// click) leave the phase alone.
@@ -1219,7 +1237,7 @@ export function useMessages(
 			setPhase((prev) => (prev === 'interrupting' ? 'idle' : prev));
 			setError(e as Error);
 		}
-	}, [agentId, sessionId, clearInterruptTimer]);
+	}, [agentId, sessionId, audioManager, clearInterruptTimer]);
 
 	/**
 	 * Confirm or deny a tool call that a *team member* is awaiting,

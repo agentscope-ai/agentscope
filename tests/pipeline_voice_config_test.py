@@ -19,6 +19,9 @@ from service_chat_locking_test import (
     _get_toolkit,
 )
 
+from utils import MockModel
+
+from agentscope.agent import Agent
 from agentscope.app._bus_ops import (
     cancel_chat_submission,
     delete_chat_input,
@@ -71,10 +74,18 @@ from agentscope.event import (
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
-from agentscope.message import AssistantMsg, Msg, ToolCallBlock, UserMsg
+from agentscope.message import (
+    AssistantMsg,
+    Base64Source,
+    DataBlock,
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    UserMsg,
+)
 from agentscope.state import AgentState
-from agentscope.tts import TTSModelBase
-from agentscope.model import ChatModelBase
+from agentscope.tts import TTSModelBase, TTSResponse
+from agentscope.model import ChatModelBase, ChatResponse
 from agentscope.credential import OpenAICredential
 
 
@@ -225,7 +236,7 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
             ),
         )
-        model = MagicMock(spec=TTSModelBase)
+        model = self.tts = MagicMock(spec=TTSModelBase)
         model.realtime = False
         model.__aenter__ = AsyncMock(return_value=model)
         model.__aexit__ = AsyncMock(return_value=None)
@@ -290,6 +301,58 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
         )
         self.assertEqual(await self.bus.log_read(key, since=cursor), [])
+
+    async def test_interrupt_during_tts(self) -> None:
+        """End the visible reply when cancelled while draining speech."""
+        streaming = asyncio.Event()
+
+        async def speech() -> AsyncGenerator:
+            yield TTSResponse(
+                content=DataBlock(
+                    source=Base64Source(data="YWJj", media_type="audio/wav"),
+                ),
+            )
+            streaming.set()
+            await asyncio.Event().wait()
+
+        self.service._agent_cls = Agent
+        self.session.config.tts_model_config = _tts("ordinary")
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="Hi")], is_last=True)],
+        )
+        self.create_model.side_effect = None
+        self.create_model.return_value = model
+        self.tts.synthesize = AsyncMock(return_value=speech())
+        with patch(
+            "agentscope.app._service._chat.get_toolkit",
+            new=AsyncMock(return_value=None),
+        ):
+            task = asyncio.create_task(self._run(UserMsg("user", "hello")))
+            try:
+                await asyncio.wait_for(streaming.wait(), 3)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        key = MessageBusKeys.session_events(self.session.id)
+        events = [event for _, event in await self.bus.log_read(key)]
+        ends = [e for e in events if e["type"] == "REPLY_END"]
+        reply = self.storage.messages[-1]
+        self.assertEqual(
+            [(e["reply_id"], e["finished_reason"]) for e in ends],
+            [(reply.id, "interrupted")],
+        )
+        self.assertEqual(
+            (
+                reply.finished_at,
+                reply.finished_reason,
+                reply.get_text_content(),
+                reply.get_content_blocks("data")[0].source.data,
+            ),
+            (ends[0]["created_at"], "interrupted", "Hi", "YWJj"),
+        )
 
     async def test_persist_partial_and_completed_audio(self) -> None:
         """Checkpoint interleaved blocks even without the final block end."""
