@@ -197,6 +197,51 @@ class ScheduleHttpEndTimeTest(TestCase):
                     ("ask", extra.get("read_only", False), False, None),
                 )
 
+    def test_legacy_stateful_schedule_releases_only_inherited_limits(
+        self,
+    ) -> None:
+        """Reusing an old session respects independent local restrictions."""
+        for original, mode, explicit, expected in (
+            ("explore", "default", False, (False, False)),
+            ("explore", "accept_edits", False, (False, True)),
+            ("explore", "accept_edits", True, (True, False)),
+            ("default", "accept_edits", False, (True, False)),
+        ):
+            with self.subTest(original=original, mode=mode, explicit=explicit):
+                raw = _record().model_dump(mode="json")
+                raw["data"].pop("read_only")
+                raw["data"].pop("allow_workspace_edits")
+                raw["data"].update(permission_mode=original, stateful=True)
+                record = ScheduleRecord.model_validate_json(json.dumps(raw))
+                self.storage.existing = record
+                context: dict[str, object] = {"mode": "explore"}
+                if explicit:
+                    context["read_only"] = True
+                state = AgentState.model_validate_json(
+                    json.dumps({"permission_context": context}),
+                )
+                if mode == "default":
+                    # The first post-upgrade run can precede the PATCH.
+                    record.apply_to_session(state)
+                    self.assertTrue(state.permission_context.read_only)
+                    state = AgentState.model_validate_json(
+                        state.model_dump_json(),
+                    )
+                response = self.client.patch(
+                    f"/schedule/{record.id}",
+                    json={"permission_mode": mode},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                updated = ScheduleRecord.model_validate_json(
+                    self.storage.upserted[-1].model_dump_json(),
+                )
+                updated.apply_to_session(state)
+                policy = state.permission_context
+                self.assertEqual(
+                    (policy.read_only, policy.allow_workspace_edits),
+                    expected,
+                )
+
     def test_legacy_schedule_patches(self) -> None:
         """Legacy modes switch grants without lifting independent limits."""
         payload = _request("0 9 * * *").model_dump(exclude_unset=True)
@@ -256,6 +301,16 @@ class ScheduleHttpEndTimeTest(TestCase):
             ("explore", {"read_only": False}, ("ask", True, False)),
             ("accept_edits", {}, ("ask", False, True)),
             ("dont_ask", {}, ("ask", False, True)),
+            (
+                "accept_edits",
+                {"allow_workspace_edits": False},
+                ("ask", False, False),
+            ),
+            (
+                "dont_ask",
+                {"allow_workspace_edits": False},
+                ("ask", False, False),
+            ),
         ]
         for mode, options, expected in cases:
             with self.subTest(mode=mode):

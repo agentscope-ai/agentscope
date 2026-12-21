@@ -109,6 +109,12 @@ class ScheduleData(AccessSettings):
     )
     """Read-only restriction owned by the legacy explore preset."""
 
+    legacy_stateful_explore: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+    )
+    """Remember the original shared session preset across schedule edits."""
+
     @model_validator(mode="before")
     @classmethod
     def _track_legacy_explore(cls, data: Any) -> Any:
@@ -119,11 +125,21 @@ class ScheduleData(AccessSettings):
             and data.get("permission_mode") == "explore"
             and data.get("read_only", False) is False
         ):
-            return {**data, "legacy_permission_limit": "read_only"}
+            return {
+                **data,
+                "legacy_permission_limit": "read_only",
+                "legacy_stateful_explore": data.get("stateful", False),
+            }
         return data
 
     deny_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
     """Hard prohibitions inherited from the creating session."""
+
+    ask_rules: dict[str, list[PermissionRule]] = Field(
+        default_factory=dict,
+        exclude_if=lambda rules: not rules,
+    )
+    """Explicit approvals inherited from the creating session."""
 
     authorized_description: str | None = None
     """Exact task description supplied through the authenticated user API."""
@@ -182,6 +198,7 @@ class ScheduleRecord(_RecordBase):
                 "read_only",
                 "allow_workspace_edits",
                 "deny_rules",
+                "ask_rules",
             },
         )
         policy["authorization"] = self.review_authorization().model_dump(
@@ -189,6 +206,22 @@ class ScheduleRecord(_RecordBase):
         )
         encoded = json.dumps(policy, sort_keys=True).encode()
         return hashlib.sha256(encoded).hexdigest()
+
+    def session_limits(
+        self,
+        state: AgentState,
+        *,
+        new_session: bool = False,
+    ) -> ScheduleSessionLimits:
+        """Only discard a preset traceable to both old records."""
+        if state.schedule_session_limits is not None:
+            return state.schedule_session_limits
+        if new_session or (
+            self.data.legacy_stateful_explore
+            and state.legacy_permission_limit == "read_only"
+        ):
+            return ScheduleSessionLimits()
+        return ScheduleSessionLimits.from_context(state.permission_context)
 
     def apply_to_session(
         self,
@@ -198,24 +231,21 @@ class ScheduleRecord(_RecordBase):
     ) -> None:
         """Refresh schedule policy while respecting explicit session limits."""
         context = state.permission_context
-        limits = state.schedule_session_limits
-        if limits is None:
-            # Older records have no provenance for the last policy values.
-            limits = (
-                ScheduleSessionLimits()
-                if new_session
-                else ScheduleSessionLimits.from_context(context)
-            )
-            state.schedule_session_limits = limits
+        limits = self.session_limits(state, new_session=new_session)
+        state.schedule_session_limits = limits
         context.mode = self.data.permission_mode.restricted_by(limits.mode)
         context.read_only = self.data.read_only or limits.read_only
         context.allow_workspace_edits = (
             self.data.allow_workspace_edits and limits.allow_workspace_edits
         )
         context.interactive = False
-        for name, rules in self.data.deny_rules.items():
-            current = context.deny_rules.setdefault(name, [])
-            current.extend(deepcopy(r) for r in rules if r not in current)
+        for inherited, local in (
+            (self.data.deny_rules, context.deny_rules),
+            (self.data.ask_rules, context.ask_rules),
+        ):
+            for name, rules in inherited.items():
+                current = local.setdefault(name, [])
+                current.extend(deepcopy(r) for r in rules if r not in current)
         state.schedule_authorization = self.review_authorization()
 
     def review_authorization(self) -> ScheduleAuthorization:

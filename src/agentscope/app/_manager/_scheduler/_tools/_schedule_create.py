@@ -260,6 +260,9 @@ to complete the task independently.
         authority = (
             _agent_state.permission_review_context() if _agent_state else {}
         )
+        policy = (
+            _agent_state.effective_permission_context if _agent_state else None
+        )
         record = ScheduleRecord(
             user_id=self._user_id,
             agent_id=self._agent_id,
@@ -275,11 +278,8 @@ to complete the task independently.
                 permission_mode=perm_mode,
                 read_only=read_only,
                 allow_workspace_edits=allow_workspace_edits,
-                deny_rules=deepcopy(
-                    _agent_state.effective_permission_context.deny_rules,
-                )
-                if _agent_state is not None
-                else {},
+                deny_rules=deepcopy(policy.deny_rules) if policy else {},
+                ask_rules=deepcopy(policy.ask_rules) if policy else {},
                 authorization_evidence=retain_authorization_evidence(
                     authority.get("authorization_evidence", []),
                     _agent_state.context,

@@ -26,14 +26,13 @@ class AccessSettings(BaseModel):
         if not isinstance(data, dict) or "permission_mode" not in data:
             return data
         context = PermissionContext(mode=data["permission_mode"])
-        return {
-            **data,
-            "permission_mode": context.mode,
-            **context.model_dump(
-                include=set(cls.model_fields),
-                exclude_unset=True,
-            ),
-        }
+        implied = context.model_dump(
+            include=set(cls.model_fields),
+            exclude_unset=True,
+        )
+        if "allow_workspace_edits" in data:
+            implied.pop("allow_workspace_edits", None)
+        return {**data, **implied, "permission_mode": context.mode}
 
 
 class PermissionSettings(AccessSettings):

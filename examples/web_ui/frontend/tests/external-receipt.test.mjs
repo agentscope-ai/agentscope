@@ -118,6 +118,22 @@ test('a broken HTTP 200 body leaves the submission pending for its SSE receipt',
 	assert.equal(await outcome, 'accepted');
 });
 
+test('a broken error body preserves the HTTP status for receipt handling', async (t) => {
+	for (const status of [408, 503, 403]) {
+		const response = new Response(
+			new ReadableStream({
+				start(controller) {
+					controller.error(new TypeError('terminated'));
+				},
+			}),
+			{ status },
+		);
+		const fetch = t.mock.method(globalThis, 'fetch', async () => response);
+		await assert.rejects(postResult(), { name: 'ApiError', status });
+		fetch.mock.restore();
+	}
+});
+
 test('ordinary chat triggers still return the queue acknowledgement', async (t) => {
 	const queued = { status: 'queued', session_id: 'session', queue_item_id: 'queued-1' };
 	t.mock.method(globalThis, 'fetch', async () => Response.json(queued));

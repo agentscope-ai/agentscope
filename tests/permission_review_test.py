@@ -1016,6 +1016,22 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(channel.to_permission_context(), context)
 
+    def test_legacy_mode_respects_disabled_edits(self) -> None:
+        """A legacy grant applies only when the edit flag is omitted."""
+        for mode in ("accept_edits", "dont_ask"):
+            with self.subTest(mode=mode):
+                expected = PermissionContext(interactive=mode != "dont_ask")
+                self.assertEqual(
+                    PermissionContext(mode=mode, allow_workspace_edits=False),
+                    expected,
+                )
+                channel = SessionSettings(
+                    chat_model_config={},
+                    permission_mode=mode,
+                    allow_workspace_edits=False,
+                )
+                self.assertEqual(channel.to_permission_context(), expected)
+
     def test_schedule_defaults_and_migration(self) -> None:
         """Schedules remain unattended even with a canonical new mode."""
         base = {

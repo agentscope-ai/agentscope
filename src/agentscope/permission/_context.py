@@ -55,7 +55,7 @@ class PermissionContext(BaseModel):
         if mode == "explore":
             data["read_only"] = True
         if mode in ("accept_edits", "dont_ask"):
-            data["allow_workspace_edits"] = True
+            data.setdefault("allow_workspace_edits", True)
         if mode == "dont_ask":
             data["interactive"] = False
         return data

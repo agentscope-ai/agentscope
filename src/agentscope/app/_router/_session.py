@@ -764,11 +764,14 @@ async def _apply_session_patch(
         )
 
         if isinstance(existing.origin, ScheduleOrigin):
+            schedule = await storage.get_schedule(
+                user_id,
+                existing.origin.schedule_id,
+            )
             limits = (
-                existing.state.schedule_session_limits
-                or ScheduleSessionLimits.from_context(
-                    existing.state.permission_context,
-                )
+                schedule.session_limits(existing.state)
+                if schedule is not None
+                else limits or ScheduleSessionLimits.from_context(current)
             )
             updated_state.schedule_session_limits = limits.model_copy(
                 update={
@@ -776,10 +779,6 @@ async def _apply_session_patch(
                     for key, value in permission_updates.items()
                     if key in ScheduleSessionLimits.model_fields
                 },
-            )
-            schedule = await storage.get_schedule(
-                user_id,
-                existing.origin.schedule_id,
             )
             if schedule is not None:
                 schedule.apply_to_session(updated_state)

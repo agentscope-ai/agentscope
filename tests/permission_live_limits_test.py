@@ -51,7 +51,7 @@ from agentscope.permission import (
     PermissionRule,
 )
 from agentscope.state import AgentState
-from agentscope.tool import Bash, FunctionTool, Toolkit
+from agentscope.tool import Bash, FunctionTool, Read, Toolkit
 
 
 def _deny(name: str) -> PermissionRule:
@@ -822,6 +822,69 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
             (ordinary.behavior, upgrade.behavior, reviewer.await_count),
             (PermissionBehavior.ALLOW, PermissionBehavior.ASK, 2),
         )
+
+    async def test_scheduled_read_preserves_explicit_ask(self) -> None:
+        """An inherited ASK must survive storage and repeated triggers."""
+        create = ScheduleCreate(
+            "u",
+            "a",
+            _make_record().data.chat_model_config,
+            self.storage,
+            _Scheduler(),
+        )
+        self.assertNotIn("ask_rules", create.input_schema["properties"])
+        rule = PermissionRule(
+            tool_name="Read",
+            rule_content=None,
+            behavior=PermissionBehavior.ASK,
+            source="session",
+        )
+        for mode, stateful in product(PermissionMode, (False, True)):
+            with self.subTest(mode=mode, stateful=stateful):
+                parent = AgentState(
+                    permission_context=PermissionContext(
+                        mode=mode,
+                        ask_rules={"Read": [rule]},
+                    ),
+                )
+                await create(
+                    name="read job",
+                    cron_expression="0 0 * * *",
+                    permission_mode=mode.value,
+                    stateful=stateful,
+                    _agent_state=parent,
+                )
+                record = next(
+                    item
+                    for item in await self.storage.list_schedules("u")
+                    if item.data.source_session_id == parent.session_id
+                )
+                trigger = self.manager._build_trigger(record)
+                await trigger()
+                await trigger()
+                sessions = await self.storage.list_sessions_by_schedule(
+                    "u",
+                    record.id,
+                )
+                self.assertEqual(len(sessions), 1 if stateful else 2)
+                for session in sessions:
+                    await refresh_session_permissions(
+                        self.storage,
+                        "u",
+                        session,
+                    )
+                    policy = session.state.effective_permission_context
+                    decision = await PermissionEngine(policy).check_permission(
+                        Read(),
+                        {"file_path": __file__},
+                    )
+                    self.assertEqual(
+                        (policy.ask_rules, decision.behavior),
+                        ({"Read": [rule]}, PermissionBehavior.DENY),
+                    )
+                policy_id = record.policy_id()
+                record.data.ask_rules.clear()
+                self.assertNotEqual(record.policy_id(), policy_id)
 
     async def test_create_persist_and_fire_preserves_parent_denials(
         self,
