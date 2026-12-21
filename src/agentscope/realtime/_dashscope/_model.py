@@ -451,7 +451,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             if self._image_commit_generation == self.input_buffer_generation:
                 self._image_response_id = ""
             self._image_commit_generation = None
-            await self._send({"type": "response.create"})
+            await self._send(
+                {
+                    "type": "response.create",
+                    "event_id": f"event_{uuid.uuid4().hex}",
+                },
+            )
 
     async def cancel_response(self) -> None:
         """Cancel the reply in flight, if any."""
@@ -550,16 +555,15 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._session_setup_error = ModelDisconnectedError(message)
         self._session_ready.set()
 
-    def _may_be_image_error(self, kind: str | None) -> bool:
+    def _may_be_image_error(self) -> bool:
         """Fallback for errors without a rejected request ID or parameter."""
+        if self._image_response_id == "":
+            # A rejected response.create may never receive response.done.
+            return False
         if self._buffer_has_image:
             return True
         if self._image_commit_generation == self.input_buffer_generation:
             return True
-        if self._image_response_id == "":
-            # A request rejection can precede response.created. Do not
-            # assume that a generic failure here will have a response.done.
-            return kind == "invalid_request_error"
         return bool(self._item_id and self._item_id == self._image_response_id)
 
     def _parse_error(self, error: dict) -> me.ModelErrorEvent | None:
@@ -568,8 +572,9 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         param = error.get("param")
         event_id = error.get("event_id")
         code = error.get("code") or ""
-        kind = error.get("type")
-        server_error = kind == "server_error" or code == "internal_error"
+        server_error = (
+            error.get("type") == "server_error" or code == "internal_error"
+        )
         ready = self._session_ready.is_set()
         if not ready:
             self._fail_session_setup(
@@ -590,7 +595,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             and code != "COMMON_ERROR"
             and event_id in (None, "")
             and param in (None, "")
-            and self._may_be_image_error(kind)
+            and self._may_be_image_error()
         )
         generation = None
         if ready and not recoverable and "image/jpeg" in self.card.input_types:
