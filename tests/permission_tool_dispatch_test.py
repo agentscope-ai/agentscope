@@ -30,6 +30,7 @@ from agentscope.middleware import (
     SteeringQueue,
     SteeringSource,
 )
+from agentscope.model import ChatResponse
 from agentscope.permission import (
     PermissionBehavior,
     PermissionDecision,
@@ -979,6 +980,69 @@ class DispatchTest(IsolatedAsyncioTestCase):
             self.assertEqual([item async for item in stream], [])
         self.assertEqual((calls, manager.register_task.await_count), ([], 0))
 
+    async def test_replay_after_closing_at_start(self) -> None:
+        """Replaying the last saved confirmation must run the tool once."""
+        for concurrent in (False, True):
+            with self.subTest(concurrent=concurrent):
+                writes = []
+
+                def edit() -> str:
+                    writes.append("edit")
+                    return "ok"
+
+                tool = FunctionTool(edit, is_concurrency_safe=concurrent)
+                model = MockModel(stream=False, context_size=32768)
+                agent = Agent(
+                    "agent",
+                    "Help",
+                    model,
+                    toolkit=Toolkit(tools=[tool]),
+                )
+                call = ToolCallBlock(id="one", name="edit", input="{}")
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                await agent.reply(UserMsg("user", "Edit"))
+                state = agent.state
+                (card,) = state.get_awaiting_tool_calls(agent.name)
+                answer = UserConfirmResultEvent(
+                    reply_id=state.reply_id,
+                    confirm_results=[
+                        ConfirmResult(
+                            request_id=state.confirmation_request(
+                                None,
+                                call.id,
+                            ),
+                            tool_call=card,
+                            confirmed=True,
+                        ),
+                    ],
+                ).model_dump_json()
+                saved = state.model_dump_json()
+                stream = agent.reply_stream(
+                    UserConfirmResultEvent.model_validate_json(answer),
+                )
+                try:
+                    event = await asyncio.wait_for(anext(stream), 2)
+                    self.assertIsInstance(event, ToolResultStartEvent)
+                    self.assertEqual(event.tool_call_id, call.id)
+                    await asyncio.sleep(0)
+                    self.assertEqual(writes, [])
+                finally:
+                    await stream.aclose()
+
+                agent.state = AgentState.model_validate_json(saved)
+                await agent.reply(
+                    UserConfirmResultEvent.model_validate_json(answer),
+                )
+                self.assertEqual(writes, ["edit"])
+
     async def test_close_joins_only_foreground_drain(self) -> None:
         """Only an offloaded tool survives closing the result stream."""
         for offload in (False, True):
@@ -987,10 +1051,12 @@ class DispatchTest(IsolatedAsyncioTestCase):
                 manager.register_task.return_value = "background"
                 bus = await self.enterAsyncContext(InMemoryMessageBus())
                 finish, stopped = asyncio.Event(), asyncio.Event()
+                entered = asyncio.Event()
                 calls = []
 
                 async def edit() -> str:
                     try:
+                        entered.set()
                         await finish.wait()
                         calls.append("done")
                         return "done"
@@ -1023,9 +1089,16 @@ class DispatchTest(IsolatedAsyncioTestCase):
                         ToolResultStartEvent,
                     )
                     if offload:
-                        await asyncio.wait_for(anext(stream), 2)
-                    # Let the middleware enter its foreground wait.
-                    await asyncio.sleep(0)
+                        await asyncio.sleep(0.04)
+                        self.assertEqual(manager.register_task.await_count, 0)
+                    self.assertFalse(entered.is_set())
+                    pending = asyncio.create_task(anext(stream))
+                    await asyncio.wait_for(entered.wait(), 2)
+                    if offload:
+                        await asyncio.wait_for(pending, 2)
+                    else:
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
                     await asyncio.wait_for(stream.aclose(), 2)
                     self.assertEqual(
                         (
@@ -1040,8 +1113,39 @@ class DispatchTest(IsolatedAsyncioTestCase):
                     await asyncio.wait_for(stopped.wait(), 2)
                 self.assertEqual(calls, ["done"] if offload else [])
 
-    async def test_start_arrives_while_tool_is_running(self) -> None:
-        """Expose start after commitment and before slow tools finish."""
+    async def test_rebinding_while_start_is_pending(self) -> None:
+        """Resuming the stream cannot approve a replacement function."""
+        calls = []
+
+        def edit() -> str:
+            calls.append("original")
+            return "done"
+
+        def replacement() -> str:
+            calls.append("replacement")
+            return "done"
+
+        tool = FunctionTool(edit, is_read_only=True)
+        agent = Agent(
+            "agent",
+            "Help",
+            MockModel(),
+            toolkit=Toolkit(tools=[tool]),
+        )
+        stream = agent._execute_tool_call(
+            ToolCallBlock(id="edit", name="edit", input="{}"),
+        )
+        self.assertIsInstance(await anext(stream), ToolResultStartEvent)
+        tool._func = replacement
+        states = [
+            event.state
+            async for event in stream
+            if isinstance(event, ToolResultEndEvent)
+        ]
+        self.assertEqual((states, calls), (["error"], []))
+
+    async def test_start_precedes_tool_execution(self) -> None:
+        """Even a slow consumer must receive START before execution."""
         entered, finish = asyncio.Event(), asyncio.Event()
 
         async def edit() -> str:
@@ -1064,7 +1168,7 @@ class DispatchTest(IsolatedAsyncioTestCase):
             event = await asyncio.wait_for(anext(stream), 2)
             self.assertEqual(
                 (type(event), entered.is_set()),
-                (ToolResultStartEvent, True),
+                (ToolResultStartEvent, False),
             )
         finally:
             finish.set()

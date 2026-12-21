@@ -1421,24 +1421,24 @@ class Agent:
 
                             break_execution_for_hitl = False
                             break_execution_for_interruption = False
-                            async for evt in evt_generator:
-                                yield evt
-                                if isinstance(
-                                    evt,
-                                    (
-                                        RequireUserConfirmEvent,
-                                        RequireExternalExecutionEvent,
-                                    ),
-                                ):
-                                    break_execution_for_hitl = True
+                            async with aclosing(evt_generator):
+                                async for evt in evt_generator:
+                                    yield evt
+                                    if isinstance(
+                                        evt,
+                                        (
+                                            RequireUserConfirmEvent,
+                                            RequireExternalExecutionEvent,
+                                        ),
+                                    ):
+                                        break_execution_for_hitl = True
 
-                                elif (
-                                    isinstance(evt, ToolResultEndEvent)
-                                    and evt.state
-                                    == ToolResultState.INTERRUPTED
-                                ):
-                                    # Handle the interruption event
-                                    break_execution_for_interruption = True
+                                    elif (
+                                        isinstance(evt, ToolResultEndEvent)
+                                        and evt.state
+                                        == ToolResultState.INTERRUPTED
+                                    ):
+                                        break_execution_for_interruption = True
 
                             if break_execution_for_interruption:
                                 # Handled by the CancelledError branch below
@@ -2597,24 +2597,21 @@ class Agent:
             | CustomEvent`:
                 The events generated during the execution of the tool calls.
         """
-        break_execution = False
         for tool_call in tool_calls:
-            async for evt in self._execute_tool_call(tool_call):
-                yield evt
-                if isinstance(
-                    evt,
-                    (
-                        RequireUserConfirmEvent,
-                        RequireExternalExecutionEvent,
-                    ),
-                ) or (
-                    isinstance(evt, ToolResultEndEvent)
-                    and evt.state == ToolResultState.INTERRUPTED
-                ):
-                    break_execution = True
-                    break
-            if break_execution:
-                break
+            async with aclosing(self._execute_tool_call(tool_call)) as stream:
+                async for evt in stream:
+                    yield evt
+                    if isinstance(
+                        evt,
+                        (
+                            RequireUserConfirmEvent,
+                            RequireExternalExecutionEvent,
+                        ),
+                    ) or (
+                        isinstance(evt, ToolResultEndEvent)
+                        and evt.state == ToolResultState.INTERRUPTED
+                    ):
+                        return
 
     async def _execute_concurrent_tool_calls(
         self,
@@ -2629,24 +2626,11 @@ class Agent:
         | CustomEvent,
         None,
     ]:
-        """Execute the given tool calls concurrently and yield the events.
+        """Execute concurrent calls and collect failures after all finish.
 
-        All tool calls are executed concurrently. If one or more tool calls
-        fail, the remaining ones are **not** cancelled and will run to
-        completion. After all tool calls finish, every exception is collected
-        and re-raised together as an :py:exc:`ExceptionGroup` so the caller
-        can inspect each failure individually.
-
-        The event stream is guaranteed to be complete: the loop exits only
-        after a sentinel value placed by the gather task is received, which
-        means every ``queue.put`` from every worker has already finished
-        before the generator returns.
-
-        If the caller task is cancelled from outside, the concurrent worker
-        tasks are cancelled explicitly (to avoid orphan tasks), any events
-        already queued by the workers (including interruption chunks emitted
-        by ``toolkit.call_tool`` when it catches ``CancelledError``) are
-        flushed to the caller before re-raising ``CancelledError``.
+        Each worker waits until the consumer advances past its result start.
+        Cancelling the batch drains queued interruption events, while closing
+        the stream cancels the workers without emitting further events.
 
         Args:
             tool_calls (`list[ToolCallBlock]`):
@@ -2673,11 +2657,7 @@ class Agent:
                 raised an ordinary exception. Each individual exception is
                 included in the group.
         """
-        # A sentinel object that signals all worker tasks have finished and
-        # all events have already been put into the queue.
         sentinel = object()
-
-        # Create a queue to collect events from all concurrent workers.
         queue: Queue = Queue()
 
         # Batch-shared accumulator for confirmation de-duplication: the
@@ -2689,13 +2669,7 @@ class Agent:
         kept_rules: list[PermissionRule] = []
 
         async def _run_all() -> list[BaseException | None]:
-            """Run all tool calls concurrently and push the sentinel when done.
-
-            Returns:
-                `list[BaseException | None]`:
-                    One entry per tool call. Each entry is either ``None``
-                    (success) or the exception raised by that tool call.
-            """
+            """Return one outcome per call and signal the end of the queue."""
             # return_exceptions=True keeps all tasks running even when some
             # fail, and returns exceptions as values instead of re-raising.
             results = await asyncio.gather(
@@ -2707,7 +2681,7 @@ class Agent:
             )
             # The sentinel is placed AFTER gather returns, which guarantees
             # that every queue.put inside _into_queue has already completed.
-            await queue.put(sentinel)
+            await queue.put((sentinel, None))
             return results  # type: ignore[return-value]
 
         gather_task = asyncio.create_task(_run_all())
@@ -2715,20 +2689,20 @@ class Agent:
         try:
             # Drain the queue until the sentinel is encountered.
             while True:
-                event = await queue.get()
+                event, resume = await queue.get()
                 if event is sentinel:
                     break
                 yield event
-        except asyncio.CancelledError:
-            # Cancel the gather tasks, which will be handled within the toolkit
+                if resume is not None:
+                    resume.set()
+        except (asyncio.CancelledError, GeneratorExit) as exc:
             gather_task.cancel()
-            try:
-                await gather_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(gather_task, return_exceptions=True)
+            if isinstance(exc, GeneratorExit):
+                raise
             while True:
                 try:
-                    event = queue.get_nowait()
+                    event, _ = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
                 if event is sentinel:
@@ -2779,8 +2753,20 @@ class Agent:
                 rules, forwarded to :meth:`_execute_tool_call` for
                 confirmation de-duplication within the concurrent batch.
         """
-        async for evt in self._execute_tool_call(tool_call, kept_rules):
-            await queue.put(evt)
+        stream = self._execute_tool_call(tool_call, kept_rules)
+        async with aclosing(stream):
+            async for evt in stream:
+                # Enqueuing START does not mean the caller has processed it.
+                # External calls only request execution on the client.
+                resume = None
+                if (
+                    isinstance(evt, ToolResultStartEvent)
+                    and tool_call.state != ToolCallState.SUBMITTED
+                ):
+                    resume = asyncio.Event()
+                await queue.put((evt, resume))
+                if resume is not None:
+                    await resume.wait()
 
     async def _check_permission(
         self,
@@ -3084,6 +3070,7 @@ class Agent:
                     else self._engine.dispatch_basis(rechecks)
                 )
                 ready = asyncio.get_running_loop().create_future()
+                start = ready.get_loop().create_future()
                 claimed = False
 
                 async def authorize(
@@ -3206,11 +3193,15 @@ class Agent:
                                 changed,
                             ),
                         )
-                    return (
-                        bound
-                        if bound is not None and not bound.is_external_tool
-                        else False
-                    )
+                    if bound is None or bound.is_external_tool:
+                        return False
+                    # Release approval guards before waiting for the consumer.
+                    await start
+                    if bound is target and (
+                        target.approval_identity() != target_identity
+                    ):
+                        raise PermissionError("Approved tool changed")
+                    return bound
 
                 if tool.is_external_tool:
                     await authorize(
@@ -3227,6 +3218,7 @@ class Agent:
                                     before_call=authorize,
                                 ),
                                 ready,
+                                start,
                             ),
                         )
                     except AgentOrientedException as exc:

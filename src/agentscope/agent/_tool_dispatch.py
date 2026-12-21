@@ -34,6 +34,7 @@ async def wait_for_tool_dispatch(task: asyncio.Task) -> None:
 async def dispatch_stream(
     stream: AsyncGenerator[ToolChunk | ToolResponse, None],
     ready: asyncio.Future,
+    start: asyncio.Future,
 ) -> AsyncIterator[AsyncIterator[ToolChunk | ToolResponse]]:
     """Run acting until dispatch and stream its results with backpressure."""
     queue: asyncio.Queue = asyncio.Queue()
@@ -43,7 +44,7 @@ async def dispatch_stream(
     end = object()
 
     async def produce() -> None:
-        token = _dispatch_ready.set(ready)
+        token = _dispatch_ready.set(start)
         try:
             async with aclosing(stream):
                 async for item in stream:
@@ -71,6 +72,10 @@ async def dispatch_stream(
             queue.put_nowait(end)
 
     async def chunks() -> AsyncIterator[ToolChunk | ToolResponse]:
+        # The caller has advanced past TOOL_RESULT_START. Release the tool
+        # and start its offload timeout together, never on stream close.
+        if not start.done():
+            start.set_result(None)
         for item in buffered:
             yield item
         while True:
