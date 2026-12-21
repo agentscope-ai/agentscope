@@ -19,6 +19,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 
@@ -436,6 +437,66 @@ class TestLocalBackendShellWrapping(IsolatedAsyncioTestCase):
                 await task
             await asyncio.sleep(1.5)
             self.assertFalse(os.path.exists(mark))
+
+    async def test_timeout_drains_shutdown_output(self) -> None:
+        """A SIGTERM handler can flush more than the pipe buffers hold."""
+        script = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+def shutdown(*_):
+    for stream in (sys.stdout, sys.stderr):
+        stream.buffer.write(b"x" * 2**20)
+        stream.flush()
+    Path("flushed").touch()
+    sys.exit()
+
+signal.signal(signal.SIGTERM, shutdown)
+time.sleep(10)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await asyncio.wait_for(
+                self.backend.exec_shell(
+                    [sys.executable, "-c", script],
+                    cwd=tmp,
+                    timeout=0.5,
+                ),
+                timeout=4,
+            )
+            self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+            self.assertTrue(Path(tmp, "flushed").exists())
+
+    async def test_cancel_during_timeout_still_kills_process(self) -> None:
+        """Cancelling after SIGTERM must not prevent SIGKILL."""
+        script = """
+import os
+import signal
+import time
+from pathlib import Path
+
+Path("pid").write_text(str(os.getpid()))
+signal.signal(signal.SIGTERM, lambda *_: Path("term").touch())
+time.sleep(5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            task = asyncio.create_task(
+                self.backend.exec_shell(
+                    [sys.executable, "-c", script],
+                    cwd=tmp,
+                    timeout=0.5,
+                ),
+            )
+            async with asyncio.timeout(3):
+                while not Path(tmp, "term").exists():
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            pid = int(Path(tmp, "pid").read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
 
 if __name__ == "__main__":

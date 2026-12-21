@@ -756,29 +756,41 @@ async def _terminate_process_tree(
         grace (`float`, defaults to ``1.0``):
             Seconds between ``SIGTERM`` and ``SIGKILL``.
     """
-    if os.name == "nt":
-        try:
-            process.kill()
-        except ProcessLookupError:
-            return
-        await process.wait()
-        return
+
+    async def drain(stream: asyncio.StreamReader | None) -> None:
+        """Discard shutdown output without buffering it in memory."""
+        if stream is not None:
+            while await stream.read(64 * 1024):
+                pass
 
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        if os.name == "nt":
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
         return
+
+    # communicate() was cancelled. Keep reading both pipes so a full
+    # buffer cannot block the child or prevent wait() from completing.
+    finished = asyncio.gather(
+        process.wait(),
+        drain(process.stdout),
+        drain(process.stderr),
+    )
+    if os.name != "nt":
+        await asyncio.wait([finished], timeout=grace)
+        # The shell may have exited while its children are still running.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    # A process outside the group may still hold a pipe open.
     try:
-        await asyncio.wait_for(process.wait(), timeout=grace)
+        await asyncio.wait_for(finished, timeout=1.0)
     except asyncio.TimeoutError:
         pass
-    # The shell may be gone while a program it started still runs in the
-    # group, so the group is killed either way.
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    await process.wait()
 
 
 class LocalBackend(BackendBase):
@@ -873,7 +885,13 @@ class LocalBackend(BackendBase):
                 timeout=timeout,
             )
         except asyncio.TimeoutError:
-            await _terminate_process_tree(process)
+            cleanup = asyncio.create_task(_terminate_process_tree(process))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                # Finish reaping the process before propagating cancellation.
+                await asyncio.shield(cleanup)
+                raise
             return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
         except BaseException:
             # Cancelled (the reply was stopped) or failed: don't leave the
