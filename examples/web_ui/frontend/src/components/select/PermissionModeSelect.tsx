@@ -54,7 +54,7 @@ export function PermissionModeSelect({
 			label: 'workspace-edits',
 			inactive: constraints?.read_only,
 		},
-		{ field: 'interactive', label: 'interactive', inactive: value === 'bypass' },
+		{ field: 'interactive', label: 'interactive', inactive: false },
 	] as const;
 
 	return (

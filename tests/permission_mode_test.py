@@ -17,6 +17,7 @@ Specific safety-check triggers (injection, dangerous removal, sed
 constraints, dangerous config paths) are tested separately in
 ``permission_engine_test.py::PermissionEngineSafetyCheckAllowRuleImmuneTest``.
 """
+import json
 import os
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from agentscope.permission import (
     PermissionBehavior,
     AdditionalWorkingDirectory,
 )
+from agentscope.state import AgentState
 from agentscope.tool import (
     Bash,
     Write,
@@ -777,8 +779,8 @@ class PermissionEngineBypassModeTest(IsolatedAsyncioTestCase):
         sys.platform == "win32",
         "Bash tool is not supported on Windows",
     )
-    async def test_bypass_ask_rule_is_approved(self) -> None:
-        """BYPASS approves pending requests, including explicit ASK rules."""
+    async def test_bypass_ask_rule_returns_ask(self) -> None:
+        """Explicit rules still require confirmation in BYPASS."""
         self.engine.add_rule(
             PermissionRule(
                 tool_name="Bash",
@@ -791,7 +793,40 @@ class PermissionEngineBypassModeTest(IsolatedAsyncioTestCase):
             Bash(),
             {"command": "git push origin main"},
         )
-        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+
+    async def test_persisted_bypass_ask_rule(self) -> None:
+        """A stored ASK rule wins over read-only and bypass grants."""
+        rule = {
+            "tool_name": "Read",
+            "rule_content": None,
+            "behavior": "ask",
+            "source": "userSettings",
+        }
+        state = AgentState.model_validate_json(
+            json.dumps(
+                {
+                    "permission_context": {
+                        "mode": "bypass",
+                        "ask_rules": {"Read": [rule]},
+                    },
+                },
+            ),
+        )
+        engine = PermissionEngine(state.permission_context)
+        args = {"file_path": "report.txt"}
+        pending = await engine.check_permission(Read(), args)
+        approved = await engine.check_permission(Read(), args, confirmed=True)
+        state.permission_context.interactive = False
+        unattended = await engine.check_permission(Read(), args)
+        self.assertEqual(
+            (pending.behavior, approved.behavior, unattended.behavior),
+            (
+                PermissionBehavior.ASK,
+                PermissionBehavior.ALLOW,
+                PermissionBehavior.DENY,
+            ),
+        )
 
     async def test_bypass_skips_dangerous_path_safety(self) -> None:
         """BYPASS skips the Write tool's dangerous-path safety check —

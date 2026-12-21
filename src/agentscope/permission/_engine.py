@@ -354,7 +354,10 @@ class PermissionEngine:
         """Apply the current mode and unattended fallback."""
         if decision.behavior != PermissionBehavior.ASK:
             return decision
-        if self.context.mode == PermissionMode.BYPASS:
+        if (
+            self.context.mode == PermissionMode.BYPASS
+            and not decision.from_ask_rule
+        ):
             return replace(
                 decision,
                 behavior=PermissionBehavior.ALLOW,
@@ -869,6 +872,7 @@ class PermissionEngine:
                     behavior=PermissionBehavior.ASK,
                     message=f"Permission required for {tool.name}",
                     decision_reason=f"Rule: {rule.rule_content}",
+                    from_ask_rule=True,
                 )
         return None
 

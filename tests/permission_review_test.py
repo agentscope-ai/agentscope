@@ -575,15 +575,14 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
                 )
                 denied = deny or tool_deny
                 pending = not denied and (ask or not allow)
-                expected = (
-                    PermissionBehavior.DENY
-                    if denied
-                    else (
-                        PermissionBehavior.ASK
-                        if pending and mode == PermissionMode.ASK
-                        else PermissionBehavior.ALLOW
-                    )
-                )
+                if denied:
+                    expected = PermissionBehavior.DENY
+                elif (pending and mode == PermissionMode.ASK) or (
+                    ask and mode == PermissionMode.BYPASS
+                ):
+                    expected = PermissionBehavior.ASK
+                else:
+                    expected = PermissionBehavior.ALLOW
                 self.assertEqual(
                     (decision.behavior, reviewer.await_count),
                     (expected, int(pending and mode == PermissionMode.AUTO)),

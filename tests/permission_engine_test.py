@@ -128,12 +128,6 @@ class PermissionEngineCompoundBashTest(IsolatedAsyncioTestCase):
                         source="test",
                     ),
                 )
-                expected = (
-                    PermissionBehavior.ALLOW
-                    if mode == PermissionMode.BYPASS
-                    and behavior == PermissionBehavior.ASK
-                    else behavior
-                )
                 for separator in (" && ", " || ", "; ", " | ", "\n", " & "):
                     for commands in (
                         ["git push origin main", "git status"],
@@ -149,7 +143,7 @@ class PermissionEngineCompoundBashTest(IsolatedAsyncioTestCase):
                                 Bash(),
                                 {"command": command},
                             )
-                            self.assertEqual(decision.behavior, expected)
+                            self.assertEqual(decision.behavior, behavior)
 
     async def test_allow_rules_cover_all_operations(self) -> None:
         """Different allow rules may jointly cover a compound invocation."""

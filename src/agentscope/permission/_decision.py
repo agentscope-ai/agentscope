@@ -40,3 +40,6 @@ class PermissionDecision:
 
     review: PermissionReview | None = None
     """Structured automatic-review evidence, when a reviewer was invoked."""
+
+    from_ask_rule: bool = False
+    """An explicit ASK rule requires human confirmation even in BYPASS."""

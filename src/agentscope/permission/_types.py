@@ -20,7 +20,7 @@ class PermissionMode(Enum):
 
     Rules and capability restrictions apply before mode dispatch.
     ASK requests human approval, AUTO uses an independent reviewer,
-    and BYPASS approves requests without review.
+    and BYPASS skips prompts except those required by explicit ASK rules.
     """
 
     ASK = "ask"
