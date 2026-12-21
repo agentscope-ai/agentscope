@@ -238,7 +238,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
         reader = self._reader
         self._reader = None
-        if reader is not None:
+        if reader is not None and reader is not asyncio.current_task():
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
 
@@ -556,6 +556,11 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                     raw = raw.decode("utf-8")
                 try:
                     event = self._parse(json.loads(raw))
+                except ModelDisconnectedError as exc:
+                    queue.put_nowait(me.ModelErrorEvent(message=str(exc)))
+                    if self._ws is websocket:
+                        await self._stop_connection()
+                    return
                 except Exception:  # noqa: BLE001
                     logger.exception("DashScopeRealtimeModel: bad frame")
                     continue
@@ -567,9 +572,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             if self._ws is websocket:
                 self._ws = None
                 self._reset_input()
-            self._fail_session_setup(
-                "Connection closed before session setup completed.",
-            )
+            if self._queue is queue:
+                self._fail_session_setup(
+                    "Connection closed before session setup completed.",
+                )
             queue.put_nowait(me.SessionEndedEvent(reason="closed"))
             queue.put_nowait(None)
 
@@ -662,6 +668,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                     generation=submitted,
                 )
         elif not request and (unscoped or rejected):
+            # Late response.created frames have no client ID. Only a new
+            # socket can restore ordering after an ambiguous rejection.
+            if len(self._pending_creates) > 1:
+                raise ModelDisconnectedError(
+                    f"Cannot match pending DashScope responses: {message}",
+                )
             self._pending_creates.clear()
 
         if "image/jpeg" in self.card.input_types:

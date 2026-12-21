@@ -1092,6 +1092,8 @@ class RealtimeAgent:
             await self._connected_event.wait()
             generation = self._connection_generation
             async for event in self.model.events():
+                if generation != self._connection_generation:
+                    break
                 await self._on_model_event(event)
             async with self._barge_lock:
                 if generation != self._connection_generation:

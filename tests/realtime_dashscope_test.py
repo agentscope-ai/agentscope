@@ -1537,15 +1537,82 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
                     await self._response_event(agent, "response.created", "r1")
                     await self._fail_response(agent, "r1", requests[survivor])
 
-    async def test_ambiguous_rejection_does_not_shift_the_queue(self) -> None:
-        """An unidentified failure cannot select one of two pending turns."""
+    async def test_ambiguous_rejection_forces_reconnect(self) -> None:
+        """A late creation on the old socket cannot claim a new request."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
         async with agent:
             await self._two_requests(agent)
-            await self._reject(agent)
+            old = self.socket
+            disconnected = asyncio.Event()
+            mark = agent._mark_disconnected
+
+            def disconnect() -> None:
+                mark()
+                disconnected.set()
+
+            with patch.object(agent, "_mark_disconnected", disconnect):
+                with self.assertLogs("as", level="ERROR"):
+                    old.incoming.put_nowait(
+                        '{"type":"error","error":'
+                        '{"type":"invalid_request_error"}}',
+                    )
+                    await asyncio.wait_for(disconnected.wait(), 1)
+            self.assertTrue(old.closed)
             self.assertEqual(agent._pending_user_turns, {})
-            third = await self._start_response(agent, "r1")
-            await self._fail_response(agent, "r1", third)
+            self.socket = self.connect.return_value = _OpenSocket()
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            third = await self._commit(agent)
+            old.incoming.put_nowait(
+                '{"type":"response.created","response":{"id":"r1"}}',
+            )
+            await self._response_event(agent, "response.created", "r2")
+            await self._fail_response(agent, "r2", third)
+            self.assertEqual(self.connect.await_count, 2)
+
+    async def test_reconnect_skips_already_queued_creation(self) -> None:
+        """A delayed downlink must discard the old queue after reconnect."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+        finished = asyncio.Event()
+        handle = agent._on_model_event
+
+        async def delayed(event: me.ModelEvent) -> None:
+            if isinstance(event, me.InputTranscriptionFailedEvent):
+                paused.set()
+                await resume.wait()
+                return
+            await handle(event)
+            if isinstance(event, me.ResponseDoneEvent):
+                finished.set()
+
+        async with agent:
+            with patch.object(agent, "_on_model_event", delayed):
+                old = self.model._queue
+                old.put_nowait(me.InputTranscriptionFailedEvent())
+                await asyncio.wait_for(paused.wait(), 1)
+                old.put_nowait(me.ResponseCreatedEvent(item_id="r1"))
+                agent._mark_disconnected()
+                self.socket = self.connect.return_value = _OpenSocket()
+                await agent.connect()
+                await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+                await self._commit(agent)
+                for frame in (
+                    '{"type":"response.created","response":{"id":"r2"}}',
+                    '{"type":"response.audio_transcript.delta","delta":"new"}',
+                    '{"type":"response.done","response":{"id":"r2"}}',
+                ):
+                    self.socket.incoming.put_nowait(frame)
+                resume.set()
+                await asyncio.wait_for(finished.wait(), 1)
+            self.assertEqual(
+                [(m.id, m.get_text_content()) for m in agent.state.context],
+                [("r2", "new")],
+            )
+            self.assertEqual(
+                self._reply_ends(agent),
+                [("r2", ReplyFinishedReason.COMPLETED)],
+            )
 
     async def test_failed_send_preserves_pending_create(self) -> None:
         """An unsent request must not shift subsequent confirmations."""
