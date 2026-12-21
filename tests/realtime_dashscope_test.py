@@ -771,6 +771,43 @@ class DashScopeParseTest(unittest.TestCase):
             ],
         )
 
+    def test_late_deltas_cannot_reopen_or_cross_replies(self) -> None:
+        """Drop stale audio and transcripts even after a new reply starts."""
+        audio = {"type": "response.audio.delta", "delta": "AQA="}
+        text = {"type": "response.audio_transcript.delta", "delta": "A"}
+        self.model._parse(
+            {
+                "type": "response.done",
+                "response": {"id": "r1", "status": "failed"},
+            },
+        )
+        for frame in (audio, text):
+            self.assertIsNone(self.model._parse(frame))
+            self.assertIsNone(
+                self.model._parse({**frame, "response_id": "r1"}),
+            )
+
+        self.model._parse(
+            {"type": "response.created", "response": {"id": "r2"}},
+        )
+        self.assertEqual(
+            [
+                self.model._parse({**frame, "response_id": response_id})
+                for response_id in ("r1", "r2")
+                for frame in (audio, text)
+            ],
+            [
+                None,
+                None,
+                me.AudioDeltaEvent(
+                    item_id="r2",
+                    pcm=b"\x01\x00",
+                    sample_rate=24000,
+                ),
+                me.TranscriptDeltaEvent(item_id="r2", delta="A"),
+            ],
+        )
+
     def test_failed_response_keeps_details_and_usage(self) -> None:
         """A terminal failure needs no preceding error event."""
         event = self.model._parse(
@@ -3294,6 +3331,47 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
 
 class DashScopeResponseControlTest(IsolatedAsyncioTestCase):
     """Response requests follow each adapter's wire shape."""
+
+    async def test_failed_cancel_allows_explicit_retry(self) -> None:
+        """Only a successful send suppresses another cancellation."""
+        model = DashScopeRealtimeModel("qwen3.5-omni-flash-realtime", CRED)
+        for exc in (OSError, asyncio.CancelledError):
+            with self.subTest(exc=exc):
+                model._parse(
+                    {"type": "response.created", "response": {"id": "r1"}},
+                )
+                send = AsyncMock(side_effect=[exc, None])
+                with patch.object(model, "_send", send):
+                    with self.assertRaises(exc):
+                        await model.cancel_response()
+                    await model.cancel_response()
+                    await model.cancel_response()
+                self.assertEqual(
+                    send.await_args_list,
+                    [call({"type": "response.cancel"})] * 2,
+                )
+
+    async def test_late_cancel_failure_preserves_next_cancel(self) -> None:
+        """A failed cancel for A cannot undo a successful cancel for B."""
+        model = DashScopeRealtimeModel("qwen3.5-omni-flash-realtime", CRED)
+        model._parse({"type": "response.created", "response": {"id": "r1"}})
+
+        async def fail_first(payload: dict) -> None:
+            self.assertEqual(payload, {"type": "response.cancel"})
+            model._parse(
+                {"type": "response.created", "response": {"id": "r2"}},
+            )
+            with patch.object(model, "_send", AsyncMock()) as send:
+                await model.cancel_response()
+                send.assert_awaited_once_with(payload)
+            raise OSError
+
+        with patch.object(model, "_send", fail_first):
+            with self.assertRaises(OSError):
+                await model.cancel_response()
+        with patch.object(model, "_send", AsyncMock()) as send:
+            await model.cancel_response()
+            send.assert_not_awaited()
 
     async def test_omni_response_request_has_no_config(self) -> None:
         """Qwen-Omni reads modalities from the session configuration."""

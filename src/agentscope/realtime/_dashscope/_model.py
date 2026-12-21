@@ -479,8 +479,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """Cancel the reply in flight, if any."""
         if self._item_id and not self._cancelled:
             # Barge-in and the next request can precede response.done.
+            websocket, item_id = self._ws, self._item_id
             self._cancelled = True
-            await self._send({"type": "response.cancel"})
+            try:
+                await self._send({"type": "response.cancel"})
+            except (Exception, asyncio.CancelledError):
+                if self._ws is websocket and self._item_id == item_id:
+                    self._cancelled = False
+                raise
 
     # ------------------------------------------------------------------
     # Wire
@@ -716,22 +722,23 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                     )
                 return done
 
-            case "response.audio.delta":
+            case "response.audio.delta" | "response.audio_transcript.delta":
                 delta = data.get("delta")
-                if not delta:
+                response_id = data.get("response_id") or self._item_id
+                if (
+                    not delta
+                    or not self._item_id
+                    or response_id != self._item_id
+                ):
                     return None
-                return me.AudioDeltaEvent(
-                    item_id=self._item_id,
-                    pcm=base64.b64decode(delta),
-                    sample_rate=self.output_sample_rate,
-                )
-
-            case "response.audio_transcript.delta":
-                delta = data.get("delta")
-                if not delta:
-                    return None
+                if kind == "response.audio.delta":
+                    return me.AudioDeltaEvent(
+                        item_id=response_id,
+                        pcm=base64.b64decode(delta),
+                        sample_rate=self.output_sample_rate,
+                    )
                 return me.TranscriptDeltaEvent(
-                    item_id=self._item_id,
+                    item_id=response_id,
                     delta=delta,
                 )
 
