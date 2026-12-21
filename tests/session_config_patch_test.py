@@ -12,6 +12,7 @@ follow, and both are asserted here:
   never land on top of what the run has persisted since.
 """
 import asyncio
+import json
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -37,7 +38,11 @@ from agentscope.app.storage import (
 )
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.credential import OpenAICredential
-from agentscope.permission import PermissionMode, PermissionRule
+from agentscope.permission import (
+    PermissionContext,
+    PermissionMode,
+    PermissionRule,
+)
 from agentscope.permission._evidence import ScheduleAuthorization
 from agentscope.event import (
     ConfirmResult,
@@ -350,6 +355,46 @@ class SessionConfigPatchTest(TestCase):
                         for key in configs
                     },
                     configs,
+                )
+
+    def test_default_after_legacy_state_reload(self) -> None:
+        """Only restrictions supplied by the stored preset can be lifted."""
+        cases = (
+            ({"mode": "explore"}, False, True),
+            ({"mode": "dont_ask"}, False, True),
+            ({"mode": "explore", "read_only": True}, True, True),
+            ({"mode": "dont_ask", "interactive": False}, False, False),
+            ({"mode": "ask", "read_only": True}, True, True),
+        )
+        for context, read_only, interactive in cases:
+            with self.subTest(context=context):
+                state = AgentState.model_validate_json(
+                    json.dumps(
+                        {
+                            "session_id": self.session_id,
+                            "permission_context": context,
+                        },
+                    ),
+                )
+                self.portal.call(
+                    self.storage.update_session_state,
+                    "alice",
+                    self.agent_id,
+                    self.session_id,
+                    state,
+                )
+                response = self._patch({"permission_mode": "default"})
+                self.assertEqual(response.status_code, 200, response.text)
+                expected = PermissionContext(
+                    read_only=read_only,
+                    interactive=interactive,
+                ).model_dump(mode="json")
+                self.assertEqual(
+                    response.json()["state"]["permission_context"],
+                    expected,
+                )
+                self.assertIsNone(
+                    self.recorded_states[-1].legacy_permission_limit,
                 )
 
     def test_legacy_permission_patches(self) -> None:

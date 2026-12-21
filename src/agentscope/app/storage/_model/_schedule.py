@@ -5,8 +5,9 @@ import json
 from copy import deepcopy
 from datetime import datetime
 from enum import Enum
+from typing import Any
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ._base import _RecordBase
 from ._session import ChatModelConfig
@@ -107,6 +108,19 @@ class ScheduleData(AccessSettings):
         exclude_if=lambda value: value is None,
     )
     """Read-only restriction owned by the legacy explore preset."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _track_legacy_explore(cls, data: Any) -> Any:
+        """Capture explore before AccessSettings normalizes the mode."""
+        if (
+            isinstance(data, dict)
+            and "legacy_permission_limit" not in data
+            and data.get("permission_mode") == "explore"
+            and data.get("read_only", False) is False
+        ):
+            return {**data, "legacy_permission_limit": "read_only"}
+        return data
 
     deny_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
     """Hard prohibitions inherited from the creating session."""

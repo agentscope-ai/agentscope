@@ -488,6 +488,22 @@ class AgentState(BaseModel):
     # =================================================================
     @model_validator(mode="before")
     @classmethod
+    def _track_legacy_permission_limit(cls, data: Any) -> Any:
+        """Track preset limits before normalizing the permission mode."""
+        if not isinstance(data, dict) or "legacy_permission_limit" in data:
+            return data
+        context = data.get("permission_context")
+        if not isinstance(context, dict):
+            return data
+        mode = context.get("mode")
+        if mode == "explore" and context.get("read_only", False) is False:
+            return {**data, "legacy_permission_limit": "read_only"}
+        if mode == "dont_ask" and context.get("interactive", True) is True:
+            return {**data, "legacy_permission_limit": "interactive"}
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def _migrate_legacy_reply_fields(cls, data: Any) -> Any:
         """Migrate the top-level ``reply_id``/``cur_iter`` fields (the
         pre-``reply_context`` storage format) into ``reply_context``, so

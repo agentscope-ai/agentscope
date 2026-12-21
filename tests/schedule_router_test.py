@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for schedule validation before persistence and registration."""
 import asyncio
+import json
 from datetime import datetime, timedelta
 from itertools import product
 from unittest import IsolatedAsyncioTestCase, TestCase
@@ -167,6 +168,34 @@ class ScheduleHttpEndTimeTest(TestCase):
             },
         )
         self.client = self.enterContext(TestClient(app))
+
+    def test_default_after_legacy_schedule_reload(self) -> None:
+        """Reset migrated explore without lifting explicit restrictions."""
+        for extra in ({}, {"read_only": True}):
+            with self.subTest(extra=extra):
+                raw = _record().model_dump(mode="json")
+                raw["data"].pop("read_only")
+                raw["data"].pop("allow_workspace_edits")
+                raw["data"].update(permission_mode="explore", **extra)
+                record = ScheduleRecord.model_validate_json(json.dumps(raw))
+                self.storage.existing = ScheduleRecord.model_validate_json(
+                    record.model_dump_json(),
+                )
+                response = self.client.patch(
+                    f"/schedule/{record.id}",
+                    json={"permission_mode": "default"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                data = self.storage.upserted[-1].data
+                self.assertEqual(
+                    (
+                        data.permission_mode.value,
+                        data.read_only,
+                        data.allow_workspace_edits,
+                        data.legacy_permission_limit,
+                    ),
+                    ("ask", extra.get("read_only", False), False, None),
+                )
 
     def test_legacy_schedule_patches(self) -> None:
         """Legacy modes switch grants without lifting independent limits."""
