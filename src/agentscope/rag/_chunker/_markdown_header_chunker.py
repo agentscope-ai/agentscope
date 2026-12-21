@@ -95,7 +95,8 @@ class MarkdownHeaderChunker(ChunkerBase):
     markdown_header_1 through markdown_header_6. By default the text also
     includes the path for embedding. Other text, heading-only sections and
     Markdown over 4 MiB or 10,000 lines use recursive splitting. The same
-    fallback applies to front matter over 8 KiB.
+    fallback applies to front matter over 8 KiB. Standalone leaf headings
+    in mixed sections are retained as source text.
     """
 
     chunker_type = "markdown_header"
@@ -183,17 +184,21 @@ class MarkdownHeaderChunker(ChunkerBase):
         groups = []
         preamble = ""
         count = prefix_bytes = metadata_bytes = 0
-        for body, path in chapters:
+        has_body = False
+        for body, path, standalone in chapters:
             if not path:
                 preamble = body
                 continue
             if not body.strip():
                 continue
             body_bytes = len(body.encode("utf-8"))
-            cost = len(self._prefix(path, body_bytes).encode("utf-8"))
+            prefix_path = {} if standalone else path
+            cost = len(self._prefix(prefix_path, body_bytes).encode("utf-8"))
             pieces = self._split_body(body, body_bytes, cost)
             # Retain references to the path, not copies of repeated titles.
-            groups.append((pieces, path, body_bytes))
+            groups.append((pieces, path, body_bytes, prefix_path))
+            if not standalone and pieces:
+                has_body = True
             count += len(pieces)
             prefix_bytes += cost * len(pieces)
             metadata_bytes += len(pieces) * sum(
@@ -202,12 +207,12 @@ class MarkdownHeaderChunker(ChunkerBase):
             )
 
         # Without a chapter body, keep the entire outline with its preamble.
-        intro = preamble if count else text
+        intro = preamble if has_body else text
         if intro:
             intro_bytes = len(intro.encode("utf-8"))
             for piece in self._split_body(intro, intro_bytes, 0):
                 yield TextBlock(text=piece), section.metadata
-        if not count:
+        if not has_body:
             return
 
         # Allow up to four times the source bytes for short sections.
@@ -220,8 +225,8 @@ class MarkdownHeaderChunker(ChunkerBase):
         share = budget // count
         prefix_limit = share if prefix_bytes > budget else _MAX_PATH_BYTES
         metadata_limit = share if metadata_bytes > budget else _MAX_PATH_BYTES
-        for pieces, path, body_bytes in groups:
-            prefix = self._prefix(path, body_bytes, prefix_limit)
+        for pieces, path, body_bytes, prefix_path in groups:
+            prefix = self._prefix(prefix_path, body_bytes, prefix_limit)
             headers = _heading_metadata(path, metadata_limit)
             metadata = {**headers, **section.metadata}
             for piece in pieces:
@@ -246,7 +251,10 @@ class MarkdownHeaderChunker(ChunkerBase):
         # pylint: disable-next=protected-access
         return [part for part in splitter._split_text(body) if part.strip()]
 
-    def _chapters(self, text: str) -> Iterator[tuple[str, dict[int, str]]]:
+    def _chapters(
+        self,
+        text: str,
+    ) -> Iterator[tuple[str, dict[int, str], bool]]:
         """Use CommonMark line maps while preserving original body text."""
         # Match only the line endings normalized by the CommonMark parser.
         lines = re.findall(r"[^\r\n]*(?:\r\n?|\n|$)", text)
@@ -263,6 +271,7 @@ class MarkdownHeaderChunker(ChunkerBase):
         source = "".join(lines[offset:]) if offset else text
         tokens = MarkdownIt("commonmark").disable("inline").parse(source)
         start = 0
+        heading = ""
         path: dict[int, str] = {}
         for index, token in enumerate(tokens):
             if token.type != "heading_open" or token.level or not token.map:
@@ -271,12 +280,26 @@ class MarkdownHeaderChunker(ChunkerBase):
             if level > self.parameters.max_header_level:
                 continue
             first, end = token.map
-            yield "".join(lines[start : offset + first]).strip("\r\n"), path
+            body = "".join(lines[start : offset + first]).strip("\r\n")
+            # A parent without its own body is represented by its children.
+            if heading and not body.strip() and level <= max(path):
+                yield heading, path, True
+            else:
+                yield body, path, False
             path = {key: value for key, value in path.items() if key < level}
-            path[level] = tokens[index + 1].content
+            title = tokens[index + 1].content
+            path[level] = title
             start = offset + end
+            heading = (
+                "".join(lines[offset + first : start]).rstrip("\r\n")
+                if title.strip()
+                else ""
+            )
         body = "".join(lines[start:]).strip("\r\n") if path else text
-        yield body, path
+        if heading and not body.strip():
+            yield heading, path, True
+        else:
+            yield body, path, False
 
     def _prefix(
         self,
