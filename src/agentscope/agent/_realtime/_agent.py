@@ -913,11 +913,21 @@ class RealtimeAgent:
         # A stop can arrive while draining the image or writing the commit.
         done = self._commit_done = asyncio.Event()
         generation = self._connection_generation
+        turn = self._user_turn
         await self._wait_for_image_upload()
         self._discard_images()
         if isinstance(self.model, _DeferredCommitModel):
+            # Check the original turn before submission advances the buffer.
+            valid_input = (
+                turn is not None
+                and turn.input_buffer_generation
+                == self.model.input_buffer_generation
+            )
             ack = await self.model.submit_turn()
             if ack is not None:
+                # Keep the ACK slot even if the reader rejected this turn.
+                if not valid_input and self._commit_done is done:
+                    self._commit_done = None
                 task = asyncio.create_task(
                     self._respond_after_commit(
                         self.model,

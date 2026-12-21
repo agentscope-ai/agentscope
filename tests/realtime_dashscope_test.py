@@ -1113,6 +1113,74 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 1,
             )
 
+    async def _check_rejected_turn(self, delivery: str) -> None:
+        """A commit ACK must not authorize an already rejected turn."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        audio = {"type": "input_audio_buffer.append", "audio": "AAA="}
+        commit = {"type": "input_audio_buffer.commit"}
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            with self.assertLogs("as", level="ERROR"):
+                if delivery == "before_commit":
+                    await agent._on_model_event(error)
+                await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+                if delivery == "before_ack":
+                    await agent._on_model_event(error)
+                self.model._parse({"type": "input_audio_buffer.committed"})
+                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                if delivery == "after_ack":
+                    await agent._on_model_event(error)
+            self.assertEqual(agent._pending_user_turns, {})
+            self.assertEqual(self._sent(), [audio, commit, audio])
+
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertEqual(
+                self._sent(),
+                [audio, commit, audio] * 2 + [{"type": "response.create"}],
+            )
+
+    async def test_rejection_handled_before_commit(self) -> None:
+        """Local VAD can end after the agent has cleared the turn."""
+        await self._check_rejected_turn("before_commit")
+
+    async def test_rejection_handled_between_commit_and_ack(self) -> None:
+        """The reader rejected input before the agent submitted it."""
+        await self._check_rejected_turn("before_ack")
+
+    async def test_rejection_handled_after_ack(self) -> None:
+        """The ACK can arrive before downlink handles the rejection."""
+        await self._check_rejected_turn("after_ack")
+
+    async def test_rejection_during_image_drain(self) -> None:
+        """Check the input buffer after waiting for a pending image."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+
+        async def reject() -> None:
+            self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            with patch.object(agent, "_wait_for_image_upload", reject):
+                await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+
     async def _check_input_error(self, *, delayed: bool) -> None:
         """A rejected audio append must suppress the reply, not its ACK."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
