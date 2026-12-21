@@ -2135,6 +2135,13 @@ class Agent:
                     f"but received UserConfirmResultEvent: {event}",
                 )
 
+            if event.reply_id != self.state.reply_id:
+                raise ValueError(
+                    f"Received UserConfirmResultEvent for reply_id "
+                    f"{event.reply_id}, but the current reply_id is "
+                    f"{self.state.reply_id}.",
+                )
+
             # Given event, required but not match
             extra_ids = set(
                 _.tool_call.id for _ in event.confirm_results

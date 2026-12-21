@@ -1966,5 +1966,112 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                             "none",
                         )
 
+    async def test_stale_confirmation_cannot_resume_a_later_reply(
+        self,
+    ) -> None:
+        """A confirmation must belong to the reply that is currently parked."""
+        tool = MockUserConfirmSequentialTool()
+        self.agent.toolkit = Toolkit(tools=[tool])
+        tool_call = ToolCallBlock(
+            id="call_1",
+            name=tool.name,
+            input=self.tool_input_1,
+        )
+        self.model.set_responses(
+            [
+                ChatResponse(content=[tool_call], is_last=True),
+                ChatResponse(
+                    content=[TextBlock(text="first done")],
+                    is_last=True,
+                ),
+                ChatResponse(
+                    content=[tool_call.model_copy(deep=True)],
+                    is_last=True,
+                ),
+                ChatResponse(
+                    content=[TextBlock(text="second done")],
+                    is_last=True,
+                ),
+            ],
+        )
+
+        await self.agent.reply(UserMsg(name="user", content="first turn"))
+        old_reply_id = self.agent.state.reply_id
+        await self.agent.reply(
+            UserConfirmResultEvent(
+                reply_id=old_reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        confirmed=True,
+                        tool_call=tool_call.model_copy(deep=True),
+                    ),
+                ],
+            ),
+        )
+
+        parked = await self.agent.reply(
+            UserMsg(name="user", content="second turn"),
+        )
+        current_reply_id = self.agent.state.reply_id
+        self.assertNotEqual(old_reply_id, current_reply_id)
+        self.assertIsNone(parked.finished_reason)
+        self.assertEqual(self.model.cnt, 3)
+
+        with self.assertRaisesRegex(ValueError, "reply_id"):
+            await self.agent.reply(
+                UserConfirmResultEvent(
+                    reply_id=old_reply_id,
+                    confirm_results=[
+                        ConfirmResult(
+                            confirmed=True,
+                            tool_call=tool_call.model_copy(deep=True),
+                        ),
+                    ],
+                ),
+            )
+
+        self.assertEqual(self.agent.state.reply_id, current_reply_id)
+        self.assertEqual(self.model.cnt, 3)
+        self.assertEqual(
+            len(
+                [
+                    result
+                    for message in self.agent.state.context
+                    for result in message.get_content_blocks("tool_result")
+                ],
+            ),
+            1,
+        )
+        awaiting = self.agent.state.get_awaiting_tool_calls(self.agent.name)
+        self.assertEqual(len(awaiting), 1)
+        self.assertEqual(awaiting[0].state.value, "asking")
+
+        completed = await self.agent.reply(
+            UserConfirmResultEvent(
+                reply_id=current_reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        confirmed=True,
+                        tool_call=tool_call.model_copy(deep=True),
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(completed.finished_reason, "completed")
+        self.assertEqual(self.model.cnt, 4)
+        tool_results = [
+            result.output
+            for message in self.agent.state.context
+            for result in message.get_content_blocks("tool_result")
+        ]
+        self.assertEqual(len(tool_results), 2)
+        self.assertEqual(
+            [[block.text for block in result] for result in tool_results],
+            [
+                ["User confirm sequential result: test1"],
+                ["User confirm sequential result: test1"],
+            ],
+        )
+
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
