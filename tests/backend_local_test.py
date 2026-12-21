@@ -620,6 +620,39 @@ class TestLocalBackendShellWrapping(IsolatedAsyncioTestCase):
             (-1, b"", b"timed out"),
         )
 
+    async def test_redirected_child_gets_shutdown_grace(self) -> None:
+        """A child can finish cleanup after the shell and pipes close."""
+        script = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+def shutdown(*_):
+    time.sleep(0.15)
+    Path("cleaned").touch()
+    sys.exit()
+
+signal.signal(signal.SIGTERM, shutdown)
+time.sleep(5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await self.backend.exec_shell(
+                [
+                    "/bin/sh",
+                    "-c",
+                    '"$@" >/dev/null 2>&1 & wait',
+                    "sh",
+                    sys.executable,
+                    "-c",
+                    script,
+                ],
+                cwd=tmp,
+                timeout=0.5,
+            )
+            self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+            self.assertTrue(Path(tmp, "cleaned").exists())
+
     async def test_cancel_stops_the_command(self) -> None:
         """Cancelling the call stops the command it started."""
         with tempfile.TemporaryDirectory() as tmp:

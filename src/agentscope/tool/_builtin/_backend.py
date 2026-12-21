@@ -1043,9 +1043,15 @@ async def _terminate_process_tree(
         drain(process.stderr),
     )
     if os.name != "nt":
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace
         await asyncio.wait([finished], timeout=grace)
-        # The shell may have exited while its children are still running.
+        # Children with redirected output can outlive both the shell
+        # and its pipes. Give them the remainder of the same grace period.
         try:
+            while (remaining := deadline - loop.time()) > 0:
+                os.killpg(process.pid, 0)
+                await asyncio.sleep(min(0.05, remaining))
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
