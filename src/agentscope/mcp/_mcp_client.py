@@ -692,6 +692,18 @@ class MCPClient(BaseModel):
             return None
         return self.summarize_tools(self._cached_tools)
 
+    def tool_discovery_revision(self) -> tuple[Any, ...]:
+        """Identify the catalog inputs reused by one reasoning step."""
+        return (
+            self._tool_list_generation,
+            self._runtime_headers_generation,
+            self.is_connected,
+            id(self._client),
+            self.enabled,
+            None if self.enable_tools is None else tuple(self.enable_tools),
+            None if self.disable_tools is None else tuple(self.disable_tools),
+        )
+
     def is_tool_enabled(self, name: str) -> bool:
         """Return whether a raw MCP tool name passes current filters."""
         return self.enabled and self.is_tool_selected(name)
