@@ -167,3 +167,6 @@ class ModelErrorEvent(ModelEvent):
 
     input_buffer_generation: int | None = None
     """Buffer generation after the adapter invalidated rejected input."""
+
+    rejected_turn_generation: int | None = None
+    """Original input buffer of a rejected manual response request."""

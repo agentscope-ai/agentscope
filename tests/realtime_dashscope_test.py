@@ -1275,6 +1275,123 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
         await self._check_replayed_turn(at_end=True, reject=True)
 
 
+class DashScopeResponseRejectionTest(_DashScopeSocketCase):
+    """A rejected response request belongs to its original audio turn."""
+
+    async def _commit(self, agent: RealtimeAgent) -> str:
+        await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+        self.model._parse({"type": "input_audio_buffer.committed"})
+        await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+        self.assertEqual(self._sent()[-1], RESPONSE_CREATE)
+        return self._sent()[-1]["event_id"]
+
+    async def _reject(self, agent: RealtimeAgent, event_id: str) -> None:
+        error = self.model._parse(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "event_id": event_id,
+                },
+            },
+        )
+        assert isinstance(error, me.ModelErrorEvent)
+        with self.assertLogs("as", level="ERROR"):
+            await agent._on_model_event(error)
+
+    async def _check_late_rejection(self, stage: str) -> None:
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            first = await self._commit(agent)
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            second = agent._user_turn
+            assert second is not None
+            if stage == "speaking":
+                await self._reject(agent, first)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            if stage == "waiting":
+                await self._reject(agent, first)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertEqual(self._response_count(), 2)
+            if stage == "requested":
+                await self._reject(agent, first)
+            await agent._on_model_event(me.ResponseCreatedEvent(item_id="r2"))
+            if stage == "streaming":
+                await self._reject(agent, first)
+            self.assertEqual(
+                list(agent._pending_user_turns),
+                [second.reply_id],
+            )
+            await agent._on_model_event(
+                me.InputTranscriptionEvent(item_id="u2", text="second"),
+            )
+            await agent._on_model_event(me.ResponseDoneEvent(item_id="r2"))
+            self.assertEqual(
+                [
+                    (m.id, m.get_text_content())
+                    for m in agent.state.context
+                    if m.role == "user"
+                ],
+                [(second.reply_id, "second")],
+            )
+            self.assertEqual(
+                [
+                    e.finished_reason
+                    for e in agent.drain_events()
+                    if isinstance(e, ReplyEndEvent) and e.reply_id == "r2"
+                ],
+                [ReplyFinishedReason.COMPLETED],
+            )
+
+    async def test_rejection_during_next_speech(self) -> None:
+        """The new audio buffer remains eligible for a response."""
+        await self._check_late_rejection("speaking")
+
+    async def test_rejection_before_next_ack(self) -> None:
+        """The new ACK still authorizes exactly one response."""
+        await self._check_late_rejection("waiting")
+
+    async def test_rejection_after_next_request(self) -> None:
+        """The newest request must keep its pending transcript."""
+        await self._check_late_rejection("requested")
+
+    async def test_rejection_during_next_reply(self) -> None:
+        """A new assistant response continues to completion."""
+        await self._check_late_rejection("streaming")
+
+    async def test_current_rejection_preserves_older_transcript(self) -> None:
+        """An error for B cannot retire A's outstanding transcription."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            first = agent._user_turn
+            assert first is not None
+            await self._commit(agent)
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            second = await self._commit(agent)
+            await self._reject(agent, second)
+            self.assertIsNone(agent._user_turn)
+            self.assertEqual(list(agent._pending_user_turns), [first.reply_id])
+            self.assertEqual(self._response_count(), 2)
+
+    async def test_reconnect_forgets_response_requests(self) -> None:
+        """An ID from another socket follows normal unknown-ID handling."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            request = await self._commit(agent)
+            agent._mark_disconnected()
+            self.connect.return_value = _OpenSocket()
+            await agent.connect()
+            generation = self.model.input_buffer_generation
+            self.assertEqual(
+                self.model._parse_error({"event_id": request}),
+                me.ModelErrorEvent(input_buffer_generation=generation + 1),
+            )
+
+
 class DashScopeInputErrorTest(_DashScopeSocketCase):
     """Rejected input and failed commits must only end the affected turn."""
 

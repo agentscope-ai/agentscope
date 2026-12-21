@@ -142,6 +142,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._buffer_has_image = False
         # Image appends have no success ACK. Bound the history per socket.
         self._image_event_ids: deque[str] = deque(maxlen=64)
+        # A create rejection can outlive its turn, even after another ACK.
+        self._response_turns: deque[tuple[str, int]] = deque(maxlen=64)
         self._next_image_at = 0.0
         self._manual_commit_generation: int | None = None
         self._image_commit_generation: int | None = None
@@ -344,6 +346,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def start_turn(self) -> None:
         """Do not attribute new speech errors to a previous image."""
+        self._manual_commit_generation = None
         self._image_commit_generation = None
         self._image_response_id = None
 
@@ -365,8 +368,9 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         has_image = self._buffer_has_image
         # A manual commit starts the next buffer at send time. Its ACK
         # may arrive after the next turn has already supplied audio.
+        submitted = self.input_buffer_generation
         self._advance_input_buffer()
-        self._manual_commit_generation = self.input_buffer_generation
+        self._manual_commit_generation = submitted
         if has_image:
             self._image_commit_generation = self.input_buffer_generation
         try:
@@ -401,6 +405,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     def _advance_input_buffer(self, *, server_commit: bool = False) -> None:
         """Invalidate outstanding work while preserving image pacing."""
+        self._manual_commit_generation = None
         self._image_response_id = (
             "" if server_commit and self._buffer_has_image else None
         )
@@ -412,6 +417,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         """Forget audio readiness and release any pending commit."""
         self._advance_input_buffer()
         self._image_event_ids.clear()
+        self._response_turns.clear()
         self._next_image_at = 0.0
         self._fail_commits("Session closed during commit.")
 
@@ -435,10 +441,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         is_current: Callable[[], bool] | None = None,
     ) -> None:
         """A slow cancel can outlive the turn or its connection."""
+        submitted = self._manual_commit_generation
 
         def valid() -> bool:
             return is_current is None or (
-                self._manual_commit_generation == self.input_buffer_generation
+                submitted is not None
+                and self._manual_commit_generation == submitted
                 and is_current()
             )
 
@@ -451,12 +459,16 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             if self._image_commit_generation == self.input_buffer_generation:
                 self._image_response_id = ""
             self._image_commit_generation = None
-            await self._send(
-                {
-                    "type": "response.create",
-                    "event_id": f"event_{uuid.uuid4().hex}",
-                },
-            )
+            event_id = f"event_{uuid.uuid4().hex}"
+            if (
+                submitted is not None
+                and submitted == self._manual_commit_generation
+            ):
+                # Register before send. Follow-up tool requests must not
+                # inherit the user turn that triggered the first response.
+                self._response_turns.append((event_id, submitted))
+                self._manual_commit_generation = None
+            await self._send({"type": "response.create", "event_id": event_id})
 
     async def cancel_response(self) -> None:
         """Cancel the reply in flight, if any."""
@@ -582,7 +594,21 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             )
         elif param == "input_audio_buffer.commit":
             self._fail_commits(message)
-        elif not server_error and self.supports_image_input:
+        elif event_id:
+            for request_id, submitted in reversed(self._response_turns):
+                if request_id != event_id:
+                    continue
+                if (
+                    self._image_response_id == ""
+                    and request_id == self._response_turns[-1][0]
+                ):
+                    self._image_response_id = None
+                return me.ModelErrorEvent(
+                    code=code,
+                    message=message,
+                    rejected_turn_generation=submitted,
+                )
+        if ready and not server_error and self.supports_image_input:
             root = param.partition(".")[0] if isinstance(param, str) else ""
             if root in ("image", "input_image_buffer") or (
                 param in (None, "") and event_id in self._image_event_ids

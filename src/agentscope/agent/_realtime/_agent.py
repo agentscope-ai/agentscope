@@ -1252,6 +1252,14 @@ class RealtimeAgent:
                 )
                 if event.recoverable:
                     return
+                rejected = event.rejected_turn_generation
+                if rejected is not None:
+                    # This request failed before a response was created.
+                    # A newer input or assistant reply may already be live.
+                    for turn in list(self._pending_user_turns.values()):
+                        if turn.input_buffer_generation == rejected:
+                            self._finish_transcription(turn)
+                    return
                 await self._handle_input_error(event.input_buffer_generation)
 
             case me.SessionEndedEvent():
