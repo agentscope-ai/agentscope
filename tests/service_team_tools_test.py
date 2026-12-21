@@ -1505,6 +1505,33 @@ class TestTeamDelete(_TeamToolsTestBase):
             agent_id=self.leader_agent.id,
         )(name="team", description="d")
 
+    async def test_read_only_leader_cannot_dissolve_team(self) -> None:
+        """The read-only gate must run before any team deletion."""
+        tool = TeamDelete(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=self.workspace_manager,
+            user_id=self.user_id,
+            session_id=self.leader_session.id,
+            agent_id=self.leader_agent.id,
+        )
+        agent = Agent(
+            "leader",
+            "Help",
+            MockModel(),
+            toolkit=Toolkit(tools=[tool]),
+            state=AgentState(
+                permission_context=PermissionContext(read_only=True),
+            ),
+        )
+        call = ToolCallBlock(id="delete", name=tool.name, input="{}")
+        results = [
+            event.state
+            async for event in agent._execute_tool_call(call)
+            if isinstance(event, ToolResultEndEvent)
+        ]
+        self.assertEqual(results, ["denied"])
+
     async def test_dissolves_team_from_leader(self) -> None:
         """``TeamDelete`` removes the team and clears the leader's
         ``team_id``."""
