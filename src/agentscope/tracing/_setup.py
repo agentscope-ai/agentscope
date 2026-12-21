@@ -21,15 +21,22 @@ def setup_tracing(
         endpoint (`str`):
             The endpoint URL for the tracing exporter.
         global_trace_enabled (`bool`):
-            Use the current run ID when first enabling global tracing.
+            Reuse the active Studio run or the current run when first
+            enabling global tracing.
     """
-    with _config.trace_lock:
-        _config.check_trace_endpoint(endpoint, global_trace_enabled)
-        if endpoint not in _config.trace_endpoints:
-            _register_exporter(endpoint)
-            _config.trace_endpoints |= {endpoint}
-        if global_trace_enabled and _config.default_trace_run_id is None:
-            _config.default_trace_run_id = _config.run_id
+    with _config.reserve_trace_endpoint(endpoint, global_trace_enabled):
+        with _config.trace_lock:
+            _ensure_exporter(endpoint)
+            if global_trace_enabled and _config.default_trace_run_id is None:
+                _, run_id = _config.resolve_studio_run(None, None, True)
+                _config.default_trace_run_id = run_id
+
+
+def _ensure_exporter(endpoint: str) -> None:
+    """Register once while the caller owns the endpoint reservation."""
+    if endpoint not in _config.trace_endpoints:
+        _register_exporter(endpoint)
+        _config.trace_endpoints |= {endpoint}
 
 
 def _register_exporter(endpoint: str) -> None:

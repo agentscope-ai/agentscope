@@ -2,7 +2,7 @@
 """The run instance configuration in agentscope."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-from threading import RLock
+from threading import Condition
 from typing import Iterator
 
 
@@ -24,10 +24,11 @@ class _ConfigCls:
         self._project = project
         self._name = name
         self._trace_enabled = trace_enabled
-        self.trace_lock = RLock()
+        self.trace_lock = Condition()
         self._pending_endpoints: list[tuple[str, bool]] = []
         self.trace_endpoints: frozenset[str] = frozenset()
         self.default_trace_run_id: str | None = None
+        self.studio_run: tuple[str, str] | None = None
 
     @property
     def run_id(self) -> str:
@@ -75,35 +76,62 @@ class _ConfigCls:
         endpoint: str | None,
         global_enabled: bool,
     ) -> Iterator[None]:
-        """Reserve the endpoint without holding a lock during Studio I/O."""
+        """Keep local registrations concurrent and global setup exclusive."""
         if not endpoint:
             yield
             return
 
         reservation = (endpoint, global_enabled)
         with self.trace_lock:
-            self.check_trace_endpoint(endpoint, global_enabled)
+            while self._needs_exclusive_setup(global_enabled):
+                if self.trace_endpoints - {endpoint} or any(
+                    url != endpoint for url, _ in self._pending_endpoints
+                ):
+                    raise ValueError(
+                        "Process-wide tracing requires a single endpoint.",
+                    )
+                if not self._pending_endpoints:
+                    break
+                self.trace_lock.wait()
             self._pending_endpoints.append(reservation)
         try:
             yield
         finally:
             with self.trace_lock:
                 self._pending_endpoints.remove(reservation)
+                self.trace_lock.notify_all()
 
-    def check_trace_endpoint(
+    def _needs_exclusive_setup(self, global_enabled: bool) -> bool:
+        """Only global tracing needs to wait for Studio registration."""
+        return (
+            global_enabled
+            or self.default_trace_run_id is not None
+            or any(enabled for _, enabled in self._pending_endpoints)
+        )
+
+    def resolve_studio_run(
         self,
-        endpoint: str,
+        studio_url: str | None,
+        run_id: str | None,
         global_enabled: bool,
-    ) -> None:
-        """Keep process-wide tracing on one AgentScope collector."""
-        exclusive = global_enabled or self.default_trace_run_id is not None
-        if (exclusive and self.trace_endpoints - {endpoint}) or any(
-            url != endpoint and (exclusive or pending_global)
-            for url, pending_global in self._pending_endpoints
+    ) -> tuple[str | None, str]:
+        """Reuse the first global binding without changing request IDs."""
+        if not global_enabled and (
+            not studio_url or self.default_trace_run_id is None
         ):
-            raise ValueError(
-                "Process-wide tracing requires a single tracing endpoint.",
-            )
+            return studio_url, run_id or self.run_id
+
+        fixed_id = self.default_trace_run_id
+        if self.studio_run is not None:
+            active_url, fixed_id = self.studio_run
+            if studio_url and studio_url != active_url:
+                raise ValueError("Cannot change the active Studio URL.")
+        if fixed_id and run_id and run_id != fixed_id:
+            raise ValueError("Cannot change the global tracing run ID.")
+        return (
+            None if self.studio_run else studio_url,
+            fixed_id or run_id or self.run_id,
+        )
 
     @property
     def trace_run_id(self) -> str:

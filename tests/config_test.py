@@ -61,6 +61,27 @@ def sync_task(field: str) -> None:
         result["value"] = None
 
 
+class TracedAgent(AgentBase):
+    """An agent with a traced reply."""
+
+    @agentscope.tracing.trace_reply
+    async def reply(self) -> Msg:
+        """Return a local response."""
+        return Msg("assistant", "ok", "assistant")
+
+    async def observe(self, msg: Msg | list[Msg] | None) -> None:
+        """Observation is outside this test."""
+        raise NotImplementedError()
+
+    async def handle_interrupt(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Msg:
+        """Interruption is outside this test."""
+        raise NotImplementedError()
+
+
 class TracingSetupTest(IsolatedAsyncioTestCase):
     """Exercise real processor registration with an in-memory exporter."""
 
@@ -285,68 +306,120 @@ class TracingSetupTest(IsolatedAsyncioTestCase):
         await sibling.run(asyncio.create_task, request())
         self.assertEqual(len(exporter.get_finished_spans()), 2)
 
-    async def test_studio_run_id_in_fresh_contexts(self) -> None:
-        """Use the registered run for spans unless the request sets one."""
+    def _mock_studio(self) -> Mock:
+        """Keep real Studio input and hooks, isolating network and state."""
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("socketio.Client"))
+        stack.enter_context(patch.object(UserAgent, "_input_method", None))
+        stack.enter_context(
+            patch.object(AgentBase, "_class_pre_print_hooks", {}),
+        )
+        return stack.enter_context(patch("agentscope.requests.post"))
 
-        class Agent(AgentBase):
-            """An agent with a traced reply."""
+    async def _assert_studio_run(self, expected: str) -> None:
+        """Check the published input, message hook and a fresh agent span."""
+        method = vars(UserAgent)["_input_method"]
+        hooks = vars(AgentBase)["_class_pre_print_hooks"]
+        hook = hooks["as_studio_forward_message_pre_print_hook"]
+        self.exporter.clear()
+        await Context().run(asyncio.create_task, TracedAgent().reply())
+        (span,) = self.exporter.get_finished_spans()
+        self.assertEqual(
+            (
+                method.run_id,
+                hook.keywords["run_id"],
+                json.loads(span.attributes["gen_ai.conversation.id"]),
+            ),
+            (expected, expected, expected),
+        )
 
-            @agentscope.tracing.trace_reply
-            async def reply(self) -> Msg:
-                """Return a local response."""
-                return Msg("assistant", "ok", "assistant")
+    async def test_concurrent_global_studio_reuses_run(self) -> None:
+        """Concurrent callers must publish only one Studio run."""
+        post = self._mock_studio()
+        start = threading.Barrier(2)
 
-            async def observe(self, msg: Msg | list[Msg] | None) -> None:
-                """Observation is outside this test."""
-                raise NotImplementedError()
-
-            async def handle_interrupt(
-                self,
-                *args: Any,
-                **kwargs: Any,
-            ) -> Msg:
-                """Interruption is outside this test."""
-                raise NotImplementedError()
-
-        original = Context().run(lambda: _config.run_id)
-        with (
-            patch("agentscope.requests.post") as post,
-            patch("agentscope.agent.StudioUserInput"),
-            patch("agentscope.agent.UserAgent.override_class_input_method"),
-            patch("agentscope._equip_as_studio_hooks"),
-        ):
+        def initialize(run_id: str | None) -> None:
+            start.wait(timeout=5)
             agentscope.init(
                 studio_url="https://a.test",
-                run_id="startup",
+                run_id=run_id,
                 global_trace_enabled=True,
             )
-        registered = post.call_args.kwargs["json"]["id"]
-        self.assertEqual(registered, "startup")
-        self.assertEqual(Context().run(lambda: _config.run_id), original)
-        Context().run(
-            agentscope.init,
-            tracing_url=self.endpoint,
-            global_trace_enabled=True,
-        )
-        for run_id in [None, "request", None]:
-            ctx = Context()
-            ctx.run(agentscope.init, run_id=run_id)
-            await ctx.run(asyncio.create_task, Agent().reply())
 
-        Context().run(
-            agentscope.init,
-            tracing_url=self.endpoint,
-            run_id="replacement",
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            explicit = pool.submit(initialize, "startup")
+            implicit = pool.submit(initialize, None)
+            implicit.result(timeout=5)
+            post.assert_called_once()
+            registered = post.call_args.kwargs["json"]["id"]
+            if registered == "startup":
+                explicit.result(timeout=5)
+            else:
+                with self.assertRaises(ValueError):
+                    explicit.result(timeout=5)
+
+        post.assert_called_once()
+        self.make_exporter.assert_called_once_with(endpoint=self.endpoint)
+        await self._assert_studio_run(registered)
+
+    def test_local_studio_registrations_can_overlap(self) -> None:
+        """Local setup must not hold up independent Studio connections."""
+        post = self._mock_studio()
+        barrier = threading.Barrier(2)
+
+        def register(**_kwargs: Any) -> Mock:
+            barrier.wait(timeout=5)
+            return Mock()
+
+        post.side_effect = register
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(agentscope.init, studio_url="https://a.test")
+            agentscope.init(studio_url="https://b.test")
+            first.result(timeout=5)
+        self.assertEqual(_config.trace_endpoints, {self.endpoint, self.other})
+
+    async def test_studio_run_id_in_fresh_contexts(self) -> None:
+        """Repeated global setup keeps the shared ID and request overrides."""
+        post = self._mock_studio()
+        studio = "https://a.test"
+        agentscope.init(
+            studio_url=studio,
+            run_id="startup",
             global_trace_enabled=True,
         )
-        await Context().run(asyncio.create_task, Agent().reply())
-        self.make_exporter.assert_called_once_with(endpoint=self.endpoint)
+        method = vars(UserAgent)["_input_method"]
+        request = Context()
+        request.run(agentscope.init, run_id="request")
+        request.run(
+            agentscope.init,
+            studio_url=studio,
+            global_trace_enabled=True,
+        )
+        for url in ({"studio_url": studio}, {"tracing_url": self.endpoint}):
+            with self.assertRaises(ValueError):
+                agentscope.init(
+                    **url,
+                    run_id="replacement",
+                    global_trace_enabled=True,
+                )
+        with self.assertRaises(ValueError):
+            agentscope.init(
+                studio_url="https://b.test",
+                tracing_url=self.endpoint,
+                global_trace_enabled=True,
+            )
+        post.assert_called_once()
+        self.assertIs(vars(UserAgent)["_input_method"], method)
+        self.assertEqual(_config.run_id, "startup")
+        await self._assert_studio_run("startup")
+        await request.run(asyncio.create_task, TracedAgent().reply())
         self.assertEqual(
             [
                 json.loads(span.attributes["gen_ai.conversation.id"])
                 for span in self.exporter.get_finished_spans()
             ],
-            [registered, "request", registered, "replacement"],
+            ["startup", "request"],
         )
 
 

@@ -33,8 +33,9 @@ for the whole process at startup.
 
 This also covers independent runs in the same process. Spans use the run ID
 from global initialization unless the request sets its own ``run_id``.
-With process-wide tracing, AgentScope raises ``ValueError`` if you configure
-more than one tracing endpoint, regardless of initialization order.
+The first successful global setup fixes the tracing endpoint and shared
+run ID. Repeating it reuses the exporter and Studio connection. Changing
+the endpoint, shared run ID or connected Studio raises ``ValueError``.
 
 OpenTelemetry processors share a provider even when tracing is context-local.
 Use separate processes if collectors must receive different data.
