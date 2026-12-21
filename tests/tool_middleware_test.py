@@ -277,6 +277,57 @@ class AgentMiddlewareTest(IsolatedAsyncioTestCase):
             (["success"], [key.hex]),
         )
 
+    async def test_typed_public_argument(self) -> None:
+        """Approve the effective JSON value and execute with a UUID."""
+        checked = []
+        received = []
+
+        def lookup(key: Annotated[UUID, Field(strict=True)]) -> str:
+            received.append(key)
+            return key.hex
+
+        async def check(tool: ToolBase, arguments: dict) -> bool:
+            checked.append(arguments)
+            return True
+
+        effective = UUID(int=2)
+        tool = FunctionTool(
+            lookup,
+            is_read_only=True,
+            middlewares=[_Inject(key=effective)],
+        )
+        arguments = {"key": str(UUID(int=1))}
+        call = ToolCallBlock(
+            id="one",
+            name=tool.name,
+            input=json.dumps(arguments),
+        )
+        edited = UUID(int=3)
+
+        def edit(tool: ToolBase, arguments: dict) -> dict:
+            self.assertEqual(arguments, {"key": str(effective)})
+            return {"key": str(edited)}
+
+        toolkit = Toolkit(tools=[tool])
+        for callback in (None, edit):
+            stream = toolkit.call_tool(
+                call,
+                AgentState(),
+                before_call=check,
+                edit_input=callback,
+            )
+            results = [item async for item in stream]
+            self.assertEqual(results[-1].state, "success")
+        self.assertEqual(
+            checked,
+            [{"key": str(effective)}, {"key": str(edited)}],
+        )
+        self.assertEqual(
+            await self._run_tool(tool, arguments),
+            (["success"], [effective.hex]),
+        )
+        self.assertEqual(received, [effective, edited, effective])
+
     async def test_retry_after_timeout(self) -> None:
         """Retry a failed call only while the same operation is allowed."""
 
@@ -293,6 +344,8 @@ class AgentMiddlewareTest(IsolatedAsyncioTestCase):
                     async for chunk in next_handler(**input_kwargs):
                         yield chunk
                 except TimeoutError:
+                    if change == "middleware":
+                        yield ToolChunk(content=[TextBlock(text="progress")])
                     if change == "input":
                         input_kwargs["query"] = "other"
                     if change == "policy":
@@ -314,7 +367,15 @@ class AgentMiddlewareTest(IsolatedAsyncioTestCase):
                 raise TimeoutError("transient")
             yield query
 
-        cases = ("none", "input", "policy", "target", "partial", "success")
+        cases = (
+            "none",
+            "input",
+            "policy",
+            "target",
+            "partial",
+            "middleware",
+            "success",
+        )
         for change in cases:
             with self.subTest(change=change):
                 calls = []
@@ -329,6 +390,8 @@ class AgentMiddlewareTest(IsolatedAsyncioTestCase):
                     self.assertEqual(calls, ["ok", "ok"])
                 else:
                     self.assertEqual((result[0], calls), (["error"], ["ok"]))
+                    if change == "middleware":
+                        self.assertEqual(result[1][0], "progress")
 
 
 class _ToolInputTestCase(IsolatedAsyncioTestCase):

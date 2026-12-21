@@ -24,6 +24,7 @@ from pydantic import (
     ValidationError,
     create_model,
 )
+from pydantic_core import to_jsonable_python
 
 from ._builtin import ResetTools, SkillViewer
 from ._base import ToolBase
@@ -45,6 +46,59 @@ from ..message import (
 from ._tool_group import ToolGroup
 from .._logging import logger
 from ..state import AgentState
+
+
+def _tool_input(
+    tool: ToolBase,
+    call: ToolCallBlock,
+    state: AgentState,
+) -> tuple[dict, bool]:
+    """Repair and validate model input before any trusted injections."""
+    kwargs = _json_loads_with_repair(call.input, tool.input_schema)
+    # pylint: disable-next=protected-access
+    tool._validate_model_input(kwargs)
+    inject_state = (
+        tool.is_state_injected
+        and not tool.is_mcp
+        and not tool.is_external_tool
+    )
+    if inject_state:
+        kwargs["_agent_state"] = state
+    return kwargs, inject_state
+
+
+def _dispatch_arguments(
+    tool: ToolBase,
+    final: dict,
+    state: AgentState | None,
+    *,
+    middleware: bool,
+) -> tuple[dict, dict, dict, str | None]:
+    """Snapshot execution values and project public arguments for approval."""
+    public, injected = (
+        # pylint: disable-next=protected-access
+        tool._dispatch_inputs(final)
+        if middleware
+        else (final, {})
+    )
+    if state is not None:
+        injected["_agent_state"] = state
+    # Middleware can retain references while the reviewer awaits.
+    execution = deepcopy(
+        {k: v for k, v in public.items() if k not in injected},
+    )
+    arguments = execution
+    key = None
+    if middleware:
+        try:
+            key = json.dumps(arguments, sort_keys=True)
+        except TypeError:
+            try:
+                arguments = to_jsonable_python(execution, by_alias=True)
+                key = json.dumps(arguments, sort_keys=True)
+            except Exception:
+                raise ValueError("Invalid public tool arguments") from None
+    return execution, injected, arguments, key
 
 
 def _describe_tool_error(error: Exception) -> str:
@@ -275,7 +329,8 @@ class Toolkit:
                 arguments. Return a bound tool to execute it, true to use the
                 resolved tool, or false to stop before invocation. Tool
                 middleware may retry the same call after an exception
-                before the first chunk. Each attempt is checked again.
+                before the first tool or middleware output. Each attempt
+                is checked again.
             edit_input:
                 Project a confirmed edit before checking the effective input.
                 A changed cache key restarts lookup at the serving layer.
@@ -336,28 +391,12 @@ class Toolkit:
 
         # Async function
         try:
-            # Prepare keyword arguments, repairing the argument types
-            # against the tool schema when the model got them wrong.
-            kwargs = _json_loads_with_repair(
-                tool_call.input,
-                tool_func.input_schema,
-            )
-
-            # Check model input before any trusted middleware injections.
-            # pylint: disable-next=protected-access
-            tool_func._validate_model_input(kwargs)
-            inject_state = (
-                tool_func.is_state_injected
-                and not tool_func.is_mcp
-                and not tool_func.is_external_tool
-            )
-            if inject_state:
-                kwargs["_agent_state"] = state
-
+            kwargs, inject_state = _tool_input(tool_func, tool_call, state)
             middleware = getattr(tool_func, "_middlewares", [])
             edit_applied = False
             dispatched = None
             permitted = None
+            published = False
 
             async def prepare(
                 final: dict,
@@ -365,21 +404,20 @@ class Toolkit:
             ) -> tuple[dict | None, ToolBase | None]:
                 nonlocal dispatched, permitted, edit_applied
                 assert before_call is not None
-                # Middleware can retain references while the reviewer awaits.
-                public, injected = (
-                    # pylint: disable-next=protected-access
-                    tool_func._dispatch_inputs(final)
-                    if middleware
-                    else (final, {})
+                if published:
+                    raise RuntimeError("Tool already dispatched")
+                (
+                    execution,
+                    injected,
+                    arguments,
+                    input_key,
+                ) = _dispatch_arguments(
+                    tool_func,
+                    final,
+                    state if inject_state else None,
+                    middleware=bool(middleware),
                 )
-                if inject_state:
-                    injected["_agent_state"] = state
-                arguments = deepcopy(
-                    {k: v for k, v in public.items() if k not in injected},
-                )
-                cache_key = (
-                    json.dumps(arguments, sort_keys=True) if cached else None
-                )
+                approved_key = input_key
                 if edit_input is not None and (not edit_applied or dispatched):
                     edited = edit_input(tool_func, arguments)
                     if edited is not None:
@@ -387,16 +425,11 @@ class Toolkit:
                         tool_func._validate_model_input(edited)
                         edit_applied = True
                         arguments = edited
-                        if cached and cache_key != json.dumps(
-                            arguments,
-                            sort_keys=True,
-                        ):
+                        approved_key = json.dumps(arguments, sort_keys=True)
+                        if cached and input_key != approved_key:
                             return {**arguments, **injected}, None
                 if middleware:
-                    invocation = (
-                        tool_func.approval_identity(),
-                        json.dumps(arguments, sort_keys=True),
-                    )
+                    invocation = (tool_func.approval_identity(), approved_key)
                     if dispatched is not None and (
                         cached or not permitted or invocation != dispatched
                     ):
@@ -406,14 +439,15 @@ class Toolkit:
                 permitted = isinstance(target, ToolBase) or bool(target)
                 if not permitted:
                     return None, None
-                if cached and cache_key != json.dumps(
-                    arguments,
-                    sort_keys=True,
-                ):
-                    permitted = False
-                    raise ValueError(
-                        "Cached result does not match the approved input.",
-                    )
+                # An edit must take precedence over the typed snapshot.
+                if cached or arguments is not execution:
+                    if input_key == json.dumps(arguments, sort_keys=True):
+                        arguments = execution
+                    elif cached:
+                        permitted = False
+                        raise ValueError(
+                            "Cached result does not match the approved input.",
+                        )
                 return (
                     {**arguments, **injected},
                     target if isinstance(target, ToolBase) else tool_func,
@@ -449,6 +483,8 @@ class Toolkit:
                         continue
                     if permitted is False:
                         continue
+                    # Progress emitted by middleware also commits the call.
+                    published = True
                     for early in buffered:
                         yield early
                         tool_response.append_chunk(early)
