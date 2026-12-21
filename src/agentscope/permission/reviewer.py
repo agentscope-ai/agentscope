@@ -84,9 +84,9 @@ Explain the concrete risk or authorization evidence in one concise sentence.
 class ChatPermissionReviewer:
     """Review through an isolated structured-output chat-model call.
 
-    Custom models that preprocess the review before delegating to the SDK
-    should keep the original list or at least one message ID. This lets
-    the SDK recheck the final input without limiting unrelated calls.
+    The input budget applies to each structured request made on this
+    model during preprocessing, even when all messages are rebuilt.
+    Calls made inside the provider transport have independent budgets.
     """
 
     def __init__(
@@ -115,19 +115,11 @@ class ChatPermissionReviewer:
             PermissionReview,
         )
 
-        review_messages = deepcopy(payload.messages)
-        review_ids = {msg.id for msg in review_messages}
-
         async def prepare_input(
             messages: list[Msg],
             schema: type[BaseModel] | dict,
         ) -> _StructuredOutputInput:
             nonlocal payload
-            # A model can issue independent calls during preprocessing.
-            if messages is not review_messages and not any(
-                msg.id in review_ids for msg in messages
-            ):
-                return _StructuredOutputInput(messages, schema)
             if (
                 messages != payload.messages
                 or schema != payload.structured_model
@@ -143,7 +135,7 @@ class ChatPermissionReviewer:
             token = _structured_input_preparer.set((self.model, prepare_input))
             try:
                 response = await self.model.generate_structured_output(
-                    messages=review_messages,
+                    messages=deepcopy(payload.messages),
                     structured_model=PermissionReview,
                 )
             finally:

@@ -4,6 +4,7 @@
 import asyncio
 import json
 from copy import deepcopy
+from itertools import product
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
@@ -15,6 +16,7 @@ from agentscope.classifier import ChoiceAnswer, ClassifierResponse
 from agentscope.message import (
     AssistantMsg,
     HintBlock,
+    SystemMsg,
     ThinkingBlock,
     ToolCallBlock,
     UserMsg,
@@ -194,6 +196,7 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
         class StrictModel(_BoundaryModel):
             """Add a policy before delegating to the SDK."""
 
+            rebuild = False
             policy = "Require release-owner approval."
 
             async def generate_structured_output(
@@ -201,15 +204,22 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
                 messages: list,
                 structured_model: type,
             ) -> StructuredResponse:
+                if self.rebuild:
+                    system, user = messages
+                    messages = [
+                        SystemMsg(system.name, system.get_text_content()),
+                        UserMsg(user.name, user.get_text_content()),
+                    ]
                 messages.append(UserMsg("policy", self.policy))
                 return await super().generate_structured_output(
                     messages,
                     structured_model,
                 )
 
-        for interactive in (True, False):
-            with self.subTest(interactive=interactive):
+        for interactive, rebuild in product((True, False), repeat=2):
+            with self.subTest(interactive=interactive, rebuild=rebuild):
                 model = StrictModel(context_size=32768, stream=False)
+                model.rebuild = rebuild
                 reviewer, _ = self._chat(model)
                 engine = PermissionEngine(
                     PermissionContext(mode="auto", interactive=interactive),
@@ -347,8 +357,8 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
                     )
                     model._call_api.assert_not_awaited()
 
-    async def test_review_budget_is_local_to_the_request(self) -> None:
-        """An unrelated call on the same model has its own input budget."""
+    async def test_preprocessing_calls_share_review_budget(self) -> None:
+        """Same-model calls before dispatch must respect the budget."""
 
         class NestedModel(_BoundaryModel):
             """Make an independent request before preparing the review."""
@@ -368,14 +378,22 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
                 )
 
         model = NestedModel(context_size=32768, stream=False)
+        model._call_api = AsyncMock(side_effect=AssertionError("API called"))
+        reviewer = ChatPermissionReviewer(model, max_input_bytes=8192)
+        with self.assertRaisesRegex(ValueError, "review budget"):
+            await reviewer(_request([]))
+        model._call_api.assert_not_awaited()
+
+    async def test_provider_calls_have_independent_budgets(self) -> None:
+        """A nested call during dispatch has its own input budget."""
+        model = _BoundaryModel(context_size=32768, stream=False)
         reviewer = ChatPermissionReviewer(model, max_input_bytes=8192)
         calls = []
 
         async def respond(**kwargs: object) -> ChatResponse:
             calls.append(set(kwargs))
-            if len(calls) == 2:
-                await ChatModelBase.generate_structured_output(
-                    model,
+            if len(calls) == 1:
+                await model.generate_structured_output(
                     messages=[UserMsg("user", "x" * 10000)],
                     structured_model=PermissionReview,
                 )
@@ -394,7 +412,7 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
         self.assertEqual(await reviewer(_request([])), _review())
         self.assertEqual(
             calls,
-            [{"model_name", "messages", "tools", "tool_choice"}] * 3,
+            [{"model_name", "messages", "tools", "tool_choice"}] * 2,
         )
 
     async def test_concurrent_reviews_keep_separate_budgets(self) -> None:

@@ -983,11 +983,35 @@ class ChatModelBase:
                 Additional keyword arguments forwarded to ``_call_api``.
         """
         preparer = _structured_input_preparer.get()
-        request = (
-            await preparer[1](messages, structured_model)
-            if preparer is not None and preparer[0] is self
-            else _StructuredOutputInput(messages, structured_model)
-        )
+        token = None
+        if preparer is not None and preparer[0] is self:
+            request = await preparer[1](messages, structured_model)
+            # Isolate nested provider calls, including streamed responses.
+            token = _structured_input_preparer.set(None)
+        else:
+            request = _StructuredOutputInput(messages, structured_model)
+
+        try:
+            return await self._send_structured_output(
+                model_name,
+                request,
+                tool_choice,
+                **kwargs,
+            )
+        finally:
+            if token is not None:
+                _structured_input_preparer.reset(token)
+
+    async def _send_structured_output(
+        self,
+        model_name: str,
+        request: _StructuredOutputInput,
+        tool_choice: ToolChoice | None,
+        /,
+        **kwargs: Any,
+    ) -> StructuredResponse:
+        """Send the prepared input and validate the provider response."""
+        structured_model = request.structured_model
         function = request.tools[0]["function"]
         res = await self._call_api(
             model_name=model_name,
