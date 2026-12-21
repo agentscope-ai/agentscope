@@ -1734,6 +1734,49 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             [call.id],
         )
 
+    async def test_replay_rejected_external_result_and_retry(self) -> None:
+        """Keep the streamed call open until its receipt is accepted."""
+        # The agent snapshots the result schema when it dispatches the call.
+        with patch.object(
+            MockExternalConcurrentTool,
+            "metadata_schema",
+            {"required": ["status"]},
+        ):
+            reply = await self._park_external_call()
+        call = reply.get_content_blocks("tool_call")[0]
+        result = ToolResultBlock(
+            id=call.id,
+            name=call.name,
+            output=self.concurrent_result_1,
+            state=ToolResultState.SUCCESS,
+        )
+        receipt = ExternalExecutionResultEvent(
+            reply_id=reply.id,
+            execution_results=[result],
+        )
+
+        # ChatService replays the receipt before the agent validates it.
+        parked = reply.model_copy(deep=True)
+        reply.append_event(receipt)
+        with self.assertRaises(ValidationError):
+            async for event in self.agent.reply_stream(receipt):
+                reply.append_event(event)
+        self.assertEqual(reply.content, parked.content)
+
+        result.metadata = {"status": "ok"}
+        reply.append_event(receipt)
+        self.assertEqual(reply.content, parked.content)
+        async for event in self.agent.reply_stream(receipt):
+            reply.append_event(event)
+        self.assertEqual(call.state, "finished")
+        self.assertEqual(
+            [
+                (block.state, block.metadata, [b.text for b in block.output])
+                for block in reply.get_content_blocks("tool_result")
+            ],
+            [("success", {"status": "ok"}, [self.concurrent_result_1])],
+        )
+
     async def test_resume_partial_external_output(self) -> None:
         """Only the missing suffix of a full receipt is replayed."""
         reply = await self._park_external_call()

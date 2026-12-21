@@ -15,7 +15,7 @@ Coverage
 * UserConfirmResultEvent (confirmed=False) → FINISHED state
 * ToolResultBlock text output : start / text-delta (×2) / end (SUCCESS)
 * RequireExternalExecutionEvent → SUBMITTED state
-* ExternalExecutionResultEvent  → ToolResultBlock appended directly
+* ExternalExecutionResultEvent  → ToolResultBlock appended, call finished
 * ToolResultBlock data output   : base-64 delta + URL delta / end (ERROR)
 * ModelCallEndEvent (×2) → usage initialized then accumulated
 * ReplyEndEvent → finished_at stamped
@@ -217,13 +217,14 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             finished_at: str | None = None,
             finished_reason: str | None = None,
             usage: dict | None = None,
+            metadata: dict | None = None,
         ) -> dict:
             """Return the expected model_dump() of self.msg."""
             return {
                 "name": "TestAgent",
                 "role": "assistant",
                 "id": _REPLY_ID,
-                "metadata": {},
+                "metadata": metadata or {},
                 "created_at": _created_at,
                 "finished_at": finished_at,
                 "finished_reason": finished_reason,
@@ -441,11 +442,23 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
                     AnyString(),
                 ),
             ],
+            metadata={
+                "pending_confirmations": {_TC_ALLOW: ev_require_confirm.id},
+            },
         )
 
-        gt_require_confirm["metadata"] = {
-            "pending_confirmations": {_TC_ALLOW: ev_require_confirm.id},
-        }
+        # A misdirected external receipt must leave approval pending.
+        ev_result_before_approval = ExternalExecutionResultEvent(
+            reply_id=_REPLY_ID,
+            execution_results=[
+                ToolResultBlock(
+                    id=_TC_ALLOW,
+                    name="search",
+                    output="unexpected",
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        )
 
         # UserConfirmResultEvent (confirmed=True)  → state: asking → allowed
         ev_user_confirmed = UserConfirmResultEvent(
@@ -617,11 +630,12 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
                     AnyString(),
                 ),
             ],
+            metadata={
+                "pending_confirmations": {
+                    _TC_DENY: ev_require_confirm_deny.id,
+                },
+            },
         )
-
-        gt_require_confirm_deny["metadata"] = {
-            "pending_confirmations": {_TC_DENY: ev_require_confirm_deny.id},
-        }
 
         # UserConfirmResultEvent (confirmed=False)  → state: asking → finished
         ev_user_denied = UserConfirmResultEvent(
@@ -686,7 +700,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             execution_results=[_ext_result_block],
         )
         _s6b_prefix = _s6_prefix + [
-            _tcb(_TC_EXT, "run_code", "", "submitted", AnyString()),
+            _tcb(_TC_EXT, "run_code", "", "finished", AnyString()),
         ]
         gt_ext_result = _base(
             _s6b_prefix
@@ -920,6 +934,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             ev_tc_allow_delta2,
             ev_tc_allow_end,
             ev_require_confirm,
+            ev_result_before_approval,
             ev_user_confirmed,
             ev_result_start,
             ev_result_text1,
@@ -970,6 +985,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             gt_tc_allow_delta2,
             gt_tc_allow_end,
             gt_require_confirm,
+            gt_require_confirm,  # The external receipt is ignored.
             gt_user_confirmed,
             gt_result_start,
             gt_result_text1,

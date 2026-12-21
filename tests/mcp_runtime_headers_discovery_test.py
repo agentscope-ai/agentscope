@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Header-scoped tool discovery through a real Streamable HTTP MCP server."""
 import asyncio
-import socket
 import tempfile
 from collections import defaultdict
 from pathlib import Path
@@ -11,8 +10,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import httpx2
-import uvicorn
 from fastapi import FastAPI
+from http_server_test_support import serve_http
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.shared.exceptions import MCPError
@@ -62,38 +61,13 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
             """Provide an executable tool for overlapping connections."""
             return query_A or query_B
 
-        ready = asyncio.Event()
-
-        class ReadyServer(uvicorn.Server):
-            """Signal that lifespan and the bound listener are ready."""
-
-            async def startup(
-                self,
-                sockets: list[socket.socket] | None = None,
-            ) -> None:
-                """Notify the test once Uvicorn has opened its listener."""
-                await super().startup(sockets=sockets)
-                ready.set()
-
-        self.socket = socket.socket()
-        self.addCleanup(self.socket.close)
-        self.socket.bind(("127.0.0.1", 0))
-        self.socket.setblocking(False)
-        port = self.socket.getsockname()[1]
-        self.url = f"http://127.0.0.1:{port}/mcp"
         app = mcp.streamable_http_app(
             stateless_http=True,
             json_response=True,
         )
-        self.server = ReadyServer(
-            uvicorn.Config(app, log_level="error", access_log=False),
-        )
-        self.server_task = asyncio.create_task(
-            self.server.serve(sockets=[self.socket]),
-        )
+        url = await self.enterAsyncContext(serve_http(app))
+        self.url = f"{url}/mcp"
         self.addAsyncCleanup(self._stop)
-        await asyncio.wait_for(ready.wait(), 5)
-        self.assertTrue(self.server.started)
 
     async def _stop(self) -> None:
         """Drain clients before stopping the server, even after a failure."""
@@ -102,19 +76,13 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         for task in self.callers:
             if not task.done():
                 task.cancel()
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*self.callers, return_exceptions=True),
-                5,
-            )
-            for client in self.clients:
-                if client.is_connected:
-                    await asyncio.wait_for(client.close(), 5)
-        finally:
-            # Uvicorn defines this shutdown flag on its server instance.
-            # pylint: disable-next=attribute-defined-outside-init
-            self.server.should_exit = True
-            await asyncio.wait_for(self.server_task, 5)
+        await asyncio.wait_for(
+            asyncio.gather(*self.callers, return_exceptions=True),
+            5,
+        )
+        for client in self.clients:
+            if client.is_connected:
+                await asyncio.wait_for(client.close(), 5)
 
     async def _catalogue(
         self,
