@@ -1710,3 +1710,84 @@ class BlockReplayTimestampTest(TestCase):
                             "finished_at": None,
                         },
                     )
+
+
+class ThinkingBlockReasoningMetadataReplayTest(TestCase):
+    """Keep OpenAI Responses reasoning extras across append_event replay."""
+
+    def test_append_event_keeps_reasoning_item_metadata(self) -> None:
+        """Start/delta/end events copy reasoning_item_id and raw payload."""
+        reasoning_item_raw = {
+            "id": "rs-order",
+            "type": "reasoning",
+            "summary": [
+                {
+                    "type": "summary_text",
+                    "text": "Check the order details.",
+                },
+            ],
+        }
+        msg = AssistantMsg("order_assistant", [], id=_REPLY_ID)
+        msg.append_event(
+            ThinkingBlockStartEvent(
+                reply_id=_REPLY_ID,
+                block_id=_B_THINK,
+                reasoning_item_id="rs-order",
+                reasoning_item_raw=reasoning_item_raw,
+            ),
+        )
+        msg.append_event(
+            ThinkingBlockDeltaEvent(
+                reply_id=_REPLY_ID,
+                block_id=_B_THINK,
+                delta="Check the order details.",
+                reasoning_item_id="rs-order",
+                reasoning_item_raw=reasoning_item_raw,
+            ),
+        )
+        msg.append_event(
+            ThinkingBlockEndEvent(
+                reply_id=_REPLY_ID,
+                block_id=_B_THINK,
+                reasoning_item_id="rs-order",
+                reasoning_item_raw=reasoning_item_raw,
+            ),
+        )
+
+        block = msg.get_content_blocks("thinking")[0]
+        self.assertEqual(block.thinking, "Check the order details.")
+        self.assertEqual(block.reasoning_item_id, "rs-order")
+        self.assertEqual(block.reasoning_item_raw, reasoning_item_raw)
+
+    def test_json_roundtrip_keeps_reasoning_item_metadata(self) -> None:
+        """Public event JSON still carries reasoning extras after validate."""
+        reasoning_item_raw = {
+            "id": "rs-order",
+            "type": "reasoning",
+            "summary": [
+                {
+                    "type": "summary_text",
+                    "text": "Check the order details.",
+                },
+            ],
+        }
+        wire = ThinkingBlockDeltaEvent(
+            reply_id=_REPLY_ID,
+            block_id=_B_THINK,
+            delta="Check the order details.",
+            reasoning_item_id="rs-order",
+            reasoning_item_raw=reasoning_item_raw,
+        ).model_dump(mode="json")
+        event = ThinkingBlockDeltaEvent.model_validate(wire)
+        msg = AssistantMsg("order_assistant", [], id=_REPLY_ID)
+        msg.append_event(
+            ThinkingBlockStartEvent(
+                reply_id=_REPLY_ID,
+                block_id=_B_THINK,
+            ),
+        )
+        msg.append_event(event)
+
+        block = msg.get_content_blocks("thinking")[0]
+        self.assertEqual(block.reasoning_item_id, "rs-order")
+        self.assertEqual(block.reasoning_item_raw, reasoning_item_raw)

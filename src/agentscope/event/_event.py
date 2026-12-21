@@ -254,7 +254,14 @@ class DataBlockEndEvent(EventBase):
 
 
 class ThinkingBlockStartEvent(EventBase):
-    """Thinking block start event."""
+    """Thinking block start event.
+
+    Provider extras on the matching ``ThinkingBlock`` (e.g. OpenAI
+    Responses ``reasoning_item_id`` / ``reasoning_item_raw``) are
+    allowed so a rebuilt message can replay them.
+    """
+
+    model_config = ConfigDict(use_enum_values=True, extra="allow")
 
     type: Literal[
         EventType.THINKING_BLOCK_START
@@ -267,7 +274,14 @@ class ThinkingBlockStartEvent(EventBase):
 
 
 class ThinkingBlockDeltaEvent(EventBase):
-    """Thinking block delta event."""
+    """Thinking block delta event.
+
+    Provider extras on the matching ``ThinkingBlock`` (e.g. OpenAI
+    Responses ``reasoning_item_id`` / ``reasoning_item_raw``) are
+    allowed so a rebuilt message can replay them.
+    """
+
+    model_config = ConfigDict(use_enum_values=True, extra="allow")
 
     type: Literal[
         EventType.THINKING_BLOCK_DELTA
@@ -282,7 +296,14 @@ class ThinkingBlockDeltaEvent(EventBase):
 
 
 class ThinkingBlockEndEvent(EventBase):
-    """Thinking block end event."""
+    """Thinking block end event.
+
+    Provider extras on the matching ``ThinkingBlock`` (e.g. OpenAI
+    Responses ``reasoning_item_id`` / ``reasoning_item_raw``) are
+    allowed so a rebuilt message can replay them.
+    """
+
+    model_config = ConfigDict(use_enum_values=True, extra="allow")
 
     type: Literal[EventType.THINKING_BLOCK_END] = EventType.THINKING_BLOCK_END
     """Event type."""
