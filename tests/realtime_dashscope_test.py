@@ -2137,6 +2137,11 @@ class DashScopeImagesTest(_DashScopeSocketCase):
             ],
         )
 
+
+@unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")
+class DashScopeImageErrorTest(_DashScopeSocketCase):
+    """Image errors must not hide failures from another input or reply."""
+
     async def test_image_error_preserves_audio_turn(self) -> None:
         """A delayed image rejection cannot cancel a valid audio commit."""
         vad = Mock(spec=VADBase)
@@ -2172,7 +2177,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 ],
             )
 
-    async def test_unscoped_error_preserves_late_transcript(self) -> None:
+    async def _check_late_transcript(self, *, ack_first: bool) -> None:
         """A late transcript belongs to the original audio and image turn."""
         vad = Mock(spec=VADBase)
         agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
@@ -2187,13 +2192,13 @@ class DashScopeImagesTest(_DashScopeSocketCase):
             self.addCleanup(end.cancel)
             await asyncio.wait_for(self.socket.commit_sent.wait(), 1)
             with self.assertLogs("as", level="ERROR") as logs:
-                self.socket.incoming.put_nowait(
+                ack = '{"type":"input_audio_buffer.committed"}'
+                error = (
                     '{"type":"error","error":{"param":null,'
-                    '"code":"E1","message":"bad"}}',
+                    '"code":"E1","message":"bad"}}'
                 )
-                self.socket.incoming.put_nowait(
-                    '{"type":"input_audio_buffer.committed"}',
-                )
+                for frame in (ack, error) if ack_first else (error, ack):
+                    self.socket.incoming.put_nowait(frame)
                 await asyncio.wait_for(end, 1)
                 await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
                 self.assertEqual(self._sent()[-1], {"type": "response.create"})
@@ -2221,6 +2226,49 @@ class DashScopeImagesTest(_DashScopeSocketCase):
                 ],
                 [(first.reply_id, "first")],
             )
+
+    async def test_unscoped_error_preserves_late_transcript(self) -> None:
+        """An unscoped error before the ACK can belong to the image."""
+        await self._check_late_transcript(ack_first=False)
+
+    async def test_unscoped_error_after_ack(self) -> None:
+        """The ACK alone must not change how an image error is handled."""
+        await self._check_late_transcript(ack_first=True)
+
+    async def test_image_commit_ends_at_response_request(self) -> None:
+        """Unscoped generation errors must still end the response."""
+        await self.model.connect("test", turn_detection_disabled=True)
+        await self.model.push_audio(bytes(2))
+        await self.model.push_image(self._jpeg())
+        ack = await self.model.submit_turn()
+        assert ack is not None
+        self.model._parse({"type": "input_audio_buffer.committed"})
+        await ack
+        await self.model.request_response()
+        generation = self.model.input_buffer_generation
+        self.assertEqual(
+            self.model._parse({"type": "error", "error": {"param": None}}),
+            me.ModelErrorEvent(input_buffer_generation=generation + 1),
+        )
+
+    async def test_new_speech_ends_previous_image_scope(self) -> None:
+        """An older image awaiting ACK cannot mask rejected new audio."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await self.model.push_image(self._jpeg())
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            error = self.model._parse({"type": "error", "error": {}})
+            assert isinstance(error, me.ModelErrorEvent)
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            for _ in range(2):
+                self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+            self.assertEqual(agent._pending_user_turns, {})
+            self.assertNotIn({"type": "response.create"}, self._sent())
 
     async def test_unscoped_error_before_server_commit(self) -> None:
         """An error before speech stops must not end and reopen the turn."""

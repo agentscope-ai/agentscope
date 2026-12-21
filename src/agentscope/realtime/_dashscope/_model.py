@@ -141,8 +141,9 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._buffer_has_image = False
         self._next_image_at = 0.0
         self._manual_commit_generation: int | None = None
+        self._image_commit_generation: int | None = None
         # Each manual commit consumes one ACK, even after interruption.
-        self._commits: deque[tuple[asyncio.Future[str | None], bool]] = deque()
+        self._commits: deque[asyncio.Future[str | None]] = deque()
         self._item_id = ""
         self._tool_args: dict[str, str] = {}
         self._tool_names: dict[str, str] = {}
@@ -333,6 +334,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             },
         )
 
+    async def start_turn(self) -> None:
+        """Do not attribute new speech errors to a previous image."""
+        self._image_commit_generation = None
+
     async def commit_turn(self) -> None:
         """Wait for Omni to confirm the joint audio and image commit."""
         ack = await self.submit_turn()
@@ -347,11 +352,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             return None
         websocket = self._ws
         future = asyncio.get_running_loop().create_future()
-        self._commits.append((future, self._buffer_has_image))
+        self._commits.append(future)
+        has_image = self._buffer_has_image
         # A manual commit starts the next buffer at send time. Its ACK
         # may arrive after the next turn has already supplied audio.
         self._advance_input_buffer()
         self._manual_commit_generation = self.input_buffer_generation
+        if has_image:
+            self._image_commit_generation = self.input_buffer_generation
         try:
             await self._send(payload)
         except (Exception, asyncio.CancelledError):
@@ -397,7 +405,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     def _fail_commits(self, message: str) -> None:
         """Reject outstanding commits when attribution is ambiguous."""
         while self._commits:
-            future, _ = self._commits.popleft()
+            future = self._commits.popleft()
             if not future.done():
                 future.set_result(message)
 
@@ -427,6 +435,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         if self._item_id:
             await self.cancel_response()
         if self._ws is websocket and valid():
+            self._image_commit_generation = None
             await self._send({"type": "response.create"})
 
     async def cancel_response(self) -> None:
@@ -545,10 +554,11 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             return None
         elif param == "input_audio_buffer.commit":
             self._fail_commits(message)
-        # An unscoped error may reject just the image, even before commit.
+        # An image rejection can arrive on either side of the ACK. Only
+        # the current input or its pending response can own that image.
         recoverable = param in (None, "") and (
             self._buffer_has_image
-            or any(has_image for _, has_image in self._commits)
+            or self._image_commit_generation == self.input_buffer_generation
         )
         generation = None
         if ready and not recoverable and "image/jpeg" in self.card.input_types:
@@ -572,7 +582,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         match kind:
             case "input_audio_buffer.committed":
                 if self._commits:
-                    future, _ = self._commits.popleft()
+                    future = self._commits.popleft()
                     if not future.done():
                         future.set_result(None)
                 else:
