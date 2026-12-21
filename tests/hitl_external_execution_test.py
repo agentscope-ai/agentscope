@@ -32,6 +32,7 @@ from agentscope.message import (
 from agentscope.event import (
     ExternalExecutionResultEvent,
     RequireExternalExecutionEvent,
+    ToolResultTextDeltaEvent,
     UserInterruptEvent,
 )
 
@@ -1636,6 +1637,95 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [m["tool_call_id"] for m in messages if m["role"] == "tool"],
             [call.id],
+        )
+
+    async def test_resume_partial_external_output(self) -> None:
+        """Only the missing suffix of a full receipt is replayed."""
+        reply = await self._park_external_call()
+        self.agent.state.context[-1] = reply
+        reply.append_event(
+            ToolResultTextDeltaEvent(
+                reply_id=reply.id,
+                tool_call_id=self.tool_call_id_1,
+                delta="abc",
+            ),
+        )
+        consumer = reply.model_copy(deep=True)
+        result = ToolResultBlock(
+            id=self.tool_call_id_1,
+            name=self.concurrent_tool_name,
+            output="different",
+            state=ToolResultState.SUCCESS,
+        )
+        receipt = ExternalExecutionResultEvent(
+            reply_id=reply.id,
+            execution_results=[result],
+        )
+        with self.assertRaisesRegex(ValueError, "prefix"):
+            await self.agent.reply(receipt)
+        self.assertEqual(reply.content, consumer.content)
+
+        result.output = "abcdef"
+        deltas = []
+        async for event in self.agent.reply_stream(receipt):
+            if isinstance(event, ToolResultTextDeltaEvent):
+                deltas.append(event.delta)
+            consumer.append_event(event)
+        self.assertEqual(deltas, ["def"])
+        self.assertEqual(reply.get_content_blocks("tool_result"), [result])
+        replayed = consumer.get_content_blocks("tool_result")
+        self.assertEqual(
+            [(r.state, [b.text for b in r.output]) for r in replayed],
+            [(ToolResultState.SUCCESS, [result.output])],
+        )
+
+    async def test_resume_with_started_local_call(self) -> None:
+        """Close a lost local execution without running it a second time."""
+        self.agent.react_config.max_iters = 1
+        reply = await self._park_external_call()
+        state = self.agent.state
+        state.context[-1] = reply
+        reply.content.extend(
+            [
+                ToolCallBlock(id="local", name="local", input="{}"),
+                ToolResultBlock(id="local", name="local", output="partial"),
+            ],
+        )
+        result = await self.agent.reply(
+            ExternalExecutionResultEvent(
+                reply_id=reply.id,
+                execution_results=[
+                    ToolResultBlock(
+                        id=self.tool_call_id_1,
+                        name=self.concurrent_tool_name,
+                        output="done",
+                        state=ToolResultState.SUCCESS,
+                    ),
+                ],
+            ),
+        )
+        results = reply.get_content_blocks("tool_result")
+        self.assertEqual(
+            [(b.id, b.state) for b in results],
+            [
+                (self.tool_call_id_1, ToolResultState.SUCCESS),
+                ("local", ToolResultState.INTERRUPTED),
+            ],
+        )
+        self.assertEqual(
+            [block.text for block in results[1].output],
+            [
+                "partial<system-reminder>Tool execution was interrupted."
+                "</system-reminder>",
+            ],
+        )
+        self.assertEqual(
+            (
+                result.finished_reason,
+                state.cur_iter,
+                state.get_unfinished_tool_calls(self.agent.name),
+            ),
+            ("exceed_max_iters", 2, []),
         )
 
     async def test_interrupt_replayed_external_call(self) -> None:

@@ -909,6 +909,20 @@ class Agent:
     # Agent core methods, including _reply, _reasoning, _acting, etc.
     # ======================================================================
 
+    @staticmethod
+    def interrupt_reply(
+        state: AgentState,
+        name: str,
+        **kwargs: Any,
+    ) -> Iterator[AgentEvent]:
+        """Close pending calls, including results already opened by replay."""
+        # Commit the entire batch before exposing the first event.
+        events = [
+            *Agent._interrupt_running_results(state, name, resuming=False),
+            *Agent._interrupt_pending_reply(state, name, **kwargs),
+        ]
+        yield from events
+
     async def _reply(
         self,
         inputs: Msg
@@ -989,30 +1003,42 @@ class Agent:
                 yield item
 
     @staticmethod
-    def interrupt_reply(
-        state: AgentState, name: str, **kwargs: Any
-    ) -> Iterator[AgentEvent]:
-        """Close pending calls, including results already opened by replay."""
+    def _interrupt_running_results(
+        state: AgentState,
+        name: str,
+        *,
+        resuming: bool,
+    ) -> list[ToolResultTextDeltaEvent | ToolResultEndEvent]:
+        """Close replayed results without emitting another START."""
         reply = state.get_reply_message(name)
         if reply is None:
-            yield from Agent._interrupt_pending_reply(state, name, **kwargs)
-            return
+            return []
 
         running = {
             result.id
             for result in reply.get_content_blocks("tool_result")
             if result.state == ToolResultState.RUNNING
         }
-        events: list[AgentEvent] = []
+        events: list[ToolResultTextDeltaEvent | ToolResultEndEvent] = []
         for call in state.get_unfinished_tool_calls(name):
             if call.id not in running:
+                continue
+            # A restored local execution cannot be resumed or safely retried.
+            # Other external calls and confirmations are still awaiting input.
+            if resuming and call.state not in (
+                ToolCallState.PENDING,
+                ToolCallState.ALLOWED,
+            ):
                 continue
             delta = ToolResultTextDeltaEvent(
                 reply_id=state.reply_id,
                 tool_call_id=call.id,
                 delta=(
-                    "<system-reminder>The tool call has been interrupted by "
-                    "the user.</system-reminder>"
+                    "<system-reminder>Tool execution was interrupted."
+                    "</system-reminder>"
+                    if resuming
+                    else "<system-reminder>The tool call has been interrupted "
+                    "by the user.</system-reminder>"
                 ),
             )
             end = ToolResultEndEvent(
@@ -1023,10 +1049,7 @@ class Agent:
             reply.append_event(delta)
             reply.append_event(end)
             events.extend((delta, end))
-
-        # Commit the entire batch before exposing the first event.
-        events.extend(Agent._interrupt_pending_reply(state, name, **kwargs))
-        yield from events
+        return events
 
     @staticmethod
     def _interrupt_pending_reply(
@@ -1967,6 +1990,43 @@ class Agent:
 
         return event is not None
 
+    @staticmethod
+    def _remaining_tool_output(
+        previous: ToolResultBlock,
+        result: ToolResultBlock,
+    ) -> list[TextBlock | DataBlock]:
+        """Return the part of a full receipt missing from the replay."""
+
+        def blocks(value: ToolResultBlock) -> list[TextBlock | DataBlock]:
+            if isinstance(value.output, str):
+                return [TextBlock(text=value.output)]
+            # Replay joins adjacent text deltas across chunk boundaries.
+            chunk = ToolChunk(content=value.output)
+            return ToolResponse().append_chunk(chunk).content
+
+        prefix = blocks(previous)
+        output = blocks(result)
+        for i, old in enumerate(prefix):
+            new = output[i] if i < len(output) else None
+            if isinstance(old, TextBlock) and isinstance(new, TextBlock):
+                if old.text == new.text:
+                    continue
+                if i == len(prefix) - 1 and new.text.startswith(old.text):
+                    new.text = new.text[len(old.text) :]
+                    return output[i:]
+            elif isinstance(old, DataBlock) and isinstance(new, DataBlock):
+                if (old.id, old.source, old.name) == (
+                    new.id,
+                    new.source,
+                    new.name,
+                ):
+                    continue
+            raise ValueError(
+                f"Replayed output for {result.id} must be a prefix of "
+                "the external execution result.",
+            )
+        return output[len(prefix) :]
+
     async def _handle_incoming_event(
         self,
         event: UserConfirmResultEvent | ExternalExecutionResultEvent | None,
@@ -2044,11 +2104,20 @@ class Agent:
 
         elif isinstance(event, ExternalExecutionResultEvent):
             # Replayed replies already contain a block for each START.
-            running_indices = {
-                block.id: index
+            running = {
+                block.id: (index, block)
                 for index, block in enumerate(last_msg.content)
                 if isinstance(block, ToolResultBlock)
                 and block.state == ToolResultState.RUNNING
+            }
+            # Reject conflicting prefixes before emitting any batch results.
+            remaining = {
+                result.id: self._remaining_tool_output(
+                    running[result.id][1],
+                    result,
+                )
+                for result in event.execution_results
+                if result.id in running and running[result.id][1].output
             }
             for tool_result in event.execution_results:
                 # Whoever executed this promised a shape; a result that
@@ -2071,7 +2140,7 @@ class Agent:
 
                 async for evt in self._convert_tool_chunk_to_event(
                     tool_result.id,
-                    tool_result.output,
+                    remaining.get(tool_result.id, tool_result.output),
                 ):
                     yield evt
 
@@ -2082,10 +2151,10 @@ class Agent:
                     metadata=tool_result.metadata,
                 )
 
-                index = running_indices.get(tool_result.id)
-                if index is None:
+                if tool_result.id not in running:
                     self._save_to_context([tool_result])
                 else:
+                    index, _ = running[tool_result.id]
                     last_msg.content[index] = tool_result
 
                 # Update the state according to the execution result state
@@ -2093,6 +2162,13 @@ class Agent:
                     tool_result.id,
                     ToolCallState.FINISHED,
                 )
+
+            for evt in self._interrupt_running_results(
+                self.state,
+                self.name,
+                resuming=True,
+            ):
+                yield evt
 
         else:
             raise ValueError(f"Invalid event type: {event}")
