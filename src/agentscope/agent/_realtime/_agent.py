@@ -9,13 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import (
-    Any,
-    AsyncIterator,
-    Protocol,
-    runtime_checkable,
-    TYPE_CHECKING,
-)
+from typing import Any, AsyncIterator, TYPE_CHECKING
 
 from ...realtime import _events as me
 from ._aggregator import TurnAggregator
@@ -23,6 +17,8 @@ from ...realtime._base import (
     InteractionMode,
     ModelDisconnectedError,
     RealtimeModelBase,
+    _TurnCommit,
+    _turn_commit,
 )
 from ._metrics import TurnMetrics
 from ...realtime._transport._base import (
@@ -89,20 +85,6 @@ _HISTORY_MAX_TEXT_CHARS = 32_000
 _LIVE_SEGMENT_MAX_TEXT_CHARS = 4_000
 _LIVE_CHECKPOINT_INTERVAL_SECS = 2.0
 _DELEGATION_INPUT_TIMEOUT_SECS = 300.0
-
-
-@runtime_checkable
-class _DeferredCommitModel(Protocol):
-    """An adapter that accepts new audio while confirming a manual turn."""
-
-    async def submit_turn(self) -> asyncio.Future[None] | None:
-        """Send the commit and return any pending acknowledgement."""
-
-    async def request_response_if_current(
-        self,
-        is_current: Callable[[], bool],
-    ) -> None:
-        """Recheck the turn after any waits before sending the request."""
 
 
 @dataclass
@@ -319,6 +301,7 @@ class RealtimeAgent:
         self._image_generation = 0
         self._image_task: asyncio.Task | None = None
         self._draining_images = False
+        self._speech_generation: int | None = None
         self._commit_token: object | None = None
         self._retry_at = 0.0
         self._backoff = 1.0
@@ -352,6 +335,7 @@ class RealtimeAgent:
                 await self.close()
         self._closing = False
         self._commit_token = None
+        self._speech_generation = None
         self._connection_generation += 1
 
         instructions = self.system_prompt
@@ -896,9 +880,8 @@ class RealtimeAgent:
             del self._backlog[:-_BACKLOG_FRAMES]
             # Both VAD edges can arrive during backoff. Bind the turn to
             # the new buffer before sending even the first cached frame.
-            replay_turn = speech is not None and isinstance(
-                self.model,
-                _DeferredCommitModel,
+            replay_turn = speech is not None and bool(
+                self.model.input_buffer_generation,
             )
             if not await self._ensure_connected(start_turn=replay_turn):
                 return
@@ -925,43 +908,34 @@ class RealtimeAgent:
         """Write in order. Only the latest uninterrupted turn can reply."""
         token = self._commit_token = object()
         generation = self._connection_generation
-        turn = self._user_turn
+        speech, self._speech_generation = self._speech_generation, None
         await self._wait_for_image_upload()
         self._discard_images()
-        model = self.model
-        if isinstance(model, _DeferredCommitModel):
-            # Submission advances the buffer before its ACK arrives.
-            valid = (
-                turn is not None
-                and turn.input_buffer_generation
-                == self.model.input_buffer_generation
-            )
-            ack = await model.submit_turn()
-            if ack is not None:
-                if not valid and self._commit_token is token:
-                    self._commit_token = None
+        # Transcription may finish before local VAD ends. Only a rejected
+        # input buffer, not a missing transcript, invalidates this speech.
+        if speech is not None and speech != self.model.input_buffer_generation:
+            self._commit_token = None
+        turn = _TurnCommit(lambda: self._commit_token is token)
+        context = _turn_commit.set(turn)
+        try:
+            await self.model.commit_turn()
+            if turn.ack is not None:
                 task = asyncio.create_task(
-                    self._respond_after_commit(
-                        model,
-                        ack,
-                        token,
-                        generation,
-                    ),
+                    self._respond_after_commit(turn.ack, token, generation),
                     name="rt-commit",
                 )
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
-                return
-        else:
-            await model.commit_turn()
-        if self._commit_token is token:
-            self._commit_token = None
-            self._metrics.turn_committed_at = time.monotonic()
-            await model.request_response()
+            elif turn.is_current():
+                self._metrics.turn_committed_at = time.monotonic()
+                await self.model.request_response()
+        finally:
+            _turn_commit.reset(context)
+            if turn.ack is None and self._commit_token is token:
+                self._commit_token = None
 
     async def _respond_after_commit(
         self,
-        model: _DeferredCommitModel,
         ack: asyncio.Future[None],
         token: object,
         generation: int,
@@ -971,9 +945,7 @@ class RealtimeAgent:
             await ack
             if self._commit_token is token:
                 self._metrics.turn_committed_at = time.monotonic()
-                await model.request_response_if_current(
-                    lambda: self._commit_token is token,
-                )
+                await self.model.request_response()
         except ModelDisconnectedError as exc:
             if generation == self._connection_generation:
                 self._mark_disconnected()
@@ -1145,6 +1117,12 @@ class RealtimeAgent:
                 if self.vad is None:
                     self._metrics.turn_committed_at = now
 
+            case me.InputCommittedEvent():
+                for turn in self._pending_user_turns.values():
+                    if turn.input_buffer_generation == event.generation:
+                        turn.item_id = event.item_id
+                        break
+
             case me.InputTranscriptionEvent():
                 self._on_transcription(event)
 
@@ -1250,7 +1228,10 @@ class RealtimeAgent:
                     return
                 if isinstance(event, me.TurnRejectedEvent):
                     for turn in list(self._pending_user_turns.values()):
-                        if turn.input_buffer_generation == event.generation:
+                        if (
+                            turn.input_buffer_generation == event.generation
+                            and not turn.item_id
+                        ):
                             self._finish_transcription(turn)
                     return
                 await self._handle_input_error(event.input_buffer_generation)
@@ -2192,6 +2173,8 @@ class RealtimeAgent:
     ) -> None:
         """Open the user's turn as a reply of its own. A local VAD sees it
         before the provider creates an item, hence the generated id."""
+        if self.vad is not None:
+            self._speech_generation = self.model.input_buffer_generation
         if item_id and any(
             turn.item_id == item_id
             for turn in self._pending_user_turns.values()

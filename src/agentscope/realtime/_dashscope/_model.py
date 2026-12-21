@@ -6,7 +6,6 @@ import json
 import time
 import uuid
 from collections import deque, OrderedDict
-from collections.abc import Callable
 from importlib.util import find_spec
 from io import BytesIO
 from typing import Any, AsyncIterator, Literal
@@ -15,7 +14,7 @@ from urllib.parse import urlencode, urlsplit
 from pydantic import Field
 
 from .. import _events as me
-from .._base import ModelDisconnectedError, RealtimeModelBase
+from .._base import ModelDisconnectedError, RealtimeModelBase, _turn_commit
 from .._model_card import RealtimeModelCard
 from ..._logging import logger
 from ...credential import DashScopeCredential
@@ -152,8 +151,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         # An image commit starts with an empty ID. Manual mode binds it to
         # the create request, then both modes bind it to the response.
         self._image_response_id: str | None = None
-        # Each manual commit consumes one ACK, even after interruption.
-        self._commits: deque[asyncio.Future[str | None]] = deque()
+        # ACKs arrive in wire order. Only image commits need a waiter.
+        self._commits: deque[
+            tuple[int, asyncio.Future[str | None] | None]
+        ] = deque()
         self._item_id = ""
         self._tool_args: dict[str, str] = {}
         self._tool_names: dict[str, str] = {}
@@ -353,33 +354,34 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._image_response_id = None
 
     async def commit_turn(self) -> None:
-        """Wait for Omni to confirm the joint audio and image commit."""
-        ack = await self.submit_turn()
-        if ack is not None:
-            await ack
-
-    async def submit_turn(self) -> asyncio.Future[None] | None:
-        """Send the commit in wire order and let audio continue during ACK."""
+        """Send audio immediately. Only joint commits need confirmation."""
         payload = {"type": "input_audio_buffer.commit"}
         if "image/jpeg" not in self.card.input_types:
             await self._send(payload)
-            return None
+            return
         websocket = self._ws
-        future = asyncio.get_running_loop().create_future()
-        self._commits.append(future)
+        future = None
+        if self._buffer_has_image:
+            future = asyncio.get_running_loop().create_future()
         # A manual commit starts the next buffer at send time. Its ACK
         # may arrive after the next turn has already supplied audio.
         submitted = self.input_buffer_generation
+        self._commits.append((submitted, future))
         self._advance_input_buffer(committed=True)
         self._manual_commit_generation = submitted
         try:
             await self._send(payload)
         except (Exception, asyncio.CancelledError):
-            future.cancel()
             if self._ws is websocket:
                 await self._stop_connection()
             raise
-        return asyncio.create_task(self._wait_for_commit(future, websocket))
+        if future is not None:
+            ack = self._wait_for_commit(future, websocket)
+            turn = _turn_commit.get()
+            if turn is None:
+                await ack
+            else:
+                turn.ack = asyncio.create_task(ack)
 
     async def _wait_for_commit(
         self,
@@ -425,8 +427,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     def _fail_commits(self, message: str) -> None:
         """Reject outstanding commits when attribution is ambiguous."""
         while self._commits:
-            future = self._commits.popleft()
-            if not future.done():
+            _, future = self._commits.popleft()
+            if future is not None and not future.done():
                 future.set_result(message)
 
     # ------------------------------------------------------------------
@@ -435,20 +437,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def request_response(self) -> None:
         """Ask for a reply, cancelling one already in flight first."""
-        await self.request_response_if_current()
-
-    async def request_response_if_current(
-        self,
-        is_current: Callable[[], bool] | None = None,
-    ) -> None:
-        """A slow cancel can outlive the turn or its connection."""
+        turn = _turn_commit.get()
         submitted = self._manual_commit_generation
 
         def valid() -> bool:
-            return is_current is None or (
+            return turn is None or (
                 submitted is not None
                 and self._manual_commit_generation == submitted
-                and is_current()
+                and turn.is_current()
             )
 
         if not valid():
@@ -684,9 +680,14 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         match kind:
             case "input_audio_buffer.committed":
                 if self._commits:
-                    future = self._commits.popleft()
-                    if not future.done():
+                    submitted, future = self._commits.popleft()
+                    if future is not None and not future.done():
                         future.set_result(None)
+                    if item_id and self.input_transcription_enabled:
+                        return me.InputCommittedEvent(
+                            item_id=item_id,
+                            generation=submitted,
+                        )
                 else:
                     # Only server VAD advances the buffer on receipt.
                     self._advance_input_buffer(committed=True)

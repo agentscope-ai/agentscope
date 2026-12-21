@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 """The realtime model base class."""
+import asyncio
 import inspect
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
@@ -12,6 +16,21 @@ from ._events import ModelEvent
 from ._model_card import RealtimeModelCard
 from ..credential import CredentialBase
 from ..message import Msg, ToolResultBlock
+
+
+@dataclass
+class _TurnCommit:
+    """Coordinate an agent turn without changing public model signatures."""
+
+    is_current: Callable[[], bool]
+    ack: asyncio.Future[None] | None = None
+
+
+# Concurrent tool requests must not inherit another task's speech turn.
+_turn_commit: ContextVar[_TurnCommit | None] = ContextVar(
+    "realtime_turn_commit",
+    default=None,
+)
 
 
 class ModelDisconnectedError(ConnectionError):

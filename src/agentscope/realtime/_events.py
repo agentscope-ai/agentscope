@@ -61,6 +61,13 @@ class SpeechEndedEvent(ModelEvent):
     """Input buffer at detection time, when tracked by the adapter."""
 
 
+class InputCommittedEvent(ModelEvent):
+    """Bind a local turn to the provider item before transcription."""
+
+    item_id: str
+    generation: int
+
+
 class InputTranscriptionEvent(ModelEvent):
     """The settled transcript of one user turn."""
 
