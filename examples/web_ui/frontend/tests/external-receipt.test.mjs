@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
+import { chatApi } from '../src/api/chat.ts';
 import {
 	EXTERNAL_REQUEST_ID,
 	settleToolResult,
@@ -77,6 +79,61 @@ test('a matching receipt completes a pending POST and wins over a late failure',
 	await result;
 	assert.equal(signal.aborted, true);
 	post.reject(new Error('late transport failure'));
+});
+
+const postResult = (signal) =>
+	chatApi.submitExternalResult(
+		{
+			agent_id: 'agent',
+			session_id: 'session',
+			input: { type: 'EXTERNAL_EXECUTION_RESULT', id: 'A' },
+		},
+		{ baseUrl: 'https://test.invalid', userId: 'user', signal, silent: true },
+	);
+
+test('a broken HTTP 200 body leaves the submission pending for its SSE receipt', async (t) => {
+	let body;
+	const response = new Response(
+		new ReadableStream({
+			start(controller) {
+				body = controller;
+				body.enqueue(new TextEncoder().encode('{"status":'));
+			},
+		}),
+		{ status: 200 },
+	);
+	t.mock.method(globalThis, 'fetch', async () => response);
+	const receipt = Promise.withResolvers();
+	const pending = submit('A', []);
+	pending.finish = (issue) => (issue ? receipt.reject(issue) : receipt.resolve());
+	const result = waitForExternalReceipt(receipt.promise, postResult, new Error('timeout'));
+	const outcome = result.then(
+		() => 'accepted',
+		(error) => error,
+	);
+	await setImmediate();
+	body.error(new TypeError('terminated'));
+	assert.equal(await Promise.race([outcome, setImmediate('pending')]), 'pending');
+	settleToolResult(pending, 'A', 'call', { state: 'success', metadata: answer('A') }, 'A');
+	assert.equal(await outcome, 'accepted');
+});
+
+test('ordinary chat triggers still return the queue acknowledgement', async (t) => {
+	const queued = { status: 'queued', session_id: 'session', queue_item_id: 'queued-1' };
+	t.mock.method(globalThis, 'fetch', async () => Response.json(queued));
+	const response = await chatApi.trigger(
+		{ agent_id: 'agent', session_id: 'session', input: null },
+		{ baseUrl: 'https://test.invalid', userId: 'user' },
+	);
+	assert.deepEqual(response, queued);
+});
+
+test('an HTTP rejection still ends the submission before any receipt', async (t) => {
+	t.mock.method(globalThis, 'fetch', async () => new Response('denied', { status: 403 }));
+	await assert.rejects(
+		waitForExternalReceipt(new Promise(() => {}), postResult, new Error('timeout')),
+		{ name: 'ApiError', status: 403, message: 'denied' },
+	);
 });
 
 test('a definitive submission error ends the wait without a receipt', async () => {

@@ -67,11 +67,14 @@ function postToolReceipt(
 	member?: SubagentHitlEntry,
 	options?: ApiRequestOptions,
 ) {
-	return chatApi.trigger(
-		{ agent_id: agentId, session_id: sessionId, input },
-		options,
-		member && { agent_id: member.worker_agent_id, session_id: member.worker_session_id },
-	);
+	const toolSession = member && {
+		agent_id: member.worker_agent_id,
+		session_id: member.worker_session_id,
+	};
+	const session = { agent_id: agentId, session_id: sessionId };
+	return input.type === EventType.EXTERNAL_EXECUTION_RESULT
+		? chatApi.submitExternalResult({ ...session, input }, options, toolSession)
+		: chatApi.trigger({ ...session, input }, options, toolSession);
 }
 
 type MemberCardKey = Pick<SubagentHitlEntry, 'worker_session_id' | 'reply_id'> & {
