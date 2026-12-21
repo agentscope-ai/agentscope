@@ -1822,6 +1822,7 @@ async def _notify_chat_queue_changed(
 # Server-owned provenance, written only by the channel input adapter.
 CHANNEL_USER_INBOX_SOURCE = "_channel_user_session"
 SCHEDULE_POLICY_ID = "_schedule_policy_id"
+SCHEDULE_TRIGGER_ID = "_schedule_trigger_id"
 
 
 async def deliver_to_inbox(

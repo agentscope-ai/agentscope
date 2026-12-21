@@ -157,6 +157,21 @@ class ScheduleRecord(_RecordBase):
 
     data: ScheduleData = Field(description="Schedule configuration.")
 
+    def trigger_id(self) -> str:
+        """Identify the activation window, cadence and session selection."""
+        trigger = self.data.model_dump(
+            mode="json",
+            include={
+                "cron_expression",
+                "timezone",
+                "started_at",
+                "ended_at",
+                "stateful",
+            },
+        )
+        encoded = json.dumps(trigger, sort_keys=True).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
     def policy_id(self) -> str:
         """Identify the task and grants independently of cosmetic edits."""
         policy = self.data.model_dump(

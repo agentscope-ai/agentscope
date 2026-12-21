@@ -366,9 +366,12 @@ class AgentState(BaseModel):
 
     # Bound at run start, never restored from a previous checkpoint.
     _schedule_policy_id: str | None = PrivateAttr(default=None)
-    _permission_guard: Callable[[], Awaitable[bool]] | None = PrivateAttr(
-        default=None,
-    )
+    _schedule_trigger_id: str | None = PrivateAttr(default=None)
+    # Only inbox delivery checks a trigger alongside the live policy.
+    _permission_guard: Callable[
+        [str | None],
+        Awaitable[bool],
+    ] | None = PrivateAttr(default=None)
 
     async def check_dispatch_policy(
         self,
@@ -381,7 +384,7 @@ class AgentState(BaseModel):
             return await self._delegation_parent().check_dispatch_policy(
                 decision,
             )
-        if self._permission_guard and not await self._permission_guard():
+        if self._permission_guard and not await self._permission_guard(None):
             return PermissionDecision(
                 behavior=PermissionBehavior.DENY,
                 message="Authorization changed before tool dispatch.",

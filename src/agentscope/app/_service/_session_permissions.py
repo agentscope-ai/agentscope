@@ -53,13 +53,13 @@ async def refresh_session_permissions(
     local_guard = state._permission_guard
     leader_guard = leader.state._permission_guard
 
-    async def still_current() -> bool:
-        if local_guard and not await local_guard():
+    async def still_current(trigger: str | None) -> bool:
+        if local_guard and not await local_guard(trigger):
             return False
         current = await load_leader()
         if current.state.effective_permission_context != policy:
             return False
-        return leader_guard is None or await leader_guard()
+        return leader_guard is None or await leader_guard(None)
 
     state._permission_guard = still_current
     return team
@@ -74,6 +74,7 @@ async def _refresh_origin(
     # pylint: disable=protected-access
     session.state._permission_guard = None
     session.state._schedule_policy_id = None
+    session.state._schedule_trigger_id = None
     if isinstance(session.origin, SOPOrigin):
         run = await storage.get_sop_run(user_id, session.origin.sop_run_id)
         if run is None:
@@ -87,12 +88,19 @@ async def _refresh_origin(
     schedule = await storage.get_schedule(user_id, schedule_id)
     policy = schedule.policy_id() if schedule is not None else ""
     session.state._schedule_policy_id = policy
+    session.state._schedule_trigger_id = (
+        schedule.trigger_id() if schedule is not None else ""
+    )
 
-    async def still_current() -> bool:
+    async def still_current(trigger: str | None) -> bool:
         current = await storage.get_schedule(user_id, schedule_id)
-        return current is not None and current.policy_id() == policy
+        return (
+            current is not None
+            and current.policy_id() == policy
+            and (trigger is None or current.trigger_id() == trigger)
+        )
 
-    # Runtime-only callbacks must never enter persisted checkpoints.
+    # Cadence changes invalidate queued fires, not in-flight tool grants.
     session.state._permission_guard = still_current
     if schedule is not None:
         schedule.apply_to_session(session.state)

@@ -16,7 +16,11 @@ from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from typing import Any, AsyncGenerator, Callable
 
-from .._bus_ops import CHANNEL_USER_INBOX_SOURCE, SCHEDULE_POLICY_ID
+from .._bus_ops import (
+    CHANNEL_USER_INBOX_SOURCE,
+    SCHEDULE_POLICY_ID,
+    SCHEDULE_TRIGGER_ID,
+)
 from ..message_bus import MessageBus, MessageBusKeys
 from ..._logging import logger
 from ...agent import Agent
@@ -79,9 +83,16 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         sid = agent.state.session_id
         key = MessageBusKeys.inbox(sid)
 
+        # pylint: disable-next=protected-access
+        trigger = agent.state._schedule_trigger_id
+
         def matches(payload: dict) -> bool:
             if SCHEDULE_POLICY_ID in payload:
-                return bool(policy) and payload[SCHEDULE_POLICY_ID] == policy
+                return (
+                    bool(policy)
+                    and payload[SCHEDULE_POLICY_ID] == policy
+                    and payload.get(SCHEDULE_TRIGGER_ID) == trigger
+                )
             # Pre-upgrade fires have no proof of their original grants.
             hint = payload.get("hint")
             return not (
@@ -100,7 +111,7 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 # Leave it for a fresh session load if our policy changed.
                 # pylint: disable-next=protected-access
                 guard = agent.state._permission_guard
-                if policy and guard and not await guard():
+                if policy and guard and not await guard(trigger):
                     self.needs_refresh = True
                     return []
                 current = [e for e in entries if matches(e[1])]

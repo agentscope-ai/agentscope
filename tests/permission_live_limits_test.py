@@ -482,18 +482,63 @@ class LiveApprovalLimitsTest(IsolatedAsyncioTestCase):
 class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
     """Inherited rules survive storage and fresh or reused schedule runs."""
 
+    async def test_stale_callback_cannot_create_a_session(self) -> None:
+        """Reject a superseded callback before selecting a workspace."""
+        for change in (
+            {"cron_expression": "30 8 * * *"},
+            {"timezone": "Asia/Shanghai"},
+            {"stateful": False},
+            {"enabled": False},
+            {"description": "New task"},
+        ):
+            with self.subTest(change=change):
+                record = _make_record(stateful=True)
+                record.data.timezone = "UTC"
+                await self.storage.upsert_schedule("u", record)
+                old = self.manager._build_trigger(record)
+                await update_schedule(
+                    record.id,
+                    UpdateScheduleRequest.model_validate(change),
+                    "u",
+                    self.storage,
+                    _Scheduler(),
+                    self.bus,
+                )
+                await old()
+                self.assertEqual(
+                    (
+                        await self.storage.list_sessions_by_schedule(
+                            "u",
+                            record.id,
+                        ),
+                        await self.bus.dequeue_wakeups(max_count=10),
+                    ),
+                    ([], []),
+                )
+
     async def test_schedule_changes_before_inbox_delivery(self) -> None:
         """Old work cannot borrow a new task or a more permissive mode."""
         for stateful, change in product(
             (False, True),
-            ("description", "permission", "rename"),
+            (
+                "description",
+                "permission",
+                "rename",
+                "cron",
+                "timezone",
+                "stateful",
+            ),
         ):
             with self.subTest(stateful=stateful, change=change):
                 record = _make_record(stateful=stateful, description="A")
                 record.data.permission_mode = PermissionMode.ASK
+                record.data.timezone = "UTC"
                 await self.storage.upsert_schedule("u", record)
                 await self.manager._build_trigger(record)()
                 patch_body = {
+                    "cron": {"cron_expression": "30 8 * * *"},
+                    "timezone": {"timezone": "Asia/Shanghai"},
+                    "stateful": {"stateful": not stateful},
                     "description": {"description": "B"},
                     "permission": {"permission_mode": "bypass"},
                     "rename": {"name": "New name"},
@@ -560,6 +605,27 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
             await self._consume_fires(record),
             (["<scheduled-task>\nNew\n</scheduled-task>"] * 2 + ["Note"], 1),
         )
+
+    async def test_reschedule_after_reply_start(self) -> None:
+        """Leave a fresh fire queued when the old consumer is stale."""
+        record = _make_record(stateful=True)
+        await self.storage.upsert_schedule("u", record)
+        await self.manager._build_trigger(record)()
+        agent, model, inbox = await self._schedule_agent(record)
+        async for event in agent.reply_stream(None):
+            if isinstance(event, ReplyStartEvent):
+                updated = await update_schedule(
+                    record.id,
+                    UpdateScheduleRequest(cron_expression="30 8 * * *"),
+                    "u",
+                    self.storage,
+                    _Scheduler(),
+                    self.bus,
+                )
+                await self.manager._build_trigger(updated)()
+        self.assertEqual((model.cnt, inbox.needs_refresh), (0, True))
+        hints, calls = await self._consume_fires(record)
+        self.assertEqual((len(hints), calls), (1, 1))
 
     async def test_schedule_changes_after_reply_start(self) -> None:
         """A stale wakeup must not send prior history to the model."""

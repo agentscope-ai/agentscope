@@ -16,7 +16,11 @@ from ...._utils._common import _generate_id
 from ._tools import ScheduleCreate, ScheduleDelete, ScheduleList, ScheduleView
 from ...message_bus import MessageBus, MessageBusKeys
 from ...workspace_manager import WorkspaceManagerBase
-from ..._bus_ops import SCHEDULE_POLICY_ID, deliver_to_inbox
+from ..._bus_ops import (
+    SCHEDULE_POLICY_ID,
+    SCHEDULE_TRIGGER_ID,
+    deliver_to_inbox,
+)
 from ...storage import (
     StorageBase,
     ScheduleRecord,
@@ -197,11 +201,10 @@ class SchedulerManager:
 
         The returned coroutine:
 
-        1. Skips execution when the schedule is disabled.
+        1. Skips disabled, deleted or superseded schedules.
         2. Resolves or creates the target session (stateful reuses a fixed
            session; non-stateful creates a fresh one on every fire).
-        3. Calls :class:`~agentscope.app._service._chat.ChatService` and
-           drains the response stream (fire-and-forget).
+        3. Queues the task and its original policy and trigger identities.
         4. Catches and logs all exceptions to prevent APScheduler from
            removing the job on failure.
 
@@ -219,22 +222,38 @@ class SchedulerManager:
         message_bus = self._message_bus
         workspace_manager = self._workspace_manager
 
-        async def _trigger() -> None:
-            logger.info(
-                "[Schedule:%s(%s)] Trigger fired",
-                record.id,
-                record.data.name,
-            )
+        policy_id = record.policy_id()
+        trigger_id = record.trigger_id()
 
-            if not record.data.enabled:
-                logger.info(
-                    "[Schedule:%s(%s)] Skipped — schedule disabled",
+        async def _trigger() -> None:
+            try:
+                await _fire(record)
+            except Exception:
+                logger.exception(
+                    "[Schedule:%s(%s)] Trigger failed",
                     record.id,
                     record.data.name,
                 )
-                return
 
-            try:
+        async def _fire(registered: ScheduleRecord) -> None:
+            # Serialize validation and delivery with PATCH and deletion.
+            async with message_bus.acquire_lock(
+                MessageBusKeys.schedule_lock(registered.id),
+            ):
+                record = await storage.get_schedule(
+                    registered.user_id,
+                    registered.id,
+                )
+                if (
+                    record is None
+                    or not record.data.enabled
+                    or record.agent_id != registered.agent_id
+                    or record.trigger_id() != trigger_id
+                    or record.policy_id() != policy_id
+                ):
+                    logger.info("Skipped stale schedule %s", registered.id)
+                    return
+
                 if record.data.stateful:
                     stateful_session_id = f"{record.id}_stateful"
                     logger.info(
@@ -343,7 +362,8 @@ class SchedulerManager:
                     agent_id=record.agent_id,
                     payload={
                         **hint.model_dump(mode="json"),
-                        SCHEDULE_POLICY_ID: record.policy_id(),
+                        SCHEDULE_POLICY_ID: policy_id,
+                        SCHEDULE_TRIGGER_ID: trigger_id,
                     },
                 )
 
@@ -352,13 +372,6 @@ class SchedulerManager:
                     record.id,
                     record.data.name,
                     session.id,
-                )
-
-            except Exception:
-                logger.exception(
-                    "[Schedule:%s(%s)] Trigger failed",
-                    record.id,
-                    record.data.name,
                 )
 
         return _trigger
