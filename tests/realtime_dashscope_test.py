@@ -1492,6 +1492,77 @@ class DashScopeValidationTest(_DashScopeSocketCase):
         """The new buffer's worker must survive the old stop event."""
         await self._check_late_speech_end(decoding=True)
 
+    async def _check_late_input_error(self, *, decoding: bool) -> None:
+        """Deliver the first turn's error after the next image arrives."""
+        vad = Mock(spec=VADBase)
+        vad.push.side_effect = [
+            SpeechTransition.STARTED,
+            SpeechTransition.ENDED,
+        ] * 2
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
+        audio = AudioFrame(pcm=bytes(2))
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            yield audio
+            yield audio
+            first = agent._commit_done
+            assert first is not None
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(error, me.ModelErrorEvent)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await first.wait()
+            yield ImageFrame(data=jpeg)
+            if decoding:
+                yield audio
+                await started.wait()
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            if not decoding:
+                yield audio
+            release.set()
+            if agent._image_task is not None:
+                await agent._image_task
+            yield audio
+            self.model._parse({"type": "input_audio_buffer.committed"})
+
+        transport = AsyncMock(spec=TransportBase)
+        transport.incoming = frames
+        async with agent:
+            await asyncio.wait_for(agent._pump_uplink(transport), 1)
+        append = {"type": "input_audio_buffer.append", "audio": "AAA="}
+        commit = {"type": "input_audio_buffer.commit"}
+        self.assertEqual(
+            self._sent(),
+            [
+                append,
+                commit,
+                append,
+                append,
+                {
+                    "type": "input_image_buffer.append",
+                    "image": base64.b64encode(jpeg).decode("ascii"),
+                },
+                commit,
+                append,
+                {"type": "response.create"},
+            ],
+        )
+
+    async def test_late_input_error_preserves_queued_image(self) -> None:
+        """Preserve a new frame waiting for the next turn's first audio."""
+        await self._check_late_input_error(decoding=False)
+
+    async def test_late_input_error_preserves_decoding_image(self) -> None:
+        """Preserve the next turn's in-flight JPEG validation."""
+        await self._check_late_input_error(decoding=True)
+
     async def test_input_error_discards_active_and_queued_images(self) -> None:
         """A rejected append stops the worker and removes its replacement."""
         agent = RealtimeAgent("Friday", "test", self.model)
