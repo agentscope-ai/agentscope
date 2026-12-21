@@ -12,11 +12,14 @@ derived filesystem helpers (``file_exists``, ``is_dir``, ``list_dir``,
 
 from __future__ import annotations
 
+import asyncio
 import posixpath
 import shlex
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ...tool import BackendBase, ExecResult
+from .._lease import SandboxLeaseLost
 
 
 class E2BBackend(BackendBase):
@@ -33,9 +36,22 @@ class E2BBackend(BackendBase):
         workdir (`str`):
             Default working directory for ``exec_shell`` calls inside
             the sandbox.
+        prepare_for_reuse (`Callable[[], Awaitable[bool]] | None`, optional):
+            Workspace-supplied lease-renewal hook (usually
+            :meth:`E2BWorkspace.prepare_for_reuse`), invoked before
+            every sandbox round-trip. Returning ``False`` (lease
+            conclusively lost) fails the call fast. ``None`` disables
+            renewal.
     """
 
-    def __init__(self, sandbox: Any, workdir: str) -> None:
+    def __init__(
+        self,
+        sandbox: Any,
+        workdir: str,
+        *,
+        prepare_for_reuse: Callable[[], Awaitable[bool]] | None = None,
+        maintain_command_lease: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """Initialize the E2B backend.
 
         Args:
@@ -44,9 +60,62 @@ class E2BBackend(BackendBase):
             workdir (`str`):
                 Default working directory for ``exec_shell`` calls
                 inside the sandbox.
+            prepare_for_reuse (`Callable | None`, optional):
+                Lease-renewal hook invoked before each round-trip.
+                ``None`` (default) disables renewal.
+            maintain_command_lease (`Callable | None`, optional):
+                Renew while a command is running. Cancelled at command exit.
         """
         self._sandbox = sandbox
         self._workdir = workdir
+        self._prepare_for_reuse = prepare_for_reuse
+        self._maintain_command_lease = maintain_command_lease
+
+    async def _renew_lease(self) -> None:
+        """Run the workspace-supplied lease-renewal hook, if bound.
+
+        Raises:
+            `SandboxLeaseLost`:
+                If the hook reports the sandbox conclusively gone —
+                failing fast instead of surfacing a raw SDK 404 from
+                the subsequent call.
+        """
+        if self._prepare_for_reuse is None:
+            return
+        if not await self._prepare_for_reuse():
+            raise SandboxLeaseLost(
+                "E2B sandbox lease is lost (sandbox reclaimed by the "
+                "provider); get the workspace again from the manager, or "
+                "close and initialize it before direct reuse",
+            )
+
+    async def _run_command(self, command: str, **kwargs: Any) -> Any:
+        """Bound the lease monitor to the lifetime of this SDK call."""
+        from e2b import CommandExitException
+
+        if self._maintain_command_lease is None:
+            return await self._sandbox.commands.run(command, **kwargs)
+
+        run = asyncio.create_task(
+            self._sandbox.commands.run(command, **kwargs),
+        )
+        monitor = asyncio.ensure_future(self._maintain_command_lease())
+        try:
+            done, _ = await asyncio.wait(
+                (run, monitor),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if run in done:
+                error = run.exception()
+                if error is None or isinstance(error, CommandExitException):
+                    return run.result()
+            if monitor in done:
+                monitor.result()
+            return await run
+        finally:
+            for task in (run, monitor):
+                task.cancel()
+            await asyncio.gather(run, monitor, return_exceptions=True)
 
     # ── exec ───────────────────────────────────────────────────────
 
@@ -92,20 +161,27 @@ class E2BBackend(BackendBase):
                 The captured exit code, stdout, and stderr. A non-zero
                 command exit is reported as a normal result; transport
                 errors yield an ``exit_code`` of ``-1``.
+
+        Raises:
+            `SandboxLeaseLost`:
+                If renewal reports the sandbox is gone before or during use.
         """
         from e2b import CommandExitException
 
+        await self._renew_lease()
         command_line = " ".join(shlex.quote(arg) for arg in command)
         kwargs: dict[str, Any] = {"cwd": cwd or self._workdir}
         if timeout is not None:
             kwargs["timeout"] = timeout
         try:
-            res = await self._sandbox.commands.run(command_line, **kwargs)
+            res = await self._run_command(command_line, **kwargs)
             return ExecResult(
                 exit_code=int(res.exit_code or 0),
                 stdout=(res.stdout or "").encode("utf-8"),
                 stderr=(res.stderr or "").encode("utf-8"),
             )
+        except SandboxLeaseLost:
+            raise
         except CommandExitException as e:
             return ExecResult(
                 exit_code=int(e.exit_code or 1),
@@ -135,9 +211,12 @@ class E2BBackend(BackendBase):
         Raises:
             `FileNotFoundError`:
                 If the path does not exist inside the sandbox.
+            `SandboxLeaseLost`:
+                If renewal reports the sandbox is gone.
         """
         from e2b import FileNotFoundException
 
+        await self._renew_lease()
         try:
             data = await self._sandbox.files.read(path, format="bytes")
         except FileNotFoundException as exc:
@@ -156,7 +235,12 @@ class E2BBackend(BackendBase):
                 Destination path inside the sandbox.
             data (`bytes`):
                 The raw bytes to write.
+
+        Raises:
+            `SandboxLeaseLost`:
+                If renewal reports the sandbox is gone.
         """
+        await self._renew_lease()
         parent = posixpath.dirname(path)
         if parent:
             await self.exec_shell(["mkdir", "-p", parent])

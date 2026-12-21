@@ -2,13 +2,22 @@
 # pylint: disable=too-many-public-methods
 """The Redis storage implementation."""
 
+import asyncio
+import json
 import warnings
+from collections import Counter
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
-from typing import Any, TYPE_CHECKING, Self
+from itertools import islice
+from random import uniform
+from time import monotonic
+from typing import Any, Iterator, TYPE_CHECKING, Self
+from uuid import uuid4
 
 from pydantic import BaseModel
 
 from ._base import StorageBase
+from ._model._message_window import MessageWindow
 from ._model._session import _origin_kwargs
 from ._model import (
     AgentRecord,
@@ -28,6 +37,7 @@ from ._model import (
     SOPRecord,
     SOPRunRecord,
     TeamRecord,
+    VoiceProfileRecord,
 )
 from ._utils import _dump_with_secrets
 from ...credential import CredentialBase
@@ -42,6 +52,18 @@ else:
     Redis = Any
 
 
+_RESET_REINDEX_DOCUMENT = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local data = cjson.decode(raw).data
+if not data or not data.reindex_pending or data.reindex_id ~= ARGV[1] then
+    return 0
+end
+if redis.call('SET', KEYS[2], ARGV[2], 'XX', 'KEEPTTL') then return 1 end
+return 0
+"""
+
+
 def _watch_error() -> type[BaseException]:
     """Return the ``WatchError`` class from ``redis.exceptions``.
 
@@ -51,6 +73,11 @@ def _watch_error() -> type[BaseException]:
     from redis.exceptions import WatchError
 
     return WatchError
+
+
+def _index_member(value: str | bytes) -> str:
+    """Read an ID from either a text or a binary Redis connection pool."""
+    return value.decode() if isinstance(value, bytes) else value
 
 
 class RedisStorage(StorageBase):
@@ -97,6 +124,9 @@ class RedisStorage(StorageBase):
         messages: str = (
             "agentscope:user:{user_id}:session:{session_id}:messages"
         )
+        message_index: str = (
+            "agentscope:user:{user_id}:session:{session_id}:message_ids"
+        )
 
         schedule: str = "agentscope:user:{user_id}:schedule:{schedule_id}"
         schedule_index: str = "agentscope:user:{user_id}:schedules"
@@ -131,6 +161,7 @@ class RedisStorage(StorageBase):
             "agentscope:user:{user_id}:knowledge_base:{knowledge_base_id}"
         )
         knowledge_base_index: str = "agentscope:user:{user_id}:knowledge_bases"
+        knowledge_base_reindex_index: str = "agentscope:kb_reindexes"
 
         # Knowledge document keys
         knowledge_document: str = (
@@ -142,9 +173,16 @@ class RedisStorage(StorageBase):
             "agentscope:user:{user_id}"
             ":knowledge_base:{knowledge_base_id}:documents"
         )
+
+        voice_profile: str = (
+            "agentscope:user:{user_id}" ":voice_profile:{profile_id}"
+        )
+        voice_profile_index: str = "agentscope:user:{user_id}:voice_profiles"
         # Global index of every document key as ``user_id:kb_id:doc_id``;
         # used by the lease sweeper, never by per-user listing.
         knowledge_document_global_index: str = "agentscope:knowledge_documents"
+
+    supports_reindex_recovery = True
 
     def __init__(
         self,
@@ -174,8 +212,9 @@ class RedisStorage(StorageBase):
                 Extra ``**kwargs`` (e.g. ``max_connections``) are forwarded to
                 the pool constructor only when the pool is created internally.
             key_ttl (`int | None`, optional):
-                Expire time in seconds for record keys. Refreshed on every
-                write (sliding TTL). If `None`, keys do not expire.
+                Expire time in seconds for record keys. Writes refresh the
+                TTL except for background reindex dispatch. If `None`, keys
+                do not expire.
             key_config (`RedisStorage.KeyConfig | None`, optional):
                 Key template configuration. Defaults to
                 ``RedisStorage.KeyConfig()``.
@@ -202,14 +241,8 @@ class RedisStorage(StorageBase):
         return template.format(**kwargs)
 
     async def _set_with_ttl(self, key: str, value: str) -> None:
-        """SET a key and optionally apply the sliding TTL."""
-        await self._client.set(key, value)
-        await self._refresh_key_ttl(key)
-
-    async def _refresh_key_ttl(self, key: str) -> None:
-        """Apply the sliding TTL to a key, if configured."""
-        if self.key_ttl is not None:
-            await self._client.expire(key, self.key_ttl)
+        """SET a key with the sliding TTL in one command, if configured."""
+        await self._client.set(key, value, ex=self.key_ttl)
 
     async def __aenter__(self) -> Self:
         """Create the connection pool and Redis client.
@@ -918,6 +951,7 @@ class RedisStorage(StorageBase):
         # stateful-mode session) lands at the expected key.
         new_id_kwargs = {"id": session_id} if session_id else {}
         record = SessionRecord(
+            generation=uuid4().hex,
             user_id=user_id,
             agent_id=agent_id,
             config=config,
@@ -1024,7 +1058,11 @@ class RedisStorage(StorageBase):
             )
             if raw:
                 records.append(SessionRecord.model_validate_json(raw))
-        records.sort(key=lambda r: r.created_at, reverse=True)
+        # ``(created_at, id)`` mirrors the SQL backend: ties on the
+        # timestamp used to fall back to the index set's iteration
+        # order, which no caller can predict and which changes as the
+        # set is rewritten.
+        records.sort(key=lambda r: (r.created_at, r.id), reverse=True)
         return records
 
     async def get_session(
@@ -1112,9 +1150,14 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             session_id=session_id,
         )
+        msg_index_key = self._key(
+            self.key_config.message_index,
+            user_id=user_id,
+            session_id=session_id,
+        )
         await self._client.delete(key)
         await self._client.srem(index_key, session_id)
-        await self._client.delete(msg_key)
+        await self._client.delete(msg_key, msg_index_key)
 
         if isinstance(record.origin, ScheduleOrigin):
             schedule_session_key = self._key(
@@ -1157,7 +1200,11 @@ class RedisStorage(StorageBase):
             )
             if raw:
                 records.append(SessionRecord.model_validate_json(raw))
-        records.sort(key=lambda r: r.created_at, reverse=True)
+        # ``(created_at, id)`` mirrors the SQL backend: ties on the
+        # timestamp used to fall back to the index set's iteration
+        # order, which no caller can predict and which changes as the
+        # set is rewritten.
+        records.sort(key=lambda r: (r.created_at, r.id), reverse=True)
         return records
 
     async def list_sessions_by_channel(
@@ -1183,7 +1230,11 @@ class RedisStorage(StorageBase):
             )
             if raw:
                 records.append(SessionRecord.model_validate_json(raw))
-        records.sort(key=lambda r: r.created_at, reverse=True)
+        # ``(created_at, id)`` mirrors the SQL backend: ties on the
+        # timestamp used to fall back to the index set's iteration
+        # order, which no caller can predict and which changes as the
+        # set is rewritten.
+        records.sort(key=lambda r: (r.created_at, r.id), reverse=True)
         return records
 
     async def upsert_schedule(
@@ -1441,23 +1492,136 @@ class RedisStorage(StorageBase):
             session_id=session_id,
         )
 
+    def _message_index_key(self, user_id: str, session_id: str) -> str:
+        """Return the Redis Set key for a session's message IDs."""
+        return self._key(
+            self.key_config.message_index,
+            user_id=user_id,
+            session_id=session_id,
+        )
+
     async def upsert_message(
         self,
         user_id: str,
         session_id: str,
         msg: Msg,
     ) -> None:
-        """Persist a message to the session's message list."""
+        """Persist a message to the session's message list.
+
+        Read-modify-write under ``WATCH`` on the list and id-index keys
+        so two concurrent writers persisting the *same* message id
+        cannot both take the insert path and store it twice. Conflicts use
+        jittered backoff with a one-second window for starting retries.
+        The window restarts once if another writer builds a missing index.
+        Connection failures propagate because the write may have committed.
+        """
         key = self._message_key(user_id, session_id)
-        last_raw = await self._client.lindex(key, -1)
-        if last_raw:
-            last_msg = Msg.model_validate_json(last_raw)
-            if last_msg.id == msg.id:
-                await self._client.lset(key, -1, msg.model_dump_json())
-                await self._refresh_key_ttl(key)
-                return
-        await self._client.rpush(key, msg.model_dump_json())
-        await self._refresh_key_ttl(key)
+        index_key = self._message_index_key(user_id, session_id)
+        payload = msg.model_dump_json()
+        index = None
+        if await self._client.sismember(index_key, msg.id):
+            index = await self._find_message_index(key, msg.id)
+        deadline = monotonic() + 1.0
+        backoff = 0.01
+        resumed_after_backfill = False
+
+        async with self._client.pipeline(transaction=True) as pipe:
+            while True:
+                await pipe.watch(key, index_key)
+                index_exists = await pipe.exists(index_key)
+                message_exists = await pipe.sismember(index_key, msg.id)
+                backfill_ids: set[str] = set()
+                if not index_exists:
+                    # Locate the last matching entry while rebuilding the set.
+                    index = None
+                    raw_messages = await pipe.lrange(key, 0, -1)
+                    for pos, raw in enumerate(raw_messages):
+                        stored_id = Msg.model_validate_json(raw).id
+                        backfill_ids.add(stored_id)
+                        if stored_id == msg.id:
+                            index = pos
+                elif not message_exists:
+                    index = None
+                elif index is not None:
+                    # Appends and replacements preserve positions. A delete
+                    # can shift them, so verify the hint under WATCH.
+                    entry = await pipe.lrange(key, index, index)
+                    if (
+                        not entry
+                        or Msg.model_validate_json(entry[0]).id != msg.id
+                    ):
+                        index = None
+                if index_exists and message_exists and index is None:
+                    index = await self._find_message_index(
+                        key,
+                        msg.id,
+                        client=pipe,
+                    )
+                pipe.multi()
+                if backfill_ids:
+                    pipe.sadd(index_key, *backfill_ids)
+                if index is None:
+                    pipe.rpush(key, payload)
+                    pipe.sadd(index_key, msg.id)
+                else:
+                    pipe.lset(key, index, payload)
+                if self.key_ttl is not None:
+                    pipe.expire(key, self.key_ttl)
+                    pipe.expire(index_key, self.key_ttl)
+                try:
+                    await pipe.execute()
+                    return
+                except _watch_error() as exc:
+                    # redis-py chains transport errors when EXEC loses its
+                    # reply. A watched-key conflict has no underlying error.
+                    if exc.__cause__ is not None or (
+                        exc.__context__ is not None
+                        and not exc.__suppress_context__
+                    ):
+                        raise
+                    # Another writer may have completed the migration while
+                    # we scanned. Give the indexed write its usual window.
+                    if (
+                        backfill_ids
+                        and not resumed_after_backfill
+                        and await self._client.exists(index_key)
+                    ):
+                        resumed_after_backfill = True
+                        deadline = monotonic() + 1.0
+                        backoff = 0.01
+                        continue
+                    delay = uniform(0, backoff)
+                    if monotonic() + delay >= deadline:
+                        raise
+                    await asyncio.sleep(delay)
+                    if monotonic() >= deadline:
+                        raise
+                    backoff = min(backoff * 2, 0.1)
+
+    async def delete_message(
+        self,
+        user_id: str,
+        session_id: str,
+        message_id: str,
+    ) -> bool:
+        """Delete the stored message matching ``message_id``."""
+        key = self._message_key(user_id, session_id)
+        index_key = self._message_index_key(user_id, session_id)
+        index = await self._find_message_index(key, message_id)
+        if index is None:
+            return False
+        raw = await self._client.lindex(key, index)
+        if raw is None:
+            return False
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.lrem(key, 0, raw)
+            pipe.srem(index_key, message_id)
+            if self.key_ttl is not None:
+                pipe.expire(key, self.key_ttl)
+                pipe.expire(index_key, self.key_ttl)
+            results = await pipe.execute()
+        deleted = bool(results[0])
+        return deleted
 
     async def get_message(
         self,
@@ -1481,6 +1645,8 @@ class RedisStorage(StorageBase):
         key: str,
         message_id: str,
         chunk_size: int = 100,
+        *,
+        client: Redis | None = None,
     ) -> int | None:
         """Return the index of a message in the Redis list, or ``None``.
 
@@ -1492,14 +1658,18 @@ class RedisStorage(StorageBase):
             message_id (`str`): The message ID to locate.
             chunk_size (`int`, optional): Number of entries fetched per
                 round trip. Defaults to 100.
+            client (`Redis`, optional): Use the watched pipeline when
+                scanning inside an upsert. Defaults to the storage client.
 
         Returns:
             `int | None`: Zero-based index, or ``None`` if not found.
         """
-        end = await self._client.llen(key) - 1
+        if client is None:
+            client = self._client
+        end = await client.llen(key) - 1
         while end >= 0:
             start = max(end - chunk_size + 1, 0)
-            raw_list = await self._client.lrange(key, start, end)
+            raw_list = await client.lrange(key, start, end)
             for offset, raw in enumerate(reversed(raw_list)):
                 if Msg.model_validate_json(raw).id == message_id:
                     return end - offset
@@ -1565,6 +1735,59 @@ class RedisStorage(StorageBase):
         raw_list = await self._client.lrange(key, start, end)
         has_more = start > 0
         return [Msg.model_validate_json(raw) for raw in raw_list], has_more
+
+    async def iter_message_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        page_size: int,
+    ) -> AsyncIterator[list[Msg]]:
+        """Scan newest first, amortizing LRANGE seeks across older pages."""
+        key = self._message_key(user_id, session_id)
+        length = await self._client.llen(key)
+        # Grow near the tail, but cap each read since rows may contain
+        # inline attachments. Continue to the head even after hitting the cap.
+        batch_limit = min(512, max(page_size, (length + 63) // 64))
+        end = length
+        batch = min(page_size, batch_limit)
+        while end > 0:
+            start = max(0, end - batch)
+            rows = await self._client.lrange(key, start, end - 1)
+            for stop in range(len(rows), 0, -page_size):
+                page = rows[max(0, stop - page_size) : stop]
+                yield [Msg.model_validate_json(raw) for raw in page]
+            end = start
+            batch = min(batch * 2, batch_limit)
+
+    # ------------------------------------------------------------------
+    # Anchored history
+    # ------------------------------------------------------------------
+
+    async def read_message_window(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        anchor: str,
+        older: int,
+        newer: int,
+    ) -> MessageWindow | None:
+        """Locate the ID, then read its neighbors in one list range."""
+        session = await self.get_session(user_id, agent_id, session_id)
+        if not session or session.agent_id != agent_id:
+            return None
+        key = self._message_key(user_id, session_id)
+        while True:
+            index = await self._find_message_index(key, anchor)
+            if index is None:
+                return None
+            start = max(0, index - older - 1)
+            raw = await self._client.lrange(key, start, index + newer + 1)
+            page = [Msg.model_validate_json(value) for value in raw]
+            center = index - start
+            # Deleting an earlier item can shift the anchor between reads.
+            if center < len(page) and page[center].id == anchor:
+                return MessageWindow.from_page(page, center, older, newer)
 
     # ------------------------------------------------------------------
     # SOP persistence
@@ -1688,7 +1911,11 @@ class RedisStorage(StorageBase):
             record = await self.get_sop_run(user_id, run_id)
             if record is not None and phase in (None, record.state.phase):
                 records.append(record)
-        return sorted(records, key=lambda _: _.created_at, reverse=True)
+        return sorted(
+            records,
+            key=lambda _: (_.created_at, _.id),
+            reverse=True,
+        )
 
     async def update_sop_run(
         self,
@@ -1988,6 +2215,7 @@ class RedisStorage(StorageBase):
             raise ValueError(
                 "record.user_id does not match the given user_id.",
             )
+        record.data.pending_batch_id()
 
         key = self._key(
             self.key_config.knowledge_base,
@@ -2004,8 +2232,15 @@ class RedisStorage(StorageBase):
             self.key_config.knowledge_base_index,
             user_id=user_id,
         )
-        await self._set_with_ttl(key, record.model_dump_json())
-        await self._client.sadd(index_key, record.id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.set(key, record.model_dump_json(), ex=self.key_ttl)
+            pipe.sadd(index_key, record.id)
+            pending = self.key_config.knowledge_base_reindex_index
+            if record.data.reindex_pending:
+                pipe.sadd(pending, key)
+            else:
+                pipe.srem(pending, key)
+            await pipe.execute()
         return record
 
     async def get_knowledge_base(
@@ -2030,6 +2265,13 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             knowledge_base_id=knowledge_base_id,
         )
+        return await self._read_knowledge_base(key)
+
+    async def _read_knowledge_base(
+        self,
+        key: str,
+    ) -> KnowledgeBaseRecord | None:
+        """Read the knowledge base and its current dispatch state together."""
         raw = await self._client.get(key)
         return KnowledgeBaseRecord.model_validate_json(raw) if raw else None
 
@@ -2058,17 +2300,85 @@ class RedisStorage(StorageBase):
         ids = await self._client.smembers(index_key)
         records: list[KnowledgeBaseRecord] = []
         for kb_id in ids:
-            raw = await self._client.get(
-                self._key(
-                    self.key_config.knowledge_base,
-                    user_id=user_id,
-                    knowledge_base_id=kb_id,
-                ),
+            record = await self.get_knowledge_base(
+                user_id,
+                _index_member(kb_id),
             )
-            if raw:
-                records.append(
-                    KnowledgeBaseRecord.model_validate_json(raw),
-                )
+            if record:
+                records.append(record)
+        return records
+
+    async def reset_document_for_reindex(
+        self,
+        user_id: str,
+        record: KnowledgeDocumentRecord,
+    ) -> bool:
+        """Reset only an existing document of the current batch."""
+        batch = record.data.reindex_id
+        if record.user_id != user_id or not batch:
+            return False
+        kb = record.knowledge_base_id
+        key = self._key(
+            self.key_config.knowledge_base,
+            user_id=user_id,
+            knowledge_base_id=kb,
+        )
+        record.updated_at = datetime.now()
+        return bool(
+            await self._client.eval(
+                _RESET_REINDEX_DOCUMENT,
+                2,
+                key,
+                self._document_key(user_id, kb, record.id),
+                batch,
+                record.model_dump_json(),
+            ),
+        )
+
+    async def complete_reindex_batch(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        reindex_id: str,
+    ) -> bool:
+        """Clear the matching live batch without renewing the parent TTL."""
+        key = self._key(
+            self.key_config.knowledge_base,
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+        )
+        async with self._client.pipeline(transaction=True) as pipe:
+            await pipe.watch(key)
+            raw = await pipe.get(key)
+            if not raw:
+                return False
+            # Lua cjson would change empty lists and large JSON integers.
+            record = json.loads(raw)
+            data = record.get("data", {})
+            if (
+                not data.get("reindex_pending")
+                or data.get("reindex_id") != reindex_id
+            ):
+                return False
+            data["reindex_pending"] = False
+            pipe.multi()
+            pipe.set(key, json.dumps(record), xx=True, keepttl=True)
+            pipe.srem(self.key_config.knowledge_base_reindex_index, key)
+            updated, _ = await pipe.execute()
+            return bool(updated)
+
+    async def list_pending_knowledge_base_reindexes(
+        self,
+    ) -> list[KnowledgeBaseRecord]:
+        """Read the batch index committed atomically with KB records."""
+        index = self.key_config.knowledge_base_reindex_index
+        records = []
+        for key in await self._client.smembers(index):
+            record = await self._read_knowledge_base(_index_member(key))
+            if record is None:
+                await self._client.srem(index, key)
+            elif record.data.reindex_pending:
+                records.append(record)
         return records
 
     async def delete_knowledge_base(
@@ -2093,22 +2403,9 @@ class RedisStorage(StorageBase):
 
         Returns:
             `bool`:
-                ``True`` if the record existed and was deleted,
-                ``False`` if not found.
+                Whether the knowledge base record was deleted.
         """
-        # Cascade: drop every document record so the sweeper does not
-        # later try to redispatch leases for a KB that no longer exists.
-        documents = await self.list_knowledge_documents(
-            user_id,
-            knowledge_base_id,
-        )
-        for document in documents:
-            await self.delete_knowledge_document(
-                user_id,
-                knowledge_base_id,
-                document.id,
-            )
-
+        index = self._document_index_key(user_id, knowledge_base_id)
         key = self._key(
             self.key_config.knowledge_base,
             user_id=user_id,
@@ -2118,8 +2415,37 @@ class RedisStorage(StorageBase):
             self.key_config.knowledge_base_index,
             user_id=user_id,
         )
-        deleted = await self._client.delete(key)
-        await self._client.srem(index_key, knowledge_base_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            # Keep document references intact if the cascade is interrupted.
+            await pipe.watch(index)
+            document_ids = [
+                _index_member(member) for member in await pipe.smembers(index)
+            ]
+            pipe.multi()
+            pipe.delete(key)
+            for start in range(0, len(document_ids), 256):
+                batch = document_ids[start : start + 256]
+                pipe.delete(
+                    *[
+                        self._document_key(user_id, knowledge_base_id, doc)
+                        for doc in batch
+                    ],
+                )
+                pipe.srem(
+                    self.key_config.knowledge_document_global_index,
+                    *[
+                        self._document_global_token(
+                            user_id,
+                            knowledge_base_id,
+                            doc,
+                        )
+                        for doc in batch
+                    ],
+                )
+            pipe.delete(index)
+            pipe.srem(index_key, knowledge_base_id)
+            pipe.srem(self.key_config.knowledge_base_reindex_index, key)
+            deleted = (await pipe.execute())[0]
         return deleted > 0
 
     # ------------------------------------------------------------------
@@ -2192,27 +2518,27 @@ class RedisStorage(StorageBase):
             record.knowledge_base_id,
             record.id,
         )
-        existing_raw = await self._client.get(key)
-        if existing_raw:
-            existing = KnowledgeDocumentRecord.model_validate_json(
-                existing_raw,
-            )
-            record.created_at = existing.created_at
-        record.updated_at = datetime.now()
-
-        await self._set_with_ttl(key, record.model_dump_json())
-        await self._client.sadd(
-            self._document_index_key(user_id, record.knowledge_base_id),
-            record.id,
-        )
-        await self._client.sadd(
-            self.key_config.knowledge_document_global_index,
-            self._document_global_token(
-                user_id,
-                record.knowledge_base_id,
-                record.id,
-            ),
-        )
+        kb = record.knowledge_base_id
+        async with self._client.pipeline(transaction=True) as pipe:
+            try:
+                existing_raw = await self._client.get(key)
+                if existing_raw:
+                    existing = KnowledgeDocumentRecord.model_validate_json(
+                        existing_raw,
+                    )
+                    record.created_at = existing.created_at
+                record.updated_at = datetime.now()
+                pipe.set(key, record.model_dump_json(), ex=self.key_ttl)
+                pipe.sadd(self._document_index_key(user_id, kb), record.id)
+                pipe.sadd(
+                    self.key_config.knowledge_document_global_index,
+                    self._document_global_token(user_id, kb, record.id),
+                )
+            except Exception as exc:
+                # No command can persist until EXEC is issued.
+                self.mark_document_write_aborted(exc, record.id)
+                raise
+            await pipe.execute()
         return record
 
     async def get_knowledge_document(
@@ -2229,6 +2555,30 @@ class RedisStorage(StorageBase):
             KnowledgeDocumentRecord.model_validate_json(raw) if raw else None
         )
 
+    async def knowledge_document_status_counts(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> dict[str, int]:
+        """Count live documents in bounded batches, including legacy rows."""
+        index = self._document_index_key(user_id, knowledge_base_id)
+        keys = (
+            self._document_key(
+                user_id,
+                knowledge_base_id,
+                _index_member(doc_id),
+            )
+            for doc_id in await self._client.smembers(index)
+        )
+        counts: Counter[str] = Counter()
+        while batch := list(islice(keys, 256)):
+            for raw in await self._client.mget(batch):
+                if raw:
+                    doc = json.loads(raw)
+                    status = doc.get("status") or doc["data"].get("status")
+                    counts[status or "pending"] += 1
+        return counts
+
     async def list_knowledge_documents(
         self,
         user_id: str,
@@ -2236,23 +2586,62 @@ class RedisStorage(StorageBase):
     ) -> list[KnowledgeDocumentRecord]:
         """List all documents in a knowledge base.
 
-        Reads the per-KB document index Set and fetches each record.
+        Reads the per-KB document index set and fetches its records together.
         Records whose keys have expired or been deleted externally are
         silently skipped.
         """
         ids = await self._client.smembers(
             self._document_index_key(user_id, knowledge_base_id),
         )
-        records: list[KnowledgeDocumentRecord] = []
-        for document_id in ids:
-            raw = await self._client.get(
-                self._document_key(user_id, knowledge_base_id, document_id),
+        return await self._read_knowledge_documents(
+            user_id,
+            knowledge_base_id,
+            set(map(_index_member, ids)),
+        )
+
+    async def get_knowledge_documents(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        ids: set[str],
+    ) -> list[KnowledgeDocumentRecord]:
+        """Fetch matching document payloads in a single Redis request."""
+        if (
+            type(self).get_knowledge_document
+            is not RedisStorage.get_knowledge_document
+        ):
+            return await super().get_knowledge_documents(
+                user_id,
+                knowledge_base_id,
+                ids,
             )
-            if raw:
-                records.append(
-                    KnowledgeDocumentRecord.model_validate_json(raw),
-                )
-        return records
+        return await self._read_knowledge_documents(
+            user_id,
+            knowledge_base_id,
+            ids,
+        )
+
+    async def _read_knowledge_documents(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        ids: set[str],
+    ) -> list[KnowledgeDocumentRecord]:
+        if not ids:
+            return []
+        keys = [
+            self._document_key(
+                user_id,
+                knowledge_base_id,
+                document_id,
+            )
+            for document_id in ids
+        ]
+        return [
+            KnowledgeDocumentRecord.model_validate_json(raw)
+            for raw in await self._client.mget(keys)
+            if raw
+        ]
 
     async def delete_knowledge_document(
         self,
@@ -2262,19 +2651,21 @@ class RedisStorage(StorageBase):
     ) -> bool:
         """Delete a document record and remove it from the indexes."""
         key = self._document_key(user_id, knowledge_base_id, document_id)
-        deleted = await self._client.delete(key)
-        await self._client.srem(
-            self._document_index_key(user_id, knowledge_base_id),
-            document_id,
-        )
-        await self._client.srem(
-            self.key_config.knowledge_document_global_index,
-            self._document_global_token(
-                user_id,
-                knowledge_base_id,
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.delete(key)
+            pipe.srem(
+                self._document_index_key(user_id, knowledge_base_id),
                 document_id,
-            ),
-        )
+            )
+            pipe.srem(
+                self.key_config.knowledge_document_global_index,
+                self._document_global_token(
+                    user_id,
+                    knowledge_base_id,
+                    document_id,
+                ),
+            )
+            deleted, *_ = await pipe.execute()
         return deleted > 0
 
     async def update_knowledge_document_status(
@@ -2285,26 +2676,82 @@ class RedisStorage(StorageBase):
         status: KnowledgeDocumentStatus,
         error: str | None = None,
         chunk_count: int | None = None,
-    ) -> None:
-        """Update only the status-related fields of a document record.
-
-        Reads the record, mutates the status fields in memory, and
-        writes it back.  Not atomic across multiple writers — relies
-        on the indexing worker holding the lease, which serialises
-        status transitions for a single document.
-        """
+        *,
+        expected_lease_token: str | None = None,
+        begin_replacement: bool = False,
+    ) -> bool:
+        """Atomically update status, optionally requiring lease ownership."""
         key = self._document_key(user_id, knowledge_base_id, document_id)
-        raw = await self._client.get(key)
-        if not raw:
-            return
-        record = KnowledgeDocumentRecord.model_validate_json(raw)
-        record.status = status
-        if error is not None:
-            record.data.error = error
-        if chunk_count is not None:
-            record.data.chunk_count = chunk_count
-        record.updated_at = datetime.now()
-        await self._set_with_ttl(key, record.model_dump_json())
+        async with self._client.pipeline(transaction=True) as pipe:
+            for attempt in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return False
+                    record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    if not record.apply_index_status(
+                        status,
+                        error,
+                        chunk_count,
+                        expected_lease_token,
+                        begin_replacement,
+                    ):
+                        await pipe.unwatch()
+                        return False
+                    record.updated_at = datetime.now()
+                    pipe.multi()
+                    pipe.set(key, record.model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    await pipe.execute()
+                    return True
+                except _watch_error():
+                    if attempt == 2:
+                        raise
+        return False
+
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        *,
+        reindex_id: str | None = None,
+    ) -> bool:
+        """WATCH the exact error record so only one retry can reset it."""
+        key = self._document_key(user_id, knowledge_base_id, document_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for _ in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return False
+                    record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    now = datetime.now().astimezone()
+                    if (
+                        record.user_id != user_id
+                        or record.knowledge_base_id != knowledge_base_id
+                        or not record.can_start_retry(now)
+                    ):
+                        await pipe.unwatch()
+                        return False
+                    record.start_retry(
+                        now.replace(tzinfo=None),
+                        reindex_id,
+                    )
+                    pipe.multi()
+                    pipe.set(key, record.model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    await pipe.execute()
+                    return True
+                except _watch_error():
+                    continue
+        return False
 
     async def acquire_knowledge_document_lease(
         self,
@@ -2343,10 +2790,20 @@ class RedisStorage(StorageBase):
                     record = KnowledgeDocumentRecord.model_validate_json(raw)
                     holder = record.processing_node
                     deadline = record.lease_expires_at
-                    if (
+                    lease_active = (
                         holder is not None
                         and deadline is not None
                         and deadline > now
+                    )
+                    needs_manual_retry = record.status == "error" and (
+                        record.data.requires_configured_chunker
+                        or record.data.reindex_id is not None
+                        or record.retry_started_at is not None
+                    )
+                    if (
+                        record.status == "ready"
+                        or needs_manual_retry
+                        or lease_active
                     ):
                         await pipe.unwatch()
                         return False
@@ -2444,70 +2901,185 @@ class RedisStorage(StorageBase):
                 except _watch_error():
                     continue
 
+    async def list_index_recovery_candidates(
+        self,
+        now: datetime,
+        threshold: datetime,
+    ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
+        """Classify both recovery reasons during one batched Redis scan."""
+        cls = type(self)
+        if (
+            cls.list_knowledge_documents_with_expired_lease
+            is not RedisStorage.list_knowledge_documents_with_expired_lease
+            or cls.list_knowledge_documents_pending_since
+            is not RedisStorage.list_knowledge_documents_pending_since
+        ):
+            # Honor subclasses that customize the original recovery queries.
+            return await super().list_index_recovery_candidates(
+                now,
+                threshold,
+            )
+        return await self._scan_knowledge_documents_for_recovery(
+            now,
+            threshold,
+        )
+
     async def list_knowledge_documents_with_expired_lease(
         self,
         now: datetime | None = None,
     ) -> list[KnowledgeDocumentRecord]:
-        """Return non-terminal documents whose lease has expired.
-
-        Reads the global document index and filters in-memory — there
-        is no Redis-side filter primitive that knows about our nested
-        ``data.lease_expires_at`` field.  For production deployments
-        with very large document counts a secondary index would pay
-        off, but for the v1 workload the global scan is acceptable
-        because the sweep runs on a slow cadence (minutes) and only
-        cares about the small subset of non-terminal documents.
-        """
-        now = now or datetime.now()
-        terminal = {"ready", "error"}
-        tokens = await self._client.smembers(
-            self.key_config.knowledge_document_global_index,
+        """Return non-terminal documents whose lease has expired."""
+        expired, _ = await self._scan_knowledge_documents_for_recovery(
+            now or datetime.now(),
+            None,
         )
-        records: list[KnowledgeDocumentRecord] = []
-        for token in tokens:
-            try:
-                user_id, kb_id, document_id = token.split(":", 2)
-            except ValueError:
-                continue
-            raw = await self._client.get(
-                self._document_key(user_id, kb_id, document_id),
-            )
-            if not raw:
-                continue
-            record = KnowledgeDocumentRecord.model_validate_json(raw)
-            if record.status in terminal:
-                continue
-            if record.processing_node is None:
-                continue
-            if (
-                record.lease_expires_at is not None
-                and record.lease_expires_at < now
-            ):
-                records.append(record)
-        return records
+        return expired
 
     async def list_knowledge_documents_pending_since(
         self,
         threshold: datetime,
     ) -> list[KnowledgeDocumentRecord]:
-        """Return documents stuck in ``pending`` since before ``threshold``."""
+        """Return documents stuck in pending since before the threshold."""
+        _, pending = await self._scan_knowledge_documents_for_recovery(
+            None,
+            threshold,
+        )
+        return pending
+
+    async def _scan_knowledge_documents_for_recovery(
+        self,
+        now: datetime | None,
+        threshold: datetime | None,
+    ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
         tokens = await self._client.smembers(
             self.key_config.knowledge_document_global_index,
         )
-        records: list[KnowledgeDocumentRecord] = []
-        for token in tokens:
-            try:
-                user_id, kb_id, document_id = token.split(":", 2)
-            except ValueError:
-                continue
+
+        def document_keys() -> Iterator[str]:
+            for token in tokens:
+                member = _index_member(token)
+                parts = member.rsplit(":", 2)
+                if len(parts) == 3:
+                    yield self._document_key(*parts)
+                    if ":" in parts[0]:
+                        # Older SDK callers could supply a colon in the ID.
+                        yield self._document_key(*member.split(":", 2))
+
+        keys = document_keys()
+        expired = []
+        pending = []
+        while batch := list(islice(keys, 256)):
+            for raw in await self._client.mget(batch):
+                if not raw:
+                    continue
+                record = KnowledgeDocumentRecord.model_validate_json(raw)
+                if (
+                    now is not None
+                    and record.status not in {"ready", "error"}
+                    and record.processing_node is not None
+                    and record.lease_expires_at is not None
+                    and record.lease_expires_at < now
+                ):
+                    expired.append(record)
+                if threshold is not None and record.status == "pending":
+                    since = (
+                        record.data.pending_since
+                        or record.retry_started_at
+                        or record.created_at
+                    )
+                    if since.astimezone() < threshold.astimezone():
+                        pending.append(record)
+        return expired, pending
+
+    # ------------------------------------------------------------------
+    # Voice profile persistence
+    # ------------------------------------------------------------------
+
+    async def upsert_voice_profile(
+        self,
+        user_id: str,
+        record: VoiceProfileRecord,
+    ) -> str:
+        """Create or update a voice profile record.
+
+        Args:
+            user_id (`str`): The owner user id.
+            record (`VoiceProfileRecord`): The voice profile record.
+
+        Returns:
+            `str`: The id of the stored voice profile.
+        """
+        record.user_id = user_id
+        record.updated_at = datetime.now()
+        key = self._key(
+            self.key_config.voice_profile,
+            user_id=user_id,
+            profile_id=record.id,
+        )
+        index_key = self._key(
+            self.key_config.voice_profile_index,
+            user_id=user_id,
+        )
+        await self._set_with_ttl(key, record.model_dump_json())
+        await self._client.sadd(index_key, record.id)
+        return record.id
+
+    async def get_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> VoiceProfileRecord | None:
+        """Fetch a single voice profile record by id."""
+        key = self._key(
+            self.key_config.voice_profile,
+            user_id=user_id,
+            profile_id=profile_id,
+        )
+        raw = await self._client.get(key)
+        if raw:
+            return VoiceProfileRecord.model_validate_json(raw)
+        return None
+
+    async def list_voice_profiles(
+        self,
+        user_id: str,
+    ) -> list[VoiceProfileRecord]:
+        """List all voice profiles for a given user."""
+        index_key = self._key(
+            self.key_config.voice_profile_index,
+            user_id=user_id,
+        )
+        ids = await self._client.smembers(index_key)
+        records: list[VoiceProfileRecord] = []
+        for profile_id in ids:
             raw = await self._client.get(
-                self._document_key(user_id, kb_id, document_id),
+                self._key(
+                    self.key_config.voice_profile,
+                    user_id=user_id,
+                    profile_id=profile_id,
+                ),
             )
-            if not raw:
-                continue
-            record = KnowledgeDocumentRecord.model_validate_json(raw)
-            if record.status != "pending":
-                continue
-            if record.created_at < threshold:
-                records.append(record)
+            if raw:
+                records.append(
+                    VoiceProfileRecord.model_validate_json(raw),
+                )
         return records
+
+    async def delete_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> bool:
+        """Delete a voice profile record."""
+        key = self._key(
+            self.key_config.voice_profile,
+            user_id=user_id,
+            profile_id=profile_id,
+        )
+        index_key = self._key(
+            self.key_config.voice_profile_index,
+            user_id=user_id,
+        )
+        deleted = await self._client.delete(key)
+        await self._client.srem(index_key, profile_id)
+        return deleted > 0

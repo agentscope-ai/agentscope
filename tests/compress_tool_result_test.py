@@ -7,10 +7,12 @@ from utils import MockModel, AnyString
 
 from agentscope.agent import Agent, ContextConfig
 from agentscope.message import (
+    AssistantMsg,
     ToolResultBlock,
     TextBlock,
     DataBlock,
     Base64Source,
+    URLSource,
 )
 from agentscope.state import AgentState
 from agentscope.tool import Toolkit
@@ -87,6 +89,35 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(reserved, tool_result)
         self.assertIsNone(offload)
+
+    async def test_keep_images_that_exactly_fill_limit(self) -> None:
+        """Offload only the pages beyond the last image that fits."""
+        pages = [
+            DataBlock(
+                source=URLSource(
+                    url=f"https://example.com/page-{i}.png",
+                    media_type="image/png",
+                ),
+            )
+            for i in range(3)
+        ]
+        result = ToolResultBlock(id="pages", name="render_pdf", output=pages)
+
+        for count in (1, 2):
+            with self.subTest(count=count):
+                limit = await self.mock_model.count_tokens(
+                    [AssistantMsg(self.agent.name, content=pages[:count])],
+                    None,
+                )
+                self.agent.context_config.tool_result_limit = limit
+                (
+                    reserved,
+                    offload,
+                ) = await self.agent._split_tool_result_for_compression(result)
+
+                self.assertEqual(reserved.output, pages[:count])
+                self.assertIsNotNone(offload)
+                self.assertEqual(offload.output, pages[count:])
 
     async def test_boundary_last_block_text(self) -> None:
         """Test when boundary is the last block and it is a TextBlock."""
@@ -497,15 +528,12 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
             messages: list,
             tools: list | None = None,
         ) -> int:
-            """Mock token counting function based on content length."""
+            """Mock token counting function based on text and data blocks."""
             content = messages[0].content
             if isinstance(content, list):
-                if len(content) == 3:
-                    return 150
-                elif len(content) == 2:
-                    return 80
-                elif len(content) == 1:
-                    return 40
+                text = sum(len(b.text) for b in content if hasattr(b, "text"))
+                data = sum(75 for b in content if b.type == "data")
+                return text + data
             return 50
 
         self.mock_model.count_tokens = mock_count_tokens
@@ -653,6 +681,48 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
                 "finished_at": "2026-09-21T10:00:05",
             },
         )
+
+    async def test_multibyte_prefix_stays_within_counted_limit(
+        self,
+    ) -> None:
+        """A dense prefix is shortened until the counter itself fits."""
+        dense_char = "\u20ac"
+        payload = dense_char * 400 + "a" * 1200
+        tool_result = ToolResultBlock(
+            id="test_mixed",
+            name="test_tool",
+            output=[TextBlock(text=payload, id="block1")],
+        )
+        original = tool_result.model_dump()
+        (
+            reserved,
+            offload,
+        ) = await self.agent._split_tool_result_for_compression(
+            tool_result,
+        )
+        assert offload is not None
+        self.assertLessEqual(
+            await self.mock_model.count_tokens(
+                [AssistantMsg(self.agent.name, content=reserved.output)],
+                None,
+            ),
+            self.agent.context_config.tool_result_limit,
+        )
+        # 133 three-byte characters use 399 bytes; 134 use 402 (101 tokens).
+        expected_block = {
+            "type": "text",
+            "id": "block1",
+            "created_at": AnyString(),
+            "finished_at": None,
+        }
+        self.assertListEqual(
+            [reserved.model_dump(), offload.model_dump()],
+            [
+                {**original, "output": [{**expected_block, "text": text}]}
+                for text in (payload[:133], payload[133:])
+            ],
+        )
+        self.assertDictEqual(tool_result.model_dump(), original)
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""

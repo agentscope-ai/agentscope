@@ -458,6 +458,36 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
 
             shutil.rmtree(parent, ignore_errors=True)
 
+    async def test_accept_edits_within_filesystem_root(self) -> None:
+        """A configured working directory that is a filesystem root
+        (``/`` or ``D:\\``) must cover the paths below it.
+
+        The containment test used to build ``root + os.sep`` — ``"//"``
+        on POSIX and ``"D:\\\\"`` on Windows — so no path under a root
+        ever matched and every edit there asked for permission.
+        """
+        root = os.path.abspath(os.sep)
+        context = PermissionContext(
+            mode=PermissionMode.ACCEPT_EDITS,
+            working_directories={
+                root: AdditionalWorkingDirectory(path=root, source="test"),
+            },
+        )
+        engine = PermissionEngine(context)
+
+        decision = await engine.check_permission(
+            Write(),
+            {
+                "file_path": os.path.join(
+                    root,
+                    "tmp",
+                    "agentscope-root-test.txt",
+                ),
+            },
+        )
+
+        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
     async def test_accept_edits_outside_working_directory(self) -> None:
         """Edit outside a working directory falls to the default ASK."""
         decision = await self.engine.check_permission(
@@ -548,12 +578,18 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             "rm /tmp/project/old.txt",
             "rmdir /tmp/project/olddir",
             "cp /tmp/project/a /tmp/project/b",
+            "cp 2026 archive",
+            r'sed -i "s/\./_/g" notes',
+            "sed --exp='s/a/b/' -- --fi",
+            "touch <<'END' notes\nbody text\nEND",
+            r"touch release\ notes'.txt' > log extra",
             "mv /tmp/project/a /tmp/project/b",
             "sed -i 's/x/y/g' /tmp/project/foo.txt",
+            "sed -i 's/x/y/g' '/tmp/project/foo.txt'",
         ]
         for command in cases:
             decision = await self.engine.check_permission(
-                Bash(),
+                Bash(cwd="/tmp/project"),
                 {"command": command},
             )
             self.assertEqual(
@@ -589,6 +625,18 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             "mv /tmp/project/a /Users/someone/other/b",
             # sed in-place modifying a file outside
             "sed -i 's/x/y/g' /Users/someone/other/foo.txt",
+            # Quoting must not hide an outside target from the check.
+            "cp '/Users/someone/other/a' /tmp/project/b",
+            'cp "/Users/someone/other/a" /tmp/project/b',
+            "cp /Users/someone/other/a'/x' /tmp/project/b",
+            "rm '/Users/someone/other/foo'",
+            "echo hi > '/Users/someone/other/foo'",
+            # A quoted outside input file after the sed script must stay
+            # visible even when an in-workspace decoy is present.
+            "sed -i 's/x/y/' /tmp/project/decoy "
+            "'/Users/someone/other/foo.txt'",
+            "sed -i 's/x/y/' '/tmp/project/decoy' "
+            "'/Users/someone/other/foo.txt'",
         ]
         for command in cases:
             decision = await self.engine.check_permission(
@@ -600,6 +648,37 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
                 PermissionBehavior.ASK,
                 f"Expected ASK for outside-working-dir command: {command}",
             )
+
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "Bash tool is not supported on Windows",
+    )
+    async def test_accept_edits_bash_dynamic_path_not_auto_allowed(
+        self,
+    ) -> None:
+        """A runtime-expanded target cannot be proven inside the working
+        directory, so the filesystem fast path must fail closed instead of
+        auto-allowing the remaining in-workspace decoy."""
+        cases = [
+            'cp "$HOME/secret" /tmp/project/decoy',
+            "cp $(pwd)/secret /tmp/project/decoy",
+        ]
+        for command in cases:
+            decision = await self.engine.check_permission(
+                Bash(),
+                {"command": command},
+            )
+            self.assertNotEqual(
+                decision.behavior,
+                PermissionBehavior.ALLOW,
+                f"Dynamic target must not be auto-allowed: {command}",
+            )
+
+        decision = await self.engine.check_permission(
+            Bash(cwd="/tmp/project"),
+            {"command": "touch notes > $REPORT"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
 
     @unittest.skipIf(
         sys.platform == "win32",
@@ -617,6 +696,28 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             {"command": "mkdir"},
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+
+    @unittest.skipIf(sys.platform == "win32", "Bash requires a POSIX shell")
+    async def test_sed_long_options_require_review(self) -> None:
+        """Script file options and unresolved abbreviations require review."""
+        for arg in ("--file=rules.sed", "--fi rules.sed", "--f", "--unknown"):
+            with self.subTest(arg=arg):
+                decision = await self.engine.check_permission(
+                    Bash(cwd="/tmp/project"),
+                    {"command": f"sed {arg} -e 's/a/b/' notes"},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+
+    @unittest.skipIf(sys.platform == "win32", "Bash requires a POSIX shell")
+    async def test_grouped_sed_reports_its_own_safety_check(self) -> None:
+        """Report the second command's error independently of containment."""
+        decision = await self.engine.check_permission(
+            Bash(cwd="/tmp/project"),
+            {"command": "{ sed -n -e '1p' -- notes; sed; }"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertTrue(decision.bypass_immune)
+        self.assertIn("sed command missing expression", decision.message)
 
 
 # ---------------------------------------------------------------------------
@@ -938,6 +1039,12 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
             {"command": "touch /home/user/new.txt"},
         )
         self.assertEqual(outside.behavior, PermissionBehavior.DENY)
+
+        redirect = await engine.check_permission(
+            Bash(cwd="/tmp/project"),
+            {"command": "touch notes > $REPORT"},
+        )
+        self.assertEqual(redirect.behavior, PermissionBehavior.DENY)
 
     async def test_dont_ask_ask_rule_returns_deny(self) -> None:
         """An ASK rule hit is converted to DENY (issue #3): the user is

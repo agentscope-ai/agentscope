@@ -27,6 +27,12 @@ class FinishedReason(StrEnum):
     COMPLETED = "completed"
     """The model response is completed."""
 
+    CONTENT_FILTER = "content_filter"
+    """Generation ended at a provider content filter."""
+
+    LENGTH = "length"
+    """Generation stopped at the provider's output token limit."""
+
 
 @dataclass
 class ChatResponse(DictMixin):
@@ -64,6 +70,18 @@ class ChatResponse(DictMixin):
         default_factory=lambda: {},
     )
     """The metadata of the chat response"""
+
+    def __post_init__(self) -> None:
+        """A filtered message can contain unfinished tool arguments."""
+        if (
+            self.is_last
+            and self.finished_reason == FinishedReason.CONTENT_FILTER
+        ):
+            self.content = [
+                block
+                for block in self.content
+                if not isinstance(block, ToolCallBlock)
+            ]
 
     def append_text(self, text: str, block_id: str | None = None) -> Self:
         """Append text to the current response."""

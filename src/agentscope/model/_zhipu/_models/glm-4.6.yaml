@@ -1,0 +1,23 @@
+name: glm-4.6
+label: GLM-4.6
+status: active
+
+input_types:
+  - text/plain
+  - application/x-thinking
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+# 200K context window and 128K max output tokens, per
+# https://docs.bigmodel.cn/cn/guide/models/text/glm-4.6
+context_size: 200000
+output_size: 131072
+
+parameter_overrides:
+  max_tokens:
+    maximum: 131072
+  # GLM-4.6 has no configurable effort levels.
+  reasoning_effort:
+    hidden: true
