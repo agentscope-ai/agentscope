@@ -19,11 +19,16 @@ from service_chat_locking_test import (
     _get_toolkit,
 )
 
+from utils import MockModel
+
+from agentscope.agent import Agent
 from agentscope.app._bus_ops import (
+    abandon_inbox_consumer,
     cancel_chat_submission,
     delete_chat_input,
     enqueue_chat_input,
     list_chat_inputs,
+    publish_session_event,
 )
 from agentscope.app._chat_input_store import INPUT_EXECUTION, REPLY_SUBMISSION
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
@@ -73,14 +78,17 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    Base64Source,
+    DataBlock,
     Msg,
+    TextBlock,
     ToolCallBlock,
     ToolResultBlock,
     UserMsg,
 )
 from agentscope.state import AgentState
-from agentscope.tts import TTSModelBase
-from agentscope.model import ChatModelBase
+from agentscope.tts import TTSModelBase, TTSResponse
+from agentscope.model import ChatModelBase, ChatResponse
 from agentscope.credential import OpenAICredential
 
 
@@ -232,7 +240,7 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
             ),
         )
-        model = MagicMock(spec=TTSModelBase)
+        model = self.tts = MagicMock(spec=TTSModelBase)
         model.realtime = False
         model.__aenter__ = AsyncMock(return_value=model)
         model.__aexit__ = AsyncMock(return_value=None)
@@ -297,6 +305,200 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
         )
         self.assertEqual(await self.bus.log_read(key, since=cursor), [])
+
+    async def test_stop_during_reply_end(self) -> None:
+        """Deliver a completed reply once even if Stop races publication."""
+        for resume in (False, True):
+            for stage in ("append", "publish"):
+                with self.subTest(resume=resume, stage=stage):
+                    await self._check_stop_during_reply_end(resume, stage)
+
+    async def _check_stop_during_reply_end(
+        self,
+        resume: bool,
+        stage: str,
+    ) -> None:
+        """Stop a new or resumed reply before log append or live delivery."""
+        sid = self.session.id
+        registry = ChatRunRegistry()
+        self.service._run_registry = registry
+        dispatcher = CancelDispatcher(self.bus, registry, object())
+        reply_id = f"{stage}-reply"
+        inputs: Msg | UserConfirmResultEvent
+        if resume:
+            self.session.state.reply_id = reply_id
+            await self.storage.upsert_message(
+                "user-1",
+                sid,
+                AssistantMsg(id=reply_id, name="agent", content=[]),
+            )
+            inputs = UserConfirmResultEvent(
+                reply_id=reply_id,
+                confirm_results=[],
+            )
+        else:
+            inputs = UserMsg("user", "hello", id=stage)
+
+        append = self.bus.log_append
+        publish = self.bus.publish
+        logged = []
+        live = []
+
+        async def log(key: str, event: dict, **kwargs: Any) -> str:
+            if event.get("type") == "REPLY_END" and stage == "append":
+                dispatcher._interrupt_session(sid)
+                await asyncio.sleep(0)
+            cursor = await append(key, event, **kwargs)
+            if event.get("type") == "REPLY_END":
+                logged.append((cursor, event))
+            return cursor
+
+        async def send(key: str, event: dict) -> None:
+            if event.get("type") == "REPLY_END" and stage == "publish":
+                dispatcher._interrupt_session(sid)
+                await asyncio.sleep(0)
+            await publish(key, event)
+            if event.get("type") == "REPLY_END":
+                live.append((event["_entry_id"], event["id"]))
+
+        with (
+            patch.object(self.bus, "log_append", log),
+            patch.object(self.bus, "publish", send),
+            patch(
+                "agentscope.app._service._chat.has_pending_inbox_or_release",
+                side_effect=[True, False],
+            ),
+        ):
+            task = registry.spawn(self._run(inputs), session_id=sid)
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        reply = await self.storage.get_message("user-1", sid, reply_id)
+        cursor = await self.bus.registry_get(
+            MessageBusKeys.session_event_checkpoint(sid),
+            MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+        )
+        self.assertEqual(
+            [
+                (c, e["reply_id"], e["finished_reason"], e["created_at"])
+                for c, e in logged
+            ],
+            [(cursor, reply_id, "completed", reply.finished_at)],
+        )
+        self.assertEqual(live, [(cursor, logged[0][1]["id"])])
+        self.assertEqual(reply.finished_reason, "completed")
+
+    async def test_interrupt_during_tts(self) -> None:
+        """End the visible reply when cancelled while draining speech."""
+        await self._check_interrupt_during_tts(repeated=False)
+
+    async def test_repeated_interrupt_during_tts(self) -> None:
+        """Keep the terminal event and checkpoint through repeated stops."""
+        await self._check_interrupt_during_tts(repeated=True)
+
+    async def _check_interrupt_during_tts(self, repeated: bool) -> None:
+        """Interrupt speech after the first audio chunk reaches the bus."""
+        streaming = asyncio.Event()
+        ends = []
+        lock = MessageBusKeys.session_lock(self.session.id)
+
+        async def stop_again() -> None:
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertTrue(await self.bus.is_locked(lock))
+
+        async def publish(
+            bus: InMemoryMessageBus,
+            sid: str,
+            event: dict,
+            **kwargs: Any,
+        ) -> str:
+            if repeated and event["type"] == "REPLY_END":
+                await stop_again()
+            cursor = await publish_session_event(bus, sid, event, **kwargs)
+            if event["type"] == "REPLY_END":
+                ends.append((cursor, event))
+            return cursor
+
+        async def abandon(
+            bus: InMemoryMessageBus,
+            *,
+            user_id: str,
+            session_id: str,
+            agent_id: str,
+            **kwargs: Any,
+        ) -> None:
+            if repeated:
+                await stop_again()
+            await abandon_inbox_consumer(
+                bus,
+                user_id=user_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                **kwargs,
+            )
+
+        async def speech() -> AsyncGenerator:
+            yield TTSResponse(
+                content=DataBlock(
+                    source=Base64Source(data="YWJj", media_type="audio/wav"),
+                ),
+            )
+            streaming.set()
+            await asyncio.Event().wait()
+
+        self.service._agent_cls = Agent
+        self.session.config.tts_model_config = _tts("ordinary")
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="Hi")], is_last=True)],
+        )
+        self.create_model.side_effect = None
+        self.create_model.return_value = model
+        self.tts.synthesize = AsyncMock(return_value=speech())
+        with (
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "agentscope.app._service._chat.publish_session_event",
+                publish,
+            ),
+            patch(
+                "agentscope.app._service._chat.abandon_inbox_consumer",
+                abandon,
+            ),
+        ):
+            task = asyncio.create_task(self._run(UserMsg("user", "hello")))
+            try:
+                await asyncio.wait_for(streaming.wait(), 3)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        self.assertFalse(await self.bus.is_locked(lock))
+        key = MessageBusKeys.session_events(self.session.id)
+        cursor = await self.bus.registry_get(
+            MessageBusKeys.session_event_checkpoint(self.session.id),
+            MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+        )
+        reply = self.storage.messages[-1]
+        self.assertEqual(
+            [(c, e["reply_id"], e["finished_reason"]) for c, e in ends],
+            [(cursor, reply.id, "interrupted")],
+        )
+        self.assertEqual(await self.bus.log_read(key), ends)
+        self.assertEqual(
+            (
+                reply.finished_at,
+                reply.finished_reason,
+                reply.get_text_content(),
+                reply.get_content_blocks("data")[0].source.data,
+            ),
+            (ends[0][1]["created_at"], "interrupted", "Hi", "YWJj"),
+        )
 
     async def test_persist_partial_and_completed_audio(self) -> None:
         """Checkpoint interleaved blocks even without the final block end."""

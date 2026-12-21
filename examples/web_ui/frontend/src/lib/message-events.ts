@@ -5,6 +5,8 @@ import {
 } from '@agentscope-ai/agentscope/event';
 import { appendEvent, type Base64Source, type Msg } from '@agentscope-ai/agentscope/message';
 
+export const STEERING_HINT_SOURCE = 'chat_input_steering';
+
 // Only a chunk's final one or two bytes can affect the next base64 quartet.
 // Keep the aligned prefix separate so subsequent deltas never decode it.
 const audioTails = new WeakMap<Base64Source, { prefix: string; tail: string; value: string }>();
