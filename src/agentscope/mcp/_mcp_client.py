@@ -22,7 +22,12 @@ from mcp.client.streamable_http import (
 )
 from pydantic import Field, BaseModel, PrivateAttr
 
-from ._config import DEFAULT_HTTP_TIMEOUT, StdioMCPConfig, HttpMCPConfig
+from ._config import (
+    DEFAULT_HTTP_TIMEOUT,
+    HttpMCPConfig,
+    MCPToolSummary,
+    StdioMCPConfig,
+)
 from ._utils import build_mcp_tool_name
 from .._logging import logger
 
@@ -31,6 +36,13 @@ if TYPE_CHECKING:
 else:
     MCPTool = Any
     ToolBase = Any
+
+
+def _cleanup_timeout(timeout: float | None) -> float:
+    """Keep cleanup finite even when HTTP requests have no deadline."""
+    if timeout is None or not math.isfinite(timeout):
+        return DEFAULT_HTTP_TIMEOUT
+    return timeout
 
 
 class _HTTPSessionCleanupTimeout(TimeoutError):
@@ -119,6 +131,9 @@ class MCPClient(BaseModel):
         description="The MCP server configuration.",
     )
 
+    enabled: bool = True
+    """Whether this server is available for discovery and new tool calls."""
+
     enable_tools: list[str] | None = None
     """The tools enabled in this MCP, which will be returned in the
     `list_tools` function. If `None`, all tools from the MCP server will be
@@ -168,6 +183,11 @@ class MCPClient(BaseModel):
     _http_client: httpx2.AsyncClient | None = PrivateAttr(default=None)
     _static_headers: httpx2.Headers | None = PrivateAttr(default=None)
     _runtime_headers: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @property
+    def registration_pending(self) -> bool:
+        """Whether an unacknowledged remote registration needs recovery."""
+        return False
 
     @property
     def is_connected(self) -> bool:
@@ -300,11 +320,7 @@ class MCPClient(BaseModel):
         """Create an owned HTTP client that runtime headers can update."""
         config = self.mcp_config
         timeout = config.timeout
-        cleanup_timeout = (
-            timeout
-            if timeout is not None and math.isfinite(timeout)
-            else DEFAULT_HTTP_TIMEOUT
-        )
+        cleanup_timeout = _cleanup_timeout(timeout)
         # Use the SDK factory to keep the transport's own client defaults
         client = create_mcp_http_client(
             headers=config.headers,
@@ -353,6 +369,13 @@ class MCPClient(BaseModel):
             if operation_error is not None:
                 operation_error.add_note(str(timeout_error))
             raise timeout_error from operation_error
+
+    def copy_for_session(self) -> "MCPClient":
+        """Copy config and runtime headers into a disconnected client."""
+        client = MCPClient.model_validate(self.model_dump(mode="json"))
+        # pylint: disable-next=protected-access
+        client._runtime_headers = self._runtime_headers.copy()
+        return client
 
     async def set_runtime_headers(
         self,
@@ -443,6 +466,7 @@ class MCPClient(BaseModel):
             RuntimeError: If already connected, connecting, or closed during
                 the handshake.
         """
+        self._require_enabled()
         if not self.is_stateful:
             logger.debug(
                 "Stateless MCP '%s' does not require explicit connect.",
@@ -608,8 +632,10 @@ class MCPClient(BaseModel):
         :class:`mcp.types.Tool` form, applying ``enable_tools`` and
         ``disable_tools`` filtering.
 
-        The full (unfiltered) tool list is cached on ``_cached_tools`` so
-        :meth:`get_tool` can resolve names that were filtered out as well.
+        All pages are fetched in the same session. The full (unfiltered)
+        tool list is cached on ``_cached_tools`` only after every page
+        succeeds, so :meth:`get_tool` can resolve filtered-out names too.
+        A failed fetch never caches a partial list.
 
         Returns:
             `list[mcp.types.Tool]`:
@@ -633,14 +659,45 @@ class MCPClient(BaseModel):
         Raises:
             RuntimeError: If not connected (for stateful connections).
         """
+        if not self.enabled:
+            return []
         return list(await self._discover_tools())
+
+    def _require_enabled(self) -> None:
+        """Reject a new operation on a paused MCP client."""
+        if not self.enabled:
+            raise RuntimeError(f"MCP {self.name!r} is disabled.")
 
     def get_model_tool_name(self, name: str) -> str:
         """Return the name advertised to the model for a raw tool."""
         return build_mcp_tool_name(self.name, name)
 
+    def summarize_tools(
+        self,
+        tools: list[mcp.types.Tool],
+    ) -> list[MCPToolSummary]:
+        """Keep display names and descriptions without executable schemas."""
+        return [
+            MCPToolSummary(
+                name=self.get_model_tool_name(tool.name),
+                raw_name=tool.name,
+                description=tool.description or "",
+            )
+            for tool in tools
+        ]
+
+    def cached_tool_summaries(self) -> list[MCPToolSummary] | None:
+        """Read tools already discovered by the agent without doing I/O."""
+        if self._cached_tools is None:
+            return None
+        return self.summarize_tools(self._cached_tools)
+
     def is_tool_enabled(self, name: str) -> bool:
         """Return whether a raw MCP tool name passes current filters."""
+        return self.enabled and self.is_tool_selected(name)
+
+    def is_tool_selected(self, name: str) -> bool:
+        """Return the saved tool selection even when the server is paused."""
         enable_tools = self.enable_tools
         disable_tools = self.disable_tools
         enabled = enable_tools is None or name in enable_tools
@@ -701,7 +758,16 @@ class MCPClient(BaseModel):
                     if not task.done():
                         # No callers remain to use the temporary connection.
                         task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
+                        # Drain late errors even if cleanup exceeds its budget.
+                        cleanup = asyncio.gather(task, return_exceptions=True)
+                        timeout = _cleanup_timeout(self.mcp_config.timeout)
+                        try:
+                            with anyio.CancelScope(shield=True):
+                                await asyncio.wait((cleanup,), timeout=timeout)
+                        finally:
+                            # Do not wait again if the SDK defers cancellation.
+                            if not task.done():
+                                task.cancel()
                     elif not task.cancelled():
                         task.exception()
 
@@ -715,21 +781,62 @@ class MCPClient(BaseModel):
             if not self.is_stateful:
                 async with self._get_client_gen() as client:
                     generation = self._tool_list_generation
-                    res = await client.list_tools(cache_mode="refresh")
+                    tools = await self._list_all_tools(
+                        client,
+                        generation,
+                        headers_generation,
+                    )
             else:
                 self._validate_connection()
                 generation = self._tool_list_generation
-                res = await self._client.list_tools(cache_mode="refresh")
-            if (
-                generation == self._tool_list_generation
-                and headers_generation == self._runtime_headers_generation
+                tools = await self._list_all_tools(
+                    self._client,
+                    generation,
+                    headers_generation,
+                )
+            if tools is not None and self._discovery_is_current(
+                generation,
+                headers_generation,
             ):
-                self._cached_tools = res.tools
-                return res.tools
+                self._cached_tools = tools
+                return tools
         raise RuntimeError(
             f"MCP {self.name!r} tool list changed during discovery; "
             "retry the lookup.",
         )
+
+    def _discovery_is_current(
+        self,
+        generation: int,
+        headers_generation: int,
+    ) -> bool:
+        """Check that both the tool list and request headers are unchanged."""
+        return (
+            generation == self._tool_list_generation
+            and headers_generation == self._runtime_headers_generation
+        )
+
+    async def _list_all_tools(
+        self,
+        client: SDKClient,
+        generation: int,
+        headers_generation: int,
+    ) -> list[mcp.types.Tool] | None:
+        """Fetch all pages in one session, or return None if invalidated."""
+        res = await client.list_tools(cache_mode="refresh")
+        tools = list(res.tools)
+        seen: set[str] = set()
+        while res.next_cursor is not None:
+            # A cursor belongs to the headers and catalog that produced it.
+            if not self._discovery_is_current(generation, headers_generation):
+                return None
+            cursor = res.next_cursor
+            if cursor in seen:
+                raise RuntimeError("MCP tools/list repeated a cursor.")
+            seen.add(cursor)
+            res = await client.list_tools(cursor=cursor, cache_mode="refresh")
+            tools.extend(res.tools)
+        return tools
 
     async def list_tools(self) -> list[ToolBase]:
         """List available tools from the MCP server as wrapped
@@ -772,9 +879,11 @@ class MCPClient(BaseModel):
         # Avoid circular import by importing here
         from ..tool import MCPTool
 
+        self._require_enabled()
         tools = self._cached_tools
         if tools is None:
             tools = await self._discover_tools()
+            self._require_enabled()
         target_tool = next(
             (tool for tool in tools if tool.name == name),
             None,
@@ -791,6 +900,7 @@ class MCPClient(BaseModel):
                 mcp_name=self.name,
                 tool=target_tool,
                 client_gen=self._get_client_gen,
+                check_enabled=self._require_enabled,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,
@@ -802,6 +912,7 @@ class MCPClient(BaseModel):
                 mcp_name=self.name,
                 tool=target_tool,
                 session=self._client,
+                check_enabled=self._require_enabled,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,

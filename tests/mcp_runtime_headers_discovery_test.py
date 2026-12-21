@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
 """Header-scoped tool discovery through a real Streamable HTTP MCP server."""
 import asyncio
-import socket
 import tempfile
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Coroutine
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock
 
 import httpx
-import uvicorn
 from fastapi import FastAPI
+from http_server_test_support import serve_http
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.types import ListToolsResult, Tool
@@ -51,38 +51,13 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
             """Provide an executable tool for overlapping connections."""
             return query_A or query_B
 
-        ready = asyncio.Event()
-
-        class ReadyServer(uvicorn.Server):
-            """Signal that lifespan and the bound listener are ready."""
-
-            async def startup(
-                self,
-                sockets: list[socket.socket] | None = None,
-            ) -> None:
-                """Notify the test once Uvicorn has opened its listener."""
-                await super().startup(sockets=sockets)
-                ready.set()
-
-        self.socket = socket.socket()
-        self.addCleanup(self.socket.close)
-        self.socket.bind(("127.0.0.1", 0))
-        self.socket.setblocking(False)
-        port = self.socket.getsockname()[1]
-        self.url = f"http://127.0.0.1:{port}/mcp"
         app = mcp.streamable_http_app(
             stateless_http=True,
             json_response=True,
         )
-        self.server = ReadyServer(
-            uvicorn.Config(app, log_level="error", access_log=False),
-        )
-        self.server_task = asyncio.create_task(
-            self.server.serve(sockets=[self.socket]),
-        )
+        url = await self.enterAsyncContext(serve_http(app))
+        self.url = f"{url}/mcp"
         self.addAsyncCleanup(self._stop)
-        await asyncio.wait_for(ready.wait(), 5)
-        self.assertTrue(self.server.started)
 
     async def _stop(self) -> None:
         """Drain clients before stopping the server, even after a failure."""
@@ -91,19 +66,13 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         for task in self.callers:
             if not task.done():
                 task.cancel()
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*self.callers, return_exceptions=True),
-                5,
-            )
-            for client in self.clients:
-                if client.is_connected:
-                    await asyncio.wait_for(client.close(), 5)
-        finally:
-            # Uvicorn defines this shutdown flag on its server instance.
-            # pylint: disable-next=attribute-defined-outside-init
-            self.server.should_exit = True
-            await asyncio.wait_for(self.server_task, 5)
+        await asyncio.wait_for(
+            asyncio.gather(*self.callers, return_exceptions=True),
+            5,
+        )
+        for client in self.clients:
+            if client.is_connected:
+                await asyncio.wait_for(client.close(), 5)
 
     async def _catalogue(
         self,
@@ -211,6 +180,69 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
                 params={"agent_id": "agent", "session_id": "session"},
             ),
         )
+
+    async def test_shared_client_registration_copies_runtime_headers(
+        self,
+    ) -> None:
+        """Both sessions send the supplied headers and rotate independently."""
+        # enterContext releases the directory after the workspace closes.
+        # pylint: disable-next=consider-using-with
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
+        workspace = LocalWorkspace(workdir=workdir)
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        for stateful in (False, True):
+            with self.subTest(stateful=stateful):
+                self.tool_requests.clear()
+                seed = await self._client(stateful)
+                await seed.set_runtime_headers({"X-Tenant": "B"})
+                first = await workspace.add_mcp(
+                    seed,
+                    session_id=f"first-{stateful}",
+                )
+                second = await workspace.add_mcp(
+                    seed,
+                    session_id=f"second-{stateful}",
+                )
+                self._assert_catalogue(await second.list_all_raw_tools(), "B")
+                await second.set_runtime_headers({})
+                self._assert_catalogue(await second.list_all_raw_tools(), "A")
+                self._assert_catalogue(await first.list_all_raw_tools(), "B")
+                self.assertEqual(self.tool_requests, ["B", "A", "B"])
+
+    async def test_resume_initially_disabled_client_with_headers(self) -> None:
+        """Deferred connections use the session's in-memory header."""
+        # pylint: disable-next=consider-using-with
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
+        workspace = LocalWorkspace(workdir=workdir)
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        for stateful in (False, True):
+            with self.subTest(stateful=stateful):
+                seed = MCPClient(
+                    name="header_catalogue",
+                    is_stateful=stateful,
+                    enabled=False,
+                    mcp_config=HttpMCPConfig(
+                        url=self.url,
+                        headers={"X-Tenant": "A"},
+                    ),
+                )
+                await seed.set_runtime_headers({"X-Tenant": "B"})
+                scope = {"session_id": str(stateful)}
+                registered = await workspace.add_mcp(seed, **scope)
+                self.assertFalse(registered.is_connected)
+                self.assertEqual(await workspace.list_mcps(**scope), [])
+                await workspace.set_mcp_enabled(seed.name, True, **scope)
+                (active,) = await workspace.list_mcps(**scope)
+                self.assertIs(registered, active)
+                self.tool_requests.clear()
+                self._assert_catalogue(await active.list_all_raw_tools(), "B")
+                self.assertEqual(self.tool_requests, ["B"])
+                persisted = (Path(workdir) / ".mcp").read_text(
+                    encoding="utf-8",
+                )
+                self.assertNotIn('"B"', persisted)
 
     async def test_management_allows_separate_http_requests(self) -> None:
         """Handshake and discovery each get the configured HTTP timeout."""

@@ -22,12 +22,16 @@ import sys
 import tempfile
 import unittest
 from contextlib import suppress
+from pathlib import Path
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from agentscope.tool import BackendBase, ExecResult, LocalBackend
-from agentscope.tool._builtin._backend import _normalize_newlines
+from agentscope.tool._builtin._backend import (
+    _normalize_newlines,
+    _terminate_process_tree,
+)
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -216,6 +220,103 @@ class TestLocalBackendExec(IsolatedAsyncioTestCase):
                 with suppress(ConnectionResetError):
                     eof = await asyncio.wait_for(loop.sock_recv(conn, 1), 2)
                     self.assertEqual(eof, b"")
+
+    async def test_windows_taskkill_targets_live_tree(self) -> None:
+        """Kill the tree once and never target a PID after exit."""
+        process = mock.Mock(pid=123, returncode=None, stdout=None, stderr=None)
+        process.wait = mock.AsyncMock(return_value=0)
+
+        async def finish_tree() -> int:
+            process.returncode = 1
+            return 0
+
+        killer = mock.Mock(wait=mock.AsyncMock(side_effect=finish_tree))
+        with (
+            patch.object(os, "name", "nt"),
+            patch.dict(os.environ, {"SystemRoot": r"D:\Windows"}),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                return_value=killer,
+            ) as spawn,
+        ):
+            await _terminate_process_tree(process)
+            await _terminate_process_tree(process)
+
+        spawn.assert_awaited_once_with(
+            os.path.join(r"D:\Windows", "System32", "taskkill.exe"),
+            "/F",
+            "/T",
+            "/PID",
+            "123",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=0x08000000,
+        )
+        process.kill.assert_not_called()
+        killer.kill.assert_not_called()
+
+    async def test_windows_taskkill_fallback(self) -> None:
+        """A failed or stalled taskkill must not block root cleanup."""
+        for failure in ("missing", "nonzero", "timeout"):
+            with self.subTest(failure=failure):
+                process = mock.Mock(
+                    pid=123,
+                    returncode=None,
+                    stdout=None,
+                    stderr=None,
+                    wait=mock.AsyncMock(return_value=1),
+                )
+                killer = mock.Mock(wait=mock.AsyncMock(return_value=1))
+                if failure == "timeout":
+                    killer.wait.side_effect = asyncio.Event().wait
+                with (
+                    patch.object(os, "name", "nt"),
+                    patch.object(
+                        asyncio,
+                        "create_subprocess_exec",
+                        return_value=killer,
+                    ) as spawn,
+                ):
+                    if failure == "missing":
+                        spawn.side_effect = FileNotFoundError
+                    async with asyncio.timeout(2):
+                        await _terminate_process_tree(process, grace=0.01)
+                spawn.assert_awaited_once()
+                self.assertEqual(
+                    killer.kill.call_count,
+                    int(failure == "timeout"),
+                )
+                process.kill.assert_called_once_with()
+                process.wait.assert_awaited_once()
+
+    async def test_windows_kill_denied_preserves_timeout(self) -> None:
+        """Report denied cleanup without losing the command timeout."""
+        process = mock.Mock(
+            pid=123,
+            returncode=None,
+            stdout=None,
+            stderr=None,
+            communicate=mock.AsyncMock(side_effect=TimeoutError),
+            wait=mock.AsyncMock(return_value=1),
+            kill=mock.Mock(side_effect=PermissionError("denied")),
+        )
+        with (
+            patch.object(os, "name", "nt"),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                side_effect=[process, FileNotFoundError],
+            ),
+            self.assertLogs("as", level="WARNING") as logs,
+        ):
+            result = await self.backend.exec_shell(["cmd"], timeout=1)
+        self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+        self.assertEqual(
+            logs.output,
+            ["WARNING:as:Cannot stop Windows PID 123: denied"],
+        )
 
     async def test_unsupported_event_loop_raises_runtime_error(self) -> None:
         """Test NotImplementedError from subprocess creation is wrapped."""
@@ -633,6 +734,133 @@ class TestLocalBackendShellWrapping(IsolatedAsyncioTestCase):
         )
         self.assertTrue(result.ok())
         self.assertEqual(result.stdout.decode().strip(), "chained")
+
+    async def test_timeout_returns_while_a_child_still_runs(self) -> None:
+        """A timeout returns on time even when the shell forked a child.
+
+        ``sh -c "sleep 8; true"`` forks ``sleep``, which keeps stdout open.
+        If only the shell is killed, the call waits for ``sleep`` to finish.
+        """
+        result = await asyncio.wait_for(
+            self.backend.exec_shell(
+                ["/bin/sh", "-c", "sleep 8; true"],
+                timeout=0.3,
+            ),
+            timeout=4,
+        )
+        self.assertEqual(
+            (result.exit_code, result.stdout, result.stderr),
+            (-1, b"", b"timed out"),
+        )
+
+    async def test_redirected_child_gets_shutdown_grace(self) -> None:
+        """A child can finish cleanup after the shell and pipes close."""
+        script = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+def shutdown(*_):
+    time.sleep(0.15)
+    Path("cleaned").touch()
+    sys.exit()
+
+signal.signal(signal.SIGTERM, shutdown)
+time.sleep(5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await self.backend.exec_shell(
+                [
+                    "/bin/sh",
+                    "-c",
+                    '"$@" >/dev/null 2>&1 & wait',
+                    "sh",
+                    sys.executable,
+                    "-c",
+                    script,
+                ],
+                cwd=tmp,
+                timeout=0.5,
+            )
+            self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+            self.assertTrue(Path(tmp, "cleaned").exists())
+
+    async def test_cancel_stops_the_command(self) -> None:
+        """Cancelling the call stops the command it started."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mark = os.path.join(tmp, "mark")
+            task = asyncio.create_task(
+                self.backend.exec_shell(
+                    ["/bin/sh", "-c", f"sleep 1; touch {mark}"],
+                ),
+            )
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(1.5)
+            self.assertFalse(os.path.exists(mark))
+
+    async def test_timeout_drains_shutdown_output(self) -> None:
+        """A SIGTERM handler can flush more than the pipe buffers hold."""
+        script = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+def shutdown(*_):
+    for stream in (sys.stdout, sys.stderr):
+        stream.buffer.write(b"x" * 2**20)
+        stream.flush()
+    Path("flushed").touch()
+    sys.exit()
+
+signal.signal(signal.SIGTERM, shutdown)
+time.sleep(10)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await asyncio.wait_for(
+                self.backend.exec_shell(
+                    [sys.executable, "-c", script],
+                    cwd=tmp,
+                    timeout=0.5,
+                ),
+                timeout=4,
+            )
+            self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+            self.assertTrue(Path(tmp, "flushed").exists())
+
+    async def test_cancel_during_timeout_still_kills_process(self) -> None:
+        """Cancelling after SIGTERM must not prevent SIGKILL."""
+        script = """
+import os
+import signal
+import time
+from pathlib import Path
+
+Path("pid").write_text(str(os.getpid()))
+signal.signal(signal.SIGTERM, lambda *_: Path("term").touch())
+time.sleep(5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            task = asyncio.create_task(
+                self.backend.exec_shell(
+                    [sys.executable, "-c", script],
+                    cwd=tmp,
+                    timeout=0.5,
+                ),
+            )
+            async with asyncio.timeout(3):
+                while not Path(tmp, "term").exists():
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            pid = int(Path(tmp, "pid").read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
 
 if __name__ == "__main__":

@@ -12,12 +12,13 @@ from urllib.parse import quote
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, call, patch
 
-import fakeredis.aioredis
 import mcp.types as mcp_types
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
 from agentscope.app._router import _workspace as workspace_router
+from agentscope.app._service import WorkspaceService
 from agentscope.app.hub import (
     MCPCard,
     MCPHubBase,
@@ -27,8 +28,6 @@ from agentscope.app.hub import (
     SkillHubBase,
     SkillHubPage,
 )
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient
 from agentscope.workspace import LocalWorkspace
@@ -240,34 +239,12 @@ class FakeSkillHub(SkillHubBase):
         yield _zip_bytes({"SKILL.md": SKILL_MD, "notes.md": "x"})
 
 
-def _fake_backends() -> tuple:
-    """Build a fakeredis-backed storage and message bus."""
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    class _Storage(RedisStorage):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    class _Bus(RedisMessageBus):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    return _Storage(), _Bus()
-
-
 class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
     """Provide a local workspace and an agent/session for route tests."""
 
     _client: TestClient
     _scope: dict[str, str]
+    _workdir: str
 
     def _start_app(self, **options: Any) -> None:
         """Start a fresh app configured with the given create_app options."""
@@ -275,7 +252,8 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
         # manager to the test's lifetime; pylint does not recognise it.
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        storage, bus = _fake_backends()
+        self._workdir = workdir
+        storage, bus = fake_backends(self)
         app = create_app(
             storage=storage,
             message_bus=bus,
@@ -994,6 +972,198 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         # cause is what has to come through.
         self.assertNotIn("TaskGroup", detail)
 
+    def test_management_resolves_session_declarations_once(self) -> None:
+        """Cold and warm refreshes each traverse one session declaration."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        specs = [
+            MCPClient(
+                name=f"server_{i}",
+                is_stateful=False,
+                enabled=i != 1,
+                mcp_config={"type": "http_mcp", "url": "https://mcp.invalid"},
+            )
+            for i in range(5)
+        ]
+        with (
+            patch.object(workspace, "default_mcps", specs),
+            patch.object(
+                workspace,
+                "_declared_specs",
+                # pylint: disable-next=protected-access
+                wraps=workspace._declared_specs,
+            ) as declarations,
+            patch.object(MCPClient, "list_all_raw_tools", return_value=[]),
+        ):
+            for _ in range(2):
+                declarations.reset_mock()
+                response = self._client.get(
+                    "/workspace/mcp",
+                    params={**self._scope, "include_disabled": True},
+                    headers=HEADERS,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    [
+                        (row["name"], row["is_healthy"])
+                        for row in response.json()
+                    ],
+                    [(spec.name, spec.enabled) for spec in specs],
+                )
+                declarations.assert_called_once_with(
+                    self._scope["agent_id"],
+                    self._scope["session_id"],
+                )
+
+    def test_pause_offline_server_and_retry_failed_save(self) -> None:
+        """An offline server stays manageable across a failed save."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        server = MCPClient(
+            name="offline",
+            is_stateful=True,
+            mcp_config={"type": "http_mcp", "url": "https://mcp.invalid"},
+        )
+        params = {**self._scope, "include_disabled": True}
+
+        def pause() -> int:
+            return self._client.patch(
+                "/workspace/mcp/offline",
+                params=self._scope,
+                json={"enabled": False},
+                headers=HEADERS,
+            ).status_code
+
+        def status_view() -> tuple:
+            (row,) = self._client.get(
+                "/workspace/mcp",
+                params=params,
+                headers=HEADERS,
+            ).json()
+            return row["name"], row["enabled"], row["is_healthy"], row["tools"]
+
+        with (
+            patch.object(workspace, "default_mcps", [server]),
+            patch.object(
+                MCPClient,
+                "connect",
+                AsyncMock(side_effect=RuntimeError("offline")),
+            ) as connect,
+        ):
+            with patch.object(
+                workspace.get_backend(),
+                "write_file_atomic",
+                AsyncMock(side_effect=OSError("disk full")),
+            ):
+                self.assertEqual(pause(), 500)
+            self.assertEqual(status_view(), ("offline", True, False, []))
+            self.assertEqual((pause(), pause()), (204, 204))
+            self.assertEqual(status_view(), ("offline", False, False, []))
+            connect.assert_awaited_once_with()
+
+    def test_paused_catalog_survives_failed_discovery_and_restart(
+        self,
+    ) -> None:
+        """Paused tools keep their descriptions and current selections."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        config = MCPClient(
+            name="files",
+            is_stateful=False,
+            mcp_config={"type": "http_mcp", "url": "https://mcp.invalid"},
+        )
+        tools = [
+            mcp_types.Tool(name=name, description=name, inputSchema={})
+            for name in ("read", "write")
+        ]
+
+        def list_row() -> dict:
+            response = self._client.get(
+                "/workspace/mcp",
+                params={**self._scope, "include_disabled": True},
+                headers=HEADERS,
+            )
+            self.assertEqual(response.status_code, 200)
+            (row,) = response.json()
+            return row
+
+        def pause() -> None:
+            response = self._client.patch(
+                "/workspace/mcp/files",
+                params=self._scope,
+                json={"enabled": False},
+                headers=HEADERS,
+            )
+            self.assertEqual(response.status_code, 204)
+
+        with (
+            patch.object(workspace, "default_mcps", [config]),
+            patch.object(
+                MCPClient,
+                "list_all_raw_tools",
+                AsyncMock(
+                    side_effect=[tools[:1], tools, RuntimeError("offline")],
+                ),
+            ) as discovery,
+        ):
+            self.assertEqual(
+                [t["raw_name"] for t in list_row()["tools"]],
+                ["read"],
+            )
+            update = self._client.patch(
+                "/workspace/mcp/files/tools",
+                params=self._scope,
+                json={"tool_name": "write", "enabled": False},
+                headers=HEADERS,
+            )
+            self.assertEqual(update.status_code, 204)
+            self.assertFalse(list_row()["is_healthy"])
+            pause()
+            self._client.portal.call(workspace.close)
+            self._client.portal.call(workspace.initialize)
+            row = list_row()
+            self.assertEqual(
+                (
+                    row["enabled"],
+                    row["tool_catalog_available"],
+                    row["tool_catalog_read_only"],
+                    row["tools"],
+                    discovery.await_count,
+                ),
+                (
+                    False,
+                    True,
+                    True,
+                    [
+                        {
+                            "name": "mcp__files__read",
+                            "raw_name": "read",
+                            "description": "read",
+                            "enabled": True,
+                        },
+                        {
+                            "name": "mcp__files__write",
+                            "raw_name": "write",
+                            "description": "write",
+                            "enabled": False,
+                        },
+                    ],
+                    3,
+                ),
+            )
+
     def test_workspace_tool_toggle_management_view(self) -> None:
         """Disabled tools stay manageable but leave the default view."""
         added = self._client.post(
@@ -1071,6 +1241,7 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                             "headers": None,
                             "timeout": 30.0,
                         },
+                        "enabled": True,
                         "enable_tools": None,
                         "disable_tools": [raw.name],
                         "execution_timeout": None,
@@ -1078,6 +1249,7 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         "trust_annotations": True,
                         "is_healthy": True,
                         "tool_catalog_read_only": False,
+                        "tool_catalog_available": True,
                         "tools": [
                             {
                                 "name": (
@@ -1104,6 +1276,7 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                                 "headers": None,
                                 "timeout": 30.0,
                             },
+                            "enabled": True,
                             "enable_tools": None,
                             "disable_tools": [raw.name],
                             "execution_timeout": None,
@@ -1111,6 +1284,7 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                             "trust_annotations": True,
                             "is_healthy": True,
                             "tool_catalog_read_only": False,
+                            "tool_catalog_available": True,
                             "tools": [],
                             "error": None,
                         },
@@ -1308,6 +1482,89 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         (response.status_code, item["is_healthy"], tools),
                         (200, True, expected),
                     )
+
+    def test_slow_handshake_preserves_peer_discovery_budget(self) -> None:
+        """A peer gets its own deadline and discovery runs outside the lock."""
+        workspace = self._client.portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        specs = [
+            MCPClient(
+                name=name,
+                is_stateful=True,
+                mcp_config={"type": "http_mcp", "url": "https://mcp.invalid"},
+            )
+            for name in ("slow", "fast")
+        ]
+        fast_discovered = asyncio.Event()
+
+        async def connect(client: MCPClient) -> None:
+            if client.name == "slow":
+                await asyncio.sleep(0.12)
+
+        async def discover(client: MCPClient) -> list[mcp_types.Tool]:
+            cached = await workspace.get_mcp_client(
+                client.name,
+                **self._scope,
+                connect_if_missing=False,
+                fallback_timeout=1,
+            )
+            self.assertIs(cached, client)
+            if client.name == "slow":
+                await asyncio.wait_for(fast_discovered.wait(), 1)
+            else:
+                fast_discovered.set()
+            return []
+
+        with (
+            patch.object(workspace, "default_mcps", specs),
+            patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.05),
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "list_all_raw_tools", discover),
+        ):
+            response = self._client.get(
+                "/workspace/mcp",
+                params={**self._scope, "include_disabled": True},
+                headers=HEADERS,
+            )
+            self.assertEqual(
+                (
+                    response.status_code,
+                    [
+                        (m["name"], m["is_healthy"], m["error"])
+                        for m in response.json()
+                    ],
+                ),
+                (200, [("slow", True, None), ("fast", True, None)]),
+            )
+
+    def test_busy_workspace_returns_list_timeout(self) -> None:
+        """Contention yields one request error without reporting MCP health."""
+        portal = self._client.portal
+        workspace = portal.call(
+            self._client.app.state.workspace_service.resolve,
+            "alice",
+            self._scope["agent_id"],
+            self._scope["session_id"],
+        )
+        lock = workspace._mcp_lock  # pylint: disable=protected-access
+        portal.call(lock.acquire)
+        try:
+            with patch.object(workspace_router, "DEFAULT_HTTP_TIMEOUT", 0.05):
+                response = self._client.get(
+                    "/workspace/mcp",
+                    params={**self._scope, "include_disabled": True},
+                    headers=HEADERS,
+                )
+            self.assertEqual(
+                (response.status_code, response.json()),
+                (503, {"detail": "MCP lookup timed out after 0.05 seconds."}),
+            )
+        finally:
+            portal.call(lock.release)
 
     def test_management_bounds_stalled_catalog(self) -> None:
         """Bound management discovery even without a finite HTTP timeout."""
@@ -1620,6 +1877,55 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         ).json()
         self.assertEqual([skill["name"] for skill in listed], ["gifgrep"])
 
+    def test_skill_requests_racing_agent_deletion(self) -> None:
+        """Reject late uploads but keep skill deletion idempotent."""
+        resolve = WorkspaceService.resolve
+
+        async def resolve_then_purge(
+            service: WorkspaceService,
+            user_id: str,
+            agent_id: str,
+            session_id: str,
+        ) -> Any:
+            """Delete the agent's skills right after the session check."""
+            workspace = await resolve(service, user_id, agent_id, session_id)
+            await workspace.purge_agent(agent_id=agent_id)
+            return workspace
+
+        content = SKILL_MD.encode("utf-8")
+        with patch.object(WorkspaceService, "resolve", resolve_then_purge):
+            response = self._client.post(
+                "/workspace/skill/upload",
+                params=self._scope,
+                headers=HEADERS,
+                data={
+                    "manifest": json.dumps(
+                        {
+                            "entries": [
+                                {
+                                    "path": "pack/SKILL.md",
+                                    "size": len(content),
+                                },
+                            ],
+                        },
+                    ),
+                },
+                files=[("files", ("SKILL.md", content, "text/markdown"))],
+            )
+            removed = self._client.delete(
+                "/workspace/skill/gifgrep",
+                params=self._scope,
+                headers=HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual((removed.status_code, removed.content), (204, b""))
+        agent_id = self._scope["agent_id"]
+        self.assertEqual(
+            list(Path(self._workdir).glob(f"**/skills/{agent_id}")),
+            [],
+        )
+
     def test_workspace_skill_library_install_still_works(self) -> None:
         """Installing a library skill still downloads its archive."""
         skill_id = self._install_skill("gifgrep").json()["id"]
@@ -1774,7 +2080,7 @@ class HubRegistrationTest(IsolatedAsyncioTestCase):
 
     def test_rejects_duplicate_hub_ids(self) -> None:
         """Two hubs sharing an id could not be told apart in the routes."""
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError) as ctx:
                 create_app(
