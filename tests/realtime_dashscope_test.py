@@ -1288,17 +1288,14 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
     async def _reject(
         self,
         agent: RealtimeAgent,
-        event_id: str,
+        event_id: str | None = None,
         **fault: str,
     ) -> None:
+        error_data = fault or {"type": "invalid_request_error"}
+        if event_id is not None:
+            error_data["event_id"] = event_id
         error = self.model._parse(
-            {
-                "type": "error",
-                "error": {
-                    "event_id": event_id,
-                    **(fault or {"type": "invalid_request_error"}),
-                },
-            },
+            {"type": "error", "error": error_data},
         )
         assert isinstance(error, me.ModelErrorEvent)
         with self.assertLogs("as", level="ERROR"):
@@ -1425,6 +1422,65 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
             await self._reject(agent, second, type="server_error")
             self.assertEqual(agent._reply_id, "r1")
             await self._fail_response(agent, "r1", first)
+
+    async def test_untagged_rejection_preserves_next_response(self) -> None:
+        """A rejected create cannot take the next response's confirmation."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await self._start_response(agent, "r1")
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await self._commit(agent)
+            await self._reject(agent)
+            third = await self._start_response(agent, "r3")
+            await self._reject(agent, third, type="server_error")
+            self.assertEqual(
+                [
+                    (e.reply_id, e.finished_reason)
+                    for e in agent.drain_events()
+                    if isinstance(e, ReplyEndEvent)
+                    and e.reply_id in ("r1", "r3")
+                ],
+                [
+                    ("r1", ReplyFinishedReason.INTERRUPTED),
+                    ("r3", ReplyFinishedReason.ERROR),
+                ],
+            )
+
+    async def test_untagged_rejection_preserves_active_response(self) -> None:
+        """Only the pending turn loses its transcription on rejection."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            first, _ = await self._two_requests(agent)
+            await self._response_event(agent, "response.created", "r1")
+            turns = list(agent._pending_user_turns)
+            self.assertEqual(len(turns), 2)
+            await self._reject(agent)
+            self.assertEqual(list(agent._pending_user_turns), turns[:1])
+            await self._fail_response(agent, "r1", first)
+
+    async def test_untagged_fault_preserves_pending_create(self) -> None:
+        """An active response failure cannot consume the next request."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            for fault in (
+                {"type": "server_error"},
+                {"type": "invalid_request_error", "code": "internal_error"},
+            ):
+                with self.subTest(fault=fault):
+                    _, second = await self._two_requests(agent)
+                    await self._response_event(agent, "response.created", "r1")
+                    await self._reject(agent, **fault)
+                    self.assertEqual(
+                        [
+                            e.finished_reason
+                            for e in agent.drain_events()
+                            if isinstance(e, ReplyEndEvent)
+                            and e.reply_id == "r1"
+                        ],
+                        [ReplyFinishedReason.ERROR],
+                    )
+                    await self._response_event(agent, "response.created", "r2")
+                    await self._fail_response(agent, "r2", second)
 
     async def test_rejected_first_create_preserves_second(self) -> None:
         """A rejected queue head never consumes a creation event."""

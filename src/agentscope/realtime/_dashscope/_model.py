@@ -619,6 +619,26 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             error.get("type") == "server_error" or code == "internal_error"
         )
         ready = self._session_ready.is_set()
+        recoverable = (
+            ready
+            and not server_error
+            and code != "COMMON_ERROR"
+            and event_id in (None, "")
+            and param in (None, "")
+            and self._may_be_image_error()
+        )
+        create_rejection = param == "response.create" or (
+            not param and error.get("type") == "invalid_request_error"
+        )
+        if (
+            not event_id
+            and self._pending_create_ids
+            and create_rejection
+            and not recoverable
+            and not server_error
+        ):
+            # A pending create can be rejected while an older reply streams.
+            event_id = self._pending_create_ids[0]
         if not ready:
             self._fail_session_setup(
                 f"DashScope session setup failed: {message}",
@@ -651,14 +671,6 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             ):
                 logger.warning("DashScope rejected an image: %s", message)
                 return None
-        recoverable = (
-            ready
-            and not server_error
-            and code != "COMMON_ERROR"
-            and event_id in (None, "")
-            and param in (None, "")
-            and self._may_be_image_error()
-        )
         untagged_create = not event_id and (
             param == "response.create" or (not param and not self._item_id)
         )
