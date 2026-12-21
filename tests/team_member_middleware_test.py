@@ -110,12 +110,12 @@ def _call(tool: str, **kwargs: Any) -> ChatResponse:
     )
 
 
-
 class _TourNote(BaseModel):
     """Structured output schema used by the structured-reply tests."""
 
     title: str
     day: str
+
 
 class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
     """The nudge / release / give-up decisions of the middleware."""
