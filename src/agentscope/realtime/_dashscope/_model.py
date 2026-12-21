@@ -9,7 +9,7 @@ from collections import deque, OrderedDict
 from dataclasses import dataclass
 from importlib.util import find_spec
 from io import BytesIO
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Literal, TypeAlias
 from urllib.parse import urlencode, urlsplit
 
 from pydantic import Field
@@ -26,14 +26,17 @@ _COMMIT_TIMEOUT_S = 5.0
 _MAX_JPEG_BYTES = 256 * 1024 // 4 * 3
 _IMAGE_INTERVAL_S = 1.0
 _REALTIME_PATH = "/api-ws/v1/realtime"
+_QueuedEvent: TypeAlias = (
+    me.ModelEvent | tuple[me.ResponseCreatedEvent, object] | None
+)
 
 
 @dataclass
 class _PendingCreate:
-    """Keep a stopped request in wire order until confirmed or rejected."""
+    """Keep the same interruption token through confirmation and delivery."""
 
     generation: int | None
-    interrupted: bool = False
+    token: object | None
 
 
 def _validate_jpeg(data: bytes) -> None:
@@ -143,7 +146,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self.parameters: DashScopeRealtimeModel.Parameters
         self._ws: Any = None
         self._reader: asyncio.Task | None = None
-        self._queue: asyncio.Queue[me.ModelEvent | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[_QueuedEvent] = asyncio.Queue()
         self._session_ready = asyncio.Event()
         self._session_setup_error: Exception | None = None
         self._buffer_has_audio = False
@@ -152,6 +155,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._image_event_ids: deque[str] = deque(maxlen=64)
         # Only outstanding requests need a turn. A tool follow-up has none.
         self._pending_creates: OrderedDict[str, _PendingCreate] = OrderedDict()
+        self._response_token = object()
         self.interrupt_pending_responses = self._interrupt_pending_responses
         self._confirmed_creates: deque[str] = deque(maxlen=64)
         self._active_create_id: str | None = None
@@ -259,10 +263,29 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     async def events(self) -> AsyncIterator[me.ModelEvent]:
         """Yield events until the session ends."""
         queue = self._queue
+        stopped_id: str | None = None
         while True:
             event = await queue.get()
             if event is None:
                 return
+            if isinstance(event, tuple):
+                event, token = event
+                if token is not self._response_token:
+                    stopped_id = event.item_id
+                    continue
+            if isinstance(event, me.ResponseCreatedEvent):
+                stopped_id = None
+            elif stopped_id is not None and isinstance(
+                event,
+                (
+                    me.AudioDeltaEvent,
+                    me.TranscriptDeltaEvent,
+                    me.ToolCallEvent,
+                    me.ResponseDoneEvent,
+                ),
+            ):
+                if event.item_id == stopped_id:
+                    continue
             yield event
 
     # ------------------------------------------------------------------
@@ -461,7 +484,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             event_id = f"event_{uuid.uuid4().hex}"
             if self._image_response_id == "" and submitted is not None:
                 self._image_response_id = event_id
-            self._pending_creates[event_id] = _PendingCreate(submitted)
+            self._pending_creates[event_id] = _PendingCreate(
+                submitted,
+                self._response_token,
+            )
             self._manual_commit_generation = None
             try:
                 await self._send(
@@ -478,10 +504,10 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         pending = self._pending_creates.pop(event_id, None)
         return pending.generation if pending else None
 
-    def _interrupt_pending_responses(self) -> None:
-        """Cancel unconfirmed replies when their IDs become available."""
-        for pending in self._pending_creates.values():
-            pending.interrupted = True
+    def _interrupt_pending_responses(self) -> bool:
+        """Invalidate both unconfirmed requests and queued confirmations."""
+        self._response_token = object()
+        return self._active_create_id is not None
 
     async def cancel_response(self) -> None:
         """Cancel the reply in flight, if any."""
@@ -555,7 +581,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     async def _read(
         self,
         websocket: Any,
-        queue: asyncio.Queue[me.ModelEvent | None],
+        queue: asyncio.Queue[_QueuedEvent],
     ) -> None:
         """Drain the WebSocket into the event queue until it closes."""
         try:
@@ -572,13 +598,17 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 except Exception:  # noqa: BLE001
                     logger.exception("DashScopeRealtimeModel: bad frame")
                     continue
-                if (
-                    isinstance(event, me.ResponseCreatedEvent)
-                    and self._cancelled
+                # Only tag client requests. A server VAD reply may already
+                # be queued behind its own speech_started event.
+                if self._active_create_id is not None and isinstance(
+                    event,
+                    me.ResponseCreatedEvent,
                 ):
-                    await self._send({"type": "response.cancel"})
-                    continue
-                if event is not None:
+                    if self._cancelled:
+                        await self._send({"type": "response.cancel"})
+                    else:
+                        queue.put_nowait((event, self._response_token))
+                elif event is not None:
                     queue.put_nowait(event)
         except Exception as exc:  # noqa: BLE001
             logger.error("DashScopeRealtimeModel: connection lost: %s", exc)
@@ -651,7 +681,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                     self._manual_commit_generation = None
                 for pending in self._pending_creates.values():
                     if pending.generation == submitted:
-                        pending.interrupted = True
+                        pending.token = None
                 return me.TurnRejectedEvent(
                     code=code,
                     message=message,
@@ -744,7 +774,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                     request, pending = self._pending_creates.popitem(
                         last=False,
                     )
-                    self._cancelled = pending.interrupted
+                    self._cancelled = pending.token is not self._response_token
                     self._active_create_id = request
                     self._confirmed_creates.append(request)
                 if self._image_response_id == (self._active_create_id or ""):

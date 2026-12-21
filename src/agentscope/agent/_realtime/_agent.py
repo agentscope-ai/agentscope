@@ -1012,13 +1012,13 @@ class RealtimeAgent:
         """
         # Leave the ACK waiter alive so a late ACK cannot settle a new turn.
         self._commit_token = None
-        if self.model.interrupt_pending_responses is not None:
-            self.model.interrupt_pending_responses()
+        interrupt_pending = self.model.interrupt_pending_responses
+        cancel_pending = interrupt_pending is not None and interrupt_pending()
         if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
             await self._interrupt_live_speech()
             return
         async with self._barge_lock:
-            await self._barge_in_locked()
+            await self._barge_in_locked(cancel_pending)
 
     async def _interrupt_live_speech(self) -> None:
         """Stop Live speech without cancelling delegated backend work."""
@@ -1033,7 +1033,7 @@ class RealtimeAgent:
                 ReplyFinishedReason.INTERRUPTED,
             )
 
-    async def _barge_in_locked(self) -> None:
+    async def _barge_in_locked(self, cancel_pending: bool) -> None:
         """Body of :meth:`_barge_in`, run under the lock."""
         active_reply = self._reply
         if self._transport is not None and self._audio_pending:
@@ -1043,7 +1043,8 @@ class RealtimeAgent:
             self._audio_pending = False
 
         if self._connected and (
-            active_reply is not None
+            cancel_pending
+            or active_reply is not None
             or self._reply_id in self._background_tools
         ):
             await self.model.cancel_response()

@@ -1187,6 +1187,118 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 ),
             )
 
+    async def _interrupt_queued_reply(self, count: int) -> None:
+        """Pause the downlink while the reader queues part of a reply."""
+        agent = self._local_agent()
+        transport = Mock(spec=TransportBase)
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+        finished = asyncio.Event()
+        handle = agent._on_model_event
+
+        async def delayed(event: me.ModelEvent) -> None:
+            if isinstance(event, me.InputTranscriptionFailedEvent):
+                paused.set()
+                await resume.wait()
+                return
+            await handle(event)
+            if (
+                isinstance(event, me.ResponseDoneEvent)
+                and event.item_id == "r2"
+            ):
+                finished.set()
+
+        async def read_frames(frames: list[str]) -> None:
+            for frame in frames:
+                self.socket.incoming.put_nowait(frame)
+            while not self.socket.incoming.empty():
+                await asyncio.sleep(0)
+
+        old = [
+            '{"type":"response.created","response":{"id":"r1"}}',
+            '{"type":"response.audio_transcript.delta","delta":"old"}',
+            '{"type":"response.audio.delta","delta":"YWI="}',
+            '{"type":"response.function_call_arguments.done",'
+            '"call_id":"c1","name":"stopped","arguments":"{}"}',
+            '{"type":"response.done","response":{"id":"r1"}}',
+        ]
+        new = [
+            '{"type":"response.created","response":{"id":"r2"}}',
+            '{"type":"response.audio_transcript.delta","delta":"new"}',
+            '{"type":"response.audio.delta","delta":"Y2Q="}',
+            '{"type":"response.done","response":{"id":"r2"}}',
+        ]
+        async with agent:
+            agent._transport = transport
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            user = agent._user_turn
+            assert user is not None
+            self._stage_image()
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            self.socket.incoming.put_nowait(
+                '{"type":"input_audio_buffer.committed","item_id":"u1"}',
+            )
+            await asyncio.wait_for(self.socket.response_requested.wait(), 1)
+            with patch.object(agent, "_on_model_event", delayed):
+                self.model._queue.put_nowait(
+                    me.InputTranscriptionFailedEvent(),
+                )
+                await asyncio.wait_for(paused.wait(), 1)
+                await asyncio.wait_for(read_frames(old[:count]), 1)
+                self.assertEqual(self.model._queue.qsize(), count)
+                await agent.interrupt()
+                await agent.interrupt()
+                self.assertEqual(
+                    self._sent().count({"type": "response.cancel"}),
+                    int(count < len(old)),
+                )
+                self.socket.incoming.put_nowait(
+                    '{"type":"conversation.item.input_audio_transcription.'
+                    'completed","item_id":"u1","transcript":"question"}',
+                )
+                await asyncio.wait_for(read_frames(old[count:]), 1)
+                await self.model.request_response()
+                await asyncio.wait_for(read_frames(new), 1)
+                resume.set()
+                await asyncio.wait_for(finished.wait(), 1)
+            transport.send_audio.assert_awaited_once_with(b"cd", "r2")
+            self.assertEqual(
+                [(m.id, m.get_text_content()) for m in agent.state.context],
+                [(user.reply_id, "question"), ("r2", "new")],
+            )
+            self.assertFalse(
+                any(
+                    getattr(e, "reply_id", "") == "r1"
+                    for e in agent.drain_events()
+                ),
+            )
+
+    async def test_interrupt_before_queued_reply_reaches_agent(self) -> None:
+        """Stop a queued creation, its deltas or a fully buffered reply."""
+        for count in (1, 3, 5):
+            with self.subTest(queued=count):
+                self.socket = self.connect.return_value = _OpenSocket()
+                await self._interrupt_queued_reply(count)
+
+    async def test_queued_server_reply_survives_speech_start(self) -> None:
+        """A delayed speech_started must not cancel its own VAD reply."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            for frame in (
+                '{"type":"input_audio_buffer.speech_started","item_id":"u1"}',
+                '{"type":"input_audio_buffer.speech_stopped","item_id":"u1"}',
+                '{"type":"input_audio_buffer.committed","item_id":"u1"}',
+                '{"type":"response.created","response":{"id":"r1"}}',
+                '{"type":"response.audio_transcript.delta","delta":"answer"}',
+            ):
+                self.socket.incoming.put_nowait(frame)
+            while True:
+                event = (await asyncio.wait_for(agent._out.get(), 1)).event
+                if isinstance(event, TextBlockDeltaEvent):
+                    break
+            self.assertEqual((event.reply_id, event.delta), ("r1", "answer"))
+            self.assertEqual(self._sent(), [])
+
     async def test_interrupt_during_commit_send(self) -> None:
         """A stop during socket backpressure also suppresses the reply."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())

@@ -71,8 +71,8 @@ class RealtimeModelBase(ABC):
     supports_image_input: bool = False
     """Whether this adapter and model accept image snapshots."""
 
-    interrupt_pending_responses: Callable[[], None] | None = None
-    """Mark unconfirmed response requests as stopped on interruption."""
+    interrupt_pending_responses: Callable[[], bool] | None = None
+    """Invalidate queued replies and report whether one needs cancellation."""
 
     input_buffer_generation: int = 0
     """Increment when a new input buffer invalidates queued snapshots."""
