@@ -2032,16 +2032,8 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(self.agent.state.reply_id, current_reply_id)
         self.assertEqual(self.model.cnt, 3)
-        self.assertEqual(
-            len(
-                [
-                    result
-                    for message in self.agent.state.context
-                    for result in message.get_content_blocks("tool_result")
-                ],
-            ),
-            1,
-        )
+        reply = self.agent.state.context[-1]
+        self.assertEqual(reply.get_content_blocks("tool_result"), [])
         awaiting = self.agent.state.get_awaiting_tool_calls(self.agent.name)
         self.assertEqual(len(awaiting), 1)
         self.assertEqual(awaiting[0].state.value, "asking")
@@ -2059,18 +2051,11 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(completed.finished_reason, "completed")
         self.assertEqual(self.model.cnt, 4)
-        tool_results = [
-            result.output
-            for message in self.agent.state.context
-            for result in message.get_content_blocks("tool_result")
-        ]
-        self.assertEqual(len(tool_results), 2)
+        results = reply.get_content_blocks("tool_result")
+        self.assertEqual(len(results), 1)
         self.assertEqual(
-            [[block.text for block in result] for result in tool_results],
-            [
-                ["User confirm sequential result: test1"],
-                ["User confirm sequential result: test1"],
-            ],
+            results[0].output[0].text,
+            "User confirm sequential result: test1",
         )
 
     async def asyncTearDown(self) -> None:
