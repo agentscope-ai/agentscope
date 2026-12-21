@@ -106,7 +106,18 @@ def init(
             context overrides take precedence. By default, tracing is
             enabled only in the current context and its descendants.
             Later calls with False do not undo a process-wide opt-in.
+            Spans use the startup run ID unless a context sets its own.
+
+    Raises:
+        ValueError: If process-wide tracing would use multiple AgentScope
+            tracing endpoints.
     """
+    endpoint = tracing_url
+    if not endpoint and studio_url:
+        endpoint = studio_url.rstrip("/") + "/v1/traces"
+    if endpoint:
+        # Reject known conflicts before changing the run or registering it.
+        _config.check_trace_endpoint(endpoint, global_trace_enabled)
 
     if project:
         _config.project = project
@@ -149,18 +160,12 @@ def init(
 
         _equip_as_studio_hooks(studio_url)
 
-    if tracing_url:
-        endpoint = tracing_url
-    else:
-        endpoint = studio_url.strip("/") + "/v1/traces" if studio_url else None
-
     if endpoint:
-        from .tracing import setup_tracing
-
-        setup_tracing(endpoint=endpoint)
-        if global_trace_enabled:
-            _config.trace_enabled_by_default = True
-        else:
+        tracing.setup_tracing(
+            endpoint=endpoint,
+            global_trace_enabled=global_trace_enabled,
+        )
+        if not global_trace_enabled:
             _config.trace_enabled = True
 
 

@@ -21,7 +21,8 @@ class _ConfigCls:
         self._project = project
         self._name = name
         self._trace_enabled = trace_enabled
-        self.trace_enabled_by_default = False
+        self.trace_endpoints: frozenset[str] = frozenset()
+        self.default_trace_run_id: str | None = None
 
     @property
     def run_id(self) -> str:
@@ -63,10 +64,30 @@ class _ConfigCls:
         """Set the run name."""
         self._name.set(value)
 
+    def check_trace_endpoint(
+        self,
+        endpoint: str,
+        global_enabled: bool,
+    ) -> None:
+        """Keep process-wide tracing on one AgentScope collector."""
+        if not global_enabled and self.default_trace_run_id is None:
+            return
+        if self.trace_endpoints - {endpoint}:
+            raise ValueError(
+                "Process-wide tracing requires a single tracing endpoint.",
+            )
+
+    @property
+    def trace_run_id(self) -> str:
+        """Use the startup run for spans without a context-local run ID."""
+        if self.default_trace_run_id is None:
+            return self.run_id
+        return self._run_id.get(self.default_trace_run_id)
+
     @property
     def trace_enabled(self) -> bool:
         """Use the process default unless this context overrides it."""
-        return self._trace_enabled.get(self.trace_enabled_by_default)
+        return self._trace_enabled.get(self.default_trace_run_id is not None)
 
     @trace_enabled.setter
     def trace_enabled(self, value: bool) -> None:

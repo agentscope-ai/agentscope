@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """The tracing interface class in agentscope."""
+from threading import Lock
 from typing import TYPE_CHECKING
+
+from .. import _config
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
@@ -8,13 +11,33 @@ else:
     Tracer = "Tracer"
 
 
-def setup_tracing(endpoint: str) -> None:
+_setup_lock = Lock()
+
+
+def setup_tracing(
+    endpoint: str,
+    *,
+    global_trace_enabled: bool = False,
+) -> None:
     """Set up the AgentScope tracing by configuring the endpoint URL.
 
     Args:
         endpoint (`str`):
             The endpoint URL for the tracing exporter.
+        global_trace_enabled (`bool`):
+            Enable tracing in fresh contexts using the current run ID.
     """
+    with _setup_lock:
+        _config.check_trace_endpoint(endpoint, global_trace_enabled)
+        if endpoint not in _config.trace_endpoints:
+            _register_exporter(endpoint)
+            _config.trace_endpoints |= {endpoint}
+        if global_trace_enabled:
+            _config.default_trace_run_id = _config.run_id
+
+
+def _register_exporter(endpoint: str) -> None:
+    """Attach one processor to the process-wide OpenTelemetry provider."""
     # Lazy import
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
@@ -36,6 +59,9 @@ def setup_tracing(endpoint: str) -> None:
         tracer_provider = TracerProvider()
         tracer_provider.add_span_processor(span_processor)
         trace.set_tracer_provider(tracer_provider)
+        if trace.get_tracer_provider() is not tracer_provider:
+            tracer_provider.shutdown()
+            raise RuntimeError("Could not install the tracing provider.")
 
 
 def _get_tracer() -> Tracer:

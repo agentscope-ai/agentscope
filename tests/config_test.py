@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 """Unittests for the config module."""
 import asyncio
+import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import Context
+from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -14,6 +18,8 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 
 import agentscope
 from agentscope import _config
+from agentscope.agent import AgentBase
+from agentscope.message import Msg
 
 
 result = {}
@@ -55,82 +61,202 @@ def sync_task(field: str) -> None:
         result["value"] = None
 
 
-class ConfigTest(IsolatedAsyncioTestCase):
-    """Unittests for the config module."""
+class TracingSetupTest(IsolatedAsyncioTestCase):
+    """Exercise real processor registration with an in-memory exporter."""
+
+    endpoint = "https://a.test/v1/traces"
+    other = "https://b.test/v1/traces"
+
+    def setUp(self) -> None:
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(vars(_config)))
+        stack.enter_context(patch("agentscope.setup_logger"))
+        provider = TracerProvider()
+        stack.callback(provider.shutdown)
+        self.external = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(self.external))
+        stack.enter_context(
+            patch(
+                "opentelemetry.trace.get_tracer_provider",
+                return_value=provider,
+            ),
+        )
+        stack.enter_context(
+            patch(
+                "opentelemetry.sdk.trace.export.BatchSpanProcessor",
+                SimpleSpanProcessor,
+            ),
+        )
+        self.exporter = InMemorySpanExporter()
+        self.make_exporter = stack.enter_context(
+            patch(
+                "opentelemetry.exporter.otlp.proto.http.trace_exporter."
+                "OTLPSpanExporter",
+                return_value=self.exporter,
+            ),
+        )
 
     def test_tracing_is_context_local_by_default(self) -> None:
         """An independent run must not start tracing after another init."""
         other_run = Context()
-        with (
-            patch.dict(vars(_config)),
-            patch("agentscope.tracing.setup_tracing"),
-            patch("agentscope.setup_logger"),
-        ):
-            other_run.run(agentscope.init, run_id="other")
-            agentscope.init(tracing_url="http://localhost:4318/v1/traces")
+        other_run.run(agentscope.init, run_id="other")
+        agentscope.init(tracing_url=self.endpoint)
 
-            self.assertTrue(_config.trace_enabled)
-            self.assertFalse(other_run.run(lambda: _config.trace_enabled))
-            self.assertFalse(Context().run(lambda: _config.trace_enabled))
+        self.assertTrue(_config.trace_enabled)
+        self.assertFalse(other_run.run(lambda: _config.trace_enabled))
+        self.assertFalse(Context().run(lambda: _config.trace_enabled))
 
     def test_global_tracing_requires_successful_setup(self) -> None:
         """Only a configured endpoint can enable process-wide tracing."""
-        with (
-            patch.dict(vars(_config)),
-            patch("agentscope.setup_logger"),
-            patch("agentscope.tracing.setup_tracing") as setup,
-        ):
-            agentscope.init(global_trace_enabled=True)
-            setup.assert_not_called()
-            self.assertFalse(_config.trace_enabled)
+        agentscope.init(global_trace_enabled=True)
+        self.make_exporter.assert_not_called()
+        self.assertFalse(_config.trace_enabled)
 
-            setup.side_effect = RuntimeError("setup failed")
-            with self.assertRaisesRegex(RuntimeError, "setup failed"):
-                agentscope.init(
-                    tracing_url="http://localhost:4318/v1/traces",
-                    global_trace_enabled=True,
-                )
-            self.assertFalse(Context().run(lambda: _config.trace_enabled))
+        self.make_exporter.side_effect = RuntimeError("setup failed")
+        with self.assertRaisesRegex(RuntimeError, "setup failed"):
+            agentscope.init(
+                tracing_url=self.endpoint,
+                global_trace_enabled=True,
+            )
+        self.assertFalse(Context().run(lambda: _config.trace_enabled))
+        self.make_exporter.side_effect = None
+        agentscope.init(tracing_url=self.other, global_trace_enabled=True)
+        self.assertTrue(Context().run(lambda: _config.trace_enabled))
+
+    def test_global_tracing_rejects_another_endpoint(self) -> None:
+        """Neither init nor direct setup may add a second collector."""
+        agentscope.init(tracing_url=self.endpoint, global_trace_enabled=True)
+        with self.assertRaises(ValueError):
+            Context().run(agentscope.init, tracing_url=self.other)
+        with self.assertRaises(ValueError):
+            agentscope.tracing.setup_tracing(self.other)
+        with patch("agentscope.requests.post") as post:
+            with self.assertRaises(ValueError):
+                agentscope.init(studio_url="https://b.test")
+            post.assert_not_called()
+        self.make_exporter.assert_called_once_with(endpoint=self.endpoint)
+
+    def test_provider_installation_failure_allows_retry(self) -> None:
+        """A rejected provider must not leave a registered endpoint."""
+        with (
+            patch("opentelemetry.trace.get_tracer_provider"),
+            patch("opentelemetry.trace.set_tracer_provider"),
+            self.assertRaisesRegex(RuntimeError, "tracing provider"),
+        ):
+            agentscope.init(
+                tracing_url=self.endpoint,
+                global_trace_enabled=True,
+            )
+        self.assertFalse(Context().run(lambda: _config.trace_enabled))
+        agentscope.init(tracing_url=self.other, global_trace_enabled=True)
+        self.assertTrue(Context().run(lambda: _config.trace_enabled))
+
+    def test_local_endpoints_prevent_global_tracing(self) -> None:
+        """Keep local multi-endpoint support but reject global promotion."""
+        agentscope.init(tracing_url=self.endpoint)
+        with self.assertRaises(ValueError):
+            agentscope.init(tracing_url=self.other, global_trace_enabled=True)
+        agentscope.init(tracing_url=self.other)
+        with self.assertRaises(ValueError):
+            agentscope.init(
+                tracing_url=self.endpoint,
+                global_trace_enabled=True,
+            )
+        self.assertFalse(Context().run(lambda: _config.trace_enabled))
+        self.assertEqual(
+            self.make_exporter.call_args_list,
+            [call(endpoint=self.endpoint), call(endpoint=self.other)],
+        )
+
+    def test_concurrent_setup_registers_one_processor(self) -> None:
+        """Concurrent initialization and promotion must reuse the exporter."""
+        setup = agentscope.tracing.setup_tracing
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(setup, [self.endpoint] * 8))
+        agentscope.init(tracing_url=self.endpoint, global_trace_enabled=True)
+        self.assertTrue(Context().run(lambda: _config.trace_enabled))
+        self.make_exporter.assert_called_once_with(endpoint=self.endpoint)
 
     async def test_tracing_in_fresh_context(self) -> None:
         """Process-wide tracing respects explicit context overrides."""
-        exporter = InMemorySpanExporter()
-        provider = TracerProvider()
-        self.addCleanup(provider.shutdown)
-        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        exporter = self.exporter
 
         @agentscope.tracing.trace(name="request")
         async def request() -> str:
             return "ok"
 
-        with (
-            patch.dict(vars(_config)),
-            patch(
-                "opentelemetry.trace.get_tracer_provider",
-                return_value=provider,
-            ),
-            patch("agentscope.tracing.setup_tracing"),
-            patch("agentscope.setup_logger"),
-        ):
-            # A provider installed by another library is not an opt-in.
-            await Context().run(asyncio.create_task, request())
-            self.assertEqual(len(exporter.get_finished_spans()), 0)
+        # A provider installed by another library is not an opt-in.
+        await Context().run(asyncio.create_task, request())
+        self.assertEqual(self.external.get_finished_spans(), ())
 
+        agentscope.init(tracing_url=self.endpoint, global_trace_enabled=True)
+        await Context().run(asyncio.create_task, request())
+        self.assertEqual(len(exporter.get_finished_spans()), 1)
+
+        _config.trace_enabled = False
+        await asyncio.create_task(request())
+        self.assertEqual(len(exporter.get_finished_spans()), 1)
+
+        sibling = Context()
+        sibling.run(agentscope.init, run_id="sibling")
+        await sibling.run(asyncio.create_task, request())
+        self.assertEqual(len(exporter.get_finished_spans()), 2)
+
+    async def test_studio_run_id_in_fresh_contexts(self) -> None:
+        """Use the registered run for spans unless the request sets one."""
+
+        class Agent(AgentBase):
+            """An agent with a traced reply."""
+
+            @agentscope.tracing.trace_reply
+            async def reply(self) -> Msg:
+                """Return a local response."""
+                return Msg("assistant", "ok", "assistant")
+
+            async def observe(self, msg: Msg | list[Msg] | None) -> None:
+                """Observation is outside this test."""
+                raise NotImplementedError()
+
+            async def handle_interrupt(
+                self,
+                *args: Any,
+                **kwargs: Any,
+            ) -> Msg:
+                """Interruption is outside this test."""
+                raise NotImplementedError()
+
+        original = Context().run(lambda: _config.run_id)
+        with (
+            patch("agentscope.requests.post") as post,
+            patch("agentscope.agent.StudioUserInput"),
+            patch("agentscope.agent.UserAgent.override_class_input_method"),
+            patch("agentscope._equip_as_studio_hooks"),
+        ):
             agentscope.init(
-                tracing_url="http://localhost:4318/v1/traces",
+                studio_url="https://a.test",
+                run_id="startup",
                 global_trace_enabled=True,
             )
-            await Context().run(asyncio.create_task, request())
-            self.assertEqual(len(exporter.get_finished_spans()), 1)
+        registered = post.call_args.kwargs["json"]["id"]
+        self.assertEqual(registered, "startup")
+        self.assertEqual(Context().run(lambda: _config.run_id), original)
+        for run_id in [None, "request", None]:
+            ctx = Context()
+            ctx.run(agentscope.init, run_id=run_id)
+            await ctx.run(asyncio.create_task, Agent().reply())
 
-            _config.trace_enabled = False
-            await asyncio.create_task(request())
-            self.assertEqual(len(exporter.get_finished_spans()), 1)
+        self.assertEqual(
+            [
+                json.loads(span.attributes["gen_ai.conversation.id"])
+                for span in self.exporter.get_finished_spans()
+            ],
+            [registered, "request", registered],
+        )
 
-            sibling = Context()
-            sibling.run(agentscope.init, run_id="sibling")
-            await sibling.run(asyncio.create_task, request())
-            self.assertEqual(len(exporter.get_finished_spans()), 2)
+
+class ConfigTest(IsolatedAsyncioTestCase):
+    """Unittests for the config module."""
 
     async def test_config_attributes(self) -> None:
         """Test the config attributes."""
