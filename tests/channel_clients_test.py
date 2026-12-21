@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 from pydantic import BaseModel
+from utils import AnyString
 
 from agentscope.app._router._channel import update_channel
 from agentscope.app._router._schema import UpdateChannelRequest
@@ -30,7 +31,7 @@ from agentscope.app.channel import (
     ChannelStatus,
     ChannelTypeRegistry,
 )
-from agentscope.app.channel._base import LIVENESS_TTL_SECS
+from agentscope.app.channel._base import _EVENT_ADAPTER, LIVENESS_TTL_SECS
 from agentscope.app.channel._approval import (
     ChannelApprovalRecord,
     forget_approval,
@@ -52,8 +53,11 @@ from agentscope.app.storage import (
 )
 from agentscope.event import (
     EventType,
+    ExternalExecutionResultEvent,
     ReplyStartEvent,
     RequireUserConfirmEvent,
+    ToolResultEndEvent,
+    ToolResultTextDeltaEvent,
     UserInterruptEvent,
 )
 from agentscope.message import (
@@ -61,6 +65,8 @@ from agentscope.message import (
     TextBlock,
     ToolCallBlock,
     ToolCallState,
+    ToolResultBlock,
+    ToolResultState,
     UserMsg,
 )
 from agentscope.state import AgentState
@@ -552,6 +558,70 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
                 reply_id="reply-1",
             ),
             "requester-1",
+        )
+
+    async def test_external_result_reaches_the_reply_once(self) -> None:
+        """The resumed run streams the output its receipt already holds."""
+        clients = self._clients(InMemoryMessageBus())
+
+        async def events() -> AsyncIterator[dict]:
+            for event in (
+                ExternalExecutionResultEvent(
+                    reply_id="reply-1",
+                    execution_results=[
+                        ToolResultBlock(
+                            id="tool-1",
+                            name="AskUser",
+                            output="Yes",
+                            state=ToolResultState.SUCCESS,
+                        ),
+                    ],
+                ),
+                ToolResultTextDeltaEvent(
+                    reply_id="reply-1",
+                    tool_call_id="tool-1",
+                    delta="Yes",
+                ),
+                ToolResultEndEvent(
+                    reply_id="reply-1",
+                    tool_call_id="tool-1",
+                    state=ToolResultState.SUCCESS,
+                ),
+            ):
+                yield event.model_dump(mode="json")
+
+        reply = AssistantMsg(name="assistant", content=[], id="reply-1")
+        async for raw in clients._approval_events(
+            events(),
+            channel_id="chan-1",
+            chat_id="chat-1",
+            agent_id="agent-x",
+            session_id="s-1",
+        ):
+            reply.append_event(_EVENT_ADAPTER.validate_python(raw))
+
+        self.assertListEqual(
+            [block.model_dump() for block in reply.content],
+            [
+                {
+                    "type": "tool_result",
+                    "id": "tool-1",
+                    "name": "AskUser",
+                    "output": [
+                        {
+                            "type": "text",
+                            "text": "Yes",
+                            "id": AnyString(),
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                        },
+                    ],
+                    "state": "success",
+                    "metadata": {},
+                    "created_at": AnyString(),
+                    "finished_at": AnyString(),
+                },
+            ],
         )
 
     async def test_reply_end_waits_for_persistence_to_remove_requester(
