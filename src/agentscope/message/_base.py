@@ -621,20 +621,20 @@ class Msg(BaseModel):
                         b.state = ToolCallState.SUBMITTED
 
             case EventType.EXTERNAL_EXECUTION_RESULT:
-                # Skip results whose tool_call already has a tool_result
-                # (e.g. late arrival after an interrupt).
+                # Skip late receipts and let TOOL_RESULT_END finish any
+                # streamed result after the agent validates the receipt.
                 existing_ids = {
                     b.id
                     for b in self.content
                     if isinstance(b, ToolResultBlock)
                 }
                 for result in event.execution_results:
+                    if result.id in existing_ids:
+                        continue
                     call_block = self._find_block("tool_call", result.id)
                     if call_block is not None:
                         assert isinstance(call_block, ToolCallBlock)
                         call_block.state = ToolCallState.FINISHED
-                    if result.id in existing_ids:
-                        continue
                     if result.finished_at is None:
                         result.finished_at = event.created_at
                     self.content.append(result)
