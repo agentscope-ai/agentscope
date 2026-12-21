@@ -1449,7 +1449,7 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
             self.assertEqual(agent._reply_id, "r1")
             await self._fail_response(agent, "r1", first)
 
-    async def test_untagged_rejection_preserves_next_response(self) -> None:
+    async def test_create_param_preserves_next_response(self) -> None:
         """A rejected create cannot take the next response's confirmation."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
         async with agent:
@@ -1460,7 +1460,7 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
                 self._sent().count({"type": "response.cancel"}),
                 1,
             )
-            await self._reject(agent)
+            await self._reject(agent, param="response.create")
             third = await self._start_response(agent, "r3")
             await self._reject(agent, third, type="server_error")
             self.assertEqual(
@@ -1471,7 +1471,7 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
                 ],
             )
 
-    async def test_untagged_rejection_preserves_active_response(self) -> None:
+    async def test_create_param_preserves_active_response(self) -> None:
         """Only the pending turn loses its transcription on rejection."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
         async with agent:
@@ -1479,7 +1479,7 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
             await self._response_event(agent, "response.created", "r1")
             turns = list(agent._pending_user_turns)
             self.assertEqual(len(turns), 2)
-            await self._reject(agent)
+            await self._reject(agent, param="response.create")
             self.assertEqual(list(agent._pending_user_turns), turns[:1])
             await self._fail_response(agent, "r1", first)
 
@@ -1537,11 +1537,16 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
                     await self._response_event(agent, "response.created", "r1")
                     await self._fail_response(agent, "r1", requests[survivor])
 
-    async def test_ambiguous_rejection_forces_reconnect(self) -> None:
-        """A late creation on the old socket cannot claim a new request."""
+    async def _check_ambiguous_rejection(self, *, cancel: bool) -> None:
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
         async with agent:
-            await self._two_requests(agent)
+            if cancel:
+                await self._start_response(agent, "r0")
+                await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+                await self._commit(agent)
+                self.assertIn({"type": "response.cancel"}, self._sent())
+            else:
+                await self._two_requests(agent)
             old = self.socket
             disconnected = asyncio.Event()
             mark = agent._mark_disconnected
@@ -1568,6 +1573,14 @@ class DashScopeResponseRejectionTest(_DashScopeSocketCase):
             await self._response_event(agent, "response.created", "r2")
             await self._fail_response(agent, "r2", third)
             self.assertEqual(self.connect.await_count, 2)
+
+    async def test_ambiguous_rejection_forces_reconnect(self) -> None:
+        """A late creation on the old socket cannot claim a new request."""
+        await self._check_ambiguous_rejection(cancel=False)
+
+    async def test_ambiguous_rejection_after_cancel(self) -> None:
+        """The sole pending create may still succeed if cancel failed."""
+        await self._check_ambiguous_rejection(cancel=True)
 
     async def test_reconnect_skips_already_queued_creation(self) -> None:
         """A delayed downlink must discard the old queue after reconnect."""
@@ -2716,14 +2729,8 @@ class DashScopeImageRequestTest(_DashScopeSocketCase):
         self.model._parse({"type": "input_audio_buffer.committed"})
         await ack
         await self.model.request_response()
-        generation = self.model.input_buffer_generation
-        self.assertEqual(
-            self.model._parse_error({"code": "COMMON_ERROR"}),
-            me.ModelErrorEvent(
-                code="COMMON_ERROR",
-                input_buffer_generation=generation + 1,
-            ),
-        )
+        with self.assertRaises(ModelDisconnectedError):
+            self.model._parse_error({"code": "COMMON_ERROR"})
 
     async def test_create_id_cannot_match_an_image(self) -> None:
         """Each response request must have its own non-image event ID."""
@@ -2872,7 +2879,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
         await self._check_late_transcript(ack_first=True)
 
     async def test_image_commit_ends_at_response_request(self) -> None:
-        """A failed create before response.created is still fatal."""
+        """An unscoped error cannot safely retire the pending create."""
         await self.model.connect("test", turn_detection_disabled=True)
         await self.model.push_audio(bytes(2))
         await self.model.push_image(self._jpeg())
@@ -2881,7 +2888,8 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
         self.model._parse({"type": "input_audio_buffer.committed"})
         await ack
         await self.model.request_response()
-        self._assert_unscoped_error_is_fatal()
+        with self.assertRaises(ModelDisconnectedError):
+            self.model._parse({"type": "error", "error": {}})
 
     async def test_new_speech_ends_previous_image_scope(self) -> None:
         """An older image awaiting ACK cannot mask rejected new audio."""
@@ -3049,12 +3057,12 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
         await self._check_streaming_reply(manual=True)
 
     async def test_rejected_create_releases_transcription(self) -> None:
-        """An untagged create rejection must not steal the next transcript."""
+        """A scoped create rejection must not steal the next transcript."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
         async with agent:
             first = await self._commit_image(agent)
             error = self.model._parse(
-                {"type": "error", "error": {"type": "invalid_request_error"}},
+                {"type": "error", "error": {"param": "response.create"}},
             )
             assert isinstance(error, me.ModelErrorEvent)
             with self.assertLogs("as", level="ERROR"):

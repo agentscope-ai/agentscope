@@ -651,14 +651,16 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 failure.recoverable = True
                 return failure
 
-        # Never guess which of several pending requests was rejected.
-        rejected = param == "response.create" or (
-            unscoped
-            and not server_error
-            and error.get("type") == "invalid_request_error"
-        )
-        if not request and rejected and len(self._pending_creates) == 1:
-            request = next(iter(self._pending_creates))
+        if not request and self._pending_creates:
+            if param == "response.create" and len(self._pending_creates) == 1:
+                request = next(iter(self._pending_creates))
+            elif unscoped or param == "response.create":
+                # Even a single create may still succeed if cancel failed.
+                # Late response.created frames carry no client request ID.
+                detail = message or code or error.get("type") or "unknown"
+                raise ModelDisconnectedError(
+                    f"Ambiguous DashScope response error: {detail}",
+                )
         if request in self._pending_creates:
             submitted = self._discard_create(request)
             if submitted is not None:
@@ -667,14 +669,6 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                     message=message,
                     generation=submitted,
                 )
-        elif not request and (unscoped or rejected):
-            # Late response.created frames have no client ID. Only a new
-            # socket can restore ordering after an ambiguous rejection.
-            if len(self._pending_creates) > 1:
-                raise ModelDisconnectedError(
-                    f"Cannot match pending DashScope responses: {message}",
-                )
-            self._pending_creates.clear()
 
         if "image/jpeg" in self.card.input_types:
             self._advance_input_buffer()
