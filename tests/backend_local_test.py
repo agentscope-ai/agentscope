@@ -16,17 +16,22 @@ rely on a POSIX shell / POSIX-only utilities are skipped on Windows.
 
 import asyncio
 import os
+import socket
 import stat
 import sys
 import tempfile
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from agentscope.tool import BackendBase, ExecResult, LocalBackend
-from agentscope.tool._builtin._backend import _normalize_newlines
+from agentscope.tool._builtin._backend import (
+    _normalize_newlines,
+    _terminate_process_tree,
+)
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -184,6 +189,134 @@ class TestLocalBackendExec(IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.exit_code, -1)
         self.assertEqual(result.stderr, b"timed out")
+
+    async def test_cancelling_command_stops_its_child(self) -> None:
+        """A child holding the output pipes must exit on cancellation."""
+        loop = asyncio.get_running_loop()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.setblocking(False)
+            port = listener.getsockname()[1]
+            # The child connects when ready and exits if the test disconnects.
+            command = [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; subprocess.run(sys.argv[1:])",
+                sys.executable,
+                "-c",
+                "import socket, sys; addr = ('127.0.0.1', int(sys.argv[1])); "
+                "s = socket.create_connection(addr, 30); s.recv(1)",
+                str(port),
+            ]
+            task = asyncio.create_task(self.backend.exec_shell(command))
+            conn, _ = await asyncio.wait_for(loop.sock_accept(listener), 10)
+            with conn:
+                conn.setblocking(False)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+                # Windows can reset a socket when its owner is killed.
+                with suppress(ConnectionResetError):
+                    eof = await asyncio.wait_for(loop.sock_recv(conn, 1), 2)
+                    self.assertEqual(eof, b"")
+
+    async def test_windows_taskkill_targets_live_tree(self) -> None:
+        """Kill the tree once and never target a PID after exit."""
+        process = mock.Mock(pid=123, returncode=None, stdout=None, stderr=None)
+        process.wait = mock.AsyncMock(return_value=0)
+
+        async def finish_tree() -> int:
+            process.returncode = 1
+            return 0
+
+        killer = mock.Mock(wait=mock.AsyncMock(side_effect=finish_tree))
+        with (
+            patch.object(os, "name", "nt"),
+            patch.dict(os.environ, {"SystemRoot": r"D:\Windows"}),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                return_value=killer,
+            ) as spawn,
+        ):
+            await _terminate_process_tree(process)
+            await _terminate_process_tree(process)
+
+        spawn.assert_awaited_once_with(
+            os.path.join(r"D:\Windows", "System32", "taskkill.exe"),
+            "/F",
+            "/T",
+            "/PID",
+            "123",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=0x08000000,
+        )
+        process.kill.assert_not_called()
+        killer.kill.assert_not_called()
+
+    async def test_windows_taskkill_fallback(self) -> None:
+        """A failed or stalled taskkill must not block root cleanup."""
+        for failure in ("missing", "nonzero", "timeout"):
+            with self.subTest(failure=failure):
+                process = mock.Mock(
+                    pid=123,
+                    returncode=None,
+                    stdout=None,
+                    stderr=None,
+                    wait=mock.AsyncMock(return_value=1),
+                )
+                killer = mock.Mock(wait=mock.AsyncMock(return_value=1))
+                if failure == "timeout":
+                    killer.wait.side_effect = asyncio.Event().wait
+                with (
+                    patch.object(os, "name", "nt"),
+                    patch.object(
+                        asyncio,
+                        "create_subprocess_exec",
+                        return_value=killer,
+                    ) as spawn,
+                ):
+                    if failure == "missing":
+                        spawn.side_effect = FileNotFoundError
+                    async with asyncio.timeout(2):
+                        await _terminate_process_tree(process, grace=0.01)
+                spawn.assert_awaited_once()
+                self.assertEqual(
+                    killer.kill.call_count,
+                    int(failure == "timeout"),
+                )
+                process.kill.assert_called_once_with()
+                process.wait.assert_awaited_once()
+
+    async def test_windows_kill_denied_preserves_timeout(self) -> None:
+        """Report denied cleanup without losing the command timeout."""
+        process = mock.Mock(
+            pid=123,
+            returncode=None,
+            stdout=None,
+            stderr=None,
+            communicate=mock.AsyncMock(side_effect=TimeoutError),
+            wait=mock.AsyncMock(return_value=1),
+            kill=mock.Mock(side_effect=PermissionError("denied")),
+        )
+        with (
+            patch.object(os, "name", "nt"),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                side_effect=[process, FileNotFoundError],
+            ),
+            self.assertLogs("as", level="WARNING") as logs,
+        ):
+            result = await self.backend.exec_shell(["cmd"], timeout=1)
+        self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+        self.assertEqual(
+            logs.output,
+            ["WARNING:as:Cannot stop Windows PID 123: denied"],
+        )
 
     async def test_unsupported_event_loop_raises_runtime_error(self) -> None:
         """Test NotImplementedError from subprocess creation is wrapped."""

@@ -40,6 +40,7 @@ from ._transport import (
     AudioFrame,
     ControlFrame,
     ControlFrameType,
+    ImageFrame,
     LocalAudioTransport,
     TransportBase,
     TransportFrame,
@@ -66,6 +67,7 @@ __all__ = [
     "AudioFrame",
     "ControlFrame",
     "ControlFrameType",
+    "ImageFrame",
     "PlayoutPosition",
     # Turn taking
     "VADBase",
