@@ -74,6 +74,8 @@ def init(
     logging_level: str = "INFO",
     studio_url: str | None = None,
     tracing_url: str | None = None,
+    *,
+    global_trace_enabled: bool = False,
 ) -> None:
     """Initialize the agentscope library.
 
@@ -98,6 +100,12 @@ def init(
             OpenTelemetry tracing platforms like Arize-Phoenix and Langfuse.
             If not provided and `studio_url` is provided, it will send traces
             to the AgentScope Studio's tracing endpoint.
+        global_trace_enabled (`bool`, optional):
+            With a tracing or Studio URL, enable tracing by default across
+            the process, including requests in fresh contexts. Explicit
+            context overrides take precedence. By default, tracing is
+            enabled only in the current context and its descendants.
+            Later calls with False do not undo a process-wide opt-in.
     """
 
     if project:
@@ -150,7 +158,10 @@ def init(
         from .tracing import setup_tracing
 
         setup_tracing(endpoint=endpoint)
-        _config.trace_enabled_by_default = True
+        if global_trace_enabled:
+            _config.trace_enabled_by_default = True
+        else:
+            _config.trace_enabled = True
 
 
 __all__ = [

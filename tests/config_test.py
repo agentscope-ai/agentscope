@@ -58,8 +58,42 @@ def sync_task(field: str) -> None:
 class ConfigTest(IsolatedAsyncioTestCase):
     """Unittests for the config module."""
 
+    def test_tracing_is_context_local_by_default(self) -> None:
+        """An independent run must not start tracing after another init."""
+        other_run = Context()
+        with (
+            patch.dict(vars(_config)),
+            patch("agentscope.tracing.setup_tracing"),
+            patch("agentscope.setup_logger"),
+        ):
+            other_run.run(agentscope.init, run_id="other")
+            agentscope.init(tracing_url="http://localhost:4318/v1/traces")
+
+            self.assertTrue(_config.trace_enabled)
+            self.assertFalse(other_run.run(lambda: _config.trace_enabled))
+            self.assertFalse(Context().run(lambda: _config.trace_enabled))
+
+    def test_global_tracing_requires_successful_setup(self) -> None:
+        """Only a configured endpoint can enable process-wide tracing."""
+        with (
+            patch.dict(vars(_config)),
+            patch("agentscope.setup_logger"),
+            patch("agentscope.tracing.setup_tracing") as setup,
+        ):
+            agentscope.init(global_trace_enabled=True)
+            setup.assert_not_called()
+            self.assertFalse(_config.trace_enabled)
+
+            setup.side_effect = RuntimeError("setup failed")
+            with self.assertRaisesRegex(RuntimeError, "setup failed"):
+                agentscope.init(
+                    tracing_url="http://localhost:4318/v1/traces",
+                    global_trace_enabled=True,
+                )
+            self.assertFalse(Context().run(lambda: _config.trace_enabled))
+
     async def test_tracing_in_fresh_context(self) -> None:
-        """New contexts use the tracing default unless disabled locally."""
+        """Process-wide tracing respects explicit context overrides."""
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         self.addCleanup(provider.shutdown)
@@ -82,14 +116,20 @@ class ConfigTest(IsolatedAsyncioTestCase):
             await Context().run(asyncio.create_task, request())
             self.assertEqual(len(exporter.get_finished_spans()), 0)
 
-            agentscope.init(tracing_url="http://localhost:4318/v1/traces")
+            agentscope.init(
+                tracing_url="http://localhost:4318/v1/traces",
+                global_trace_enabled=True,
+            )
             await Context().run(asyncio.create_task, request())
             self.assertEqual(len(exporter.get_finished_spans()), 1)
 
             _config.trace_enabled = False
             await asyncio.create_task(request())
             self.assertEqual(len(exporter.get_finished_spans()), 1)
-            await Context().run(asyncio.create_task, request())
+
+            sibling = Context()
+            sibling.run(agentscope.init, run_id="sibling")
+            await sibling.run(asyncio.create_task, request())
             self.assertEqual(len(exporter.get_finished_spans()), 2)
 
     async def test_config_attributes(self) -> None:

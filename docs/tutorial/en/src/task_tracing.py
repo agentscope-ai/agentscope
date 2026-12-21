@@ -18,6 +18,23 @@ Setting Up
 
 .. note:: Connecting to the :ref:`studio` or third-party tracing endpoint should be done at the beginning of your application by the ``agentscope.init`` function.
 
+By default, tracing applies to the current context and tasks that inherit it.
+If your server handles requests in fresh contexts, you can enable tracing
+for the whole process at startup.
+
+.. code-block:: python
+
+    import agentscope
+
+    agentscope.init(
+        tracing_url="http://localhost:4318/v1/traces",
+        global_trace_enabled=True,
+    )
+
+This also covers independent runs in the same process. Leave the option off
+if those runs need isolation. Set ``run_id`` in each request context when
+you need a specific run ID.
+
 AgentScope Studio
 ---------------------------------------
 
