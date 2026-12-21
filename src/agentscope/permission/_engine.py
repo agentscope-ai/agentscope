@@ -2,7 +2,7 @@
 """Shared tool policy evaluation and approval dispatch."""
 import asyncio
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cache, partial
 from typing import Any, Awaitable, Callable, List, TYPE_CHECKING
 
@@ -30,13 +30,27 @@ from .._logging import logger
 
 if TYPE_CHECKING:
     from ..message import Msg
+    from ..state import AgentState
     from ..tool import ToolBase
 
 
 InstructionSource = str | Callable[[], Awaitable[str | ReviewInstructions]]
 
-ApprovalRecheck = Callable[[PermissionDecision], Awaitable[PermissionDecision]]
 _RuleInputs = Callable[[], list[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class ApprovalRecheck:
+    """Keep a grant and its original evidence together until dispatch."""
+
+    check: Callable[[PermissionDecision], Awaitable[PermissionDecision]]
+    authority: tuple | None = None
+
+    async def __call__(
+        self,
+        decision: PermissionDecision,
+    ) -> PermissionDecision:
+        return await self.check(decision)
 
 
 async def _instruction_fields(source: InstructionSource | None) -> dict:
@@ -204,19 +218,18 @@ class PermissionEngine:
                 rechecks is not None
                 and decision.behavior == PermissionBehavior.ALLOW
             ):
-                rechecks.append(
-                    partial(
-                        self._recheck_approval,
-                        tool=tool,
-                        tool_input=deepcopy(tool_input),
-                        identity=identity,
-                        basis=basis,
-                        authority=authority,
-                        authorization=authorization,
-                        instructions=instructions,
-                        reviewed_fields=reviewed_fields,
-                    ),
+                check = partial(
+                    self._recheck_approval,
+                    tool=tool,
+                    tool_input=deepcopy(tool_input),
+                    identity=identity,
+                    basis=basis,
+                    authority=authority,
+                    authorization=authorization,
+                    instructions=instructions,
+                    reviewed_fields=reviewed_fields,
                 )
+                rechecks.append(ApprovalRecheck(check, authority))
             return decision
         return self._resolve_pending(tool, decision)
 
@@ -616,18 +629,9 @@ class PermissionEngine:
                     current_instructions = await _instruction_fields(
                         instructions,
                     )
-                    current_authorization = (
-                        self.authorization_provider()
-                        if self.authorization_provider is not None
-                        else authorization
-                    )
-                    if (
-                        authority
-                        != self._authorization_basis(
-                            current_authorization,
-                        )
-                        or current_instructions != instruction_fields
-                    ):
+                    # _recheck_approval compares the original evidence after
+                    # the live tool checks, which can themselves suspend.
+                    if current_instructions != instruction_fields:
                         decision = replace(
                             decision,
                             message="Authorization changed during automatic "
@@ -677,21 +681,50 @@ class PermissionEngine:
         )
         return decision, authority
 
-    def dispatch_basis(self, *, auto_only: bool = False) -> tuple | None:
-        """Snapshot live policy and evidence, optionally only in AUTO."""
+    def _live_authority(self) -> tuple:
+        return self._authorization_basis(
+            self.authorization_provider()
+            if self.authorization_provider
+            else {},
+        )
+
+    def dispatch_basis(self, rechecks: list[ApprovalRecheck]) -> tuple | None:
+        """Snapshot the policy and reuse evidence captured by the grant."""
         context = (
             self.context_provider() if self.context_provider else self.context
         )
-        if auto_only and context.mode != PermissionMode.AUTO:
+        if context.mode != PermissionMode.AUTO:
             return None
-        authorization = (
-            self.authorization_provider()
-            if self.authorization_provider
-            else {}
-        )
-        return context.model_copy(deep=True), self._authorization_basis(
-            authorization,
-        )
+        authority = rechecks[-1].authority if rechecks else None
+        if authority is None:
+            authority = self._live_authority()
+        return context.model_copy(deep=True), authority
+
+    async def check_dispatch(
+        self,
+        state: "AgentState",
+        decision: PermissionDecision,
+        tool: "ToolBase",
+        identity: tuple,
+        basis: tuple | None,
+        confirmed: bool,
+    ) -> PermissionDecision:
+        """Validate the grant after the final asynchronous policy lookup."""
+        decision = await state.check_dispatch_policy(decision)
+        if decision.behavior != PermissionBehavior.ALLOW:
+            return decision
+        policy = state.effective_permission_context
+        if not confirmed and policy.mode == PermissionMode.AUTO:
+            if basis != (policy, self._live_authority()):
+                return replace(
+                    decision,
+                    behavior=PermissionBehavior.ASK
+                    if policy.interactive
+                    else PermissionBehavior.DENY,
+                    message="Authorization changed before tool dispatch",
+                    review=None,
+                )
+        return self.recheck_tool_identity(decision, tool, identity)
 
     def _authorization_basis(self, context: dict[str, Any]) -> tuple:
         """Snapshot original instructions and any mutable scope or media."""

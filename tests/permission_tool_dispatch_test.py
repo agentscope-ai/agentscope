@@ -454,6 +454,57 @@ class DispatchTest(IsolatedAsyncioTestCase):
                     ),
                 )
 
+    async def test_dispatch_reuses_review_evidence(self) -> None:
+        """Keep the final live check even when the policy lookup suspends."""
+        for direct, revoke in product((True, False), repeat=2):
+            with self.subTest(direct=direct, revoke=revoke):
+                calls = []
+
+                def render() -> str:
+                    calls.append(True)
+                    return "done"
+
+                reviewer = AsyncMock(return_value=_review())
+                agent = Agent(
+                    "agent",
+                    "Help",
+                    MockModel(),
+                    toolkit=Toolkit(
+                        tools=[FunctionTool(render, is_read_only=direct)],
+                    ),
+                    permission_reviewer=reviewer,
+                )
+                agent.state.permission_context.mode = PermissionMode.AUTO
+
+                async def guard(_trigger: str | None) -> bool:
+                    if revoke:
+                        agent.state.context.append(UserMsg("user", "Stop"))
+                    return True
+
+                agent.state._permission_guard = guard
+                with patch.object(
+                    agent._engine,
+                    "_authorization_basis",
+                    wraps=agent._engine._authorization_basis,
+                ) as snapshot:
+                    events = [
+                        e
+                        async for e in agent._execute_tool_call(
+                            ToolCallBlock(id="one", name="render", input="{}"),
+                        )
+                    ]
+                self.assertEqual(
+                    (type(events[-1]), calls, reviewer.await_count),
+                    (
+                        RequireUserConfirmEvent
+                        if revoke
+                        else ToolResultEndEvent,
+                        [] if revoke else [True],
+                        int(not direct),
+                    ),
+                )
+                self.assertLessEqual(snapshot.call_count, 3 if direct else 4)
+
     async def test_sdk_dispatch_rechecks_without_queue_middleware(
         self,
     ) -> None:

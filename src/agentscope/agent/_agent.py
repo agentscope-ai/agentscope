@@ -2910,7 +2910,7 @@ class Agent:
             if at_dispatch:
                 return await check_hard_limits(decision)
             if dispatch_rechecks is not None:
-                rechecks.append(recheck_grant)
+                rechecks.append(ApprovalRecheck(recheck_grant))
         if dispatch_rechecks is not None:
             dispatch_rechecks.extend(rechecks)
             return decision
@@ -2947,7 +2947,6 @@ class Agent:
     async def _check_dispatch_inputs(
         self,
         decision: PermissionDecision,
-        basis: tuple | None,
         guards: AsyncExitStack,
     ) -> PermissionDecision:
         """Keep each input view stable until the caller commits dispatch."""
@@ -2959,9 +2958,7 @@ class Agent:
                     )
                     for mw in self._dispatch_guards
                 ]
-                if not any(check() for check in checks) and (
-                    basis == self._engine.dispatch_basis()
-                ):
+                if not any(check() for check in checks):
                     return decision
             reason = (
                 "Authorization or queued input changed before tool dispatch"
@@ -3084,7 +3081,7 @@ class Agent:
                 basis = (
                     None
                     if was_confirmed
-                    else self._engine.dispatch_basis(auto_only=True)
+                    else self._engine.dispatch_basis(rechecks)
                 )
                 ready = asyncio.get_running_loop().create_future()
                 claimed = False
@@ -3150,7 +3147,7 @@ class Agent:
                         )
                         if changed or replaced:
                             snapshot = self._engine.dispatch_basis(
-                                auto_only=True,
+                                rechecks,
                             )
                     if was_confirmed and not confirmed:
                         policy = self.state.effective_permission_context
@@ -3178,16 +3175,15 @@ class Agent:
                         ):
                             current = await self._check_dispatch_inputs(
                                 current,
-                                snapshot,
                                 guards,
                             )
-                        current = await self.state.check_dispatch_policy(
-                            current,
-                        )
-                        current = self._engine.recheck_tool_identity(
+                        current = await self._engine.check_dispatch(
+                            self.state,
                             current,
                             target,
                             target_identity,
+                            snapshot,
+                            confirmed,
                         )
                         if ready.done():
                             return False

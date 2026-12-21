@@ -75,7 +75,6 @@ from ...permission import (
     PermissionContext,
     PermissionEngine,
     PermissionDecision,
-    PermissionMode,
     PermissionReviewer,
 )
 from ...state import AgentState
@@ -2734,7 +2733,7 @@ class RealtimeAgent:
                 current.behavior == PermissionBehavior.ALLOW
                 and self._reply_id == reply_id
             ):
-                return current, self._engine.dispatch_basis(auto_only=True)
+                return current, self._engine.dispatch_basis(rechecks)
             return current, None
 
         decision, basis = await review(tool, tool_input)
@@ -2829,27 +2828,15 @@ class RealtimeAgent:
             for recheck in rechecks:
                 if current.behavior == PermissionBehavior.ALLOW:
                     current = await recheck(current)
-            policy = self.state.effective_permission_context
-            if (
-                current.behavior == PermissionBehavior.ALLOW
-                and policy.mode == PermissionMode.AUTO
-                and not (confirmed and same_target)
-                and snapshot != self._engine.dispatch_basis()
-            ):
-                current = PermissionDecision(
-                    behavior=PermissionBehavior.ASK
-                    if policy.interactive
-                    else PermissionBehavior.DENY,
-                    message="Authorization changed before tool dispatch",
-                )
-            current = await self.state.check_dispatch_policy(
-                current,
-            )
-            current = self._engine.recheck_tool_identity(
+            current = await self._engine.check_dispatch(
+                self.state,
                 current,
                 target,
                 target_identity,
+                snapshot,
+                confirmed and same_target,
             )
+            policy = self.state.effective_permission_context
             if (
                 not self._closing
                 and self._reply_id == reply_id
