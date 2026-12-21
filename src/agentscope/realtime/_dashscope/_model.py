@@ -138,6 +138,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._session_ready = asyncio.Event()
         self._session_setup_error: Exception | None = None
         self._buffer_has_audio = False
+        self.image_commit_sent: asyncio.Event | None = None
+        self._image_input_rejected = False
         # Image appends have no success ACK. Bound the history per socket.
         self._image_event_ids: deque[str] = deque(maxlen=64)
         self._next_image_at = 0.0
@@ -347,6 +349,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
         websocket = self._ws
         ack = asyncio.get_running_loop().create_future() if sent else None
+        rejected = self._image_input_rejected
         self._commits.append(ack)
         self._advance_input_buffer()
         generation = self.input_buffer_generation
@@ -366,14 +369,25 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 "Timed out waiting for DashScope turn commit.",
             ) from exc
         # An input error or a newer commit can overtake the ACK waiter.
-        if not accepted or generation != self.input_buffer_generation:
+        if (
+            rejected
+            or not accepted
+            or generation != self.input_buffer_generation
+        ):
             raise ModelDisconnectedError("Image commit was rejected.")
 
-    def _advance_input_buffer(self) -> None:
+    def _advance_input_buffer(self, *, rejected: bool = False) -> None:
         """Invalidate pending images without resetting the rate limit."""
         self.input_buffer_generation += 1
         self._buffer_has_audio = False
-        self.image_commit_sent = None
+        # A rejected manual turn still owns its joint commit and ACK.
+        self._image_input_rejected = (
+            rejected
+            and self.image_commit_sent is not None
+            and self.parameters.turn_detection == "none"
+        )
+        if not self._image_input_rejected:
+            self.image_commit_sent = None
 
     def _reset_input(self) -> None:
         """Release image waiters and clear connection-local state."""
@@ -530,7 +544,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             if ack is not None and not ack.done():
                 ack.set_result(False)
         else:
-            self._advance_input_buffer()
+            self._advance_input_buffer(rejected=True)
         return me.ModelErrorEvent(
             code=error.get("code") or "",
             message=message,

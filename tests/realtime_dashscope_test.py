@@ -1647,6 +1647,37 @@ class DashScopeValidationTest(_DashScopeSocketCase):
             [{"type": "input_audio_buffer.append", "audio": "AAA="}] * 2,
         )
 
+    async def test_interrupt_during_image_drain(self) -> None:
+        """A stop while local VAD drains a JPEG must also stop the reply."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        jpeg = self._jpeg()
+        started, release = self._block_validation(jpeg)
+        async with agent:
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            agent._pending_image = ImageFrame(data=jpeg)
+            agent._image_generation = self.model.input_buffer_generation
+            await agent._start_image_upload()
+            await asyncio.wait_for(started.wait(), 1)
+            end = asyncio.create_task(
+                agent._forward_audio(b"cd", SpeechTransition.ENDED),
+            )
+            self.addCleanup(end.cancel)
+            await asyncio.sleep(0)
+            self.assertTrue(agent._draining_images)
+            await agent.interrupt()
+            release.set()
+            await asyncio.wait_for(end, 1)
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(self._pending_work(agent), 1)
+            self.assertEqual(
+                self._sent(),
+                [
+                    {"type": "input_audio_buffer.append", "audio": "YWI="},
+                    {"type": "input_audio_buffer.commit"},
+                    {"type": "input_audio_buffer.append", "audio": "Y2Q="},
+                ],
+            )
+
     async def test_slow_validation_does_not_hold_manual_commit(self) -> None:
         """Commit audio when the deadline expires with a blocked worker."""
         vad = Mock(spec=VADBase)
@@ -2340,6 +2371,36 @@ class DashScopeImageRequestTest(_DashScopeSocketCase):
 @unittest.skipUnless(find_spec("PIL"), "Pillow is required for JPEG input")
 class DashScopeImageErrorTest(_DashScopeSocketCase):
     """Image errors must not hide failures from another input or reply."""
+
+    async def test_rejected_input_before_image_commit(self) -> None:
+        """An ACK cannot revive a rejected turn or block the next one."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            await self.model.push_image(self._jpeg())
+            error = self.model._parse_error(
+                {"param": "input_audio_buffer.append"},
+            )
+            assert error is not None
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            self.assertEqual(
+                [frame["type"] for frame in self._sent()],
+                [
+                    "input_audio_buffer.append",
+                    "input_image_buffer.append",
+                    "input_audio_buffer.commit",
+                    "input_audio_buffer.append",
+                ],
+            )
+            self.model._parse({"type": "input_audio_buffer.committed"})
+            await asyncio.wait_for(self._pending_work(agent), 1)
+            self.assertEqual(self._response_count(), 0)
+            await agent._forward_audio(b"ef", SpeechTransition.STARTED)
+            await agent._forward_audio(b"gh", SpeechTransition.ENDED)
+            self.assertEqual(self._response_count(), 1)
+            self.assertFalse(self.socket.closed)
 
     async def test_image_error_preserves_audio_turn(self) -> None:
         """A delayed image rejection cannot cancel a valid audio commit."""

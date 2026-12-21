@@ -884,16 +884,20 @@ class RealtimeAgent:
                 self._end_user_turn()
             now = time.monotonic()
             self._metrics.user_speech_end_at = now
+            upload = self._image_task
             await self._wait_for_image_upload()
+            # An interrupt discards the sender while we are draining it.
+            interrupted = upload is not self._image_task
             self._discard_images()
             sent = self.model.image_commit_sent
             if sent is None:
                 await self.model.commit_turn()
                 self._metrics.turn_committed_at = time.monotonic()
-                await self.model.request_response()
+                if not interrupted:
+                    await self.model.request_response()
             else:
                 # Serialize the write, but keep the uplink live during ACK.
-                self._image_commit = sent
+                self._image_commit = None if interrupted else sent
                 task = asyncio.create_task(self._commit_image(sent))
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
@@ -1140,9 +1144,14 @@ class RealtimeAgent:
                             request_response=False,
                         )
 
-            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(
-                response=me.ResponseDoneEvent() as done,
+            case me.ResponseDoneEvent() | me.ModelErrorEvent(
+                response=me.ResponseDoneEvent(),
             ):
+                done = (
+                    event.response
+                    if isinstance(event, me.ModelErrorEvent)
+                    else event
+                )
                 async with self._barge_lock:
                     reply = self._reply
                     if reply is None or reply.item_id != done.item_id:
