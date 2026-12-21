@@ -13,6 +13,7 @@ from ._base import _RecordBase
 from ._session import ChatModelConfig
 from ._permission import AccessSettings
 from ....permission import PermissionMode, PermissionRule
+from ....permission._context import legacy_preset
 from ....state import AgentState
 from ....state._state import ScheduleSessionLimits
 from ....permission._evidence import (
@@ -119,15 +120,16 @@ class ScheduleData(AccessSettings):
     @classmethod
     def _track_legacy_explore(cls, data: Any) -> Any:
         """Capture explore before AccessSettings normalizes the mode."""
+        preset = legacy_preset(data)
         if (
-            isinstance(data, dict)
+            preset
+            and preset.limit == "read_only"
             and "legacy_permission_limit" not in data
-            and data.get("permission_mode") == "explore"
-            and data.get("read_only", False) is False
         ):
             return {
                 **data,
-                "legacy_permission_limit": "read_only",
+                **preset.updates,
+                "legacy_permission_limit": preset.limit,
                 "legacy_stateful_explore": data.get("stateful", False),
             }
         return data

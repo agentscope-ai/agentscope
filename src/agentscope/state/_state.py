@@ -34,6 +34,7 @@ from ..permission import (
     PermissionRule,
     PermissionMode,
 )
+from ..permission._context import legacy_preset
 from ..permission._evidence import (
     AuthorizationEvidence,
     has_unreviewable_input,
@@ -495,14 +496,9 @@ class AgentState(BaseModel):
         """Track preset limits before normalizing the permission mode."""
         if not isinstance(data, dict) or "legacy_permission_limit" in data:
             return data
-        context = data.get("permission_context")
-        if not isinstance(context, dict):
-            return data
-        mode = context.get("mode")
-        if mode == "explore" and context.get("read_only", False) is False:
-            return {**data, "legacy_permission_limit": "read_only"}
-        if mode == "dont_ask" and context.get("interactive", True) is True:
-            return {**data, "legacy_permission_limit": "interactive"}
+        preset = legacy_preset(data.get("permission_context"), "mode")
+        if preset and preset.limit:
+            return {**data, "legacy_permission_limit": preset.limit}
         return data
 
     @model_validator(mode="before")

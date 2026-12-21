@@ -10,6 +10,7 @@ from pydantic import (
 )
 
 from ....permission import PermissionContext, PermissionMode
+from ....permission._context import LegacyPreset, legacy_preset
 
 
 class AccessSettings(BaseModel):
@@ -23,16 +24,8 @@ class AccessSettings(BaseModel):
     @classmethod
     def _normalize_permissions(cls, data: Any) -> Any:
         """Keep omitted settings unset unless a legacy mode implies them."""
-        if not isinstance(data, dict) or "permission_mode" not in data:
-            return data
-        context = PermissionContext(mode=data["permission_mode"])
-        implied = context.model_dump(
-            include=set(cls.model_fields),
-            exclude_unset=True,
-        )
-        if "allow_workspace_edits" in data:
-            implied.pop("allow_workspace_edits", None)
-        return {**data, **implied, "permission_mode": context.mode}
+        preset = legacy_preset(data)
+        return {**data, **preset.updates} if preset else data
 
 
 class PermissionSettings(AccessSettings):
@@ -62,7 +55,7 @@ class PermissionPatch(BaseModel):
         default=None,
         description="Grant edits within authorized working directories.",
     )
-    _legacy: str | None = None
+    _preset: LegacyPreset | None = None
 
     @model_validator(mode="wrap")
     @classmethod
@@ -72,27 +65,12 @@ class PermissionPatch(BaseModel):
         handler: ModelWrapValidatorHandler[Self],
     ) -> Self:
         """Only legacy modes imply a switch of the entire preset."""
-        mode = data.get("permission_mode") if isinstance(data, dict) else None
-        if mode not in ("default", "explore", "accept_edits", "dont_ask"):
+        preset = legacy_preset(data, patch=True)
+        if preset is None:
             return handler(data)
-        preset = PermissionSettings.model_validate({"permission_mode": mode})
-        changes = preset.model_dump(
-            include=set(cls.model_fields),
-            exclude_unset=True,
-        )
-        # Returning to default or explore revokes the previous edit grant.
-        if not preset.allow_workspace_edits:
-            changes["allow_workspace_edits"] = False
-        elif data.get("allow_workspace_edits") is not None:
-            changes.pop("allow_workspace_edits")
-        patch = handler({**data, **changes})
-        # Explicit restrictions stay independent of the preset.
-        if (mode == "explore" and data.get("read_only") is True) or (
-            mode == "dont_ask" and data.get("interactive") is False
-        ):
-            mode = "default"
-        patch._legacy = mode  # pylint: disable=protected-access
-        return patch
+        request = handler({**data, **preset.updates})
+        request._preset = preset  # pylint: disable=protected-access
+        return request
 
     def resolve_limits(
         self,
@@ -103,17 +81,17 @@ class PermissionPatch(BaseModel):
         interactive: bool = False,
     ) -> str | None:
         """Undo only restrictions introduced by a previous legacy preset."""
-        if not self._legacy:
+        if self._preset is None:
             return None if previous in updates else previous
         if previous == "read_only":
             updates.setdefault("read_only", False)
         elif previous == "interactive":
             updates.setdefault("interactive", True)
-        if self._legacy == "explore" and (
+        if self._preset.limit == "read_only" and (
             not read_only or previous == "read_only"
         ):
             return "read_only"
-        if self._legacy == "dont_ask" and (
+        if self._preset.limit == "interactive" and (
             interactive or previous == "interactive"
         ):
             return "interactive"

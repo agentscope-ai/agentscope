@@ -16,6 +16,7 @@ from ...storage import (
     ChatModelConfig,
 )
 from ....permission import PermissionMode
+from ....permission._context import legacy_preset
 from ...storage._model._base import _RecordBase
 from ...storage._model._permission import AccessSettings, PermissionPatch
 
@@ -38,10 +39,12 @@ class CreateScheduleRequest(AccessSettings):
         handler: ModelWrapValidatorHandler[Self],
     ) -> Self:
         """Remember whether the old mode supplied the initial restriction."""
-        request = handler(data)
-        if isinstance(data, dict) and data.get("permission_mode") == "explore":
-            # pylint: disable-next=protected-access
-            request._legacy_read_only = data.get("read_only") is not True
+        preset = legacy_preset(data)
+        if not preset:
+            return handler(data)
+        request = handler({**data, **preset.updates})
+        # pylint: disable-next=protected-access
+        request._legacy_read_only = preset.limit == "read_only"
         return request
 
     name: str = Field(description="Display name of the schedule.")

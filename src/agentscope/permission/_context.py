@@ -1,11 +1,52 @@
 # -*- coding: utf-8 -*-
 """The permission context module."""
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel, Field, model_validator
 
 from ._rule import PermissionRule
 from ._types import PermissionMode
+
+
+class LegacyPreset(NamedTuple):
+    """Settings supplied by an old mode and the limit it alone imposed."""
+
+    updates: dict[str, Any]
+    limit: str | None
+
+
+def legacy_preset(
+    data: Any,
+    mode_key: str = "permission_mode",
+    *,
+    patch: bool = False,
+) -> LegacyPreset | None:
+    """Translate an old mode before validation discards field presence."""
+    if not isinstance(data, dict):
+        return None
+    mode = data.get(mode_key)
+    if mode not in ("default", "explore", "accept_edits", "dont_ask"):
+        return None
+    if patch:
+        # A null PATCH field leaves the existing value unchanged.
+        data = {k: v for k, v in data.items() if v is not None}
+    updates: dict[str, Any] = {mode_key: PermissionMode.ASK}
+    limit = None
+    if mode == "explore":
+        updates["read_only"] = True
+        if data.get("read_only", False) is False:
+            limit = "read_only"
+    if mode == "dont_ask":
+        updates["interactive"] = False
+        if data.get("interactive", True) is True:
+            limit = "interactive"
+    if mode in ("accept_edits", "dont_ask"):
+        if "allow_workspace_edits" not in data:
+            updates["allow_workspace_edits"] = True
+    elif patch:
+        # Switching presets revokes an earlier edit grant.
+        updates["allow_workspace_edits"] = False
+    return LegacyPreset(updates, limit)
 
 
 class AdditionalWorkingDirectory(BaseModel):
@@ -46,19 +87,8 @@ class PermissionContext(BaseModel):
     @classmethod
     def _migrate_legacy_mode(cls, data: Any) -> Any:
         """Preserve legacy restrictions and grants when loading state."""
-        if not isinstance(data, dict):
-            return data
-        mode = data.get("mode")
-        if mode not in ("default", "accept_edits", "explore", "dont_ask"):
-            return data
-        data = {**data, "mode": PermissionMode.ASK}
-        if mode == "explore":
-            data["read_only"] = True
-        if mode in ("accept_edits", "dont_ask"):
-            data.setdefault("allow_workspace_edits", True)
-        if mode == "dont_ask":
-            data["interactive"] = False
-        return data
+        preset = legacy_preset(data, "mode")
+        return {**data, **preset.updates} if preset else data
 
     working_directories: dict[str, AdditionalWorkingDirectory] = Field(
         default_factory=dict,
