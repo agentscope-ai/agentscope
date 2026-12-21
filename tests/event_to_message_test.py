@@ -443,6 +443,19 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             ],
         )
 
+        # A misdirected external receipt must leave approval pending.
+        ev_result_before_approval = ExternalExecutionResultEvent(
+            reply_id=_REPLY_ID,
+            execution_results=[
+                ToolResultBlock(
+                    id=_TC_ALLOW,
+                    name="search",
+                    output="unexpected",
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        )
+
         # UserConfirmResultEvent (confirmed=True)  → state: asking → allowed
         ev_user_confirmed = UserConfirmResultEvent(
             reply_id=_REPLY_ID,
@@ -901,6 +914,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             ev_tc_allow_delta2,
             ev_tc_allow_end,
             ev_require_confirm,
+            ev_result_before_approval,
             ev_user_confirmed,
             ev_result_start,
             ev_result_text1,
@@ -951,6 +965,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             gt_tc_allow_delta2,
             gt_tc_allow_end,
             gt_require_confirm,
+            gt_require_confirm,  # The external receipt is ignored.
             gt_user_confirmed,
             gt_result_start,
             gt_result_text1,
