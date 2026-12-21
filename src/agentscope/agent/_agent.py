@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The unified agent class in AgentScope library."""
 import asyncio
+import base64
 import collections
 import inspect
 import json
@@ -2006,6 +2007,7 @@ class Agent:
 
         prefix = blocks(previous)
         output = blocks(result)
+        remaining: list[TextBlock | DataBlock] = []
         for i, old in enumerate(prefix):
             new = output[i] if i < len(output) else None
             if isinstance(old, TextBlock) and isinstance(new, TextBlock):
@@ -2013,19 +2015,36 @@ class Agent:
                     continue
                 if i == len(prefix) - 1 and new.text.startswith(old.text):
                     new.text = new.text[len(old.text) :]
-                    return output[i:]
-            elif isinstance(old, DataBlock) and isinstance(new, DataBlock):
-                if (old.id, old.source, old.name) == (
-                    new.id,
-                    new.source,
-                    new.name,
-                ):
+                    remaining.append(new)
                     continue
+            elif (
+                isinstance(old, DataBlock)
+                and isinstance(new, DataBlock)
+                and old.id == new.id
+                and old.name == new.name
+            ):
+                if old.source == new.source:
+                    continue
+                if (
+                    isinstance(old.source, Base64Source)
+                    and isinstance(new.source, Base64Source)
+                    and old.source.media_type == new.source.media_type
+                ):
+                    # Same-ID fragments can have independent Base64 padding.
+                    seen = base64.b64decode(old.source.data, validate=True)
+                    full = base64.b64decode(new.source.data, validate=True)
+                    if full.startswith(seen):
+                        if len(full) > len(seen):
+                            new.source.data = base64.b64encode(
+                                full[len(seen) :],
+                            ).decode("ascii")
+                            remaining.append(new)
+                        continue
             raise ValueError(
                 f"Replayed output for {result.id} must be a prefix of "
                 "the external execution result.",
             )
-        return output[len(prefix) :]
+        return remaining + output[len(prefix) :]
 
     async def _handle_incoming_event(
         self,

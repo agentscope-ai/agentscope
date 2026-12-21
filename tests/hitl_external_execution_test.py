@@ -22,6 +22,8 @@ from agentscope.permission import (
 )
 from agentscope.message import (
     AssistantMsg,
+    Base64Source,
+    DataBlock,
     Msg,
     TextBlock,
     ToolCallBlock,
@@ -32,6 +34,7 @@ from agentscope.message import (
 from agentscope.event import (
     ExternalExecutionResultEvent,
     RequireExternalExecutionEvent,
+    ToolResultDataDeltaEvent,
     ToolResultTextDeltaEvent,
     UserInterruptEvent,
 )
@@ -1677,6 +1680,51 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [(r.state, [b.text for b in r.output]) for r in replayed],
             [(ToolResultState.SUCCESS, [result.output])],
+        )
+
+    async def test_resume_partial_base64_output(self) -> None:
+        """Resume after the first independently padded Base64 fragment."""
+        consumer = await self._park_external_call()
+        result = ToolResultBlock(
+            id=self.tool_call_id_1,
+            name=self.concurrent_tool_name,
+            output=[
+                DataBlock(
+                    id="image",
+                    source=Base64Source(data=data, media_type="image/png"),
+                )
+                for data in ("YQ==", "Yg==")
+            ],
+            state=ToolResultState.SUCCESS,
+        )
+        receipt = ExternalExecutionResultEvent(
+            reply_id=consumer.id,
+            execution_results=[result],
+        )
+        stream = self.agent.reply_stream(receipt)
+        async for event in stream:
+            consumer.append_event(event)
+            if isinstance(event, ToolResultDataDeltaEvent):
+                self.assertEqual(event.data, "YQ==")
+                break
+        await stream.aclose()
+        self.agent.state.context[-1] = consumer.model_copy(deep=True)
+
+        conflict = receipt.model_copy(deep=True)
+        conflict.execution_results[0].output[0].source.data = "Yw=="
+        with self.assertRaisesRegex(ValueError, "prefix"):
+            await self.agent.reply(conflict)
+
+        deltas = []
+        async for event in self.agent.reply_stream(receipt):
+            if isinstance(event, ToolResultDataDeltaEvent):
+                deltas.append((event.block_id, event.data))
+            consumer.append_event(event)
+        self.assertEqual(deltas, [("image", "Yg==")])
+        replayed = consumer.get_content_blocks("tool_result")
+        self.assertEqual(
+            [(r.state, [b.source.data for b in r.output]) for r in replayed],
+            [(ToolResultState.SUCCESS, ["YWI="])],
         )
 
     async def test_resume_with_started_local_call(self) -> None:
