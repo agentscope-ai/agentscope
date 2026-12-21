@@ -749,7 +749,11 @@ class DashScopeParseTest(unittest.TestCase):
                     pcm=b"\x01\x00",
                     sample_rate=24000,
                 ),
-                me.SpeechStartedEvent(item_id="u1", at_ms=120),
+                me.SpeechStartedEvent(
+                    item_id="u1",
+                    at_ms=120,
+                    input_buffer_generation=0,
+                ),
                 me.InputTranscriptionEvent(item_id="u1", text="天气"),
                 me.InputTranscriptionFailedEvent(item_id="u2"),
                 me.ResponseDoneEvent(
@@ -1113,6 +1117,10 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
                 1,
             )
 
+
+class DashScopeInputErrorTest(_DashScopeSocketCase):
+    """Rejected input and failed commits must only end the affected turn."""
+
     async def _check_rejected_turn(self, delivery: str) -> None:
         """A commit ACK must not authorize an already rejected turn."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
@@ -1180,6 +1188,31 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
             self.model._parse({"type": "input_audio_buffer.committed"})
             await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
             self.assertNotIn({"type": "response.create"}, self._sent())
+
+    async def test_delayed_speech_start_before_input_error(self) -> None:
+        """The reader can reject input before downlink sees speech start."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            started = self.model._parse(
+                {"type": "input_audio_buffer.speech_started", "item_id": "u1"},
+            )
+            error = self.model._parse(
+                {
+                    "type": "error",
+                    "error": {"param": "input_audio_buffer.append"},
+                },
+            )
+            assert isinstance(started, me.SpeechStartedEvent)
+            assert isinstance(error, me.ModelErrorEvent)
+            await agent._on_model_event(started)
+            with self.assertLogs("as", level="ERROR"):
+                await agent._on_model_event(error)
+            self.assertIsNone(agent._user_turn)
+            self.assertEqual(agent._pending_user_turns, {})
+            self.assertEqual(
+                [(type(e), e.reply_id) for e in agent.drain_events()],
+                [(ReplyStartEvent, "u1"), (ReplyEndEvent, "u1")],
+            )
 
     async def _check_input_error(self, *, delayed: bool) -> None:
         """A rejected audio append must suppress the reply, not its ACK."""

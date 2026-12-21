@@ -457,6 +457,7 @@ class GeminiThinkingTest(unittest.TestCase):
                                     {
                                         "item_id": AnyString(),
                                         "at_ms": 0,
+                                        "input_buffer_generation": None,
                                     },
                                 ),
                             ],
@@ -536,7 +537,11 @@ class GeminiThinkingTest(unittest.TestCase):
                         expected.append(
                             (
                                 "SpeechStartedEvent",
-                                {"item_id": model._user_id, "at_ms": 0},
+                                {
+                                    "item_id": model._user_id,
+                                    "at_ms": 0,
+                                    "input_buffer_generation": None,
+                                },
                             ),
                         )
                     else:
@@ -592,7 +597,11 @@ class GeminiThinkingTest(unittest.TestCase):
                         expected.append(
                             (
                                 "SpeechStartedEvent",
-                                {"item_id": model._user_id, "at_ms": 0},
+                                {
+                                    "item_id": model._user_id,
+                                    "at_ms": 0,
+                                    "input_buffer_generation": None,
+                                },
                             ),
                         )
                         self.assertEqual(response_id, "")
@@ -837,7 +846,11 @@ class GeminiParseTest(unittest.TestCase):
                 [
                     (
                         "SpeechStartedEvent",
-                        {"item_id": AnyString(), "at_ms": 0},
+                        {
+                            "item_id": AnyString(),
+                            "at_ms": 0,
+                            "input_buffer_generation": None,
+                        },
                     ),
                 ],
                 [],
@@ -1178,6 +1191,7 @@ class GeminiSendTest(IsolatedAsyncioTestCase):
                             {
                                 "item_id": model._user_id,
                                 "at_ms": 0,
+                                "input_buffer_generation": None,
                             },
                         ),
                     )

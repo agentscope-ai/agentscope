@@ -1107,7 +1107,10 @@ class RealtimeAgent:
         rate = self.model.output_sample_rate
         match event:
             case me.SpeechStartedEvent():
-                self._start_user_turn(event.item_id)
+                self._start_user_turn(
+                    event.item_id,
+                    event.input_buffer_generation,
+                )
                 await self._barge_in()
 
             case me.SpeechEndedEvent():
@@ -2169,7 +2172,11 @@ class RealtimeAgent:
                 break
             self._live_transcript_chars -= len(text)
 
-    def _start_user_turn(self, item_id: str = "") -> None:
+    def _start_user_turn(
+        self,
+        item_id: str = "",
+        generation: int | None = None,
+    ) -> None:
         """Open the user's turn as a reply of its own. A local VAD sees it
         before the provider creates an item, hence the generated id."""
         if item_id and any(
@@ -2189,13 +2196,19 @@ class RealtimeAgent:
         # Keep the start replayable until its transcript is settled.
         if not self.model.input_transcription_enabled:
             self._end_user_turn()
-        self._user_turn = self._new_user_turn(item_id)
+        self._user_turn = self._new_user_turn(item_id, generation)
 
-    def _new_user_turn(self, item_id: str) -> _UserTurn:
+    def _new_user_turn(
+        self,
+        item_id: str,
+        generation: int | None = None,
+    ) -> _UserTurn:
         """Create a reply without changing another turn's identity."""
+        if generation is None:
+            generation = self.model.input_buffer_generation
         turn = _UserTurn(
             reply_id=item_id or uuid.uuid4().hex,
-            input_buffer_generation=self.model.input_buffer_generation,
+            input_buffer_generation=generation,
             item_id=item_id,
         )
         self._pending_user_turns[turn.reply_id] = turn

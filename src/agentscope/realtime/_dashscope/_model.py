@@ -640,6 +640,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 return me.SpeechStartedEvent(
                     item_id=item_id,
                     at_ms=data.get("audio_start_ms", 0),
+                    input_buffer_generation=self.input_buffer_generation,
                 )
 
             case "input_audio_buffer.speech_stopped":
