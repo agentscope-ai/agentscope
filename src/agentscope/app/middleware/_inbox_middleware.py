@@ -5,8 +5,7 @@ Producers push :class:`~agentscope.message.HintBlock` payloads into
 the per-session inbox via :class:`~agentscope.app._message_bus.MessageBus`.
 This middleware drains the inbox at the start of each reasoning step
 and injects the HintBlocks into ``agent.state.context`` — appended to
-the last assistant message's content list (same pattern as
-:class:`ToolOffloadMiddleware`).
+the current reply's assistant message, not a completed reply's message.
 
 Each injected HintBlock also yields a one-shot ``HintBlockEvent``
 so the front-end SSE stream can render it in real time.
@@ -27,7 +26,7 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
 
     Each entry in the inbox is a serialised
     :class:`~agentscope.message.HintBlock`. The middleware
-    deserializes them, appends to the last assistant message in
+    deserializes them, appends them to the current reply in
     ``agent.state.context``, and yields a one-shot ``HintBlockEvent``
     for each so the front-end sees them.
 
@@ -103,6 +102,7 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 if (
                     last_msg.role == "assistant"
                     and last_msg.name == agent.name
+                    and last_msg.id == agent.state.reply_id
                 ):
                     last_msg.content.extend(hint_blocks)
                 else:

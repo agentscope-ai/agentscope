@@ -8,7 +8,7 @@ scheduler fires) goes through this middleware on the consumer side, so
 the four branches below cover the whole inbox→context pipeline:
 
 - empty inbox → no injection, no event yield, downstream unchanged;
-- last context msg already an assistant msg from this agent → hints are
+- last context msg already an assistant msg for the current reply → hints are
   *extended* into its ``content``;
 - last context msg is something else (system / different agent) → a
   fresh ``AssistantMsg`` is appended;
@@ -23,16 +23,21 @@ from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase
 
-from utils import AnyString
+from utils import AnyString, MockModel
+
+from agentscope.agent import Agent, InjectionConfig
 
 from agentscope.app.message_bus import MessageBus
 from agentscope.app.middleware import InboxMiddleware
+from agentscope.event import HintBlockEvent
 from agentscope.message import (
     AssistantMsg,
     HintBlock,
     SystemMsg,
     TextBlock,
+    UserMsg,
 )
+from agentscope.model import ChatResponse
 
 
 class _FakeBus(MessageBus):  # pylint: disable=too-many-public-methods
@@ -301,7 +306,7 @@ class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
         agent = _make_agent(
             name="A",
             session_id="s",
-            reply_id=uuid.uuid4().hex,
+            reply_id=existing.id,
             context=[existing],
         )
         hint = HintBlock(hint="poke", source="tester")
@@ -362,6 +367,46 @@ class TestInboxMiddlewareInjection(IsolatedAsyncioTestCase):
                     "hint": "poke",
                 },
             ],
+        )
+
+    async def test_empty_input_wakeup_keeps_hints_in_current_reply(
+        self,
+    ) -> None:
+        """A new reply must not extend the previous reply's message."""
+        model = MockModel()
+        model.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ("old reply", "new reply")
+            ],
+        )
+        bus = _FakeBus()
+        agent = Agent(
+            "A",
+            "Test inbox delivery.",
+            model,
+            middlewares=[InboxMiddleware(bus)],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        previous = await agent.reply(UserMsg("user", "Start"))
+        hint = HintBlock(hint="wake up", source="tester")
+        _push_hint(bus, agent.state.session_id, hint)
+
+        events = [event async for event in agent.reply_stream(inputs=None)]
+        hint_events = [e for e in events if isinstance(e, HintBlockEvent)]
+        self.assertEqual(len(hint_events), 1)
+        current_id = hint_events[0].reply_id
+        self.assertNotEqual(previous.id, current_id)
+        self.assertEqual(hint_events[0].block_id, hint.id)
+        self.assertEqual(
+            [
+                msg.id
+                for msg in agent.state.context
+                if any(
+                    block.id == hint.id for block in msg.get_content_blocks()
+                )
+            ],
+            [current_id],
         )
 
     async def test_appends_new_msg_when_last_is_different_agent(
