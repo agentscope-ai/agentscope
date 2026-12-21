@@ -1006,6 +1006,7 @@ class ApprovalTokenStorageTest(IsolatedAsyncioTestCase):
             tool_call_id="call",
             requester_id="requester",
         )
+        self.assertNotIn("confirmation_id", record.model_dump())
         await store_approval(bus, token, record)
         self.assertDictEqual(
             await bus.registry_getall(

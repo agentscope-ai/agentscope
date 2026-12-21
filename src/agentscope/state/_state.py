@@ -243,8 +243,14 @@ class ToolApproval(BaseModel):
     """Server checkpoint for a pending or confirmed invocation."""
 
     user_confirmed: bool = False
-    confirmation_target: str | None = None
-    acting_rewrite: ActingRewrite | None = None
+    confirmation_target: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    acting_rewrite: ActingRewrite | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     external_request_id: str | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -357,11 +363,18 @@ class AgentState(BaseModel):
 
     authorization_evidence: list[AuthorizationEvidence] = Field(
         default_factory=list,
+        exclude_if=lambda value: not value,
     )
     """Original instructions removed from the active context by compression."""
-    authorization_evidence_complete: bool = True
+    authorization_evidence_complete: bool = Field(
+        default=True,
+        exclude_if=lambda value: value is True,
+    )
     """Whether earlier instructions were retained before compression."""
-    schedule_authorization: ScheduleAuthorization | None = None
+    schedule_authorization: ScheduleAuthorization | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     """Current task evidence, refreshed from trusted schedule storage."""
 
     authorization_version: Literal[0, 1] = 0

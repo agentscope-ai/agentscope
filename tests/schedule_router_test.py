@@ -442,8 +442,6 @@ class ScheduleHttpEndTimeTest(TestCase):
                 "source": "USER",
                 "source_session_id": "",
                 "authorized_description": payload["description"],
-                "authorization_evidence": [],
-                "authorization_evidence_complete": True,
                 "deny_rules": {},
             },
         }
@@ -497,7 +495,12 @@ class ScheduleHttpEndTimeTest(TestCase):
         record = _record()
         record.data.source = ScheduleSource.AGENT
         record.data.authorization_evidence = state.authorization_evidence
-        self.storage.upserted.append(record)
+        record.data.authorization_evidence_complete = False
+        self.assertNotIn("authorized_description", record.data.model_dump())
+        restored = ScheduleRecord.model_validate_json(record.model_dump_json())
+        self.assertEqual(restored.policy_id(), record.policy_id())
+        self.assertFalse(restored.data.authorization_evidence_complete)
+        self.storage.upserted.append(restored)
         response = self.client.get("/schedule/")
         self.assertEqual(response.status_code, 200)
         listed_data = response.json()["schedules"][0]["data"]
@@ -505,7 +508,7 @@ class ScheduleHttpEndTimeTest(TestCase):
         self.assertNotIn("authorization_evidence", response.text)
         self.assertNotIn("Private scope for review.", response.text)
         execution = AgentState()
-        record.apply_to_session(execution, new_session=True)
+        restored.apply_to_session(execution, new_session=True)
         self.assertEqual(
             execution.schedule_authorization.evidence,
             state.authorization_evidence,
@@ -1079,8 +1082,6 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
                             "source": "USER",
                             "source_session_id": "",
                             "authorized_description": "",
-                            "authorization_evidence": [],
-                            "authorization_evidence_complete": True,
                             "deny_rules": {},
                         },
                     ],

@@ -143,13 +143,20 @@ class ScheduleData(AccessSettings):
     )
     """Explicit approvals inherited from the creating session."""
 
-    authorized_description: str | None = None
+    authorized_description: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     """Exact task description supplied through the authenticated user API."""
     authorization_evidence: list[AuthorizationEvidence] = Field(
         default_factory=list,
+        exclude_if=lambda value: not value,
     )
     """Original instructions supporting an agent-created schedule."""
-    authorization_evidence_complete: bool = True
+    authorization_evidence_complete: bool = Field(
+        default=True,
+        exclude_if=lambda value: value is True,
+    )
     """Whether the creating session retained all earlier instructions."""
 
     source: ScheduleSource = Field(

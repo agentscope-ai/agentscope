@@ -7,7 +7,7 @@ from typing import Any, TypeAlias
 from urllib.parse import quote, unquote
 from uuid import uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ...event import (
     ExternalExecutionResultEvent,
@@ -47,7 +47,10 @@ class ChannelApprovalRecord(BaseModel):
     session_id: str
     reply_id: str
     tool_call_id: str
-    confirmation_id: str | None = None
+    confirmation_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     requester_id: str
 
 

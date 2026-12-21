@@ -533,6 +533,23 @@ class DurablePermissionTest(IsolatedAsyncioTestCase):
             True,
         )
 
+    def test_checkpoint_omits_unused_approval_fields(self) -> None:
+        """Keep the migration marker even without archived evidence."""
+        state = AgentState()
+        approval = state.reply_context.approval_for("call")
+        self.assertEqual(approval.model_dump(), {"user_confirmed": False})
+        self.assertEqual(
+            state.model_dump(
+                include={
+                    "authorization_version",
+                    "authorization_evidence",
+                    "authorization_evidence_complete",
+                    "schedule_authorization",
+                },
+            ),
+            {"authorization_version": 1},
+        )
+
     async def test_compact_checkpoint_preserves_user_provenance(self) -> None:
         """Full and compact checkpoints keep fresh user turns reviewable."""
         state = AgentState(context=[UserMsg("user", "Edit the draft.")])
