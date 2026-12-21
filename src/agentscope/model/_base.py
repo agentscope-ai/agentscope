@@ -5,7 +5,6 @@ import inspect
 import json
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
 from contextlib import aclosing
 from copy import deepcopy
 from pathlib import Path
@@ -96,15 +95,10 @@ class _StructuredOutputInput:
         ]
 
 
-# Task-local so a model override can replace the list passed to super()
-# without losing the review budget or affecting another call on the model.
-_InputCheck = Callable[
+_PrepareInput = Callable[
     [list[Msg], Type[BaseModel] | dict],
     Awaitable[_StructuredOutputInput],
 ]
-_structured_input_check: ContextVar[
-    tuple["ChatModelBase", _InputCheck] | None
-] = ContextVar("structured_input_check", default=None)
 
 
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
@@ -851,11 +845,6 @@ class ChatModelBase:
                 "`generate_structured_output` method.",
             )
 
-        # Reject over-budget model preprocessing before starting retries.
-        check = _structured_input_check.get()
-        if check is not None and check[0] is self:
-            await check[1](messages, structured_model)
-
         user_tool_choice = kwargs.pop("tool_choice", None)
         if user_tool_choice is None:
             forced_tc = ToolChoice(mode="generate_structured_output")
@@ -964,6 +953,8 @@ class ChatModelBase:
         messages: list[Msg],
         structured_model: Type[BaseModel] | dict,
         tool_choice: ToolChoice | None = None,
+        *,
+        _prepare_input: _PrepareInput | None = None,
         **kwargs: Any,
     ) -> StructuredResponse:
         """Run a single structured-output attempt via a forced tool call.
@@ -986,15 +977,18 @@ class ChatModelBase:
                 required output structure.
             tool_choice (`ToolChoice | None`, defaults to `None`):
                 The tool_choice forwarded to ``_call_api``, used as-is.
+            _prepare_input (`_PrepareInput | None`):
+                Prepare this request after model-specific edits. Consumed
+                here so the provider receives only its own options.
             **kwargs (`Any`):
                 Additional keyword arguments forwarded to ``_call_api``.
         """
-        # An attempt override can also edit the messages before calling super.
-        check = _structured_input_check.get()
-        if check is not None and check[0] is self:
-            request = await check[1](messages, structured_model)
-        else:
-            request = _StructuredOutputInput(messages, structured_model)
+        # Prepare the final input after any model-specific preprocessing.
+        request = (
+            await _prepare_input(messages, structured_model)
+            if _prepare_input is not None
+            else _StructuredOutputInput(messages, structured_model)
+        )
         function = request.tools[0]["function"]
         res = await self._call_api(
             model_name=model_name,

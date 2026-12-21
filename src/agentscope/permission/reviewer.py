@@ -12,7 +12,7 @@ from ._review import PermissionReview, ReviewInputTooLarge, review_json_size
 from ..classifier import ClassifierModelBase, ChoiceAnswer, ChoiceQuestion
 from ..message import Msg, SystemMsg, UserMsg
 from ..model import ChatModelBase
-from ..model._base import _StructuredOutputInput, _structured_input_check
+from ..model._base import _StructuredOutputInput
 
 
 # The risk and authorization levels draw on the Codex Guardian policy.
@@ -109,9 +109,29 @@ class ChatPermissionReviewer:
             ],
             PermissionReview,
         )
+
+        async def prepare_input(
+            messages: list[Msg],
+            schema: type[BaseModel] | dict,
+        ) -> _StructuredOutputInput:
+            nonlocal payload
+            if (
+                messages != payload.messages
+                or schema != payload.structured_model
+            ):
+                candidate = _StructuredOutputInput(deepcopy(messages), schema)
+                await self._check_budget(candidate)
+                payload = candidate
+            return payload
+
         async with asyncio.timeout(self.call_timeout):
             await self._check_budget(payload)
-            return await self._review(payload)
+            response = await self.model.generate_structured_output(
+                messages=deepcopy(payload.messages),
+                structured_model=PermissionReview,
+                _prepare_input=prepare_input,
+            )
+        return PermissionReview.model_validate(response.content)
 
     async def _check_budget(self, payload: _StructuredOutputInput) -> None:
         schema_size = review_json_size(payload.tools)
@@ -139,36 +159,6 @@ class ChatPermissionReviewer:
             > token_budget
         ):
             raise ReviewInputTooLarge
-
-    async def _review(
-        self,
-        payload: _StructuredOutputInput,
-    ) -> PermissionReview:
-        checked = payload
-
-        async def check(
-            messages: list[Msg],
-            schema: type[BaseModel] | dict,
-        ) -> _StructuredOutputInput:
-            nonlocal checked
-            if (
-                messages != checked.messages
-                or schema != checked.structured_model
-            ):
-                candidate = _StructuredOutputInput(deepcopy(messages), schema)
-                await self._check_budget(candidate)
-                checked = candidate
-            return checked
-
-        token = _structured_input_check.set((self.model, check))
-        try:
-            response = await self.model.generate_structured_output(
-                messages=deepcopy(payload.messages),
-                structured_model=PermissionReview,
-            )
-        finally:
-            _structured_input_check.reset(token)
-        return PermissionReview.model_validate(response.content)
 
 
 class ClassifierPermissionReviewer:

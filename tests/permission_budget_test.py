@@ -261,6 +261,37 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
                     )
                     model._call_api.assert_not_awaited()
 
+    async def test_review_budget_is_local_to_the_request(self) -> None:
+        """An unrelated call on the same model has its own input budget."""
+        model = _BoundaryModel(context_size=32768, stream=False)
+        reviewer = ChatPermissionReviewer(model, max_input_bytes=8192)
+        calls = []
+
+        async def respond(**kwargs: object) -> ChatResponse:
+            calls.append(set(kwargs))
+            if len(calls) == 1:
+                await model.generate_structured_output(
+                    messages=[UserMsg("user", "x" * 10000)],
+                    structured_model=PermissionReview,
+                )
+            return ChatResponse(
+                content=[
+                    ToolCallBlock(
+                        id="result",
+                        name="generate_structured_output",
+                        input=_review().model_dump_json(),
+                    ),
+                ],
+                is_last=True,
+            )
+
+        model._call_api = AsyncMock(side_effect=respond)
+        self.assertEqual(await reviewer(_request([])), _review())
+        self.assertEqual(
+            calls,
+            [{"model_name", "messages", "tools", "tool_choice"}] * 2,
+        )
+
     async def test_concurrent_reviews_keep_separate_budgets(self) -> None:
         """Overlapping calls on one model keep independent final checks."""
         barrier = asyncio.Barrier(2)
