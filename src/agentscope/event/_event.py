@@ -652,6 +652,21 @@ class ExternalExecutionResultEvent(EventBase):
     execution_results: List[ToolResultBlock]
     """Results returned by the external executor."""
 
+    @field_validator("execution_results")
+    @classmethod
+    def _normalize_legacy_results(
+        cls,
+        results: list[ToolResultBlock],
+    ) -> list[ToolResultBlock]:
+        """Resolve omitted states before HTTP checks and serialization."""
+        return [
+            result.model_copy(update={"state": ToolResultState.SUCCESS})
+            if "state" not in result.model_fields_set
+            and result.state == ToolResultState.RUNNING
+            else result
+            for result in results
+        ]
+
 
 class CustomEvent(EventBase):
     """Generic extensible event for signals that don't fit a specific

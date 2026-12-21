@@ -813,14 +813,8 @@ class AgentState(BaseModel):
                     f"Expected tool {call.name!r} for call {call.id!r}.",
                 )
             if result.state == ToolResultState.RUNNING:
-                if "state" in result.model_fields_set:
-                    raise ValueError(
-                        f"Expected a terminal result for call {call.id!r}.",
-                    )
-                # Legacy receipts omitted state. Normalize them before
-                # validating successful outputs against the tool schema.
-                result = result.model_copy(
-                    update={"state": ToolResultState.SUCCESS},
+                raise ValueError(
+                    f"Expected a terminal result for call {call.id!r}.",
                 )
             pending.append(result)
             consumed.add(result.id)
