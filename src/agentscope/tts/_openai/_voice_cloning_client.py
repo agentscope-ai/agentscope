@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """OpenAI voice creation and consent recording uploads."""
-import os
 
 from pydantic import BaseModel, Field
 
+from ..._utils._common import _get_env
 from ...credential import OpenAICredential
 from .._voice_cloning_client_base import VoiceCloningClientBase
 from .._voice_utils import (
@@ -41,7 +41,7 @@ class OpenAIVoiceCloningClient(VoiceCloningClientBase):
         """Match OpenAI endpoint, organization and project defaults."""
         base_url = (
             self.credential.base_url
-            or os.getenv("OPENAI_BASE_URL")
+            or _get_env("OPENAI_BASE_URL")
             or "https://api.openai.com/v1"
         )
         headers = {
@@ -49,12 +49,12 @@ class OpenAIVoiceCloningClient(VoiceCloningClientBase):
                 f"Bearer {self.credential.api_key.get_secret_value()}"
             ),
         }
-        organization = self.credential.organization or os.getenv(
+        organization = self.credential.organization or _get_env(
             "OPENAI_ORG_ID",
         )
         if organization:
             headers["OpenAI-Organization"] = organization
-        project = os.getenv("OPENAI_PROJECT_ID")
+        project = _get_env("OPENAI_PROJECT_ID")
         if project:
             headers["OpenAI-Project"] = project
         return base_url.rstrip("/"), headers

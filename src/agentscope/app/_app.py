@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """AgentScope app factory."""
 import json
-import os
 import secrets
 from weakref import WeakValueDictionary
 from typing import Type, TYPE_CHECKING, Any
@@ -15,6 +14,7 @@ from ._service._session import SessionBusyError
 from .rag.blob_store import BlobStoreBase, LocalBlobStore
 from .rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from .workspace_manager import WorkspaceManagerBase
+from .._utils._common import _get_env
 from ..workspace import AgentPurgedError
 from ._router import (
     asr_router,
@@ -99,8 +99,8 @@ def _load_realtime_ice_servers(
     """Load and validate browser-compatible ICE server dictionaries."""
     servers: Any = configured
     if servers is None:
-        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS")
-        if not raw:
+        raw = _get_env("AGENTSCOPE_REALTIME_ICE_SERVERS")
+        if raw is None:
             return []
         try:
             servers = json.loads(raw)
