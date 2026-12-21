@@ -273,7 +273,9 @@ class Toolkit:
             before_call:
                 Optional dispatch check on the resolved tool and repaired
                 arguments. Return a bound tool to execute it, true to use the
-                resolved tool, or false to stop before invocation.
+                resolved tool, or false to stop before invocation. Tool
+                middleware may retry the same call after an exception
+                before the first chunk. Each attempt is checked again.
             edit_input:
                 Project a confirmed edit before checking the effective input.
                 A changed cache key restarts lookup at the serving layer.
@@ -341,6 +343,9 @@ class Toolkit:
                 tool_func.input_schema,
             )
 
+            # Check model input before any trusted middleware injections.
+            # pylint: disable-next=protected-access
+            tool_func._validate_model_input(kwargs)
             inject_state = (
                 tool_func.is_state_injected
                 and not tool_func.is_mcp
@@ -351,41 +356,52 @@ class Toolkit:
 
             middleware = getattr(tool_func, "_middlewares", [])
             edit_applied = False
-            checked = False
+            dispatched = None
             permitted = None
 
             async def prepare(
                 final: dict,
                 cached: bool = False,
             ) -> tuple[dict | None, ToolBase | None]:
-                nonlocal checked, permitted, edit_applied
+                nonlocal dispatched, permitted, edit_applied
                 assert before_call is not None
-                if checked:
-                    return None, None
                 # Middleware can retain references while the reviewer awaits.
+                public, injected = (
+                    # pylint: disable-next=protected-access
+                    tool_func._dispatch_inputs(final)
+                    if middleware
+                    else (final, {})
+                )
+                if inject_state:
+                    injected["_agent_state"] = state
                 arguments = deepcopy(
-                    {
-                        k: v
-                        for k, v in final.items()
-                        if not (inject_state and k == "_agent_state")
-                    },
+                    {k: v for k, v in public.items() if k not in injected},
                 )
                 cache_key = (
                     json.dumps(arguments, sort_keys=True) if cached else None
                 )
-                if edit_input is not None and not edit_applied:
+                if edit_input is not None and (not edit_applied or dispatched):
                     edited = edit_input(tool_func, arguments)
                     if edited is not None:
+                        # pylint: disable-next=protected-access
+                        tool_func._validate_model_input(edited)
                         edit_applied = True
                         arguments = edited
                         if cached and cache_key != json.dumps(
                             arguments,
                             sort_keys=True,
                         ):
-                            if inject_state:
-                                arguments["_agent_state"] = state
-                            return arguments, None
-                checked = True
+                            return {**arguments, **injected}, None
+                if middleware:
+                    invocation = (
+                        tool_func.approval_identity(),
+                        json.dumps(arguments, sort_keys=True),
+                    )
+                    if dispatched is not None and (
+                        cached or not permitted or invocation != dispatched
+                    ):
+                        raise ValueError("Cannot retry a different tool call")
+                    dispatched = invocation
                 target = await before_call(tool_func, arguments)
                 permitted = isinstance(target, ToolBase) or bool(target)
                 if not permitted:
@@ -398,10 +414,8 @@ class Toolkit:
                     raise ValueError(
                         "Cached result does not match the approved input.",
                     )
-                if inject_state:
-                    arguments["_agent_state"] = state
                 return (
-                    arguments,
+                    {**arguments, **injected},
                     target if isinstance(target, ToolBase) else tool_func,
                 )
 
@@ -417,8 +431,7 @@ class Toolkit:
                     prepared, target = await prepare(kwargs)
                     if prepared is None or target is None:
                         return
-                    tool_func = target
-                    kwargs = prepared
+                    tool_func, kwargs = target, prepared
                 # pylint: disable-next=protected-access
                 res = await tool_func._call_from_json(kwargs)
 

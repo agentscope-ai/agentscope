@@ -3091,9 +3091,10 @@ class Agent:
                     arguments: dict,
                     forwarded: tuple[str, str],
                     cache_index: int | None = None,
+                    retry: bool = False,
                 ) -> ToolBase | bool:
                     nonlocal claimed
-                    if claimed or ready.done():
+                    if not retry and (claimed or ready.done()):
                         return False
                     claimed = True
                     changed = target.name != invocation.name or json.dumps(
@@ -3185,6 +3186,10 @@ class Agent:
                             snapshot,
                             confirmed,
                         )
+                        if retry:
+                            if current.behavior != PermissionBehavior.ALLOW:
+                                raise PermissionError("Tool retry not allowed")
+                            return target.bind_for_dispatch()
                         if ready.done():
                             return False
                         if current.behavior == PermissionBehavior.ALLOW:
@@ -3470,7 +3475,7 @@ class Agent:
         tool_call: ToolCallBlock,
         *,
         before_call: Callable[
-            [ToolBase, dict, tuple[str, str], int | None],
+            [ToolBase, dict, tuple[str, str], int | None, bool],
             Awaitable[ToolBase | bool],
         ]
         | None = None,
@@ -3525,11 +3530,19 @@ class Agent:
                     return edited
                 return None
 
-            async def check(
-                target: ToolBase,
-                arguments: dict,
-            ) -> ToolBase | bool:
-                return await before_call(target, arguments, forwarded, None)
+            retry = False
+
+            async def check(target: ToolBase, args: dict) -> ToolBase | bool:
+                nonlocal retry
+                result = await before_call(
+                    target,
+                    args,
+                    forwarded,
+                    None,
+                    retry,
+                )
+                retry = isinstance(result, ToolBase)
+                return result
 
             return self.toolkit.call_tool(
                 call.model_copy(update={"id": call_id}, deep=True),
@@ -3597,6 +3610,7 @@ class Agent:
                     arguments,
                     (cached.name, cached.input),
                     cache_index,
+                    False,
                 )
 
     async def _acting_impl(

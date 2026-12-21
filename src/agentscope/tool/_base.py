@@ -298,6 +298,13 @@ class ToolBase(ABC):
             self._confirmation_binding = uuid.uuid4().hex
         return self._confirmation_binding
 
+    def _validate_model_input(self, kwargs: dict) -> None:
+        """Reject reserved arguments before middleware can supply them."""
+
+    def _dispatch_inputs(self, kwargs: dict) -> tuple[dict, dict]:
+        """Separate public inputs from Python-only middleware bindings."""
+        return kwargs, {}
+
     async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
         """Dispatch toolkit inputs through the existing tool entry point."""
         result = self(**kwargs)
@@ -390,6 +397,8 @@ class ToolBase(ABC):
     ) -> AsyncGenerator[ToolChunk, None]:
         """Run the tool chain and prepare its final arguments at the leaf."""
 
+        attempted = False
+
         # Keep the private cursor separate from tool arguments named "index".
         async def execute_chain(
             index: int = 0,
@@ -397,6 +406,7 @@ class ToolBase(ABC):
             **chain_kwargs: Any,
         ) -> AsyncGenerator[ToolChunk, None]:
             """Execute the tool middleware chain."""
+            nonlocal attempted
             if index >= len(middlewares):
                 # Innermost layer: run the tool's own ``call``. ``call`` is
                 # always async but comes in two shapes — an async generator
@@ -406,14 +416,23 @@ class ToolBase(ABC):
                 # to distinguish them.
                 target = self
                 if prepare is not None:
+                    if attempted:
+                        raise RuntimeError("Tool already dispatched")
+                    attempted = True
                     prepared, target = await prepare(chain_kwargs, False)
                     if prepared is None or target is None:
                         return
-                    chain_kwargs = prepared
-                if prepare is not None:
-                    # pylint: disable-next=protected-access
-                    async for chunk in target._legacy_chunks(chain_kwargs):
-                        yield chunk
+                    # Only a failure before any output permits a retry.
+                    emitted = False
+                    try:
+                        # pylint: disable-next=protected-access
+                        stream = target._legacy_chunks(prepared)
+                        async for chunk in stream:
+                            emitted = True
+                            yield chunk
+                    except Exception:
+                        attempted = emitted
+                        raise
                 elif inspect.isasyncgenfunction(target.call):
                     async for chunk in target.call(**chain_kwargs):
                         yield chunk
@@ -437,7 +456,10 @@ class ToolBase(ABC):
                         if self.is_state_injected
                         else None
                     )
-                    cache_input = deepcopy(chain_kwargs, {id(state): state})
+                    _, injected = self._dispatch_inputs(chain_kwargs)
+                    memo = {id(value): value for value in injected.values()}
+                    memo[id(state)] = state
+                    cache_input = deepcopy(chain_kwargs, memo)
 
                 async def next_handler(
                     **kw: Any,

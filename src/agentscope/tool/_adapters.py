@@ -300,10 +300,10 @@ class FunctionTool(ToolBase):
             "by the user.",
         )
 
-    async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
-        """Convert only declared model inputs after middleware runs."""
+    def _validate_model_input(self, kwargs: dict) -> None:
+        """Only middleware can provide schema-hidden arguments."""
         if not hasattr(self, "_arguments"):  # Custom schema or legacy pickle.
-            return await super()._call_from_json(kwargs)
+            return
         if self._arguments is None:
             _, self._arguments, self._hidden = _build_tool_inputs(
                 self._func,
@@ -311,7 +311,26 @@ class FunctionTool(ToolBase):
             )
         if self._hidden.intersection(kwargs):
             raise ValueError("Cannot supply a hidden tool argument")
-        if type(self).__call__ is not ToolBase.__call__:
+
+    def _dispatch_inputs(self, kwargs: dict) -> tuple[dict, dict]:
+        """Use public aliases for approval and keep hidden objects local."""
+        if not hasattr(self, "_arguments"):
+            return super()._dispatch_inputs(kwargs)
+        public = kwargs.copy()
+        injected = {k: public.pop(k) for k in self._hidden if k in public}
+        for key, (name, _) in self._arguments.items():
+            if name in public and name not in self._arguments:
+                if key in public:
+                    raise ValueError(f"Multiple values for argument '{name}'")
+                public[key] = public.pop(name)
+        return public, injected
+
+    async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
+        """Convert only declared model inputs after middleware runs."""
+        if (
+            not hasattr(self, "_arguments")
+            or type(self).__call__ is not ToolBase.__call__
+        ):
             return await super()._call_from_json(kwargs)
 
         # A public alias takes precedence over another parameter's name.
