@@ -784,9 +784,10 @@ class RealtimeAgent:
                     await self._on_control(frame)
                 if self._pending_image is not None:
                     await self._start_image_upload()
+            # EOF removes the listener even while the last image drains.
+            # Leave the background task to consume its ACK in wire order.
+            self._commit_done = None
             await self._wait_for_image_upload()
-            if self._commit_done is not None:
-                await self._commit_done.wait()
         finally:
             self._commit_done = None
             self._discard_images()

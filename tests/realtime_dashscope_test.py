@@ -69,6 +69,7 @@ class _OpenSocket:
         self.sent: list[str] = []
         self.incoming: asyncio.Queue[str] = asyncio.Queue()
         self.commit_sent = asyncio.Event()
+        self.response_requested = asyncio.Event()
 
     def __aiter__(self) -> "_OpenSocket":
         return self
@@ -82,8 +83,11 @@ class _OpenSocket:
     async def send(self, payload: str) -> None:
         """Capture an outgoing WebSocket frame."""
         self.sent.append(payload)
-        if json.loads(payload)["type"] == "input_audio_buffer.commit":
+        kind = json.loads(payload)["type"]
+        if kind == "input_audio_buffer.commit":
             self.commit_sent.set()
+        elif kind == "response.create":
+            self.response_requested.set()
 
     async def close(self) -> None:
         """Record that the socket was closed."""
@@ -1083,6 +1087,86 @@ class DashScopeUplinkTest(_DashScopeSocketCase):
         self.assertEqual(self._sent(), before)
         self.assertEqual(new_socket.sent[1:], [])
 
+    async def _stream_until_eof(self, agent: RealtimeAgent) -> asyncio.Event:
+        """Disconnect the transport immediately after local VAD ends."""
+        transport = AsyncMock(spec=TransportBase)
+        transport.input_sample_rate = self.model.input_sample_rate
+        transport.output_sample_rate = self.model.output_sample_rate
+        done = None
+
+        async def frames() -> AsyncIterator[TransportFrame]:
+            nonlocal done
+            yield AudioFrame(pcm=bytes(2))
+            yield AudioFrame(pcm=bytes(2))
+            done = agent._commit_done
+
+        transport.incoming = frames
+        async for _ in agent.reply_stream(transport):
+            pass
+        assert done is not None
+        return done
+
+    def _local_agent(self) -> RealtimeAgent:
+        vad = Mock(spec=VADBase, sample_rate=self.model.input_sample_rate)
+        vad.push.side_effect = [
+            SpeechTransition.STARTED,
+            SpeechTransition.ENDED,
+        ]
+        return RealtimeAgent("Friday", "test", self.model, vad=vad)
+
+    async def test_eof_keeps_ack_order_without_requesting_reply(self) -> None:
+        """A late ACK after disconnect cannot answer either turn."""
+        async with self._local_agent() as agent:
+            first = await asyncio.wait_for(self._stream_until_eof(agent), 1)
+            self.assertFalse(first.is_set())
+            self.assertIsNone(agent._commit_done)
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            second = agent._commit_done
+            assert second is not None
+            ack = '{"type":"input_audio_buffer.committed"}'
+            self.socket.incoming.put_nowait(ack)
+            await asyncio.wait_for(first.wait(), 1)
+            self.assertFalse(second.is_set())
+            self.assertNotIn({"type": "response.create"}, self._sent())
+            self.socket.incoming.put_nowait(ack)
+            await asyncio.wait_for(second.wait(), 1)
+            self.assertEqual(
+                self._sent().count({"type": "response.create"}),
+                1,
+            )
+
+    async def test_eof_before_ack_timeout(self) -> None:
+        """The background waiter still handles a lost ACK after EOF."""
+        async with self._local_agent() as agent:
+            with patch(
+                "agentscope.realtime._dashscope._model._COMMIT_TIMEOUT_S",
+                0,
+            ):
+                done = await asyncio.wait_for(self._stream_until_eof(agent), 1)
+                await asyncio.wait_for(done.wait(), 1)
+            self.assertFalse(agent._connected)
+            self.assertTrue(self.socket.closed)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+
+    async def test_eof_revokes_reply_before_image_drain(self) -> None:
+        """A commit ACK can arrive while EOF drains the last image."""
+        async with self._local_agent() as agent:
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+            done = agent._commit_done
+            assert done is not None
+
+            async def drain() -> None:
+                self.model._parse({"type": "input_audio_buffer.committed"})
+                await asyncio.wait_for(done.wait(), 1)
+
+            transport = AsyncMock(spec=TransportBase)
+            transport.incoming.return_value.__aiter__.return_value = []
+            with patch.object(agent, "_wait_for_image_upload", drain):
+                await agent._pump_uplink(transport)
+            self.assertNotIn({"type": "response.create"}, self._sent())
+
     async def test_overlapping_commits_require_both_acks(self) -> None:
         """An old ACK cannot authorize the new turn or erase its audio."""
         agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
@@ -1504,6 +1588,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
             asyncio.get_running_loop().call_soon(release.set)
             if manual:
                 yield audio
+                await self.socket.response_requested.wait()
 
         transport = AsyncMock(spec=TransportBase)
         transport.incoming = frames
@@ -1593,6 +1678,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
             yield ImageFrame(data=jpeg)
             await started.wait()
             yield AudioFrame(pcm=bytes(2))
+            await self.socket.response_requested.wait()
 
         transport = AsyncMock(spec=TransportBase)
         transport.incoming = frames
@@ -1707,6 +1793,7 @@ class DashScopeValidationTest(_DashScopeSocketCase):
                 await agent._image_task
             yield audio
             self.model._parse({"type": "input_audio_buffer.committed"})
+            await self.socket.response_requested.wait()
 
         transport = AsyncMock(spec=TransportBase)
         transport.incoming = frames
@@ -2057,6 +2144,7 @@ class DashScopeImagesTest(_DashScopeSocketCase):
             yield ImageFrame(data=jpeg)
             yield audio
             yield audio
+            await self.socket.response_requested.wait()
 
         transport = AsyncMock(spec=TransportBase)
         transport.incoming = frames
