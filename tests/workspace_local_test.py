@@ -3106,6 +3106,39 @@ class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
             os.path.isdir(os.path.join(self.skills_dir, "A", "a-skill")),
         )
 
+    async def test_reinstall_after_moving_skill_out_of_partition(self) -> None:
+        """A stale index must not suppress an install or reserve its name."""
+        ws = await self._workspace()
+        source = self._make_skill("source", "orders")
+        for agent_id in (None, "A"):
+            with self.subTest(agent_id=agent_id):
+                await ws.add_skill(source, agent_id=agent_id)
+                (skill,) = await ws.list_skills(agent_id=agent_id)
+                installed = Path(skill.dir)
+                archive = Path(self.temp_dir.name) / f"archive-{agent_id}"
+                installed.rename(archive)
+
+                await ws.add_skill(source, agent_id=agent_id)
+                self.assertTrue((installed / "SKILL.md").is_file())
+                await ws.add_skill(source, agent_id=agent_id)
+                (restored,) = await ws.list_skills(agent_id=agent_id)
+                self.assertEqual(restored.name, "orders")
+                self.assertEqual(Path(restored.dir), installed)
+
+    async def test_reinstall_after_renaming_skill_in_partition(self) -> None:
+        """An existing copy under a new directory still counts as installed."""
+        ws = await self._workspace()
+        source = self._make_skill("source", "orders")
+        await ws.add_skill(source)
+        (skill,) = await ws.list_skills()
+        installed = Path(skill.dir)
+        renamed = installed.rename(installed.with_name("renamed"))
+
+        await ws.add_skill(source)
+        self.assertFalse(installed.exists())
+        (existing,) = await ws.list_skills()
+        self.assertEqual(Path(existing.dir), renamed)
+
     @skipUnless(_CASE_INSENSITIVE_FS, "requires case-insensitive FS")
     async def test_add_skill_case_only_directory_collision(self) -> None:
         """Case-only names get distinct paths without renaming the skills."""
