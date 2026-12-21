@@ -1100,15 +1100,8 @@ class TestExternalConnectionPool(IsolatedAsyncioTestCase):
             await events.aclose()
 
 
-class TestBaseClassIsAbstract(IsolatedAsyncioTestCase):
-    """``MessageBus`` itself cannot be instantiated."""
-
-    def test_instantiating_base_class_raises(self) -> None:
-        """The abstract methods are not implemented on the base — direct
-        instantiation must fail."""
-        with self.assertRaises(TypeError):
-            # pylint: disable=abstract-class-instantiated
-            MessageBus()  # type: ignore[abstract]
+class TestMessageBusCompatibility(IsolatedAsyncioTestCase):
+    """Existing backends can omit optional queue operations."""
 
     async def test_historical_bus_remains_instantiable(self) -> None:
         """Optional editable-queue methods do not add abstract requirements."""

@@ -100,24 +100,21 @@ class TestPerAgentMCPAPI(IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         return [m["name"] for m in resp.json()]
 
-    async def test_both_agents_get_default_search(self) -> None:
-        """Each scope is seeded from ``default_mcps`` on first list."""
-        leader = await self._create_agent("Leader")
-        worker = await self._create_agent("Worker")
-        lsid = await self._create_session(leader)
-        wsid = await self._create_session(worker)
-
-        l_names = await self._list_mcps(leader, lsid)
-        self.assertIn("default-search", l_names)
-        w_names = await self._list_mcps(worker, wsid)
-        self.assertIn("default-search", w_names)
-
     async def test_add_mcp_per_agent_isolation(self) -> None:
-        """Leader adds an MCP; the worker does NOT see it."""
+        """Both agents get the default MCP. Only the leader gets the extra."""
         leader = await self._create_agent("LeaderAdd")
         worker = await self._create_agent("WorkerAdd")
         lsid = await self._create_session(leader)
         wsid = await self._create_session(worker)
+
+        self.assertEqual(
+            await self._list_mcps(leader, lsid),
+            ["default-search"],
+        )
+        self.assertEqual(
+            await self._list_mcps(worker, wsid),
+            ["default-search"],
+        )
 
         resp = await self.client.post(
             "/workspace/mcp",
