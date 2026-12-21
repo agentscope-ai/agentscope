@@ -41,6 +41,7 @@ import os
 import posixpath
 import shlex
 import shutil
+import signal
 import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -1002,6 +1003,66 @@ def _subprocess_creation_kwargs() -> dict[str, Any]:
     }
 
 
+async def _terminate_process_tree(
+    process: asyncio.subprocess.Process,
+    *,
+    grace: float = 1.0,
+) -> None:
+    """Stop a subprocess and everything it started.
+
+    On POSIX the process leads its own process group, so the whole group
+    gets ``SIGTERM``, then ``SIGKILL`` after ``grace`` seconds. On Windows
+    only the process itself is killed.
+
+    Args:
+        process (`asyncio.subprocess.Process`):
+            The process to stop.
+        grace (`float`, defaults to ``1.0``):
+            Seconds between ``SIGTERM`` and ``SIGKILL``.
+    """
+
+    async def drain(stream: asyncio.StreamReader | None) -> None:
+        """Discard shutdown output without buffering it in memory."""
+        if stream is not None:
+            while await stream.read(64 * 1024):
+                pass
+
+    try:
+        if os.name == "nt":
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+
+    # communicate() was cancelled. Keep reading both pipes so a full
+    # buffer cannot block the child or prevent wait() from completing.
+    finished = asyncio.gather(
+        process.wait(),
+        drain(process.stdout),
+        drain(process.stderr),
+    )
+    if os.name != "nt":
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace
+        await asyncio.wait([finished], timeout=grace)
+        # Children with redirected output can outlive both the shell
+        # and its pipes. Give them the remainder of the same grace period.
+        try:
+            while (remaining := deadline - loop.time()) > 0:
+                os.killpg(process.pid, 0)
+                await asyncio.sleep(min(0.05, remaining))
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    # A process outside the group may still hold a pipe open.
+    try:
+        await asyncio.wait_for(finished, timeout=1.0)
+    except asyncio.TimeoutError:
+        pass
+
+
 class LocalBackend(BackendBase):
     """Host-local :class:`BackendBase` implementation.
 
@@ -1090,6 +1151,10 @@ class LocalBackend(BackendBase):
         kwargs = _subprocess_creation_kwargs()
         if cwd is not None:
             kwargs["cwd"] = cwd
+        if os.name != "nt":
+            # Its own session, so a timeout or a cancel also stops what the
+            # command started
+            kwargs["start_new_session"] = True
 
         try:
             process = await asyncio.create_subprocess_exec(
@@ -1124,9 +1189,19 @@ class LocalBackend(BackendBase):
                 timeout=timeout,
             )
         except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
+            cleanup = asyncio.create_task(_terminate_process_tree(process))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                # Finish reaping the process before propagating cancellation.
+                await asyncio.shield(cleanup)
+                raise
             return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
+        except BaseException:
+            # Cancelled (the reply was stopped) or failed: don't leave the
+            # command running
+            await asyncio.shield(_terminate_process_tree(process))
+            raise
 
         return ExecResult(
             exit_code=process.returncode or 0,
