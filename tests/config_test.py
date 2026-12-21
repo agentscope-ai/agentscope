@@ -145,6 +145,17 @@ class TracingSetupTest(IsolatedAsyncioTestCase):
         agentscope.init(tracing_url=self.other, global_trace_enabled=True)
         self.assertTrue(Context().run(lambda: _config.trace_enabled))
 
+    def test_direct_setup_rejects_blank_endpoints(self) -> None:
+        """Blank endpoints must not enable tracing via OTLP defaults."""
+        for endpoint in ("", " \t"):
+            with self.subTest(url=endpoint), self.assertRaises(ValueError):
+                agentscope.tracing.setup_tracing(
+                    endpoint,
+                    global_trace_enabled=True,
+                )
+        self.make_exporter.assert_not_called()
+        self.assertFalse(Context().run(lambda: _config.trace_enabled))
+
     def test_global_tracing_rejects_another_endpoint(self) -> None:
         """Neither init nor direct setup may add a second collector."""
         agentscope.init(tracing_url=self.endpoint, global_trace_enabled=True)
@@ -152,6 +163,8 @@ class TracingSetupTest(IsolatedAsyncioTestCase):
             Context().run(agentscope.init, tracing_url=self.other)
         with self.assertRaises(ValueError):
             agentscope.tracing.setup_tracing(self.other)
+        with self.assertRaises(ValueError):
+            agentscope.tracing.setup_tracing("")
         with patch("agentscope.requests.post") as post:
             with self.assertRaises(ValueError):
                 agentscope.init(studio_url="https://b.test")

@@ -19,11 +19,14 @@ def setup_tracing(
 
     Args:
         endpoint (`str`):
-            The endpoint URL for the tracing exporter.
+            A non-blank endpoint URL for the tracing exporter.
         global_trace_enabled (`bool`):
             Reuse the active Studio run or the current run when first
             enabling global tracing.
     """
+    if not endpoint or not endpoint.strip():
+        raise ValueError("The tracing endpoint must not be blank.")
+
     with _config.reserve_trace_endpoint(endpoint, global_trace_enabled):
         with _config.trace_lock:
             _ensure_exporter(endpoint)
