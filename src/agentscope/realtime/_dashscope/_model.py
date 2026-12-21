@@ -355,10 +355,6 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     async def commit_turn(self) -> None:
         """Send audio immediately. Only joint commits need confirmation."""
-        payload = {"type": "input_audio_buffer.commit"}
-        if "image/jpeg" not in self.card.input_types:
-            await self._send(payload)
-            return
         websocket = self._ws
         future = None
         if self._buffer_has_image:
@@ -370,7 +366,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._advance_input_buffer(committed=True)
         self._manual_commit_generation = submitted
         try:
-            await self._send(payload)
+            await self._send({"type": "input_audio_buffer.commit"})
         except (Exception, asyncio.CancelledError):
             if self._ws is websocket:
                 await self._stop_connection()

@@ -31,6 +31,7 @@ from agentscope.realtime import (
     DashScopeRealtimeModel,
     ImageFrame,
     ModelDisconnectedError,
+    RealtimeModelCard,
     SpeechTransition,
     TransportBase,
     TransportFrame,
@@ -976,6 +977,49 @@ class _DashScopeSocketCase(IsolatedAsyncioTestCase):
 
 class DashScopeUplinkTest(_DashScopeSocketCase):
     """Delayed acknowledgements must not stall local VAD or controls."""
+
+    async def test_audio_only_omni_card_requests_reply(self) -> None:
+        """A custom card with the default PCM input needs no image or ACK."""
+        card = RealtimeModelCard(name="custom", label="Audio-only Omni")
+        model = DashScopeRealtimeModel(card.name, CRED, model_card=card)
+        async with RealtimeAgent("Friday", "test", model, vad=Mock()) as agent:
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            self.assertEqual(
+                self._sent(),
+                [
+                    {"type": "input_audio_buffer.append", "audio": "YWI="},
+                    {"type": "input_audio_buffer.commit"},
+                    RESPONSE_CREATE,
+                    {"type": "input_audio_buffer.append", "audio": "Y2Q="},
+                ],
+            )
+
+    async def test_qwen_audio_late_ack_preserves_next_turn(self) -> None:
+        """A previous manual ACK must not advance the new speech buffer."""
+        model = DashScopeAudioRealtimeModel(
+            "qwen-audio-3.1-realtime-plus",
+            CRED,
+        )
+        async with RealtimeAgent("Friday", "test", model, vad=Mock()) as agent:
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            await agent._forward_audio(b"ab", SpeechTransition.STARTED)
+            model._parse({"type": "input_audio_buffer.committed"})
+            await agent._forward_audio(b"cd", SpeechTransition.ENDED)
+            self.assertEqual(
+                self._sent(),
+                [
+                    {"type": "input_audio_buffer.append", "audio": "YWI="},
+                    {"type": "input_audio_buffer.commit"},
+                    {
+                        "type": "response.create",
+                        "response": {"modalities": ["text", "audio"]},
+                    },
+                    {"type": "input_audio_buffer.append", "audio": "Y2Q="},
+                ]
+                * 2,
+            )
 
     async def test_audio_uses_public_hooks_without_waiting(self) -> None:
         """A missing ACK must not delay a voice-only reply or close it."""
