@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Grep tool test case."""
 import os
+import shutil
 import subprocess
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -14,6 +15,35 @@ from agentscope.permission import (
     PermissionBehavior,
     PermissionRule,
 )
+
+
+class GrepExecutableTest(IsolatedAsyncioTestCase):
+    """Test local ripgrep resolution without activating the environment."""
+
+    async def test_finds_rg_in_python_scripts_when_not_on_path(self) -> None:
+        """A direct venv Python launch need not add scripts to PATH."""
+        rg = shutil.which("rg")
+        self.assertIsNotNone(rg, "These tests require the tools extra.")
+        assert rg is not None
+        with tempfile.TemporaryDirectory() as directory:
+            target = os.path.join(directory, "notes.txt")
+            with open(target, "w", encoding="utf-8") as file:
+                file.write("Hello\n")
+            with MonkeyPatch.context() as patch:
+                patch.setenv("PATH", directory)
+                patch.setattr(
+                    "sysconfig.get_path",
+                    lambda name: os.path.dirname(rg),
+                )
+                chunk = await Grep()(
+                    pattern="Hello",
+                    path=target,
+                    output_mode="content",
+                    n=False,
+                )
+
+        self.assertEqual(chunk.state, ToolResultState.SUCCESS)
+        self.assertIn("Hello", chunk.content[0].text)
 
 
 class GrepToolTest(IsolatedAsyncioTestCase):
@@ -59,8 +89,6 @@ class GrepToolTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """Clean up temporary files."""
-        import shutil
-
         if os.path.exists(self.temp_dir):
             shutil.rmtree(self.temp_dir)
 

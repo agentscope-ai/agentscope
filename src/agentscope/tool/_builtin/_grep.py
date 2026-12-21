@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """The grep tool in agentscope."""
 import fnmatch
+import os
+import shutil
+import sysconfig
 from typing import Any, List, Literal
 
 from .._base import ToolBase, ToolMiddlewareBase
@@ -12,7 +15,7 @@ from ...permission import (
 )
 from .._response import ToolChunk
 from ...message import TextBlock, ToolResultState
-from ._backend import BackendBase
+from ._backend import BackendBase, LocalBackend
 
 # Version control system directories to exclude from searches
 VCS_DIRECTORIES_TO_EXCLUDE = [
@@ -173,8 +176,6 @@ class Grep(ToolBase):
                 the same code path works for local, Docker, and E2B
                 backends.
         """
-        from ._backend import LocalBackend
-
         super().__init__(middlewares=middlewares)
         self._backend = backend or LocalBackend()
 
@@ -292,7 +293,17 @@ class Grep(ToolBase):
         turn this tool's regular-expression search into a literal one and
         silently change the results the agent sees.
         """
-        command = ["rg", "--no-config", *args, "--", search_path]
+        executable = "rg"
+        # A direct virtualenv Python launch may omit its scripts from PATH.
+        # Sandboxed backends resolve ripgrep in their own environment.
+        if isinstance(self._backend, LocalBackend) and not shutil.which("rg"):
+            candidate = os.path.join(
+                sysconfig.get_path("scripts"),
+                "rg.exe" if os.name == "nt" else "rg",
+            )
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                executable = candidate
+        command = [executable, "--no-config", *args, "--", search_path]
 
         result = await self._backend.exec_shell(
             command,
