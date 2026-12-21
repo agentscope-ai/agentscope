@@ -814,18 +814,15 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         Existing human-edited documents are never replaced. The index file is
         created only when absent so manual edits survive restarts. The memory
         directory itself is materialized as a side effect of writing
-        ``MEMORY.md`` — :meth:`BackendBase.write_file` creates parent
+        ``MEMORY.md`` — :meth:`BackendBase.create_file` creates parent
         directories — which avoids a platform-specific ``mkdir -p`` shell
         invocation that is not portable on Windows.
         """
-        if not await self._backend.file_exists(self._get_memory_md_path()):
+        path = self._get_memory_md_path()
+        if await self._backend.create_file(path):
             logger.info(
                 "Creating 'MEMORY.md' file in '%s'",
                 self._workdir,
-            )
-            await self._backend.write_file(
-                self._get_memory_md_path(),
-                b"",
             )
 
     def _get_memory_dir(self) -> str:
