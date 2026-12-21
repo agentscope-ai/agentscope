@@ -84,6 +84,10 @@ class BufferedMediaUnavailableError(RuntimeError):
     """The selected attachments expired or were consumed by another turn."""
 
 
+class ChannelDeliveryUncertainError(RuntimeError):
+    """A legacy bus could not confirm delivery of a buffered message."""
+
+
 class ChatSteeringUnavailableError(RuntimeError):
     """Raised when a queued turn cannot steer the requested active reply."""
 
@@ -414,10 +418,41 @@ async def _push_input(
     payload: dict,
     buffered_media: tuple[str, list[str]] | None,
 ) -> None:
-    """Commit the input and its selected media together."""
+    """Publish only after admission, while holding the media queue lock."""
     if buffered_media is None:
         await bus.queue_push(key, payload)
-    elif not await bus.queue_push_consuming(key, payload, *buffered_media):
+        return
+
+    if type(bus).queue_push_consuming is MessageBus.queue_push_consuming:
+        # Legacy buses only support at-most-once delivery. Drain first so
+        # a lost push response cannot attach the same media to another turn.
+        source, entry_ids = buffered_media
+
+        async def deliver() -> bool:
+            entries = await bus.queue_drain(source, max_count=len(entry_ids))
+            if [entry_id for entry_id, _ in entries] != entry_ids:
+                return False
+            await bus.queue_push(key, payload)
+            return True
+
+        task = asyncio.create_task(deliver())
+        try:
+            accepted = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await finish_cancelled_wait(task)
+            raise
+        except Exception as exc:
+            raise ChannelDeliveryUncertainError(
+                "Delivery could not be confirmed. Check the conversation "
+                "before resending your message and attachments.",
+            ) from exc
+    else:
+        accepted = await bus.queue_push_consuming(
+            key,
+            payload,
+            *buffered_media,
+        )
+    if not accepted:
         raise BufferedMediaUnavailableError(
             "The selected attachments are no longer available. "
             "Please resend them with your message.",

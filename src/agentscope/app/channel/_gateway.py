@@ -32,6 +32,7 @@ from ...message import DataBlock, HintBlock, TextBlock, UserMsg
 from ...state import AgentState
 from .._bus_ops import (
     BufferedMediaUnavailableError,
+    ChannelDeliveryUncertainError,
     ChatQueueBusyError,
     ChatQueueFullError,
     deliver_channel_input,
@@ -132,10 +133,14 @@ class ChannelGateway:
             ChatQueueFullError,
             ChatQueueBusyError,
             BufferedMediaUnavailableError,
+            ChannelDeliveryUncertainError,
         ) as exc:
             if channel is None or not isinstance(event, ChannelEvent):
                 raise
-            if isinstance(exc, BufferedMediaUnavailableError):
+            if isinstance(
+                exc,
+                (BufferedMediaUnavailableError, ChannelDeliveryUncertainError),
+            ):
                 text = str(exc)
             else:
                 reason = (

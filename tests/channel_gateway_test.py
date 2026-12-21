@@ -287,6 +287,12 @@ class SendResponseTest(IsolatedAsyncioTestCase):
         self.assertEqual(data[0].source.media_type, "image/png")
 
 
+class _LegacyMediaBus(InMemoryMessageBus):
+    """Use the original queue API without atomic enqueue."""
+
+    queue_push_consuming = MessageBus.queue_push_consuming
+
+
 class MediaBufferTest(IsolatedAsyncioTestCase):
     """Media-only messages buffer; a text message drains them."""
 
@@ -321,6 +327,84 @@ class MediaBufferTest(IsolatedAsyncioTestCase):
         )
         _, session_id, _ = resolve(caption, record)
         return bus, gateway, image, caption, session_id
+
+    async def test_legacy_bus_delivers_buffered_media_once(self) -> None:
+        """A bus without atomic enqueue can still deliver split messages."""
+        bus, gateway, image, caption, sid = self._caption_fixture(
+            _LegacyMediaBus(),
+        )
+        channel = _FakeChannel()
+        channel._show_thinking = channel._show_tool_process = False
+        await gateway.process(image)
+        with patch.object(MessageBusKeys, "CHAT_INPUT_MAX_LEN", 0):
+            await gateway.process(caption, channel=channel)
+        self.assertEqual(
+            _text(channel),
+            "The message queue is full. Please resend your message shortly.",
+        )
+        await gateway.process(caption, channel=channel)
+        await gateway.process(caption, channel=channel)
+        self.assertEqual(
+            [
+                Msg.model_validate(item["input"]).content
+                for item in await list_chat_inputs(bus, sid)
+            ],
+            [[*image.content, *caption.content], caption.content],
+        )
+
+    async def test_legacy_bus_delivers_buffered_media_to_inbox(self) -> None:
+        """An active run gets the same caption and media as an idle one."""
+        bus, gateway, image, caption, sid = self._caption_fixture(
+            _LegacyMediaBus(),
+        )
+        await gateway.process(image)
+        async with session_execution(bus, sid):
+            await register_inbox_consumer(bus, sid)
+            await gateway.process(caption)
+        inbox = await bus.queue_read(MessageBusKeys.inbox(sid))
+        expected = [
+            block.model_dump(mode="json")
+            for block in [*image.content, *caption.content]
+        ]
+        self.assertEqual(
+            (
+                [item["hint"] for _, item in inbox],
+                await list_chat_inputs(bus, sid),
+            ),
+            ([expected], []),
+        )
+
+    async def test_legacy_bus_lost_response_notifies_sender(self) -> None:
+        """Never replay attachments after an ambiguous push result."""
+        bus, gateway, image, caption, sid = self._caption_fixture(
+            _LegacyMediaBus(),
+        )
+        channel = _FakeChannel()
+        channel._show_thinking = channel._show_tool_process = False
+        await gateway.process(image)
+        push = bus.queue_push
+
+        async def lose_response(key: str, payload: dict) -> str:
+            await push(key, payload)
+            raise ConnectionError("Lost reply to enqueue")
+
+        with patch.object(bus, "queue_push", lose_response):
+            await gateway.process(caption, channel=channel)
+        await gateway.process(caption, channel=channel)
+        self.assertEqual(
+            (
+                _text(channel),
+                [
+                    Msg.model_validate(item["input"]).content
+                    for item in await list_chat_inputs(bus, sid)
+                ],
+            ),
+            (
+                "Delivery could not be confirmed. Check the conversation "
+                "before resending your message and attachments.",
+                [[*image.content, *caption.content], caption.content],
+            ),
+        )
 
     async def test_aggregate_media_only_buffers(self) -> None:
         bus, gateway, image, _, sid = self._caption_fixture()
