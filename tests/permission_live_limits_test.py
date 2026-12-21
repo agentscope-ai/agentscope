@@ -33,6 +33,7 @@ from agentscope.event import (
     ReplyStartEvent,
     RequireUserConfirmEvent,
     ToolResultEndEvent,
+    ToolResultStartEvent,
 )
 from agentscope.message import (
     AssistantMsg,
@@ -856,6 +857,80 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
             (reviewer.await_count, executed),
             (1, [] if restrict else [True]),
         )
+
+    async def test_schedule_patch_during_final_check(self) -> None:
+        """A schedule restriction can arrive while a tool check awaits."""
+        for mode, restrict in product(
+            (PermissionMode.AUTO, PermissionMode.BYPASS),
+            (False, True),
+        ):
+            with self.subTest(mode=mode, restrict=restrict):
+                record = _make_record()
+                record.data.permission_mode = mode
+                await self.storage.upsert_schedule("u", record)
+                await self.manager._build_trigger(record)()
+                (session,) = await self.storage.list_sessions_by_schedule(
+                    "u",
+                    record.id,
+                )
+                await refresh_session_permissions(self.storage, "u", session)
+                writes = []
+
+                def write() -> str:
+                    writes.append("write")
+                    return "done"
+
+                tool = FunctionTool(write)
+                check = tool.check_permissions
+
+                async def patch_schedule(*args: object) -> PermissionDecision:
+                    await update_schedule(
+                        record.id,
+                        UpdateScheduleRequest(read_only=True)
+                        if restrict
+                        else UpdateScheduleRequest(name="Renamed"),
+                        "u",
+                        self.storage,
+                        _Scheduler(),
+                        self.bus,
+                    )
+                    return await check(*args)
+
+                reviewer = AsyncMock(return_value=_review())
+                agent = Agent(
+                    "agent",
+                    "Help",
+                    MockModel(),
+                    toolkit=Toolkit(tools=[tool]),
+                    state=session.state,
+                    permission_reviewer=reviewer,
+                )
+                call = ToolCallBlock(id="call", name="write", input="{}")
+                agent.state.append_context(agent.name, [call])
+                stream = agent._execute_tool_call(call)
+                start = await anext(stream)
+                self.assertIsInstance(start, ToolResultStartEvent)
+                # An unrelated rule requires re-evaluation after START.
+                agent._engine.add_rule(_deny("other"))
+                with patch.object(
+                    tool,
+                    "check_permissions",
+                    side_effect=patch_schedule,
+                ) as recheck:
+                    ends = [
+                        event.state
+                        async for event in stream
+                        if isinstance(event, ToolResultEndEvent)
+                    ]
+                recheck.assert_awaited_once()
+                self.assertEqual(
+                    reviewer.await_count,
+                    int(mode == PermissionMode.AUTO),
+                )
+                self.assertEqual(
+                    (ends, writes),
+                    (["denied"], []) if restrict else (["success"], ["write"]),
+                )
 
     async def test_schedule_permission_increase_requires_review(self) -> None:
         """An ordinary schedule grant cannot silently authorize escalation."""

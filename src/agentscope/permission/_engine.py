@@ -760,13 +760,16 @@ class PermissionEngine:
         decision = await state.check_dispatch_policy(decision)
         if decision.behavior != PermissionBehavior.ALLOW:
             return decision
-        self.context = (
-            self.context_provider()
-            if self.context_provider
-            else state.effective_permission_context
-        )
+
+        def live_context() -> PermissionContext:
+            if self.context_provider:
+                return self.context_provider()
+            return state.effective_permission_context
+
+        self.context = live_context()
         if self.context == approved:
             return decision
+        policy = self.context.model_copy(deep=True)
         current, _ = await self._evaluate(tool, deepcopy(arguments))
         # A new rule for another tool does not revoke this review.
         reviewed = (
@@ -779,8 +782,20 @@ class PermissionEngine:
         if current.behavior == PermissionBehavior.ASK and (
             confirmed or reviewed
         ):
-            return decision
-        return self._resolve_pending(tool, current)
+            current = decision
+        else:
+            current = self._resolve_pending(tool, current)
+
+        # Tool checks may suspend while the stored or local policy changes.
+        current = await state.check_dispatch_policy(current)
+        if current.behavior == PermissionBehavior.ALLOW and (
+            live_context() != policy
+        ):
+            return PermissionDecision(
+                behavior=PermissionBehavior.DENY,
+                message="Authorization changed before tool dispatch.",
+            )
+        return current
 
     def _authorization_basis(self, context: dict[str, Any]) -> tuple:
         """Snapshot original instructions and any mutable scope or media."""
