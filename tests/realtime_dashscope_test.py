@@ -2324,7 +2324,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
         await self._check_late_transcript(ack_first=True)
 
     async def test_image_commit_ends_at_response_request(self) -> None:
-        """Unscoped generation errors must still end the response."""
+        """A failed create before response.created is still fatal."""
         await self.model.connect("test", turn_detection_disabled=True)
         await self.model.push_audio(bytes(2))
         await self.model.push_image(self._jpeg())
@@ -2333,11 +2333,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
         self.model._parse({"type": "input_audio_buffer.committed"})
         await ack
         await self.model.request_response()
-        generation = self.model.input_buffer_generation
-        self.assertEqual(
-            self.model._parse({"type": "error", "error": {"param": None}}),
-            me.ModelErrorEvent(input_buffer_generation=generation + 1),
-        )
+        self._assert_unscoped_error_is_fatal()
 
     async def test_new_speech_ends_previous_image_scope(self) -> None:
         """An older image awaiting ACK cannot mask rejected new audio."""
@@ -2395,18 +2391,50 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
                 [("start", "u1"), ("text", "u1", "first"), ("end", "u1")],
             )
 
-    async def test_unscoped_error_preserves_streaming_reply(self) -> None:
+    async def _commit_image(self, agent: RealtimeAgent) -> str:
+        """Commit a user turn and return the original transcription ID."""
+        manual = agent.vad is not None
+        await agent._forward_audio(
+            bytes(2),
+            SpeechTransition.STARTED if manual else None,
+        )
+        if not manual:
+            started = self.model._parse(
+                {"type": "input_audio_buffer.speech_started", "item_id": "u1"},
+            )
+            assert isinstance(started, me.SpeechStartedEvent)
+            await agent._on_model_event(started)
+        turn = agent._user_turn
+        assert turn is not None
+        await self.model.push_image(self._jpeg())
+        if manual:
+            await agent._forward_audio(bytes(2), SpeechTransition.ENDED)
+        else:
+            stopped = self.model._parse(
+                {"type": "input_audio_buffer.speech_stopped", "item_id": "u1"},
+            )
+            assert isinstance(stopped, me.SpeechEndedEvent)
+            await agent._on_model_event(stopped)
+        self.model._parse(
+            {"type": "input_audio_buffer.committed", "item_id": "u1"},
+        )
+        if manual:
+            await asyncio.wait_for(self.socket.response_requested.wait(), 1)
+        return turn.reply_id
+
+    async def _check_streaming_reply(self, *, manual: bool) -> None:
         """Deliver both sides of an image error under one assistant reply."""
-        agent = RealtimeAgent("Friday", "test", self.model)
+        vad = Mock(spec=VADBase) if manual else None
+        agent = RealtimeAgent("Friday", "test", self.model, vad=vad)
         transport = AsyncMock(spec=TransportBase)
         async with agent:
             agent._transport = transport
-            await self.model.push_audio(bytes(2))
-            await self.model.push_image(self._jpeg())
+            user_id = await self._commit_image(agent)
             frames: list[dict] = [
                 {"type": "response.created", "response": {"id": "r1"}},
                 {"type": "response.audio.delta", "delta": "AQA="},
                 {"type": "response.audio_transcript.delta", "delta": "A"},
+                {"type": "response.done", "response": {"id": "old"}},
                 {"type": "error", "error": {"param": None, "code": "E1"}},
                 {"type": "response.audio.delta", "delta": "AgA="},
                 {"type": "response.audio_transcript.delta", "delta": "B"},
@@ -2417,6 +2445,11 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
                         "status": "completed",
                         "usage": {"input_tokens": 5, "output_tokens": 9},
                     },
+                },
+                {
+                    "type": TRANSCRIPTION_DONE,
+                    "item_id": "u1",
+                    "transcript": "Hi",
                 },
             ]
             with self.assertLogs("as", level="ERROR"):
@@ -2433,14 +2466,76 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
                     (msg.id, msg.get_text_content(), msg.usage)
                     for msg in agent.state.context
                 ],
-                [("r1", "AB", Usage(input_tokens=5, output_tokens=9))],
+                [
+                    ("r1", "AB", Usage(input_tokens=5, output_tokens=9)),
+                    (user_id, "Hi", None),
+                ],
             )
             ends = []
             while not agent._out.empty():
                 output = agent._out.get_nowait().event
                 if isinstance(output, ReplyEndEvent):
                     ends.append((output.reply_id, output.finished_reason))
-            self.assertEqual(ends, [("r1", ReplyFinishedReason.COMPLETED)])
+            self.assertEqual(
+                ends,
+                [
+                    ("r1", ReplyFinishedReason.COMPLETED),
+                    (user_id, ReplyFinishedReason.COMPLETED),
+                ],
+            )
+            self._assert_unscoped_error_is_fatal()
+
+    def _assert_unscoped_error_is_fatal(self) -> None:
+        generation = self.model.input_buffer_generation
+        self.assertEqual(
+            self.model._parse({"type": "error", "error": {}}),
+            me.ModelErrorEvent(input_buffer_generation=generation + 1),
+        )
+
+    async def test_unscoped_error_preserves_streaming_reply(self) -> None:
+        """Server VAD can commit an image before the error arrives."""
+        await self._check_streaming_reply(manual=False)
+
+    async def test_delayed_error_after_manual_response_created(self) -> None:
+        """The image can be rejected after manual response creation."""
+        await self._check_streaming_reply(manual=True)
+
+    async def test_new_local_speech_during_image_response(self) -> None:
+        """An unfinished response cannot mask errors in new local audio."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await self._commit_image(agent)
+            self.model._parse(
+                {"type": "response.created", "response": {"id": "r1"}},
+            )
+            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
+            self._assert_unscoped_error_is_fatal()
+
+    async def test_new_server_speech_during_image_response(self) -> None:
+        """The reader sees the speech boundary before downlink handles it."""
+        agent = RealtimeAgent("Friday", "test", self.model)
+        async with agent:
+            await self._commit_image(agent)
+            self.model._parse(
+                {"type": "response.created", "response": {"id": "r1"}},
+            )
+            self.model._parse(
+                {"type": "input_audio_buffer.speech_started", "item_id": "u2"},
+            )
+            self._assert_unscoped_error_is_fatal()
+
+    async def test_reconnect_before_image_response(self) -> None:
+        """A new socket cannot inherit the previous response request."""
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
+        async with agent:
+            await self._commit_image(agent)
+            agent._mark_disconnected()
+            self.connect.return_value = _OpenSocket()
+            await agent.connect()
+            self.model._parse(
+                {"type": "response.created", "response": {"id": "r2"}},
+            )
+            self._assert_unscoped_error_is_fatal()
 
     async def test_unscoped_error_keeps_pending_tools(self) -> None:
         """A pending tool survives until the response actually finishes."""
@@ -2478,16 +2573,13 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
 
     async def test_failed_response_after_unscoped_error(self) -> None:
         """Preserve late transcription and account for a failed reply once."""
-        agent = RealtimeAgent("Friday", "test", self.model)
+        agent = RealtimeAgent("Friday", "test", self.model, vad=Mock())
         async with agent:
-            await agent._forward_audio(bytes(2), SpeechTransition.STARTED)
-            turn = agent._user_turn
-            assert turn is not None
-            await self.model.push_image(self._jpeg())
+            user_id = await self._commit_image(agent)
             frames: list[dict] = [
                 {"type": "response.created", "response": {"id": "r1"}},
                 {"type": "response.audio_transcript.delta", "delta": "A"},
-                {"type": "error", "error": {"param": None, "code": "E1"}},
+                {"type": "error", "error": {"code": "E1"}},
                 {
                     "type": "response.done",
                     "response": {
@@ -2516,7 +2608,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
                 ends,
                 [
                     ("r1", ReplyFinishedReason.ERROR),
-                    (turn.reply_id, ReplyFinishedReason.COMPLETED),
+                    (user_id, ReplyFinishedReason.COMPLETED),
                 ],
             )
             reply, user = agent.state.context
@@ -2530,7 +2622,7 @@ class DashScopeImageErrorTest(_DashScopeSocketCase):
             )
             self.assertEqual(
                 (user.id, user.get_text_content()),
-                (turn.reply_id, "Hi"),
+                (user_id, "Hi"),
             )
 
     async def test_server_commit_during_audio_send(self) -> None:

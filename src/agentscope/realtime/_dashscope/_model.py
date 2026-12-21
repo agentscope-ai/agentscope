@@ -142,6 +142,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         self._next_image_at = 0.0
         self._manual_commit_generation: int | None = None
         self._image_commit_generation: int | None = None
+        # None means no image response. An empty ID awaits response.created.
+        self._image_response_id: str | None = None
         # Each manual commit consumes one ACK, even after interruption.
         self._commits: deque[asyncio.Future[str | None]] = deque()
         self._item_id = ""
@@ -337,6 +339,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
     async def start_turn(self) -> None:
         """Do not attribute new speech errors to a previous image."""
         self._image_commit_generation = None
+        self._image_response_id = None
 
     async def commit_turn(self) -> None:
         """Wait for Omni to confirm the joint audio and image commit."""
@@ -390,8 +393,11 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 await self._stop_connection()
             raise
 
-    def _advance_input_buffer(self) -> None:
+    def _advance_input_buffer(self, *, server_commit: bool = False) -> None:
         """Invalidate outstanding work while preserving image pacing."""
+        self._image_response_id = (
+            "" if server_commit and self._buffer_has_image else None
+        )
         self.input_buffer_generation += 1
         self._buffer_has_audio = False
         self._buffer_has_image = False
@@ -435,6 +441,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
         if self._item_id:
             await self.cancel_response()
         if self._ws is websocket and valid():
+            if self._image_commit_generation == self.input_buffer_generation:
+                self._image_response_id = ""
             self._image_commit_generation = None
             await self._send({"type": "response.create"})
 
@@ -554,11 +562,12 @@ class DashScopeRealtimeModel(RealtimeModelBase):
             return None
         elif param == "input_audio_buffer.commit":
             self._fail_commits(message)
-        # An image rejection can arrive on either side of the ACK. Only
-        # the current input or its pending response can own that image.
+        # After requesting a response, only a confirmed response ID can
+        # protect the stream. A failed create must still surface as an error.
         recoverable = param in (None, "") and (
             self._buffer_has_image
             or self._image_commit_generation == self.input_buffer_generation
+            or bool(self._item_id and self._item_id == self._image_response_id)
         )
         generation = None
         if ready and not recoverable and "image/jpeg" in self.card.input_types:
@@ -587,7 +596,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                         future.set_result(None)
                 else:
                     # Only server VAD advances the buffer on receipt.
-                    self._advance_input_buffer()
+                    self._advance_input_buffer(server_commit=True)
                 return None
 
             case "session.updated":
@@ -596,6 +605,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
             case "response.created":
                 self._item_id = data.get("response", {}).get("id", "")
+                if self._image_response_id == "":
+                    self._image_response_id = self._item_id or None
                 return me.ResponseCreatedEvent(item_id=self._item_id)
 
             case "response.done":
@@ -608,6 +619,8 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 )
                 if done.item_id == self._item_id:
                     self._item_id = ""
+                if done.item_id and done.item_id == self._image_response_id:
+                    self._image_response_id = None
                 if response.get("status") == "failed":
                     details = response.get("status_details") or {}
                     error = details.get("error") or {}
@@ -647,6 +660,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 return me.InputTranscriptionFailedEvent(item_id=item_id)
 
             case "input_audio_buffer.speech_started":
+                self._image_response_id = None
                 return me.SpeechStartedEvent(
                     item_id=item_id,
                     at_ms=data.get("audio_start_ms", 0),
