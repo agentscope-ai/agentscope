@@ -937,6 +937,50 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
                 ),
             )
 
+    async def test_persisted_explore_approval_boundaries(self) -> None:
+        """A migrated read-only session can confirm a guarded read only."""
+        state = AgentState.model_validate_json(
+            '{"permission_context":{"mode":"explore"}}',
+        )
+        state = AgentState.model_validate_json(state.model_dump_json())
+        context = state.permission_context
+        self.assertEqual(
+            (context.mode, context.read_only, context.interactive),
+            (PermissionMode.ASK, True, True),
+        )
+        engine = PermissionEngine(context)
+        guarded = _tool(PermissionBehavior.ASK, read_only=True, safety=True)
+        for tool, confirmed, interactive, expected in (
+            (_tool(read_only=True), False, True, PermissionBehavior.ALLOW),
+            (guarded, False, True, PermissionBehavior.ASK),
+            (guarded, True, True, PermissionBehavior.ALLOW),
+            (guarded, False, False, PermissionBehavior.DENY),
+            (
+                _tool(PermissionBehavior.ALLOW),
+                True,
+                True,
+                PermissionBehavior.DENY,
+            ),
+            (
+                _tool(PermissionBehavior.DENY, read_only=True),
+                True,
+                True,
+                PermissionBehavior.DENY,
+            ),
+        ):
+            with self.subTest(
+                confirmed=confirmed,
+                interactive=interactive,
+                expected=expected,
+            ):
+                context.interactive = interactive
+                decision = await engine.check_permission(
+                    tool,
+                    {},
+                    confirmed=confirmed,
+                )
+                self.assertEqual(decision.behavior, expected)
+
     def test_legacy_context_and_settings_round_trip(self) -> None:
         """Old modes retain restrictions and grants after serialization."""
         for mode, read_only, edits, interactive in (
