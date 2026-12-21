@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=abstract-method,protected-access
 """Unit tests for middleware system."""
+from contextlib import aclosing
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from typing import Any, AsyncGenerator, Awaitable, Callable, Union
@@ -947,6 +948,213 @@ class TestMiddleware(IsolatedAsyncioTestCase):
         self.assertIn(
             "MODIFIED by outer middleware",
             user_messages[-1].get_text_content(),
+        )
+
+    async def test_on_reply_early_close_runs_inner_finally_in_reverse_order(
+        self,
+    ) -> None:
+        """Closing reply_stream early unwinds inner on_reply layers innermost
+        first even when outer middleware iterates next_handler without
+        aclosing."""
+        cleanup_order: list[str] = []
+
+        class BareForwardMiddleware(MiddlewareBase):
+            """Forward next_handler with a bare async for and log cleanup."""
+
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                try:
+                    async for item in next_handler(**input_kwargs):
+                        yield item
+                finally:
+                    cleanup_order.append(self.name)
+
+        self.mock_model.set_responses(
+            [ChatResponse(content=[TextBlock(text="hello")], is_last=True)],
+        )
+        agent = Agent(
+            name="test_agent",
+            system_prompt="test prompt",
+            model=self.mock_model,
+            toolkit=self.toolkit,
+            middlewares=[
+                BareForwardMiddleware("outer"),
+                BareForwardMiddleware("inner"),
+            ],
+        )
+
+        orig_reply_impl = agent._reply_impl
+
+        async def tracked_reply_impl(
+            *args: Any,
+            **kwargs: Any,
+        ) -> AsyncGenerator[AgentEvent | Msg, None]:
+            try:
+                async with aclosing(
+                    orig_reply_impl(*args, **kwargs),
+                ) as inner_stream:
+                    async for item in inner_stream:
+                        yield item
+            finally:
+                cleanup_order.append("reply_impl")
+
+        agent._reply_impl = tracked_reply_impl  # type: ignore[method-assign]
+
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            async for _event in stream:
+                break
+
+        self.assertEqual(cleanup_order, ["reply_impl", "inner", "outer"])
+
+    async def test_on_reply_early_close_restores_inner_state_under_bare_outer(
+        self,
+    ) -> None:
+        """Inner middleware restores agent.model when closed early under an
+        outer middleware using a bare async for."""
+        routed_model = MockModel(model="routed-model")
+        routed_model.set_responses(
+            [ChatResponse(content=[TextBlock(text="routed")], is_last=True)],
+        )
+
+        class BareOuterMiddleware(MiddlewareBase):
+            """Outer middleware that forwards with a bare async for."""
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                async for item in next_handler(**input_kwargs):
+                    yield item
+
+        class ModelSwapMiddleware(MiddlewareBase):
+            """Swap agent.model during on_reply and restore in finally."""
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                original_model = agent.model
+                agent.model = routed_model
+                try:
+                    async for item in next_handler(**input_kwargs):
+                        yield item
+                finally:
+                    agent.model = original_model
+
+        self.mock_model.set_responses(
+            [ChatResponse(content=[TextBlock(text="base")], is_last=True)],
+        )
+        agent = Agent(
+            name="test_agent",
+            system_prompt="test prompt",
+            model=self.mock_model,
+            toolkit=self.toolkit,
+            middlewares=[BareOuterMiddleware(), ModelSwapMiddleware()],
+        )
+
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            async for _event in stream:
+                break
+
+        self.assertIs(agent.model, self.mock_model)
+
+    async def test_on_reply_early_close_after_multiple_next_handler_calls(
+        self,
+    ) -> None:
+        """Early close unwinds active child stream after a previous
+        next_handler invocation already finished."""
+        events_log: list[str] = []
+
+        class TwoRoundOuterMiddleware(MiddlewareBase):
+            """Consume one next_handler round, then forward a second round."""
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                try:
+                    async for item in next_handler(**input_kwargs):
+                        yield item
+                    async for item in next_handler(**input_kwargs):
+                        yield item
+                finally:
+                    events_log.append("outer_finally")
+
+        class CountingInnerMiddleware(MiddlewareBase):
+            """Track each invocation's entry and cleanup."""
+
+            def __init__(self) -> None:
+                self.count = 0
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                self.count += 1
+                idx = self.count
+                events_log.append(f"inner_enter_{idx}")
+                try:
+                    async for item in next_handler(**input_kwargs):
+                        yield item
+                finally:
+                    events_log.append(f"inner_finally_{idx}")
+
+        self.mock_model.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text="round1")], is_last=True),
+                ChatResponse(content=[TextBlock(text="round2")], is_last=True),
+            ],
+        )
+        agent = Agent(
+            name="test_agent",
+            system_prompt="test prompt",
+            model=self.mock_model,
+            toolkit=self.toolkit,
+            middlewares=[
+                TwoRoundOuterMiddleware(),
+                CountingInnerMiddleware(),
+            ],
+        )
+
+        reply_starts = 0
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            async for evt in stream:
+                if getattr(evt, "type", None) == "REPLY_START":
+                    reply_starts += 1
+                    if reply_starts == 2:
+                        break
+
+        self.assertEqual(reply_starts, 2)
+        self.assertEqual(
+            events_log,
+            [
+                "inner_enter_1",
+                "inner_finally_1",
+                "inner_enter_2",
+                "inner_finally_2",
+                "outer_finally",
+            ],
         )
 
     async def test_on_reasoning_middleware_modify_input(self) -> None:

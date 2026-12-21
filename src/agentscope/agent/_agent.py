@@ -11,7 +11,7 @@ import warnings
 from asyncio import Queue
 from collections.abc import Collection
 from copy import deepcopy
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from fnmatch import fnmatch
 from datetime import datetime
 from itertools import groupby
@@ -1003,26 +1003,25 @@ class Agent:
                         "structured_schema": structured_schema,
                     }
 
-                    async def next_handler(
-                        **kwargs: Any,
-                    ) -> AsyncGenerator[AgentEvent | Msg, None]:
-                        async with aclosing(
-                            execute_chain(
+                    async with AsyncExitStack() as stack:
+
+                        def next_handler(
+                            **kwargs: Any,
+                        ) -> AsyncGenerator[AgentEvent | Msg, None]:
+                            child = execute_chain(
                                 index + 1,
                                 **{**input_kwargs, **kwargs},
-                            ),
-                        ) as stream:
-                            async for item in stream:
-                                yield item
+                            )
+                            stack.push_async_callback(child.aclose)
+                            return child
 
-                    async with aclosing(
-                        mw.on_reply(
+                        mw_stream = mw.on_reply(
                             agent=self,
                             input_kwargs=input_kwargs,
                             next_handler=next_handler,
-                        ),
-                    ) as stream:
-                        async for item in stream:
+                        )
+                        stack.push_async_callback(mw_stream.aclose)
+                        async for item in mw_stream:
                             yield item
 
             agen = execute_chain()
