@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Independent chat-model and classifier approval reviewers."""
 import asyncio
-import inspect
 import json
 import math
 from copy import deepcopy
@@ -13,7 +12,7 @@ from ._review import PermissionReview, ReviewInputTooLarge, review_json_size
 from ..classifier import ClassifierModelBase, ChoiceAnswer, ChoiceQuestion
 from ..message import Msg, SystemMsg, UserMsg
 from ..model import ChatModelBase
-from ..model._base import _StructuredOutputInput
+from ..model._base import _StructuredOutputInput, _structured_input_preparer
 
 
 # The risk and authorization levels draw on the Codex Guardian policy.
@@ -83,7 +82,12 @@ Explain the concrete risk or authorization evidence in one concise sentence.
 
 
 class ChatPermissionReviewer:
-    """Review through an isolated structured-output chat-model call."""
+    """Review through an isolated structured-output chat-model call.
+
+    Custom models that preprocess the review before delegating to the SDK
+    should keep the original list or at least one message ID. This lets
+    the SDK recheck the final input without limiting unrelated calls.
+    """
 
     def __init__(
         self,
@@ -111,11 +115,19 @@ class ChatPermissionReviewer:
             PermissionReview,
         )
 
+        review_messages = deepcopy(payload.messages)
+        review_ids = {msg.id for msg in review_messages}
+
         async def prepare_input(
             messages: list[Msg],
             schema: type[BaseModel] | dict,
         ) -> _StructuredOutputInput:
             nonlocal payload
+            # A model can issue independent calls during preprocessing.
+            if messages is not review_messages and not any(
+                msg.id in review_ids for msg in messages
+            ):
+                return _StructuredOutputInput(messages, schema)
             if (
                 messages != payload.messages
                 or schema != payload.structured_model
@@ -127,18 +139,15 @@ class ChatPermissionReviewer:
 
         async with asyncio.timeout(self.call_timeout):
             await self._check_budget(payload)
-            generate = self.model.generate_structured_output
-            # Some custom models accept only messages and structured_model.
-            options = {"_prepare_input": prepare_input}
+            # Keep the public model call compatible with two-argument models.
+            token = _structured_input_preparer.set((self.model, prepare_input))
             try:
-                inspect.signature(generate).bind_partial(**options)
-            except (TypeError, ValueError):
-                options = {}
-            response = await generate(
-                messages=deepcopy(payload.messages),
-                structured_model=PermissionReview,
-                **options,
-            )
+                response = await self.model.generate_structured_output(
+                    messages=review_messages,
+                    structured_model=PermissionReview,
+                )
+            finally:
+                _structured_input_preparer.reset(token)
         return PermissionReview.model_validate(response.content)
 
     async def _check_budget(self, payload: _StructuredOutputInput) -> None:

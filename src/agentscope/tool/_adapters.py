@@ -106,6 +106,12 @@ class FunctionTool(ToolBase):
     Direct Python calls and custom schemas keep the supplied values.
     Override ``call`` to receive converted inputs. An overridden ``__call__``
     retains control of dispatch and receives the original arguments.
+
+    When rebuilding tools after a user confirmation, a bound method can
+    reuse the approval only if its instance supports weak references.
+    Otherwise, keep the original ``FunctionTool`` instance across calls.
+    For slotted dataclasses on Python 3.11 or later, use
+    ``@dataclass(slots=True, weakref_slot=True)`` to enable weak references.
     """
 
     is_external_tool: bool = False

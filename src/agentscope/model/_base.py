@@ -6,6 +6,7 @@ import json
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 from typing import Type, Any, AsyncGenerator
@@ -99,6 +100,9 @@ _PrepareInput = Callable[
     [list[Msg], Type[BaseModel] | dict],
     Awaitable[_StructuredOutputInput],
 ]
+_structured_input_preparer: ContextVar[
+    tuple["ChatModelBase", _PrepareInput] | None
+] = ContextVar("structured_input_preparer", default=None)
 
 
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
@@ -953,8 +957,6 @@ class ChatModelBase:
         messages: list[Msg],
         structured_model: Type[BaseModel] | dict,
         tool_choice: ToolChoice | None = None,
-        *,
-        _prepare_input: _PrepareInput | None = None,
         **kwargs: Any,
     ) -> StructuredResponse:
         """Run a single structured-output attempt via a forced tool call.
@@ -977,16 +979,13 @@ class ChatModelBase:
                 required output structure.
             tool_choice (`ToolChoice | None`, defaults to `None`):
                 The tool_choice forwarded to ``_call_api``, used as-is.
-            _prepare_input (`_PrepareInput | None`):
-                Prepare this request after model-specific edits. Consumed
-                here so the provider receives only its own options.
             **kwargs (`Any`):
                 Additional keyword arguments forwarded to ``_call_api``.
         """
-        # Prepare the final input after any model-specific preprocessing.
+        preparer = _structured_input_preparer.get()
         request = (
-            await _prepare_input(messages, structured_model)
-            if _prepare_input is not None
+            await preparer[1](messages, structured_model)
+            if preparer is not None and preparer[0] is self
             else _StructuredOutputInput(messages, structured_model)
         )
         function = request.tools[0]["function"]

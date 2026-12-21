@@ -188,6 +188,59 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
                     (PermissionBehavior.ALLOW, _review()),
                 )
 
+    async def test_strict_model_preprocessing_budget(self) -> None:
+        """Budget the final request even without forwarded keyword args."""
+
+        class StrictModel(_BoundaryModel):
+            """Add a policy before delegating to the SDK."""
+
+            policy = "Require release-owner approval."
+
+            async def generate_structured_output(
+                self,
+                messages: list,
+                structured_model: type,
+            ) -> StructuredResponse:
+                messages.append(UserMsg("policy", self.policy))
+                return await super().generate_structured_output(
+                    messages,
+                    structured_model,
+                )
+
+        for interactive in (True, False):
+            with self.subTest(interactive=interactive):
+                model = StrictModel(context_size=32768, stream=False)
+                reviewer, _ = self._chat(model)
+                engine = PermissionEngine(
+                    PermissionContext(mode="auto", interactive=interactive),
+                    reviewer=reviewer,
+                )
+                decision = await engine.check_permission(_tool(), {})
+                self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+                sent = model._call_api.await_args.kwargs
+                self.assertIn(
+                    model.policy,
+                    sent["messages"][-1].get_text_content(),
+                )
+                self.assertLessEqual(
+                    _api_size(sent["messages"], sent["tools"]),
+                    reviewer.max_input_bytes,
+                )
+
+                model._call_api.reset_mock()
+                model.policy = "x" * 40000
+                decision = await engine.check_permission(_tool(), {})
+                model._call_api.assert_not_awaited()
+                self.assertEqual(
+                    (decision.behavior, decision.review),
+                    (
+                        PermissionBehavior.ASK
+                        if interactive
+                        else PermissionBehavior.DENY,
+                        None,
+                    ),
+                )
+
     async def test_small_context_uses_token_units(self) -> None:
         """A short approval request fits a supported 8K model."""
         reviewer, calls = self._chat()
@@ -296,14 +349,33 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
 
     async def test_review_budget_is_local_to_the_request(self) -> None:
         """An unrelated call on the same model has its own input budget."""
-        model = _BoundaryModel(context_size=32768, stream=False)
+
+        class NestedModel(_BoundaryModel):
+            """Make an independent request before preparing the review."""
+
+            async def generate_structured_output(
+                self,
+                messages: list,
+                structured_model: type,
+            ) -> StructuredResponse:
+                await super().generate_structured_output(
+                    [UserMsg("user", "x" * 10000)],
+                    structured_model,
+                )
+                return await super().generate_structured_output(
+                    messages,
+                    structured_model,
+                )
+
+        model = NestedModel(context_size=32768, stream=False)
         reviewer = ChatPermissionReviewer(model, max_input_bytes=8192)
         calls = []
 
         async def respond(**kwargs: object) -> ChatResponse:
             calls.append(set(kwargs))
-            if len(calls) == 1:
-                await model.generate_structured_output(
+            if len(calls) == 2:
+                await ChatModelBase.generate_structured_output(
+                    model,
                     messages=[UserMsg("user", "x" * 10000)],
                     structured_model=PermissionReview,
                 )
@@ -322,7 +394,7 @@ class PermissionBudgetTest(IsolatedAsyncioTestCase):
         self.assertEqual(await reviewer(_request([])), _review())
         self.assertEqual(
             calls,
-            [{"model_name", "messages", "tools", "tool_choice"}] * 2,
+            [{"model_name", "messages", "tools", "tool_choice"}] * 3,
         )
 
     async def test_concurrent_reviews_keep_separate_budgets(self) -> None:

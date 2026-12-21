@@ -315,6 +315,10 @@ def create_app(
             availability depends on the caller (per-tenant integrations,
             user-specific credentials).  The returned tools are added to
             the workspace-derived tools in the toolkit's ``"basic"`` group.
+            For a bound method whose instance cannot be weakly referenced,
+            return the same :class:`~agentscope.tool.FunctionTool` instance
+            when resuming a pending approval. Rewrapping the method will
+            prompt the user again.
         custom_subagent_templates (`list[SubAgentTemplate] | None`, optional):
             Reusable blueprints for sub-agent creation within teams.
             Each template defines a sub-agent *type* (e.g. ``"researcher"``,
