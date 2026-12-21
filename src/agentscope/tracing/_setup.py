@@ -24,7 +24,7 @@ def setup_tracing(
             Reuse the active Studio run or the current run when first
             enabling global tracing.
     """
-    if not endpoint or not endpoint.strip():
+    if not endpoint:
         raise ValueError("The tracing endpoint must not be blank.")
 
     with _config.reserve_trace_endpoint(endpoint, global_trace_enabled):

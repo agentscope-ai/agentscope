@@ -112,8 +112,8 @@ def init(
             and the first successful initialization's run ID.
 
     Raises:
-        ValueError: If setup conflicts with the global tracing endpoint,
-            run ID or Studio URL.
+        ValueError: If the tracing URL contains only whitespace or setup
+            conflicts with the global tracing endpoint, run ID or Studio URL.
     """
     endpoint = tracing_url
     if not endpoint and studio_url:

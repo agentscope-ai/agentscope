@@ -80,6 +80,8 @@ class _ConfigCls:
         if not endpoint:
             yield
             return
+        if endpoint.isspace():
+            raise ValueError("The tracing endpoint must not be blank.")
 
         reservation = (endpoint, global_enabled)
         with self.trace_lock:

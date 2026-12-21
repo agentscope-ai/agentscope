@@ -131,6 +131,7 @@ class TracingSetupTest(IsolatedAsyncioTestCase):
     def test_global_tracing_requires_successful_setup(self) -> None:
         """Only a configured endpoint can enable process-wide tracing."""
         agentscope.init(global_trace_enabled=True)
+        agentscope.init(tracing_url="", global_trace_enabled=True)
         self.make_exporter.assert_not_called()
         self.assertFalse(_config.trace_enabled)
 
@@ -143,6 +144,22 @@ class TracingSetupTest(IsolatedAsyncioTestCase):
         self.assertFalse(Context().run(lambda: _config.trace_enabled))
         self.make_exporter.side_effect = None
         agentscope.init(tracing_url=self.other, global_trace_enabled=True)
+        self.assertTrue(Context().run(lambda: _config.trace_enabled))
+
+    def test_init_rejects_whitespace_before_registration(self) -> None:
+        """Reject whitespace before exporter or Studio registration."""
+        post = self._mock_studio()
+        with self.assertRaises(ValueError):
+            agentscope.init(tracing_url=" ", global_trace_enabled=True)
+        with self.assertRaises(ValueError):
+            agentscope.init(tracing_url=" \t", studio_url="https://a.test")
+        post.assert_not_called()
+        self.make_exporter.assert_not_called()
+        self.assertFalse(_config.trace_enabled)
+        self.assertFalse(Context().run(lambda: _config.trace_enabled))
+
+        agentscope.init(tracing_url=self.endpoint, global_trace_enabled=True)
+        self.make_exporter.assert_called_once_with(endpoint=self.endpoint)
         self.assertTrue(Context().run(lambda: _config.trace_enabled))
 
     def test_direct_setup_rejects_blank_endpoints(self) -> None:
