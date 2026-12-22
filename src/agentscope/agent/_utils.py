@@ -100,6 +100,9 @@ async def _stream_through_middleware(
                 error: BaseException | None,
                 _traceback: Any,
             ) -> None:
+                # Handled cancellations can leave a nonzero count.
+                task = asyncio.current_task()
+                before = task.cancelling() if task is not None else 0
                 try:
                     await stream.aclose()
                 except (Exception, asyncio.CancelledError) as exc:
@@ -109,8 +112,7 @@ async def _stream_through_middleware(
                     if isinstance(exc, asyncio.CancelledError):
                         # Awaiting a cancelled worker does not increment
                         # the current task's cancellation count.
-                        task = asyncio.current_task()
-                        if task is None or task.cancelling():
+                        if task is None or task.cancelling() > before:
                             raise
                     error.add_note(f"Reply stream cleanup failed: {exc!r}")
 

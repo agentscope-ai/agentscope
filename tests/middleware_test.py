@@ -3,6 +3,7 @@
 """Unit tests for middleware system."""
 import asyncio
 from contextlib import aclosing, nullcontext, suppress
+from itertools import product
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from typing import Any, AsyncGenerator, Awaitable, Callable, Union
@@ -1604,12 +1605,22 @@ class MiddlewareCloseTest(IsolatedAsyncioTestCase):
             finally:
                 raise ValueError("hook failed")
 
-        for cancel_reply in (False, True):
-            with self.subTest(cancel_reply=cancel_reply):
-                closing.clear()
-                reply = _stream_through_middleware(hook, downstream, {})
+        async def run_reply(prior_cancels: int) -> None:
+            current = asyncio.current_task()
+            assert current is not None
+            for _ in range(prior_cancels):
+                current.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.sleep(0)
+            self.assertEqual(current.cancelling(), prior_cancels)
+            reply = _stream_through_middleware(hook, downstream, {})
+            async with aclosing(reply):
                 self.assertEqual(await anext(reply), "first")
-                task = asyncio.ensure_future(reply.aclose())
+
+        for prior, cancel_reply in product((0, 1, 2), (False, True)):
+            with self.subTest(prior=prior, cancel_reply=cancel_reply):
+                closing.clear()
+                task = asyncio.create_task(run_reply(prior))
                 await asyncio.wait_for(closing.wait(), timeout=5)
                 if cancel_reply:
                     task.cancel()
