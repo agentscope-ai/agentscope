@@ -134,6 +134,16 @@ else:
     MiddlewareBase = Any
 
 
+def _thinking_block_extras(blocks: list[ThinkingBlock]) -> dict[str, Any]:
+    """Collect provider extras from thinking blocks for public events."""
+    extras: dict[str, Any] = {}
+    for block in blocks:
+        for key, value in (block.model_extra or {}).items():
+            if value is not None:
+                extras[key] = value
+    return extras
+
+
 class Agent:
     """The agent class."""
 
@@ -4349,18 +4359,21 @@ class Agent:
         # Handle the thinking stream: continue/open or close.
         # A data-only chunk can arrive between deltas of the same thought.
         if thinking_blocks:
+            extras = _thinking_block_extras(thinking_blocks)
             # Generate a new thinking block id and start event
             if not block_ids.get("thinking"):
                 block_ids["thinking"] = _generate_id()
                 yield ThinkingBlockStartEvent(
                     reply_id=self.state.reply_id,
                     block_id=block_ids["thinking"],
+                    **extras,
                 )
             # Generate the thinking delta event with the existing id
             yield ThinkingBlockDeltaEvent(
                 reply_id=self.state.reply_id,
                 block_id=block_ids["thinking"],
                 delta="".join([_.thinking for _ in thinking_blocks]),
+                **extras,
             )
 
         elif block_ids.get("thinking") and not data_blocks:
