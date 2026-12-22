@@ -473,6 +473,35 @@ easier to review tool calls and give permission.
             for subcommand in self._bash_parser.split_into_subcommands(command)
         ]
 
+    async def get_write_paths(
+        self,
+        tool_input: dict[str, Any],
+    ) -> list[str]:
+        """Return the paths a bash command writes.
+
+        File operands and output redirect targets come from the same parser
+        the safety checks use. Relative paths are resolved against the
+        directory the command runs in.
+
+        Args:
+            tool_input (`dict[str, Any]`):
+                The tool input containing "command" key
+
+        Returns:
+            `list[str]`:
+                Absolute paths the command may modify.
+        """
+        command = tool_input.get("command", "")
+        if not command:
+            return []
+        parser = self._bash_parser.for_permission_check()
+        cwd = await self._get_effective_cwd()
+        paths = []
+        for _, path in parser.extract_file_paths(command):
+            expanded = await self._backend.expanduser(path)
+            paths.append(self._backend.abspath(expanded, cwd=cwd))
+        return paths
+
     async def match_rule(
         self,
         rule_content: str | None,
