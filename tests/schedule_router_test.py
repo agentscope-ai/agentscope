@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta
 from itertools import product
+from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -42,8 +43,14 @@ from agentscope.app.deps import (
     get_storage,
 )
 from agentscope.message import UserMsg
-from agentscope.permission import PermissionMode
+from agentscope.permission import (
+    AdditionalWorkingDirectory,
+    PermissionBehavior,
+    PermissionEngine,
+    PermissionMode,
+)
 from agentscope.state import AgentState
+from agentscope.tool import Write
 
 
 class _Access:
@@ -1036,6 +1043,54 @@ class ScheduleDefaultStartTest(IsolatedAsyncioTestCase):
 
 class ScheduleValidationTest(IsolatedAsyncioTestCase):
     """Invalid schedules must fail before any state mutation."""
+
+    async def test_restored_schedule_workspace_edits(self) -> None:
+        """Only old grants survive, and an explicit opt-out always wins."""
+        root = Path.cwd()
+        inputs = {"file_path": str(root / "draft.txt"), "content": "x"}
+        for mode, shared, limit in product(
+            ("dont_ask", "accept_edits"),
+            (False, True),
+            (None, "schedule", "session"),
+        ):
+            if limit == "session" and not shared:
+                continue
+            with self.subTest(mode=mode, shared=shared, limit=limit):
+                raw = _record().model_dump(mode="json")
+                data = raw["data"]
+                data.update(permission_mode=mode, stateful=shared)
+                data.pop("read_only")
+                if limit != "schedule":
+                    data.pop("allow_workspace_edits")
+                record = ScheduleRecord.model_validate_json(json.dumps(raw))
+                record = ScheduleRecord.model_validate_json(
+                    record.model_dump_json(),
+                )
+                local: dict[str, object] = {"mode": mode}
+                if limit == "session":
+                    local["allow_workspace_edits"] = False
+                state = AgentState.model_validate(
+                    {"permission_context": local} if shared else {},
+                )
+                record.apply_to_session(state, new_session=not shared)
+                context = state.permission_context
+                context.working_directories[
+                    str(root)
+                ] = AdditionalWorkingDirectory(path=str(root), source="test")
+                decision = await PermissionEngine(context).check_permission(
+                    Write(),
+                    inputs,
+                )
+                self.assertEqual(
+                    (context.mode, context.interactive, decision.behavior),
+                    (
+                        PermissionMode.ASK,
+                        False,
+                        PermissionBehavior.DENY
+                        if limit
+                        else PermissionBehavior.ALLOW,
+                    ),
+                )
 
     async def test_create_valid_schedule_persists_and_notifies(self) -> None:
         """The rejections below only mean something if this passes."""

@@ -164,11 +164,14 @@ class ScheduleRecord(_RecordBase):
     @field_validator("data", mode="before")
     @classmethod
     def _migrate_permissions(cls, data: Any) -> Any:
-        """Preserve restrictions and identify inherited shared sessions."""
-        if isinstance(data, dict) and data.get("stateful"):
-            original = unsplit_mode(data, "permission_mode")
-            if original:
-                data = {**data, "legacy_stateful_mode": original}
+        """Restore grants only for schedules predating separate switches."""
+        if not isinstance(data, dict):
+            return data
+        original = unsplit_mode(data, "permission_mode")
+        if original and data.get("stateful"):
+            data = {**data, "legacy_stateful_mode": original}
+        if original in ("accept_edits", "dont_ask"):
+            data = {**data, "allow_workspace_edits": True}
         return migrate_stored_permissions(data)
 
     def trigger_id(self) -> str:
