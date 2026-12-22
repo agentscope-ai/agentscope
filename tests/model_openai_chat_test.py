@@ -710,6 +710,32 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         with self.assertRaises(ContentBlockedError):
             await anext(await self.model([]))
 
+    async def test_per_call_stream_options(self) -> None:
+        """Default usage reporting without replacing caller options."""
+        for kwargs, expected in [
+            ({}, {"include_usage": True}),
+            ({"stream_options": None}, None),
+            (
+                {"stream_options": {"include_usage": False}},
+                {"include_usage": False},
+            ),
+            (
+                {"stream_options": {"include_obfuscation": True}},
+                {"include_usage": True, "include_obfuscation": True},
+            ),
+        ]:
+            with self.subTest(kwargs=kwargs):
+                before = copy.deepcopy(kwargs)
+                create = AsyncMock(return_value=_MockAsyncStream([]))
+                self.mock_client.chat.completions.create = create
+                stream = await self.model([], **kwargs)
+                await stream.aclose()
+                self.assertEqual(
+                    create.await_args.kwargs["stream_options"],
+                    expected,
+                )
+                self.assertEqual(kwargs, before)
+
     async def test_first_stream_eof_does_not_emit_a_final_response(
         self,
     ) -> None:
