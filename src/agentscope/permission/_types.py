@@ -30,11 +30,34 @@ class _LegacyMode:
 
 
 class PermissionMode(Enum):
-    """Select who resolves tool approval requests.
+    """Choose how to resolve tool calls that still need approval.
 
-    Rules and capability restrictions apply before mode dispatch.
-    ASK requests human approval, AUTO uses an independent reviewer,
-    and BYPASS skips prompts except those required by explicit ASK rules.
+    The engine checks tool permissions and matching rules first. Every mode
+    respects explicit denials and the read-only restriction.
+
+    ``ASK`` (default)
+        Ask the user to approve the call.
+    ``AUTO``
+        An independent reviewer approves or denies the call. If review is
+        unavailable or fails, the engine asks the user. A denial is final.
+    ``BYPASS``
+        Skip tool safety prompts and approve pending calls unless an
+        explicit ``ASK`` rule requires user approval.
+
+    With ``interactive=False``, the engine denies any call that still needs
+    user approval. Automatic review remains available.
+
+    Legacy SDK inputs emit a ``DeprecationWarning`` and resolve to ``ASK`` in
+    a ``PermissionContext``. Use explicit settings in new code.
+
+    - Assigning ``DEFAULT`` to ``ctx.mode`` clears ``allow_workspace_edits``.
+      Assigning ``ASK`` preserves it. At construction, an explicit edit
+      grant is honored even with ``DEFAULT``.
+    - ``EXPLORE`` sets ``read_only=True``. Changing the approval mode later
+      leaves this restriction in place.
+    - Replace ``ACCEPT_EDITS`` with ``ASK`` and ``allow_workspace_edits=True``.
+    - Replace ``DONT_ASK`` with ``ASK`` and ``interactive=False``. Grant
+      workspace edits separately if the task needs them.
     """
 
     ASK = "ask"

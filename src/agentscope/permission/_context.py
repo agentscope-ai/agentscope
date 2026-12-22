@@ -55,10 +55,33 @@ class AdditionalWorkingDirectory(BaseModel):
 
 
 class PermissionContext(BaseModel):
-    """Context for permission checking.
+    """Configure tool approval, workspace access, and permission rules.
 
-    Contains the permission mode, working directories, and all configured
-    permission rules organized by behavior type (allow, deny, ask).
+    Switching between ``ASK``, ``AUTO``, and ``BYPASS`` preserves these three
+    independent settings.
+
+    - ``read_only=True`` blocks calls that the tool does not classify as
+      read-only, even with an edit grant or a matching allow rule.
+    - ``allow_workspace_edits=True`` lets built-in tools automatically
+      approve safe edits in the working directory and any additional
+      ``working_directories``. Turning it off removes this grant. Use
+      ``read_only=True`` to prohibit writes.
+    - ``interactive=False`` denies calls that require a human decision.
+      An ``AUTO`` reviewer can still approve calls without a user present.
+
+    A scheduled run refreshes this context from the schedule and session
+    settings. To keep a restriction across runs, update those settings.
+
+    These examples use the default ``ASK`` mode for exploration and editing,
+    and ``AUTO`` for an unattended task.
+
+    >>> from agentscope.permission import PermissionContext, PermissionMode
+    >>> explore = PermissionContext(read_only=True)
+    >>> edit = PermissionContext(allow_workspace_edits=True)
+    >>> unattended = PermissionContext(
+    ...     mode=PermissionMode.AUTO,
+    ...     interactive=False,
+    ... )
     """
 
     model_config = ConfigDict(validate_assignment=True)
