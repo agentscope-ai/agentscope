@@ -86,26 +86,46 @@ async def _stream_through_middleware(
     Yields:
         The items produced by the middleware.
     """
-    async with AsyncExitStack() as stack:
+    # Unwind downstream first, then the hook, then any wrappers the hook
+    # did not close itself.
+    async with AsyncExitStack() as wrappers:
 
         async def forward(kwargs: dict[str, Any]) -> AsyncGenerator:
             # Merge only when the middleware starts iterating.
-            inner = run_next(**{**input_kwargs, **kwargs})
-            async with aclosing(inner):
+            inner: AsyncGenerator | None = run_next(
+                **{**input_kwargs, **kwargs},
+            )
+            cleanup_error: BaseException | None = None
+
+            async def close_inner() -> None:
+                nonlocal inner, cleanup_error
+                # Leave active reads for the hook to cancel first.
+                if inner is None or inner.ag_running:
+                    return
+                stream, inner = inner, None
+                try:
+                    await stream.aclose()
+                except BaseException as exc:
+                    # Deliver the error at the hook's own aclose() site.
+                    cleanup_error = exc
+
+            downstream.push_async_callback(close_inner)
+            try:
                 async for item in inner:
                     yield item
-
-        async def close_stream(stream: AsyncGenerator) -> None:
-            if stream.ag_running:
-                # Let the hook cancel and await its pending anext() first.
-                await own.aclose()
-            await stream.aclose()
+            finally:
+                await close_inner()
+                if cleanup_error is not None:
+                    raise cleanup_error
 
         def next_handler(**kwargs: Any) -> AsyncGenerator:
             stream = forward(kwargs)
-            stack.push_async_callback(close_stream, stream)
+            wrappers.push_async_callback(stream.aclose)
             return stream
 
-        own = await stack.enter_async_context(aclosing(hook(next_handler)))
-        async for item in own:
-            yield item
+        async with (
+            aclosing(hook(next_handler)) as own,
+            AsyncExitStack() as downstream,
+        ):
+            async for item in own:
+                yield item

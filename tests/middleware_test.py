@@ -2,7 +2,7 @@
 # pylint: disable=abstract-method,protected-access
 """Unit tests for middleware system."""
 import asyncio
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from typing import Any, AsyncGenerator, Awaitable, Callable, Union
@@ -1526,6 +1526,64 @@ class MiddlewareCloseTest(IsolatedAsyncioTestCase):
         await agent.reply(UserMsg("user", "hi"))
 
         self.assertEqual(log, ["inner"])
+
+    async def test_downstream_cleanup_error_reaches_explicit_aclose(
+        self,
+    ) -> None:
+        """Only the hook closing its stream can suppress a cleanup error."""
+        log: list[str] = []
+
+        class FailingCleanup(MiddlewareBase):
+            """Fail while unwinding the inner hook."""
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                try:
+                    async for item in next_handler():
+                        yield item
+                finally:
+                    log.append("inner")
+                    raise OSError("downstream cleanup")
+
+        class Managed(MiddlewareBase):
+            """Close the delegated stream within the hook's error handler."""
+
+            def __init__(self, ignore_errors: bool) -> None:
+                self.ignore_errors = ignore_errors
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                handler = (
+                    suppress(OSError) if self.ignore_errors else nullcontext()
+                )
+                with handler:
+                    async with aclosing(next_handler()) as stream:
+                        async for item in stream:
+                            yield item
+                log.append("handled")
+
+        agent = self._agent([Managed(True), FailingCleanup()])
+        async with aclosing(agent.reply_stream(UserMsg("user", "hi"))) as s:
+            await anext(s)
+        self.assertEqual(log, ["inner", "handled"])
+
+        for outer in (Managed(False), _Passthrough()):
+            with self.subTest(outer=type(outer).__name__):
+                log.clear()
+                agent = self._agent([outer, FailingCleanup()])
+                stream = agent.reply_stream(UserMsg("user", "hi"))
+                await anext(stream)
+                with self.assertRaisesRegex(OSError, "downstream cleanup"):
+                    await stream.aclose()
+                self.assertEqual(log, ["inner"])
 
     async def test_next_handler_merges_kwargs_on_first_iteration(self) -> None:
         """Read the latest inputs while preserving explicit overrides."""
