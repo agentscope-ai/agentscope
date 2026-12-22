@@ -4,17 +4,19 @@
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
-from utils import AnyString, MockModel
+from utils import expected_hitl_messages, AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.model import ChatResponse
 from agentscope.tool import (
+    FunctionTool,
     ToolBase,
     Toolkit,
     ToolChunk,
 )
 from agentscope.permission import (
     PermissionDecision,
+    PermissionEngine,
     PermissionBehavior,
     PermissionContext,
     PermissionRule,
@@ -28,10 +30,12 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.event import (
-    UserConfirmResultEvent,
     ConfirmResult,
+    RequireUserConfirmEvent,
     ToolResultEndEvent,
+    UserConfirmResultEvent,
 )
+from agentscope.state import AgentState
 
 
 class MockUserConfirmSequentialTool(ToolBase):
@@ -274,6 +278,16 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             ),
         ]
 
+    def _card(self, call_id: str) -> ToolCallBlock:
+        """Return the card as a client would read it from the parked reply."""
+        return next(
+            call.model_copy(deep=True)
+            for call in self.agent.state.get_awaiting_tool_calls(
+                self.agent.name,
+            )
+            if call.id == call_id
+        )
+
     def _get_event_base(self, reply_id: str) -> dict:
         """Get the dict with the basic fields for event assertion."""
         return {
@@ -297,6 +311,129 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             "role": "assistant",
             "usage": None,
         }
+
+    async def test_confirmation_tracks_the_wrapped_function(self) -> None:
+        """Rebuilding the same tool is safe, replacing its function is not."""
+        executed = []
+
+        def original() -> str:
+            executed.append("original")
+            return "done"
+
+        def replacement() -> str:
+            executed.append("replacement")
+            return "done"
+
+        def toolkit(func: Any) -> Toolkit:
+            return Toolkit(
+                tools=[FunctionTool(func, name="run", description="Run")],
+            )
+
+        self.agent.toolkit = toolkit(original)
+        call = ToolCallBlock(id="first", name="run", input="{}")
+        self.model.set_responses(
+            [
+                ChatResponse(content=[call], is_last=True),
+                self.final_mock_responses,
+            ],
+        )
+        await self.agent.reply(UserMsg("user", "Run"))
+        state = self.agent.state
+        answer = UserConfirmResultEvent(
+            reply_id=state.reply_id,
+            confirm_results=[
+                ConfirmResult(
+                    request_id=state.confirmation_request(None, call.id),
+                    confirmed=True,
+                    tool_call=self._card(call.id),
+                    rules=self._card(call.id).suggested_rules,
+                ),
+            ],
+        )
+        saved = state.model_dump_json()
+        self.agent.state = AgentState.model_validate_json(saved)
+        self.agent.toolkit = toolkit(replacement)
+        prompts = [
+            e
+            async for e in self.agent.reply_stream(answer)
+            if isinstance(e, RequireUserConfirmEvent)
+        ]
+        self.assertEqual(
+            (
+                len(prompts),
+                executed,
+                self.agent.state.permission_context.allow_rules,
+            ),
+            (1, [], {}),
+        )
+        self.assertNotEqual(
+            prompts[0].id,
+            answer.confirm_results[0].request_id,
+        )
+
+        self.agent.state = AgentState.model_validate_json(saved)
+        self.agent.toolkit = toolkit(original)
+        await self.agent.reply(answer)
+        self.assertEqual(executed, ["original"])
+        engine = PermissionEngine(self.agent.state.permission_context)
+        changed = FunctionTool(replacement, name="run", description="Run")
+        decision = await engine.check_permission(changed, {})
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+
+    async def test_legacy_checkpoint_reissues_confirmation(self) -> None:
+        """A tokenless parked call needs a fresh card before it can resume."""
+        self.agent.toolkit = Toolkit(tools=[MockUserConfirmSequentialTool()])
+        call = ToolCallBlock(
+            id=self.tool_call_id_1,
+            name=self.sequential_tool_name,
+            input=self.tool_input_1,
+            state="asking",
+        )
+        self.agent.state.append_context(self.agent.name, [call])
+        checkpoint = self.agent.state.model_dump(
+            exclude={
+                "authorization_version": True,
+                "authorization_evidence": True,
+                "authorization_evidence_complete": True,
+                "schedule_authorization": True,
+                "reply_context": {"tool_approvals"},
+            },
+        )
+        self.agent.state = AgentState.model_validate(checkpoint)
+        answer = UserConfirmResultEvent(
+            reply_id=self.agent.state.reply_id,
+            confirm_results=[ConfirmResult(confirmed=True, tool_call=call)],
+        )
+        events = [e async for e in self.agent.reply_stream(answer)]
+        (prompt,) = [
+            e for e in events if isinstance(e, RequireUserConfirmEvent)
+        ]
+        pending = self._card(call.id)
+        self.assertEqual(
+            (
+                pending.state,
+                self.agent.state.confirmation_request(
+                    self.agent.name,
+                    call.id,
+                ),
+                prompt.tool_calls,
+            ),
+            ("asking", prompt.id, [pending]),
+        )
+        self.model.set_responses([self.final_mock_responses])
+        response = await self.agent.reply(
+            UserConfirmResultEvent(
+                reply_id=prompt.reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        request_id=prompt.id,
+                        confirmed=True,
+                        tool_call=pending,
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(response.finished_reason, "completed")
 
     async def test_single_user_confirmation(self) -> None:
         """Test single user confirmation tool call.
@@ -448,7 +585,7 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             },
         ]
         context_dicts = [msg.model_dump() for msg in self.agent.state.context]
-        expected_context = [{**msg_base, **_} for _ in expected_context]
+        expected_context = expected_hitl_messages(msg_base, expected_context)
         self.assertListEqual(context_dicts, expected_context)
 
         # Create user confirmation result event
@@ -456,12 +593,12 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             reply_id=reply_id,
             confirm_results=[
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=self.tool_call_id_1,
-                        name=self.sequential_tool_name,
-                        input=self.tool_input_1,
+                    request_id=self.agent.state.confirmation_request(
+                        self.agent.name,
+                        self.tool_call_id_1,
                     ),
+                    confirmed=True,
+                    tool_call=self._card(self.tool_call_id_1),
                 ),
             ],
         )
@@ -582,7 +719,14 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                 approval = UserConfirmResultEvent(
                     reply_id=self.agent.state.reply_id,
                     confirm_results=[
-                        ConfirmResult(confirmed=True, tool_call=call),
+                        ConfirmResult(
+                            request_id=self.agent.state.confirmation_request(
+                                None,
+                                call.id,
+                            ),
+                            confirmed=True,
+                            tool_call=call,
+                        ),
                     ],
                 )
                 events = []
@@ -787,7 +931,7 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             },
         ]
         context_dicts = [msg.model_dump() for msg in self.agent.state.context]
-        expected_context = [{**msg_base, **_} for _ in expected_context]
+        expected_context = expected_hitl_messages(msg_base, expected_context)
         self.assertListEqual(context_dicts, expected_context)
 
         # Create user confirmation result event
@@ -795,12 +939,12 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             reply_id=reply_id,
             confirm_results=[
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=self.tool_call_id_1,
-                        name=self.sequential_tool_name,
-                        input=self.tool_input_1,
+                    request_id=self.agent.state.confirmation_request(
+                        self.agent.name,
+                        self.tool_call_id_1,
                     ),
+                    confirmed=True,
+                    tool_call=self._card(self.tool_call_id_1),
                 ),
             ],
         )
@@ -851,12 +995,12 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             reply_id=reply_id,
             confirm_results=[
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=self.tool_call_id_2,
-                        name=self.sequential_tool_name,
-                        input=self.tool_input_2,
+                    request_id=self.agent.state.confirmation_request(
+                        self.agent.name,
+                        self.tool_call_id_2,
                     ),
+                    confirmed=True,
+                    tool_call=self._card(self.tool_call_id_2),
                 ),
             ],
         )
@@ -1176,7 +1320,7 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             },
         ]
         context_dicts = [msg.model_dump() for msg in self.agent.state.context]
-        expected_context = [{**msg_base, **_} for _ in expected_context]
+        expected_context = expected_hitl_messages(msg_base, expected_context)
         self.assertListEqual(context_dicts, expected_context)
 
         # Confirm the first call WITHOUT an always-allow rule.
@@ -1184,12 +1328,12 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             reply_id=reply_id,
             confirm_results=[
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=self.tool_call_id_1,
-                        name=self.concurrent_tool_name,
-                        input=self.tool_input_1,
+                    request_id=self.agent.state.confirmation_request(
+                        self.agent.name,
+                        self.tool_call_id_1,
                     ),
+                    confirmed=True,
+                    tool_call=self._card(self.tool_call_id_1),
                 ),
             ],
         )
@@ -1199,8 +1343,8 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
         async for event in self.agent.reply_stream(inputs=user_confirm_event):
             events.append(event.model_dump())
 
-        # The first call executes; then the second (deferred) surfaces its
-        # own confirmation now that it is re-evaluated against the engine.
+        # Both workers run concurrently. Preserve the order of result events
+        # for the first call and verify the second call's single prompt.
         expected_events = [
             *self._get_tool_result_events(
                 self.tool_call_id_1,
@@ -1225,7 +1369,8 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             },
         ]
         self.assertListEqual(
-            events,
+            [e for e in events if e["type"] != "REQUIRE_USER_CONFIRM"]
+            + [e for e in events if e["type"] == "REQUIRE_USER_CONFIRM"],
             [{**basic_dict, **_} for _ in expected_events],
         )
 
@@ -1234,12 +1379,12 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             reply_id=reply_id,
             confirm_results=[
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=self.tool_call_id_2,
-                        name=self.concurrent_tool_name,
-                        input=self.tool_input_2,
+                    request_id=self.agent.state.confirmation_request(
+                        self.agent.name,
+                        self.tool_call_id_2,
                     ),
+                    confirmed=True,
+                    tool_call=self._card(self.tool_call_id_2),
                 ),
             ],
         )
@@ -1420,12 +1565,12 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             reply_id=reply_id,
             confirm_results=[
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=self.tool_call_id_1,
-                        name=self.concurrent_tool_name,
-                        input=self.tool_input_1,
+                    request_id=self.agent.state.confirmation_request(
+                        self.agent.name,
+                        self.tool_call_id_1,
                     ),
+                    confirmed=True,
+                    tool_call=self._card(self.tool_call_id_1),
                     rules=[
                         PermissionRule(
                             tool_name=self.concurrent_tool_name,
@@ -1671,7 +1816,7 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             },
         ]
         context_dicts = [msg.model_dump() for msg in self.agent.state.context]
-        expected_context = [{**msg_base, **_} for _ in expected_context]
+        expected_context = expected_hitl_messages(msg_base, expected_context)
         self.assertListEqual(context_dicts, expected_context)
 
         # A single confirmation event carrying BOTH approvals.
@@ -1679,20 +1824,20 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
             reply_id=reply_id,
             confirm_results=[
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=self.tool_call_id_1,
-                        name=name_a,
-                        input=self.tool_input_1,
+                    request_id=self.agent.state.confirmation_request(
+                        self.agent.name,
+                        self.tool_call_id_1,
                     ),
+                    confirmed=True,
+                    tool_call=self._card(self.tool_call_id_1),
                 ),
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=self.tool_call_id_2,
-                        name=name_b,
-                        input=self.tool_input_2,
+                    request_id=self.agent.state.confirmation_request(
+                        self.agent.name,
+                        self.tool_call_id_2,
                     ),
+                    confirmed=True,
+                    tool_call=self._card(self.tool_call_id_2),
                 ),
             ],
         )
@@ -1851,12 +1996,12 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                 reply_id=self.agent.state.reply_id,
                 confirm_results=[
                     ConfirmResult(
-                        confirmed=True,
-                        tool_call=ToolCallBlock(
-                            id=self.tool_call_id_1,
-                            name=name_a,
-                            input=self.tool_input_1,
+                        request_id=self.agent.state.confirmation_request(
+                            self.agent.name,
+                            self.tool_call_id_1,
                         ),
+                        confirmed=True,
+                        tool_call=self._card(self.tool_call_id_1),
                     ),
                 ],
             ),
@@ -1871,12 +2016,12 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                 reply_id=self.agent.state.reply_id,
                 confirm_results=[
                     ConfirmResult(
-                        confirmed=True,
-                        tool_call=ToolCallBlock(
-                            id=self.tool_call_id_2,
-                            name=name_b,
-                            input=self.tool_input_2,
+                        request_id=self.agent.state.confirmation_request(
+                            self.agent.name,
+                            self.tool_call_id_2,
                         ),
+                        confirmed=True,
+                        tool_call=self._card(self.tool_call_id_2),
                     ),
                 ],
             ),
@@ -1939,11 +2084,16 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                                 state=ToolResultState.RUNNING,
                             ),
                         )
+                    request_id = state.confirmation_request(
+                        self.agent.name,
+                        tool_call.id,
+                    )
                     final = await self.agent.reply(
                         UserConfirmResultEvent(
                             reply_id=self.agent.state.reply_id,
                             confirm_results=[
                                 ConfirmResult(
+                                    request_id=request_id,
                                     confirmed=confirmed,
                                     tool_call=tool_call,
                                 ),
@@ -2021,10 +2171,18 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                         reply_id=self.agent.state.reply_id,
                         confirm_results=[
                             ConfirmResult(
+                                request_id=self.agent.state.confirmation_request(
+                                    self.agent.name,
+                                    self.tool_call_id_1,
+                                ),
                                 confirmed=False,
                                 tool_call=tool_call_a,
                             ),
                             ConfirmResult(
+                                request_id=self.agent.state.confirmation_request(
+                                    self.agent.name,
+                                    self.tool_call_id_2,
+                                ),
                                 confirmed=second_confirmed,
                                 tool_call=tool_call_b,
                             ),
