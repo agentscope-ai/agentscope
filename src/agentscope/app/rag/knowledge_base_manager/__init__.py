@@ -13,7 +13,7 @@ The MVP ships a single isolation strategy
 alongside it.
 """
 
-from ._base import KnowledgeBaseManagerBase
+from ._base import KnowledgeBaseManagerBase, supports_chunker_updates
 from ._collection_per_kb import CollectionPerKbManager
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
 from ._errors import (
@@ -30,4 +30,5 @@ __all__ = [
     "KnowledgeBaseError",
     "KnowledgeBaseManagerBase",
     "KnowledgeBaseNotFoundError",
+    "supports_chunker_updates",
 ]

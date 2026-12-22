@@ -14,17 +14,32 @@ module runs on Windows too.  Only the handful of cases that genuinely
 rely on a POSIX shell / POSIX-only utilities are skipped on Windows.
 """
 
+import asyncio
 import os
+import socket
+import stat
 import sys
 import tempfile
 import unittest
+from contextlib import suppress
+from pathlib import Path
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
-from agentscope.tool import ExecResult, LocalBackend
-from agentscope.tool._builtin._backend import _normalize_newlines
+from agentscope.tool import BackendBase, ExecResult, LocalBackend
+from agentscope.tool._builtin._backend import (
+    _normalize_newlines,
+    _terminate_process_tree,
+)
 
 _IS_WINDOWS = sys.platform == "win32"
+
+
+class _DefaultAtomicLocalBackend(LocalBackend):
+    """Exercise the POSIX base implementation against local files."""
+
+    write_file_atomic = BackendBase.write_file_atomic
 
 
 class TestNormalizeNewlines(unittest.TestCase):
@@ -131,6 +146,37 @@ class TestLocalBackendExec(IsolatedAsyncioTestCase):
         self.assertEqual(result.stdout, b"")
         self.assertNotEqual(result.stderr, b"")
 
+    async def test_exec_default_and_explicit_workdirs(self) -> None:
+        """Only an explicit cwd changes the subprocess working directory."""
+        with tempfile.TemporaryDirectory() as root:
+            configured = os.path.join(root, "configured directory")
+            override = os.path.join(root, "explicit directory")
+            os.makedirs(configured)
+            os.makedirs(override)
+            cases = (
+                (LocalBackend(), None, os.getcwd()),
+                (LocalBackend(workdir=configured), None, os.getcwd()),
+                (LocalBackend(workdir=configured), override, override),
+            )
+            for backend, cwd, expected in cases:
+                with self.subTest(cwd=cwd, expected=expected):
+                    result = await backend.exec_shell(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import os; print(os.path.realpath(os.getcwd()))",
+                        ],
+                        cwd=cwd,
+                    )
+                    self.assertEqual(
+                        (
+                            result.exit_code,
+                            result.stdout.decode().strip(),
+                            result.stderr,
+                        ),
+                        (0, os.path.realpath(expected), b""),
+                    )
+
     async def test_timeout_returns_minus_one(self) -> None:
         """A command exceeding ``timeout`` is killed and reports -1.
 
@@ -143,6 +189,134 @@ class TestLocalBackendExec(IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.exit_code, -1)
         self.assertEqual(result.stderr, b"timed out")
+
+    async def test_cancelling_command_stops_its_child(self) -> None:
+        """A child holding the output pipes must exit on cancellation."""
+        loop = asyncio.get_running_loop()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.setblocking(False)
+            port = listener.getsockname()[1]
+            # The child connects when ready and exits if the test disconnects.
+            command = [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; subprocess.run(sys.argv[1:])",
+                sys.executable,
+                "-c",
+                "import socket, sys; addr = ('127.0.0.1', int(sys.argv[1])); "
+                "s = socket.create_connection(addr, 30); s.recv(1)",
+                str(port),
+            ]
+            task = asyncio.create_task(self.backend.exec_shell(command))
+            conn, _ = await asyncio.wait_for(loop.sock_accept(listener), 10)
+            with conn:
+                conn.setblocking(False)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+                # Windows can reset a socket when its owner is killed.
+                with suppress(ConnectionResetError):
+                    eof = await asyncio.wait_for(loop.sock_recv(conn, 1), 2)
+                    self.assertEqual(eof, b"")
+
+    async def test_windows_taskkill_targets_live_tree(self) -> None:
+        """Kill the tree once and never target a PID after exit."""
+        process = mock.Mock(pid=123, returncode=None, stdout=None, stderr=None)
+        process.wait = mock.AsyncMock(return_value=0)
+
+        async def finish_tree() -> int:
+            process.returncode = 1
+            return 0
+
+        killer = mock.Mock(wait=mock.AsyncMock(side_effect=finish_tree))
+        with (
+            patch.object(os, "name", "nt"),
+            patch.dict(os.environ, {"SystemRoot": r"D:\Windows"}),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                return_value=killer,
+            ) as spawn,
+        ):
+            await _terminate_process_tree(process)
+            await _terminate_process_tree(process)
+
+        spawn.assert_awaited_once_with(
+            os.path.join(r"D:\Windows", "System32", "taskkill.exe"),
+            "/F",
+            "/T",
+            "/PID",
+            "123",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=0x08000000,
+        )
+        process.kill.assert_not_called()
+        killer.kill.assert_not_called()
+
+    async def test_windows_taskkill_fallback(self) -> None:
+        """A failed or stalled taskkill must not block root cleanup."""
+        for failure in ("missing", "nonzero", "timeout"):
+            with self.subTest(failure=failure):
+                process = mock.Mock(
+                    pid=123,
+                    returncode=None,
+                    stdout=None,
+                    stderr=None,
+                    wait=mock.AsyncMock(return_value=1),
+                )
+                killer = mock.Mock(wait=mock.AsyncMock(return_value=1))
+                if failure == "timeout":
+                    killer.wait.side_effect = asyncio.Event().wait
+                with (
+                    patch.object(os, "name", "nt"),
+                    patch.object(
+                        asyncio,
+                        "create_subprocess_exec",
+                        return_value=killer,
+                    ) as spawn,
+                ):
+                    if failure == "missing":
+                        spawn.side_effect = FileNotFoundError
+                    async with asyncio.timeout(2):
+                        await _terminate_process_tree(process, grace=0.01)
+                spawn.assert_awaited_once()
+                self.assertEqual(
+                    killer.kill.call_count,
+                    int(failure == "timeout"),
+                )
+                process.kill.assert_called_once_with()
+                process.wait.assert_awaited_once()
+
+    async def test_windows_kill_denied_preserves_timeout(self) -> None:
+        """Report denied cleanup without losing the command timeout."""
+        process = mock.Mock(
+            pid=123,
+            returncode=None,
+            stdout=None,
+            stderr=None,
+            communicate=mock.AsyncMock(side_effect=TimeoutError),
+            wait=mock.AsyncMock(return_value=1),
+            kill=mock.Mock(side_effect=PermissionError("denied")),
+        )
+        with (
+            patch.object(os, "name", "nt"),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                side_effect=[process, FileNotFoundError],
+            ),
+            self.assertLogs("as", level="WARNING") as logs,
+        ):
+            result = await self.backend.exec_shell(["cmd"], timeout=1)
+        self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+        self.assertEqual(
+            logs.output,
+            ["WARNING:as:Cannot stop Windows PID 123: denied"],
+        )
 
     async def test_unsupported_event_loop_raises_runtime_error(self) -> None:
         """Test NotImplementedError from subprocess creation is wrapped."""
@@ -193,6 +367,118 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
         await self.backend.write_file(path, payload)
         self.assertEqual(await self.backend.read_file(path), payload)
 
+    async def test_atomic_write_replaces_complete_file(self) -> None:
+        """Atomic writes replace the destination and remove staging data."""
+        path = os.path.join(self.temp_dir.name, "config.json")
+        await self.backend.write_file(path, b"old")
+
+        await self.backend.write_file_atomic(path, b"new contents")
+
+        self.assertEqual(
+            {
+                "content": await self.backend.read_file(path),
+                "staging_files": [
+                    name
+                    for name in os.listdir(self.temp_dir.name)
+                    if ".tmp-" in name
+                ],
+            },
+            {
+                "content": b"new contents",
+                "staging_files": [],
+            },
+        )
+
+    @unittest.skipIf(_IS_WINDOWS, "POSIX mode bits are required")
+    async def test_atomic_write_preserves_permissions(self) -> None:
+        """Create private configs and retain explicit modes on replacement."""
+        for backend in (self.backend, _DefaultAtomicLocalBackend()):
+            directory = os.path.join(
+                self.temp_dir.name,
+                type(backend).__name__,
+            )
+            path = os.path.join(directory, ".mcp")
+            await backend.write_file_atomic(path, b"first")
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            for mode in (0o600, 0o640):
+                with self.subTest(backend=type(backend).__name__, mode=mode):
+                    os.chmod(path, mode)
+                    await backend.write_file_atomic(path, b"updated")
+                    self.assertEqual(
+                        (
+                            stat.S_IMODE(os.stat(path).st_mode),
+                            await backend.read_file(path),
+                            os.listdir(directory),
+                        ),
+                        (mode, b"updated", [".mcp"]),
+                    )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership is required")
+    async def test_atomic_write_preserves_ownership(self) -> None:
+        """Keep a private config's ownership, including on chown failure."""
+        path = os.path.join(self.temp_dir.name, ".mcp")
+        await self.backend.write_file_atomic(path, b"old")
+        initial = os.stat(path)
+        if os.geteuid() == 0:
+            owner = (1001, 1001)
+        else:
+            groups = set(os.getgroups()) - {initial.st_gid}
+            if not groups:
+                self.skipTest("Requires root or a supplementary group")
+            owner = (initial.st_uid, min(groups))
+        os.chown(path, *owner)
+
+        with patch("os.fchown", side_effect=PermissionError("chown denied")):
+            with self.assertRaises(PermissionError):
+                await self.backend.write_file_atomic(path, b"new")
+
+        self.assertEqual(
+            (
+                os.stat(path).st_ino,
+                await self.backend.read_file(path),
+                os.listdir(self.temp_dir.name),
+            ),
+            (initial.st_ino, b"old", [".mcp"]),
+        )
+        await self.backend.write_file_atomic(path, b"new")
+        saved = os.stat(path)
+        self.assertEqual(
+            (
+                saved.st_uid,
+                saved.st_gid,
+                stat.S_IMODE(saved.st_mode),
+                await self.backend.read_file(path),
+            ),
+            (*owner, 0o600, b"new"),
+        )
+
+    async def test_atomic_replace_failure_preserves_destination(self) -> None:
+        """A failed replace keeps the old destination untouched."""
+        path = os.path.join(self.temp_dir.name, "config.json")
+        await self.backend.write_file(path, b"old")
+
+        with unittest.mock.patch(
+            "agentscope.tool._builtin._backend.os.replace",
+            side_effect=OSError("replace failed"),
+        ):
+            with self.assertRaises(OSError):
+                await self.backend.write_file_atomic(path, b"new")
+
+        self.assertEqual(
+            {
+                "content": await self.backend.read_file(path),
+                "staging_files": [
+                    name
+                    for name in os.listdir(self.temp_dir.name)
+                    if ".tmp-" in name
+                ],
+            },
+            {
+                "content": b"old",
+                "staging_files": [],
+            },
+        )
+
     async def test_read_missing_file_raises(self) -> None:
         """Reading a non-existent file raises ``FileNotFoundError``."""
         path = os.path.join(self.temp_dir.name, "nope.txt")
@@ -202,6 +488,19 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
 
 class TestLocalBackendFilesystemHelpers(IsolatedAsyncioTestCase):
     """Test cases for the derived filesystem helpers (native ``os.*``)."""
+
+    async def test_getcwd_defaults_to_process_directory(self) -> None:
+        """An unconfigured backend follows the process cwd at call time."""
+        backend = LocalBackend()
+        with patch("os.getcwd", return_value=self.temp_dir.name):
+            self.assertEqual(await backend.getcwd(), self.temp_dir.name)
+
+    async def test_getcwd_keeps_configured_workdir(self) -> None:
+        """Resolve a relative workdir once, regardless of later cwd changes."""
+        expected = os.path.abspath("workspace")
+        backend = LocalBackend(workdir="workspace")
+        with patch("os.getcwd", return_value=self.temp_dir.name):
+            self.assertEqual(await backend.getcwd(), expected)
 
     async def asyncSetUp(self) -> None:
         """Build a backend and a temp dir per test."""
@@ -369,6 +668,40 @@ class TestLocalBackendFilesystemHelpers(IsolatedAsyncioTestCase):
             os.path.join(self.temp_dir.name, "missing"),
         )
 
+    async def test_delete_path_symlinks_preserves_targets(self) -> None:
+        """Remove links, including dangling ones, without touching targets."""
+        for kind in ("file", "directory", "broken-file", "broken-directory"):
+            with self.subTest(kind=kind):
+                target = os.path.join(self.temp_dir.name, kind + "-target")
+                link = os.path.join(self.temp_dir.name, kind + "-link")
+                payload_path = target
+                if kind == "directory":
+                    os.makedirs(target)
+                    payload_path = os.path.join(target, "child.txt")
+                if not kind.startswith("broken"):
+                    await self.backend.write_file(payload_path, b"preserve me")
+                try:
+                    os.symlink(
+                        target,
+                        link,
+                        target_is_directory="directory" in kind,
+                    )
+                except OSError as exc:
+                    if _IS_WINDOWS and exc.winerror == 1314:
+                        self.skipTest("Creating symlinks requires permission")
+                    raise
+
+                await self.backend.delete_path(link)
+                self.assertFalse(os.path.lexists(link))
+                if not kind.startswith("broken"):
+                    self.assertEqual(
+                        await self.backend.read_file(payload_path),
+                        b"preserve me",
+                    )
+                else:
+                    self.assertFalse(os.path.exists(target))
+                await self.backend.delete_path(link)
+
 
 @unittest.skipIf(
     _IS_WINDOWS,
@@ -401,6 +734,133 @@ class TestLocalBackendShellWrapping(IsolatedAsyncioTestCase):
         )
         self.assertTrue(result.ok())
         self.assertEqual(result.stdout.decode().strip(), "chained")
+
+    async def test_timeout_returns_while_a_child_still_runs(self) -> None:
+        """A timeout returns on time even when the shell forked a child.
+
+        ``sh -c "sleep 8; true"`` forks ``sleep``, which keeps stdout open.
+        If only the shell is killed, the call waits for ``sleep`` to finish.
+        """
+        result = await asyncio.wait_for(
+            self.backend.exec_shell(
+                ["/bin/sh", "-c", "sleep 8; true"],
+                timeout=0.3,
+            ),
+            timeout=4,
+        )
+        self.assertEqual(
+            (result.exit_code, result.stdout, result.stderr),
+            (-1, b"", b"timed out"),
+        )
+
+    async def test_redirected_child_gets_shutdown_grace(self) -> None:
+        """A child can finish cleanup after the shell and pipes close."""
+        script = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+def shutdown(*_):
+    time.sleep(0.15)
+    Path("cleaned").touch()
+    sys.exit()
+
+signal.signal(signal.SIGTERM, shutdown)
+time.sleep(5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await self.backend.exec_shell(
+                [
+                    "/bin/sh",
+                    "-c",
+                    '"$@" >/dev/null 2>&1 & wait',
+                    "sh",
+                    sys.executable,
+                    "-c",
+                    script,
+                ],
+                cwd=tmp,
+                timeout=0.5,
+            )
+            self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+            self.assertTrue(Path(tmp, "cleaned").exists())
+
+    async def test_cancel_stops_the_command(self) -> None:
+        """Cancelling the call stops the command it started."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mark = os.path.join(tmp, "mark")
+            task = asyncio.create_task(
+                self.backend.exec_shell(
+                    ["/bin/sh", "-c", f"sleep 1; touch {mark}"],
+                ),
+            )
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(1.5)
+            self.assertFalse(os.path.exists(mark))
+
+    async def test_timeout_drains_shutdown_output(self) -> None:
+        """A SIGTERM handler can flush more than the pipe buffers hold."""
+        script = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+def shutdown(*_):
+    for stream in (sys.stdout, sys.stderr):
+        stream.buffer.write(b"x" * 2**20)
+        stream.flush()
+    Path("flushed").touch()
+    sys.exit()
+
+signal.signal(signal.SIGTERM, shutdown)
+time.sleep(10)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await asyncio.wait_for(
+                self.backend.exec_shell(
+                    [sys.executable, "-c", script],
+                    cwd=tmp,
+                    timeout=0.5,
+                ),
+                timeout=4,
+            )
+            self.assertEqual(result, ExecResult(-1, b"", b"timed out"))
+            self.assertTrue(Path(tmp, "flushed").exists())
+
+    async def test_cancel_during_timeout_still_kills_process(self) -> None:
+        """Cancelling after SIGTERM must not prevent SIGKILL."""
+        script = """
+import os
+import signal
+import time
+from pathlib import Path
+
+Path("pid").write_text(str(os.getpid()))
+signal.signal(signal.SIGTERM, lambda *_: Path("term").touch())
+time.sleep(5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            task = asyncio.create_task(
+                self.backend.exec_shell(
+                    [sys.executable, "-c", script],
+                    cwd=tmp,
+                    timeout=0.5,
+                ),
+            )
+            async with asyncio.timeout(3):
+                while not Path(tmp, "term").exists():
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            pid = int(Path(tmp, "pid").read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
 
 if __name__ == "__main__":

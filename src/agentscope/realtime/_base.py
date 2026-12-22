@@ -1,37 +1,33 @@
 # -*- coding: utf-8 -*-
 """The realtime model base class."""
+import asyncio
 import inspect
 from abc import ABC, abstractmethod
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Sequence
 
 from pydantic import BaseModel
 
 from ._events import ModelEvent
 from ._model_card import RealtimeModelCard
 from ..credential import CredentialBase
-from ..message import ToolResultBlock
+from ..message import Msg, ToolResultBlock
 
 
 class ModelDisconnectedError(ConnectionError):
     """The provider closed the session; the next user audio reconnects."""
 
 
-class TruncationSupport(StrEnum):
-    """How the provider lets an interrupted turn be corrected. A protocol
-    property, constant across the models of one API."""
+class InteractionMode(StrEnum):
+    """How audio input and model output share the conversation timeline."""
 
-    NONE = "none"
-    SERVER = "server"
-    """The provider corrects itself; ``truncate`` is a no-op."""
-
-    EXPLICIT = "explicit"
-    """The provider accepts an explicit truncate frame."""
+    TURN_BASED = "turn_based"
+    FULL_DUPLEX = "full_duplex"
 
 
 class RealtimeModelBase(ABC):
-    """A bidirectional realtime model: audio in, audio and tool calls out.
+    """A realtime model with audio, optional images and tool calls.
 
     Facts live in three places: class attributes for what the adapter
     implements, the model card for what the model is, and properties for
@@ -50,11 +46,23 @@ class RealtimeModelBase(ABC):
     """Identifies the adapter; stamped onto every card it lists so a stored
     config can be mapped back to this class."""
 
-    truncation: TruncationSupport = TruncationSupport.NONE
-    """Whether and how an interrupted turn can be corrected."""
-
     supports_text_input: bool = False
     """Whether a text turn can be injected mid-session."""
+
+    supports_image_input: bool = False
+    """Whether this adapter and model accept image snapshots."""
+
+    image_commit_sent: asyncio.Event | None = None
+    """For a joint commit, set once audio can enter the next buffer."""
+
+    input_buffer_generation: int = 0
+    """Increment when a new input buffer invalidates queued snapshots."""
+
+    supports_history_replay: bool = False
+    """Whether completed messages can seed a newly opened session."""
+
+    interaction_mode = InteractionMode.TURN_BASED
+    """Whether the adapter uses turns or a continuous full-duplex stream."""
 
     def __init__(
         self,
@@ -83,8 +91,21 @@ class RealtimeModelBase(ABC):
         """
         self.model = model
         self.credential = credential
-        self.parameters = parameters or self.Parameters()
         self.card = model_card or self._find_card(model)
+        card_defaults = {
+            name: override["default"]
+            for name, override in self.card.parameter_overrides.items()
+            if "default" in override
+        }
+        if parameters is None:
+            self.parameters = self.Parameters(**card_defaults)
+        else:
+            defaults = {
+                name: value
+                for name, value in card_defaults.items()
+                if name not in parameters.model_fields_set
+            }
+            self.parameters = parameters.model_copy(update=defaults)
 
     @classmethod
     def _find_card(cls, model: str) -> RealtimeModelCard:
@@ -121,6 +142,12 @@ class RealtimeModelBase(ABC):
         )
         cards = RealtimeModelCard.list_from_directory(yaml_dir, cls.Parameters)
         for card in cards:
+            if card.interaction_mode != cls.interaction_mode:
+                raise ValueError(
+                    f"Realtime model card {card.name!r} declares "
+                    f"{card.interaction_mode!r}, but {cls.__name__} uses "
+                    f"{cls.interaction_mode!r}.",
+                )
             card.model_type = cls.type
         return cards
 
@@ -137,6 +164,11 @@ class RealtimeModelBase(ABC):
     def output_sample_rate(self) -> int:
         """The PCM rate of the audio in :class:`AudioDelta`, in Hz."""
         return self.card.output_sample_rate
+
+    @property
+    def input_transcription_enabled(self) -> bool:
+        """Whether a settled user transcript is expected after speech."""
+        return False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -181,6 +213,28 @@ class RealtimeModelBase(ABC):
     async def push_audio(self, pcm: bytes) -> None:
         """Feed user audio: PCM16 mono at :attr:`input_sample_rate`."""
 
+    @property
+    def image_input_delay(self) -> float | None:
+        """Seconds until the next image, or None until audio arrives."""
+        return 0.0
+
+    async def push_image(
+        self,
+        data: bytes,
+        media_type: str = "image/jpeg",
+    ) -> None:
+        """Append an image without committing a turn or seeking a reply.
+
+        Args:
+            data (`bytes`):
+                Image file bytes, without Base64 encoding.
+            media_type (`str`, optional):
+                MIME type of the image. Defaults to `image/jpeg`.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support image input.",
+        )
+
     @abstractmethod
     async def push_text(self, text: str) -> None:
         """Feed a text user turn.
@@ -190,14 +244,50 @@ class RealtimeModelBase(ABC):
                 ``False``.
         """
 
+    async def replay_history(self, messages: Sequence[Msg]) -> None:
+        """Seed a newly opened session without requesting a response.
+
+        Providers that implement this method must preserve message roles and
+        must not trigger model inference. The caller invokes it after
+        :meth:`connect` and before forwarding new user input.
+
+        Args:
+            messages (`Sequence[Msg]`):
+                Completed conversation messages in chronological order.
+
+        Raises:
+            `NotImplementedError`: If the adapter does not support structured
+                history replay.
+        """
+        if messages:
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot replay conversation history.",
+            )
+
     @abstractmethod
     async def push_tool_result(self, block: ToolResultBlock) -> None:
         """Feed the result of a tool the caller executed."""
+
+    async def push_tool_result_silently(self, block: ToolResultBlock) -> None:
+        """Feed a late result without requesting another response.
+
+        The default delegates to :meth:`push_tool_result`, for adapters that
+        require a separate :meth:`request_response`. Adapters with implicit
+        generation should override this when silent delivery is supported.
+        """
+        await self.push_tool_result(block)
 
     @abstractmethod
     async def commit_turn(self) -> None:
         """Declare the user turn finished. Only called when the caller owns
         endpointing, i.e. the session was opened with turn detection off."""
+
+    async def start_turn(self) -> None:
+        """Notify the model that local VAD detected a new user turn.
+
+        Adapters may settle pending input here even without an active reply.
+        The default implementation does nothing.
+        """
 
     # ------------------------------------------------------------------
     # Response control
@@ -211,21 +301,21 @@ class RealtimeModelBase(ABC):
     async def cancel_response(self) -> None:
         """Stop the active reply without closing the session."""
 
-    @abstractmethod
-    async def truncate(
-        self,
-        item_id: str,
-        played_ms: int,
-        played_text: str,
-    ) -> None:
-        """Rewrite an assistant turn to what the user actually heard. A
-        no-op unless :attr:`truncation` is ``EXPLICIT``.
+    async def interrupt_speech(self) -> None:
+        """Stop speech while preserving independent backend work.
 
-        Args:
-            item_id (`str`):
-                The interrupted assistant item.
-            played_ms (`int`):
-                Milliseconds of its audio that reached the speaker.
-            played_text (`str`):
-                The corresponding prefix of its spoken text.
+        Turn-based adapters cancel their active response. Full-duplex
+        adapters should override this method when speech and backend work
+        have separate lifecycles.
         """
+        await self.cancel_response()
+
+    async def send_delegation_result(
+        self,
+        delegation_id: str,
+        content: str,
+    ) -> None:
+        """Return an application-managed task result to the voice model."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support client delegation.",
+        )

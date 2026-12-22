@@ -18,7 +18,6 @@ add/remove routing, ``.mcp`` persistence, reset — lives here.
 
 import asyncio
 import shlex
-import time
 from abc import abstractmethod
 
 from .._logging import logger
@@ -63,6 +62,9 @@ class SandboxedWorkspaceBase(WorkspaceBase):
 
     is_alive: bool
     """Inherited lifecycle flag, repeated for file-scoped type checks."""
+
+    _mcp_specs: dict[tuple[str, str], list[MCPClient]]
+    """Inherited MCP declarations, repeated for file-scoped type checks."""
 
     _bootstrap_cmd_timeout: float = 1800.0
     """Per-command timeout applied to every :meth:`_setup_mcp_gateway`
@@ -219,16 +221,17 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         Idempotent — errors are swallowed so ``close`` is always
         safe to call.
         """
-        if self._gateway is not None:
-            try:
-                await self._gateway.aclose()
-            except Exception:
-                pass
-            self._gateway = None
-        # The gateway process dies with the sandbox, so the proxies
-        # need no individual close — just drop them.
-        self._mcp_instances.clear()
-        self._mcp_last_used.clear()
+        self._mcp_listing_scopes.clear()
+        async with self._mcp_lock, self._mcp_config_lock:
+            if self._gateway is not None:
+                try:
+                    await self._gateway.aclose()
+                except Exception:
+                    pass
+                self._gateway = None
+            # The gateway process dies with the sandbox.
+            self._mcp_instances.clear()
+            self._mcp_last_used.clear()
 
         try:
             await self._teardown_backend()
@@ -246,9 +249,11 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         again and inherits the defaults on its next ``list_mcps``.
         """
         backend = self.get_backend()
-        async with self._mcp_lock, self._skill_lock:
+        self._mcp_listing_scopes.clear()
+        async with self._mcp_lock, self._mcp_config_lock, self._skill_lock:
             await self._close_all_mcp_instances()
             self._mcp_specs.clear()
+            self._mcp_catalogs.clear()
             self._equipped_partitions.clear()
 
             for path in (
@@ -282,35 +287,36 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         """
         if self._gateway is None:
             return []
-        agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
-            self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
-            live = self._mcp_instances.setdefault((agent_id, session_id), {})
-            specs = self._declared_specs(agent_id, session_id)
-            for spec in specs:
-                if spec.name in live:
-                    continue
-                await self._enforce_mcp_capacity(agent_id, session_id, spec)
-                try:
-                    client = self._gateway.make_client(
-                        spec.model_dump(mode="json"),
-                        agent_id=agent_id,
-                        session_id=session_id,
-                    )
-                    await client.connect()
-                    live[spec.name] = client
-                except Exception as e:
-                    logger.warning(
-                        "Failed to start MCP %r for agent=%r session=%r: "
-                        "%s, skipping.",
-                        spec.name,
-                        agent_id,
-                        session_id,
-                        e,
-                    )
-            # Declaration order: an MCP rebuilt after eviction must
-            # not jump to the end.
-            return [live[s.name] for s in specs if s.name in live]
+        return await super().list_mcps(
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+
+    async def _connect_mcp(
+        self,
+        spec: MCPClient,
+        agent_id: str,
+        session_id: str,
+    ) -> MCPClient:
+        """Register a session-scoped proxy on the sandbox gateway."""
+        if self._gateway is None:
+            raise RuntimeError("Workspace has no MCP gateway attached.")
+        client = self._gateway.make_client(
+            spec.model_dump(mode="json"),
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+        try:
+            await client.connect()
+        finally:
+            if client.registration_pending:
+                # Keep ownership even when the caller times out before ACK.
+                live = self._mcp_instances.setdefault(
+                    (agent_id, session_id),
+                    {},
+                )
+                live[spec.name] = client
+        return client
 
     async def add_mcp(
         self,
@@ -343,29 +349,35 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         if self._gateway is None:
             raise RuntimeError("Workspace has no MCP gateway attached.")
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
+        async with self._mcp_lookup_lock(None, (agent_id, session_id)):
             specs = self._declared_specs(agent_id, session_id)
             if any(m.name == mcp_client.name for m in specs):
                 raise ValueError(
                     f"MCP {mcp_client.name!r} already exists for "
                     f"agent={agent_id!r} session={session_id!r}.",
                 )
-            live = self._mcp_instances.setdefault(
-                (agent_id, session_id),
-                {},
-            )
-            await self._enforce_mcp_capacity(agent_id, session_id, mcp_client)
-            client = self._gateway.make_client(
-                mcp_client.model_dump(mode="json"),
-                agent_id=agent_id,
-                session_id=session_id,
-            )
-            await client.connect()
-            live[client.name] = client
+            live = self._mcp_instances.setdefault((agent_id, session_id), {})
+            previous = live.get(mcp_client.name)
+            if previous is not None and previous.registration_pending:
+                # An explicit add may supply different configuration on retry.
+                await previous.close(ignore_errors=False)
+                del live[mcp_client.name]
+            client = mcp_client
+            if mcp_client.enabled:
+                await self._enforce_mcp_capacity(
+                    agent_id,
+                    session_id,
+                    mcp_client,
+                )
+                client = await self._connect_mcp(
+                    mcp_client,
+                    agent_id,
+                    session_id,
+                )
+                live[client.name] = client
             # Materialise the full list on first divergence so the
             # persisted copy is self-contained.
-            self._mcp_specs[(agent_id, session_id)] = [*specs, mcp_client]
-            await self._save_mcp_file()
+            await self._append_mcp_spec((agent_id, session_id), mcp_client)
             return client
 
     async def remove_mcp(
@@ -376,6 +388,9 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         session_id: str | None = None,
     ) -> None:
         """Deregister an MCP by name, closing it on the gateway.
+
+        Gateway failures propagate without removing the local instance
+        or declaration, so callers can retry the removal.
 
         Args:
             name (`str`):
@@ -388,27 +403,33 @@ class SandboxedWorkspaceBase(WorkspaceBase):
 
         Raises:
             `RuntimeError`:
-                If the gateway is not attached.
+                If the gateway is not attached or rejects the removal.
+            `Exception`:
+                Underlying gateway request exceptions propagate unchanged,
+                including backend I/O errors such as `OSError`.
         """
         if self._gateway is None:
             raise RuntimeError("Workspace has no MCP gateway attached.")
         agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
+        async with self._mcp_lock, self._mcp_config_lock:
             specs = self._declared_specs(agent_id, session_id)
+            live = self._mcp_instances.get((agent_id, session_id), {})
+            instance = live.get(name)
+            if instance is not None and (
+                instance.is_connected or instance.registration_pending
+            ):
+                await instance.close(ignore_errors=False)
+            live.pop(name, None)
             if not any(m.name == name for m in specs):
-                logger.warning(
-                    "MCP %r not found for agent=%r session=%r",
-                    name,
-                    agent_id,
-                    session_id,
-                )
+                if instance is None:
+                    logger.warning(
+                        "MCP %r not found for agent=%r session=%r",
+                        name,
+                        agent_id,
+                        session_id,
+                    )
                 return
-            instance = self._mcp_instances.get(
-                (agent_id, session_id),
-                {},
-            ).pop(name, None)
-            if instance is not None:
-                await self._close_mcp_instance(instance)
+            self._mcp_catalogs.get((agent_id, session_id), {}).pop(name, None)
             self._mcp_specs[(agent_id, session_id)] = [
                 m for m in specs if m.name != name
             ]
@@ -453,6 +474,7 @@ class SandboxedWorkspaceBase(WorkspaceBase):
         # Provision the venv + script on first use. Fast-path skips
         # when the script already exists (Docker image build, E2B
         # resume, K8s PVC remount).
+        gateway_script = _read_gateway_script_bytes()
         if not await backend.file_exists(self._gateway_script):
             logger.info(
                 "%s: bootstrapping workspace_id=%r",
@@ -479,9 +501,13 @@ class SandboxedWorkspaceBase(WorkspaceBase):
                     self._glob_helper_path,
                     _read_glob_helper_bytes(),
                 )
-            await backend.write_file(
+            await backend.write_file(self._gateway_script, gateway_script)
+        elif await backend.read_file(self._gateway_script) != gateway_script:
+            # Resumed sandboxes and prebuilt images may still have a gateway
+            # that cannot reconcile interrupted registrations.
+            await backend.write_file_atomic(
                 self._gateway_script,
-                _read_gateway_script_bytes(),
+                gateway_script,
             )
 
         # Clear any gateway left running by a previous resume so the
