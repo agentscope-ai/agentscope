@@ -997,8 +997,8 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
 class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
     """Legacy SDK inputs and permission preset transitions."""
 
-    def test_deprecated_modes_only_change_approval(self) -> None:
-        """SDK construction and assignment preserve independent switches."""
+    def test_deprecated_mode_switches(self) -> None:
+        """Only assigning DEFAULT revokes an explicit workspace grant."""
         for mode, interactive in product(
             ("default", "accept_edits", "dont_ask"),
             (False, True),
@@ -1023,7 +1023,10 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                 context.mode = PermissionMode.AUTO
                 with self.assertWarnsRegex(DeprecationWarning, mode):
                     context.mode = mode
-                self.assertEqual(context, expected)
+                assigned = expected.model_copy()
+                if mode == "default":
+                    assigned.allow_workspace_edits = False
+                self.assertEqual(context, assigned)
                 for settings in (
                     PermissionSettings(permission_mode=mode, **flags),
                     SessionSettings(
@@ -1036,6 +1039,42 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                         settings.to_permission_context(),
                         expected,
                     )
+
+    async def test_default_assignment_revokes_workspace_edits(self) -> None:
+        """Reset an existing grant even when the mode is already ASK."""
+        root = Path.cwd()
+        inputs = {"file_path": str(root / "draft.txt"), "content": "x"}
+        initial = PermissionContext(
+            mode=PermissionMode.DEFAULT,
+            allow_workspace_edits=True,
+            working_directories={
+                str(root): AdditionalWorkingDirectory(
+                    path=str(root),
+                    source="test",
+                ),
+            },
+        )
+        modes = ("default", PermissionMode.DEFAULT, PermissionMode("default"))
+        for mode in modes:
+            with self.subTest(mode=mode):
+                ctx = PermissionContext.model_validate_json(
+                    initial.model_dump_json(),
+                )
+                engine = PermissionEngine(ctx)
+                ctx.mode = PermissionMode.ASK
+                before = await engine.check_permission(Write(), inputs)
+                ctx.mode = mode
+                after = await engine.check_permission(Write(), inputs)
+                self.assertEqual(
+                    (before.behavior, after.behavior),
+                    (PermissionBehavior.ALLOW, PermissionBehavior.ASK),
+                )
+                self.assertEqual(
+                    ctx,
+                    initial.model_copy(
+                        update={"allow_workspace_edits": False},
+                    ),
+                )
 
     def test_default_patch_revokes_edits_for_all_spellings(self) -> None:
         """Legacy SDK values must send the same downgrade as old clients."""

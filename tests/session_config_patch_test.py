@@ -387,7 +387,12 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
                     )
                     context = record.state.permission_context
                     context.mode = PermissionMode.DEFAULT
-                    self.assertEqual(context, expected)
+                    self.assertEqual(
+                        context,
+                        expected.model_copy(
+                            update={"allow_workspace_edits": False},
+                        ),
+                    )
 
     def test_default_revokes_edits_on_restored_schedule_session(self) -> None:
         """A session downgrade survives refresh without changing the job."""

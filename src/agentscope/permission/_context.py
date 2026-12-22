@@ -2,7 +2,13 @@
 """The permission context module."""
 from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    model_validator,
+)
 
 from ._rule import PermissionRule
 from ._types import LEGACY_MODES, PermissionMode
@@ -84,13 +90,15 @@ class PermissionContext(BaseModel):
     """Rules that require approval by the selected mode, keyed by tool name."""
 
     @model_validator(mode="after")
-    def _apply_legacy_mode(self) -> Self:
-        """Normalize SDK inputs without resetting explicit edit settings."""
+    def _apply_legacy_mode(self, info: ValidationInfo) -> Self:
+        """Assigning DEFAULT revokes edits, unlike an explicit init grant."""
         mode = self.mode.value
         if mode in ("default", "explore"):
             self.mode = PermissionMode.ASK
             if mode == "explore":
                 self.read_only = True
+            elif info.field_name == "mode" and info.data is None:
+                self.allow_workspace_edits = False
         return self
 
     def restricted_by(self, other: "PermissionContext") -> "PermissionContext":
