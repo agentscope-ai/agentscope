@@ -48,7 +48,7 @@ class PermissionMode(Enum):
 
     @classmethod
     def _missing_(cls, value: object) -> "PermissionMode | None":
-        """Keep EXPLORE distinguishable until its read-only limit is set."""
+        """Keep legacy restrictions distinguishable until validation."""
         if not isinstance(value, str) or value not in LEGACY_MODES:
             return None
         warnings.warn(
@@ -57,17 +57,19 @@ class PermissionMode(Enum):
             "and interactive explicitly.",
             DeprecationWarning,
         )
-        return cls._explore() if value == "explore" else cls.ASK
+        if value in ("default", "explore"):
+            return cls._legacy_input(value)
+        return cls.ASK
 
     @classmethod
     @cache
-    def _explore(cls) -> "PermissionMode":
-        """Keep one input-only value outside enum iteration and schemas."""
+    def _legacy_input(cls, value: str) -> "PermissionMode":
+        """Keep input-only values outside enum iteration and schemas."""
         # Enum constructs pseudo-members outside __init__.
         # pylint: disable=attribute-defined-outside-init
         mode = object.__new__(cls)
-        mode._name_ = "EXPLORE"
-        mode._value_ = "explore"
+        mode._name_ = value.upper()
+        mode._value_ = value
         return mode
 
     def restricted_by(self, other: "PermissionMode") -> "PermissionMode":
@@ -83,7 +85,8 @@ class PermissionMode(Enum):
                 return other
             if other is mode:
                 return self
-        return self
+        # Of the two legacy inputs, EXPLORE enforces read-only access.
+        return self if self.value == "explore" else other
 
 
 class PermissionBehavior(Enum):

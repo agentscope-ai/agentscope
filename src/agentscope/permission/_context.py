@@ -84,11 +84,13 @@ class PermissionContext(BaseModel):
     """Rules that require approval by the selected mode, keyed by tool name."""
 
     @model_validator(mode="after")
-    def _apply_explore(self) -> Self:
-        """Keep the legacy restriction on construction and assignment."""
-        if self.mode.value == "explore":
+    def _apply_legacy_mode(self) -> Self:
+        """Normalize SDK inputs without resetting explicit edit settings."""
+        mode = self.mode.value
+        if mode in ("default", "explore"):
             self.mode = PermissionMode.ASK
-            self.read_only = True
+            if mode == "explore":
+                self.read_only = True
         return self
 
     def restricted_by(self, other: "PermissionContext") -> "PermissionContext":

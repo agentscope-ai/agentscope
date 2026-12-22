@@ -13,6 +13,10 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 from utils import MockModel
 
 from agentscope.agent import Agent
+from agentscope.app._router._schema import (
+    UpdateScheduleRequest,
+    UpdateSessionRequest,
+)
 from agentscope.app.storage._model._channel import SessionSettings
 from agentscope.app.storage._model._permission import PermissionSettings
 from agentscope.app.storage import (
@@ -1007,10 +1011,12 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                 }
                 expected = PermissionContext(**flags)
                 with self.assertWarnsRegex(DeprecationWarning, mode):
-                    self.assertIs(PermissionMode(mode), PermissionMode.ASK)
+                    parsed = PermissionMode(mode)
                 with self.assertWarnsRegex(DeprecationWarning, mode):
                     legacy = getattr(PermissionMode, mode.upper())
-                self.assertIs(legacy, PermissionMode.ASK)
+                self.assertIs(legacy, parsed)
+                if mode != "default":
+                    self.assertIs(legacy, PermissionMode.ASK)
                 with self.assertWarnsRegex(DeprecationWarning, mode):
                     context = PermissionContext(mode=mode, **flags)
                 self.assertEqual(context, expected)
@@ -1031,13 +1037,41 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                         expected,
                     )
 
+    def test_default_patch_revokes_edits_for_all_spellings(self) -> None:
+        """Legacy SDK values must send the same downgrade as old clients."""
+        for request, mode in product(
+            (UpdateSessionRequest, UpdateScheduleRequest),
+            ("default", PermissionMode.DEFAULT, PermissionMode("default")),
+        ):
+            with self.subTest(request=request, mode=mode):
+                body = request(permission_mode=mode)
+                self.assertEqual(
+                    body.model_dump(mode="json", exclude_unset=True),
+                    {"permission_mode": "ask", "allow_workspace_edits": False},
+                )
+                explicit = request(
+                    permission_mode=mode,
+                    allow_workspace_edits=True,
+                )
+                self.assertEqual(
+                    explicit.model_dump(mode="json", exclude_unset=True),
+                    {"permission_mode": "ask", "allow_workspace_edits": True},
+                )
+                self.assertEqual(
+                    request(permission_mode=PermissionMode.ASK).model_dump(
+                        mode="json",
+                        exclude_unset=True,
+                    ),
+                    {"permission_mode": "ask"},
+                )
+
     async def test_explore_keeps_writes_blocked(self) -> None:
         """Legacy EXPLORE restricts even an existing workspace grant."""
         root = Path.cwd()
         inputs = {"file_path": str(root / "draft.txt"), "content": "x"}
         legacy = PermissionMode.EXPLORE
         self.assertIs(legacy, PermissionMode("explore"))
-        for other in (*PermissionMode, legacy):
+        for other in (*PermissionMode, PermissionMode.DEFAULT, legacy):
             self.assertIs(legacy.restricted_by(other), legacy)
             self.assertIs(other.restricted_by(legacy), legacy)
         for mode in ("explore", legacy):

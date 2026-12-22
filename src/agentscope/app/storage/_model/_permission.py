@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Approval settings shared by requests and stored records."""
-from typing import Any, Self
+from typing import Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -8,16 +8,24 @@ from ....permission import PermissionContext, PermissionMode
 
 
 class _PermissionInput(BaseModel):
-    """Normalize legacy EXPLORE in both create and patch requests."""
+    """Normalize legacy modes in both create and patch requests."""
 
     permission_mode: PermissionMode | None
     read_only: bool | None
+    allow_workspace_edits: bool | None
 
     @model_validator(mode="after")
-    def _apply_explore(self) -> Self:
-        if self.permission_mode and self.permission_mode.value == "explore":
+    def _apply_legacy_mode(self) -> Self:
+        if self.permission_mode is None:
+            return self
+        mode = self.permission_mode.value
+        if mode == "explore":
             self.permission_mode = PermissionMode.ASK
             self.read_only = True
+        elif mode == "default":
+            self.permission_mode = PermissionMode.ASK
+            if self.allow_workspace_edits is None:
+                self.allow_workspace_edits = False
         return self
 
 
@@ -56,15 +64,3 @@ class PermissionPatch(_PermissionInput):
         default=None,
         description="Grant edits within authorized working directories.",
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reset_legacy_edits(cls, data: Any) -> Any:
-        """Revoke edits before legacy DEFAULT is mapped to ASK."""
-        if (
-            isinstance(data, dict)
-            and data.get("permission_mode") == "default"
-            and data.get("allow_workspace_edits") is None
-        ):
-            return {**data, "allow_workspace_edits": False}
-        return data
