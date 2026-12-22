@@ -120,9 +120,9 @@ class ChannelService:
             if isinstance(session, (SessionSettings, dict)):
                 session = SessionSettings.model_validate(session)
                 patch = session.model_dump(exclude_unset=True)
-                updates["legacy_permission_limit"] = session.resolve_limits(
+                patch["legacy_permission_limit"] = session.resolve_limits(
                     patch,
-                    record.legacy_permission_limit,
+                    record.session.legacy_permission_limit,
                     record.session,
                 )
                 updates["session"] = {**record.session.model_dump(), **patch}

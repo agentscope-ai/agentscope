@@ -20,6 +20,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from ._base import _RecordBase
 from ._permission import PermissionPatch, PermissionSettings
@@ -130,6 +131,12 @@ class SessionSettings(PermissionSettings):
     """Optional fallback model configuration, used when the primary
     model fails."""
 
+    legacy_permission_limit: SkipJsonSchema[str | None] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Restriction owned by the preset, also used by derived sessions."""
+
     _legacy_patch: PermissionPatch | None = None
 
     @model_validator(mode="wrap")
@@ -141,7 +148,8 @@ class SessionSettings(PermissionSettings):
     ) -> Self:
         """Keep the original preset before normalization loses its source."""
         settings = handler(data)
-        if legacy_preset(data):
+        if preset := legacy_preset(data):
+            settings.legacy_permission_limit = preset.limit
             # pylint: disable-next=protected-access
             settings._legacy_patch = PermissionPatch.model_validate(data)
         return settings
@@ -209,7 +217,3 @@ class ChannelRecord(_RecordBase):
 
     routing: RoutingConfig
     session: SessionSettings
-    legacy_permission_limit: str | None = Field(
-        default_factory=lambda data: data["session"].resolve_limits({}),
-        exclude_if=lambda value: value is None,
-    )

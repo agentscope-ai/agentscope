@@ -887,6 +887,40 @@ class ChannelInboxHandoffTest(IsolatedAsyncioTestCase):
 class WorkspaceIsolationTest(IsolatedAsyncioTestCase):
     """Channel-created sessions get isolated workspaces, not a shared one."""
 
+    async def test_legacy_session_limit(self) -> None:
+        """Only a preset-owned restriction may be lifted by a later PATCH."""
+        storage = _RecordingStorage()
+        gateway = ChannelGateway(
+            storage,
+            InMemoryMessageBus(),
+            _WM(isolation=IsolationPolicy.PER_USER),
+        )
+        cases: list[tuple[str, dict[str, bool], str | None]] = [
+            ("explore", {}, "read_only"),
+            ("dont_ask", {}, "interactive"),
+            ("explore", {"read_only": True}, None),
+            ("dont_ask", {"interactive": False}, None),
+        ]
+        for mode, extra, expected in cases:
+            with self.subTest(mode=mode, extra=extra):
+                raw = _channel_record("user").model_dump(mode="json")
+                raw["session"] = {
+                    "chat_model_config": raw["session"]["chat_model_config"],
+                    "permission_mode": mode,
+                    **extra,
+                }
+                record = ChannelRecord.model_validate(raw)
+                saved = record.model_dump_json()
+                await gateway._ensure_session(
+                    ChannelRecord.model_validate_json(saved),
+                    "agent-x",
+                    "session",
+                    _event(),
+                    SessionScope.PER_CHAT,
+                )
+                state = storage.upserts[-1]["state"]
+                self.assertEqual(state.legacy_permission_limit, expected)
+
     async def test_distinct_users_get_distinct_workspaces(self) -> None:
         storage = _RecordingStorage()
         gw = ChannelGateway(
