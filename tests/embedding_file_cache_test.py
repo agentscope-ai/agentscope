@@ -2,11 +2,16 @@
 # pylint: disable=protected-access
 """Tests for :class:`FileEmbeddingCache`."""
 import os
+import stat
 import subprocess
 import sys
 import tempfile
-from unittest import IsolatedAsyncioTestCase, TestCase
+from pathlib import Path
+from typing import Any
+from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
+
+import numpy as np
 
 from agentscope.embedding import FileEmbeddingCache
 
@@ -326,3 +331,199 @@ class FileEmbeddingCacheKeyOrderTest(IsolatedAsyncioTestCase):
             await cache.remove(reordered)
 
             self.assertIsNone(await cache.retrieve(stored))
+
+
+class FileEmbeddingCacheClearTest(IsolatedAsyncioTestCase):
+    """``clear`` must remove only cache files and ignore directories."""
+
+    async def test_clear_skips_directories_and_non_cache_files(self) -> None:
+        """A ``.npy`` directory must not abort clearing cached files."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            await cache.store(_vectors(1), "first")
+            await cache.store(_vectors(1), "second")
+
+            plain_dir = os.path.join(cache_dir, "subdir")
+            os.makedirs(plain_dir)
+            npy_dir = os.path.join(cache_dir, "0000.npy")
+            os.makedirs(npy_dir)
+            nested_file = os.path.join(npy_dir, "nested.npy")
+            with open(nested_file, "w", encoding="utf-8") as file:
+                file.write("keep nested")
+            unrelated = os.path.join(cache_dir, "notes.txt")
+            with open(unrelated, "w", encoding="utf-8") as file:
+                file.write("keep me")
+
+            await cache.clear()
+
+            self.assertIsNone(await cache.retrieve("first"))
+            self.assertIsNone(await cache.retrieve("second"))
+            self.assertEqual(
+                sorted(os.listdir(cache_dir)),
+                ["0000.npy", "notes.txt", "subdir"],
+            )
+            self.assertTrue(os.path.isdir(plain_dir))
+            self.assertTrue(os.path.isdir(npy_dir))
+            self.assertTrue(os.path.isfile(nested_file))
+            with open(unrelated, encoding="utf-8") as file:
+                self.assertEqual(file.read(), "keep me")
+
+    async def test_clear_removes_dangling_symlink(self) -> None:
+        """A dangling link must not prevent reusing the key after clear."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            link = os.path.join(cache_dir, cache._get_filename("key"))
+            target = os.path.join(cache_dir, "missing", "target.npy")
+            try:
+                os.symlink(target, link)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"File symlinks are unavailable: {error}")
+
+            await cache.clear()
+
+            self.assertEqual(os.listdir(cache_dir), [])
+            await cache.store([[1.0]], "key")
+            self.assertEqual(await cache.retrieve("key"), [[1.0]])
+
+
+class FileEmbeddingCacheAtomicTest(IsolatedAsyncioTestCase):
+    """Test atomic cache writes."""
+
+    @skipUnless(os.name == "posix", "Requires POSIX permissions")
+    async def test_new_entry_respects_umask(self) -> None:
+        """New entries use the same permissions as a direct NumPy save."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            reference = Path(directory, "reference.npy")
+            np.save(reference, [[1.0]])
+
+            await cache.store([[1.0]], "key")
+
+            entry = Path(directory, cache._get_filename("key"))
+            self.assertEqual(
+                stat.S_IMODE(entry.stat().st_mode),
+                stat.S_IMODE(reference.stat().st_mode),
+            )
+
+    @skipUnless(os.name == "posix", "Requires POSIX permissions")
+    async def test_overwrite_preserves_permissions(self) -> None:
+        """Replacement keeps shared and private entries' access modes."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            await cache.store([[1.0]], "key")
+            entry = Path(directory, cache._get_filename("key"))
+            for mode in (0o640, 0o600, 0o660):
+                with self.subTest(mode=oct(mode)):
+                    entry.chmod(mode)
+                    await cache.store([[2.0]], "key", overwrite=True)
+                    self.assertEqual(stat.S_IMODE(entry.stat().st_mode), mode)
+                    self.assertEqual(await cache.retrieve("key"), [[2.0]])
+
+    async def test_serialization_failure_preserves_cache(self) -> None:
+        """Invalid vectors leave the cache unchanged."""
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                with tempfile.TemporaryDirectory() as directory:
+                    cache = FileEmbeddingCache(directory)
+                    old = [[1.0, 2.0]]
+                    if existing:
+                        await cache.store(old, "key")
+                    before = sorted(os.listdir(directory))
+                    with self.assertRaises(ValueError):
+                        await cache.store(
+                            [[3.0], [4.0, 5.0]],
+                            "key",
+                            overwrite=True,
+                        )
+                    self.assertEqual(
+                        await cache.retrieve("key"),
+                        old if existing else None,
+                    )
+                    self.assertEqual(sorted(os.listdir(directory)), before)
+
+    async def test_partial_write_failure_preserves_cache(self) -> None:
+        """Partial writes leave the cache unchanged."""
+
+        def fail_save(file: Any, _vectors: Any) -> None:
+            """Simulate a mid-write disk error."""
+            if hasattr(file, "write"):
+                file.write(b"partial")
+            else:
+                Path(file).write_bytes(b"partial")
+            raise OSError("simulated disk write failure")
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                with tempfile.TemporaryDirectory() as directory:
+                    cache = FileEmbeddingCache(directory)
+                    old = [[1.0, 2.0]]
+                    if existing:
+                        await cache.store(old, "key")
+                    before = sorted(os.listdir(directory))
+                    with patch(
+                        "numpy.save",
+                        side_effect=fail_save,
+                    ):
+                        with self.assertRaisesRegex(OSError, "simulated disk"):
+                            await cache.store(
+                                [[3.0, 4.0]],
+                                "key",
+                                overwrite=True,
+                            )
+                    self.assertEqual(
+                        await cache.retrieve("key"),
+                        old if existing else None,
+                    )
+                    self.assertEqual(sorted(os.listdir(directory)), before)
+
+    async def test_failed_publication_cleans_temporary_file(self) -> None:
+        """Failed replacements leave only the old entry."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            await cache.store([[1.0]], "key")
+            before = sorted(os.listdir(directory))
+            with patch(
+                "agentscope.embedding._file_cache.os.replace",
+                side_effect=PermissionError("publication denied"),
+            ):
+                with self.assertRaisesRegex(
+                    PermissionError,
+                    "publication denied",
+                ):
+                    await cache.store([[2.0]], "key", overwrite=True)
+            self.assertEqual(await cache.retrieve("key"), [[1.0]])
+            self.assertEqual(sorted(os.listdir(directory)), before)
+
+    async def test_reader_sees_old_entry_until_replacement_is_complete(
+        self,
+    ) -> None:
+        """Readers see the old entry until replacement."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            await cache.store([[1.0, 2.0]], "key")
+            original = next(Path(directory).glob("*.npy"))
+            save = np.save
+
+            def observe_save(file: Any, vectors: Any) -> None:
+                """Check the entry before and after serialization."""
+                self.assertEqual(np.load(original).tolist(), [[1.0, 2.0]])
+                save(file, vectors)
+                self.assertEqual(np.load(original).tolist(), [[1.0, 2.0]])
+
+            with patch(
+                "numpy.save",
+                side_effect=observe_save,
+            ):
+                await cache.store([[3.0, 4.0]], "key", overwrite=True)
+            self.assertEqual(await cache.retrieve("key"), [[3.0, 4.0]])
+            self.assertEqual(os.listdir(directory), [original.name])
+
+    async def test_no_overwrite_does_not_serialize(self) -> None:
+        """Skip serialization for an existing key."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            await cache.store([[1.0]], "key")
+            with patch("numpy.save") as save:
+                await cache.store([[2.0]], "key")
+                save.assert_not_called()
+            self.assertEqual(await cache.retrieve("key"), [[1.0]])

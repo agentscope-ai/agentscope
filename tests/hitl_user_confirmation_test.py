@@ -23,6 +23,7 @@ from agentscope.message import (
     TextBlock,
     ToolCallBlock,
     ToolCallState,
+    ToolResultBlock,
     ToolResultState,
     UserMsg,
 )
@@ -1888,11 +1889,13 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
     async def test_confirmation_resumption_counts_round_once(self) -> None:
         """Denied and approved rounds each count once toward the budget."""
         self.agent.toolkit = Toolkit(tools=[MockUserConfirmConcurrentTool()])
-        for confirmed, max_iters, finished_reason in (
-            (False, 1, "exceed_max_iters"),
-            (True, 2, "completed"),
+        for confirmed, running, max_iters, finished_reason in (
+            (False, False, 1, "exceed_max_iters"),
+            (True, False, 2, "completed"),
+            (False, True, 1, "exceed_max_iters"),
+            (True, True, 1, "exceed_max_iters"),
         ):
-            with self.subTest(confirmed=confirmed):
+            with self.subTest(confirmed=confirmed, running=running):
                 self.agent.react_config.max_iters = max_iters
                 tool_call = ToolCallBlock(
                     id=self.tool_call_id_1,
@@ -1917,6 +1920,25 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                         (parked.finished_reason, self.agent.state.cur_iter),
                         (None, 0),
                     )
+                    state = self.agent.state
+                    reply = state.context[-1]
+                    if running:
+                        # Replay stopped after the local tool's START.
+                        reply.content.append(
+                            ToolCallBlock(
+                                id="local",
+                                name="local",
+                                input="{}",
+                            ),
+                        )
+                        reply.content.append(
+                            ToolResultBlock(
+                                id="local",
+                                name="local",
+                                output="partial",
+                                state=ToolResultState.RUNNING,
+                            ),
+                        )
                     final = await self.agent.reply(
                         UserConfirmResultEvent(
                             reply_id=self.agent.state.reply_id,
@@ -1931,11 +1953,18 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                     self.assertEqual(
                         (
                             final.finished_reason,
-                            self.agent.state.cur_iter,
+                            state.cur_iter,
                             self.model.cnt,
+                            state.get_unfinished_tool_calls(self.agent.name),
                         ),
-                        (finished_reason, 2, 2),
+                        (finished_reason, 2, 2, []),
                     )
+                    if running:
+                        results = reply.get_content_blocks("tool_result")
+                        self.assertEqual(
+                            [b.state for b in results if b.id == "local"],
+                            [ToolResultState.INTERRUPTED],
+                        )
                     if not confirmed:
                         self.assertEqual(
                             model_call.call_args.kwargs["tool_choice"].mode,
