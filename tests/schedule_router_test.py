@@ -31,7 +31,11 @@ from agentscope.app.deps import (
     get_scheduler_manager,
     get_storage,
 )
-from agentscope.permission import PermissionMode
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionMode,
+)
 
 
 class _Access:
@@ -953,6 +957,72 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(storage.upserted, [])
+
+    async def test_tool_permission_mode_escalation_requires_approval(
+        self,
+    ) -> None:
+        """A schedule may not silently gain more authority than its session.
+
+        From a DEFAULT session (every shell command asks), requesting a
+        bypass schedule must surface a bypass-immune ASK instead of the
+        unconditional ALLOW that let injected text create recurring
+        unattended execution. Modes at or below the session's own stay
+        allowed, and a BYPASS session may request anything.
+        """
+        tool = ScheduleCreate(
+            user_id="user-1",
+            agent_id="agent-1",
+            chat_model_config=_request("0 9 * * *").chat_model_config,
+            storage=_Storage(),
+            scheduler_manager=_Scheduler(),
+        )
+
+        async def decide(session: PermissionMode, requested: str | None):
+            tool_input = (
+                {} if requested is None else {"permission_mode": requested}
+            )
+            return await tool.check_permissions(
+                tool_input,
+                PermissionContext(mode=session),
+            )
+
+        escalated = await decide(PermissionMode.DEFAULT, "bypass")
+        self.assertEqual(escalated.behavior, PermissionBehavior.ASK)
+        self.assertTrue(escalated.bypass_immune)
+        self.assertIn("bypass", escalated.message)
+
+        self.assertEqual(
+            (
+                await decide(PermissionMode.DEFAULT, "accept_edits")
+            ).behavior,
+            PermissionBehavior.ASK,
+        )
+        self.assertEqual(
+            (
+                await decide(PermissionMode.DONT_ASK, "default")
+            ).behavior,
+            PermissionBehavior.ASK,
+        )
+        # At or below the session's own authority: no prompt.
+        for session, requested in [
+            (PermissionMode.DEFAULT, None),
+            (PermissionMode.DEFAULT, "dont_ask"),
+            (PermissionMode.DEFAULT, "default"),
+            (PermissionMode.ACCEPT_EDITS, "accept_edits"),
+            (PermissionMode.BYPASS, "bypass"),
+        ]:
+            decision = await decide(session, requested)
+            self.assertEqual(
+                decision.behavior,
+                PermissionBehavior.ALLOW,
+                (session, requested),
+            )
+        # An unrecognized mode is rejected by __call__ and never stored,
+        # so it does not prompt either.
+        self.assertEqual(
+            (await decide(PermissionMode.DEFAULT, "accpet_edits")).behavior,
+            PermissionBehavior.ALLOW,
+        )
 
     async def test_tool_invalid_time_window_does_not_persist(self) -> None:
         """The agent-facing tool rejects a reversed activation window."""
