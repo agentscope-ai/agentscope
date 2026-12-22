@@ -54,7 +54,7 @@ from agentscope.app.storage import (
     StorageBase,
 )
 from agentscope.event import ToolResultEndEvent
-from agentscope.message import ToolCallBlock, ToolResultState
+from agentscope.message import ToolCallBlock, ToolCallState, ToolResultState
 from agentscope.permission import (
     AdditionalWorkingDirectory,
     PermissionBehavior,
@@ -1706,6 +1706,79 @@ class TestAgentInviteSuccess(_AgentInviteTestBase):
     """Happy-path: leader borrows Monday; borrowed session is minted
     on top of Monday's existing AgentRecord and joins the team as an
     invited member."""
+
+    async def test_worker_starts_with_live_leader_limits(self) -> None:
+        """A worker can run before the leader checkpoints its restrictions."""
+        leader = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        rule = PermissionRule(
+            tool_name="inspect_fixture",
+            rule_content=None,
+            behavior=PermissionBehavior.DENY,
+            source="session",
+        )
+        policy = PermissionContext(
+            read_only=True,
+            interactive=False,
+            deny_rules={rule.tool_name: [rule]},
+        )
+        leader.state.permission_context = policy
+        args = {
+            "storage": self.storage,
+            "message_bus": self.bus,
+            "workspace_manager": self.workspace_manager,
+            "user_id": self.user_id,
+            "session_id": leader.id,
+            "agent_id": leader.agent_id,
+        }
+        await AgentCreate(**args)(
+            name="worker",
+            description="Research",
+            prompt="Inspect",
+            _agent_state=leader.state,
+        )
+        await AgentInvite(**args, invitable_pool=[self.monday_agent])(
+            target=f"Monday@{self.monday_agent.id[:8]}",
+            prompt="Inspect",
+            _agent_state=leader.state,
+        )
+        team = await self.storage.get_team(self.user_id, leader.team_id)
+        self.assertEqual(len(team.data.members), 2)
+        for member in team.data.members:
+            with self.subTest(role=member.role):
+                worker = await self.storage.get_session(
+                    self.user_id,
+                    member.agent_id,
+                    member.session_id,
+                )
+                state = worker.state
+                refresh = (self.storage, self.user_id, worker)
+                await refresh_session_permissions(*refresh)
+                self.assertEqual(state.effective_permission_context, policy)
+                self.assertEqual(
+                    state.permission_context,
+                    PermissionContext(),
+                )
+                call = ToolCallBlock(
+                    id="one",
+                    name="external",
+                    input="{}",
+                    state=ToolCallState.SUBMITTED,
+                )
+                state.append_context("worker", [call])
+                await refresh_session_permissions(*refresh)
+                self.assertEqual(state.effective_permission_context, policy)
+
+                # A later assignment follows the persisted leader again.
+                call.state = ToolCallState.FINISHED
+                await refresh_session_permissions(*refresh)
+                self.assertEqual(
+                    state.effective_permission_context,
+                    PermissionContext(),
+                )
 
     async def test_invites_existing_agent(self) -> None:
         """A successful ``AgentInvite`` mints a fresh session on the

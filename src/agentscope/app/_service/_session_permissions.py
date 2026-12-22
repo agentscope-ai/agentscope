@@ -54,7 +54,14 @@ async def refresh_session_permissions(
         limits.mode = current.mode
         limits.allow_workspace_edits = current.allow_workspace_edits
     if previous is not None:
-        # The worker can start before the leader saves its current turn.
+        # The leader may not have saved its turn at startup or resume.
+        # A new turn must still pick up relaxed leader permissions.
+        if not state.context or state.has_awaiting_tool_calls():
+            limits.read_only |= previous.read_only
+            limits.interactive &= previous.interactive
+            for name, rules in previous.deny_rules.items():
+                denied = limits.deny_rules.setdefault(name, [])
+                denied.extend(rule for rule in rules if rule not in denied)
         limits.evidence = retain_authorization_evidence(
             [*previous.evidence, *limits.evidence],
             [],
