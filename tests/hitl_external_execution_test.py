@@ -1734,6 +1734,42 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             [call.id],
         )
 
+    async def test_replay_interrupted_external_result(self) -> None:
+        """External metadata cannot withdraw an already dispatched call."""
+        reply = await self._park_external_call()
+        call = reply.get_content_blocks("tool_call")[0]
+        metadata = {
+            "interrupted_tool_call": {"id": call.id},
+            "content_filter": True,
+        }
+        result = ToolResultBlock(
+            id=call.id,
+            name=call.name,
+            output="cancelled",
+            state=ToolResultState.INTERRUPTED,
+            metadata=metadata,
+        )
+        receipt = ExternalExecutionResultEvent(
+            reply_id=reply.id,
+            execution_results=[result],
+        )
+        reply.append_event(receipt)
+        async for event in self.agent.reply_stream(receipt):
+            reply.append_event(event)
+        self.assertEqual(reply.get_content_blocks("tool_call"), [call])
+        self.assertEqual(call.state, "finished")
+        self.assertEqual(
+            [
+                (b.id, b.state, b.metadata)
+                for b in reply.get_content_blocks("tool_result")
+            ],
+            [(call.id, "interrupted", metadata)],
+        )
+        self.assertEqual(
+            reply.metadata["external_result_receipts"],
+            {call.id: receipt.id},
+        )
+
     async def test_replay_rejected_external_result_and_retry(self) -> None:
         """Keep the streamed call open until its receipt is accepted."""
         # The agent snapshots the result schema when it dispatches the call.

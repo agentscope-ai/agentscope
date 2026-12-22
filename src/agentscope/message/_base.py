@@ -601,7 +601,12 @@ class Msg(BaseModel):
                 else:
                     assert isinstance(block, ToolResultBlock)
                     diagnostic = event.metadata.get("interrupted_tool_call")
-                    if event.state == ToolResultState.INTERRUPTED and (
+                    if event.external_request_id is not None:
+                        self.record_external_receipt(
+                            event.tool_call_id,
+                            event.external_request_id,
+                        )
+                    elif event.state == ToolResultState.INTERRUPTED and (
                         event.metadata.get("content_filter") is True
                         or isinstance(diagnostic, dict)
                     ):
@@ -620,11 +625,6 @@ class Msg(BaseModel):
                             )
                         ]
                         return self
-                    if event.external_request_id is not None:
-                        self.record_external_receipt(
-                            event.tool_call_id,
-                            event.external_request_id,
-                        )
                     block.state = event.state
                     block.metadata = event.metadata
                     block.finished_at = event.created_at
