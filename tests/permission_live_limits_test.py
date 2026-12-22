@@ -931,7 +931,7 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
         """Only a still-authorized call may reach the client after START."""
         for parallel, change in product(
             (False, True),
-            ("schedule", "leader", "local", "rename"),
+            ("schedule", "leader", "local", "rename", "mutate"),
         ):
             with self.subTest(parallel=parallel, change=change):
                 record = _make_record()
@@ -970,7 +970,10 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
                     ClientExternalToolDefinition(
                         name="client__edit",
                         description="Edit draft",
-                        input_schema={"type": "object", "properties": {}},
+                        input_schema={
+                            "type": "object",
+                            "properties": {"draft": {"type": "string"}},
+                        },
                     ),
                 )
                 tool.is_concurrency_safe = parallel
@@ -983,7 +986,11 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
                     state=session.state,
                     permission_reviewer=reviewer,
                 )
-                call = ToolCallBlock(id="call", name=tool.name, input="{}")
+                call = ToolCallBlock(
+                    id="call",
+                    name=tool.name,
+                    input='{"draft": "A"}',
+                )
                 agent.state.append_context(agent.name, [call])
                 execute = (
                     agent._execute_concurrent_tool_calls
@@ -1004,6 +1011,10 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
                         leader.id,
                         leader.state,
                     )
+                elif change == "mutate":
+                    call.id = "other"
+                    call.name = "client__other"
+                    call.input = '{"draft": "B"}'
                 elif change == "local":
                     agent.state.permission_context.read_only = True
                 else:
@@ -1011,18 +1022,30 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
                     record.data.name = "Renamed"
                     await self.storage.upsert_schedule("u", record)
 
-                if change == "rename":
+                if change in ("rename", "mutate"):
                     request = await anext(stream)
                     self.assertIsInstance(
                         request,
                         RequireExternalExecutionEvent,
                     )
+                    (sent,) = request.tool_calls
+                    action = reviewer.await_args.args[0]["action"]
                     self.assertEqual(
-                        (
-                            reply.tool_approvals[call.id].external_request_id,
-                            call.state,
-                        ),
-                        (request.id, "submitted"),
+                        (action["tool_name"], action["arguments"]),
+                        (tool.name, {"draft": "A"}),
+                    )
+                    self.assertEqual(
+                        (sent.id, sent.name, sent.input, sent.state),
+                        ("call", tool.name, '{"draft": "A"}', "submitted"),
+                    )
+                    self.assertIsNot(sent, call)
+                    self.assertEqual(
+                        agent.state.get_awaiting_tool_calls(),
+                        [sent],
+                    )
+                    self.assertEqual(
+                        reply.tool_approvals["call"].external_request_id,
+                        request.id,
                     )
                 else:
                     delta = await anext(stream)

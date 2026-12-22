@@ -2974,9 +2974,6 @@ class Agent:
 
             return
 
-        # ===================================================================
-        # Step 2: Check permission by toolkit and permission engine
-        # ===================================================================
         reply = self.state.reply_context
         approval = reply.tool_approvals.get(tool_call.id)
         if (
@@ -3143,6 +3140,11 @@ class Agent:
                                 )
                                 external = self._external_execution_events(
                                     tool_call,
+                                    (
+                                        invocation.id,
+                                        bound.name,
+                                        tool_call.input,
+                                    ),
                                     bound,
                                     arguments,
                                     current,
@@ -4392,6 +4394,7 @@ class Agent:
     async def _external_execution_events(
         self,
         call: ToolCallBlock,
+        snapshot: tuple[str, str, str],
         tool: ToolBase,
         arguments: dict,
         decision: PermissionDecision,
@@ -4407,6 +4410,8 @@ class Agent:
             approved,
             confirmed,
         )
+        # Restore the approved fields after START and the async recheck.
+        call.id, call.name, call.input = snapshot
         if current.behavior != PermissionBehavior.ALLOW:
             async for event in self._handle_error_tool_call(
                 call,
@@ -4420,7 +4425,7 @@ class Agent:
         self._update_tool_call_state(call.id, ToolCallState.SUBMITTED)
         request = RequireExternalExecutionEvent(
             reply_id=self.state.reply_id,
-            tool_calls=[call],
+            tool_calls=[call.model_copy()],
         )
         approval = self.state.reply_context.approval_for(call.id)
         approval.external_request_id = request.id
@@ -4439,9 +4444,7 @@ class Agent:
         *,
         target: ToolCallBlock | None = None,
     ) -> None:
-        """Update the tool call state. This function is to avoid the update
-        not reflected in the context due to the shallow copy of the content
-        blocks somewhere in the code.
+        """Update the stored call even if the caller holds a copy.
 
         Args:
             tool_call_id (`str`):
