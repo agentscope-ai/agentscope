@@ -1,21 +1,27 @@
 # -*- coding: utf-8 -*-
 """The unittests for the tool result compression."""
 # pylint: disable=protected-access, unused-argument
+from typing import AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock
 
 from utils import MockModel, AnyString
 
 from agentscope.agent import Agent, ContextConfig
+from agentscope.exception import ContentBlockedError
 from agentscope.message import (
     AssistantMsg,
     ToolResultBlock,
+    ToolCallBlock,
     TextBlock,
+    UserMsg,
     DataBlock,
     Base64Source,
     URLSource,
 )
+from agentscope.model import ChatResponse
 from agentscope.state import AgentState
-from agentscope.tool import Toolkit
+from agentscope.tool import FunctionTool, ToolChunk, Toolkit
 
 
 class ToolResultCompressionTest(IsolatedAsyncioTestCase):
@@ -34,6 +40,109 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
             ),
             state=AgentState(session_id="test_session"),
         )
+
+    async def test_failed_stream_limits_history_only(self) -> None:
+        """Keep progress on the wire and only the bounded prefix in memory."""
+        text = "x" * 10000
+        source = Base64Source(data="YWJj", media_type="image/png")
+        interrupted = (
+            "<system-reminder>The tool call has been interrupted "
+            "by a failure.</system-reminder>"
+        )
+
+        async def lookup() -> AsyncGenerator[ToolChunk, None]:
+            """Emit text and an optional image before failing."""
+            yield ToolChunk(content=[TextBlock(text=text)])
+            if image:
+                yield ToolChunk(content=[DataBlock(source=source)])
+            if fail_tool:
+                raise failure
+
+        for limit, image, storage, fail_tool in (
+            (50, False, "none", True),
+            (50, True, "ok", True),
+            (0, True, "ok", True),
+            (50, True, "fail", True),
+            (50, True, "fail", False),
+        ):
+            with self.subTest(limit=limit, storage=storage, tool=fail_tool):
+                failure = ContentBlockedError("blocked", requires_review=True)
+                disk_error = OSError("disk full")
+                offloader = AsyncMock()
+                save = offloader.offload_tool_result
+                save.return_value = "saved.txt"
+                if storage == "fail":
+                    save.side_effect = disk_error
+                model = MockModel(context_size=100000)
+                call = ToolCallBlock(id="1", name="lookup", input="{}")
+                model.set_responses(
+                    [ChatResponse(content=[call], is_last=True)],
+                )
+                tool = FunctionTool(
+                    lookup,
+                    is_read_only=True,
+                    is_concurrency_safe=False,
+                )
+                agent = Agent(
+                    name="TestAgent",
+                    system_prompt="",
+                    model=model,
+                    toolkit=Toolkit(tools=[tool]),
+                    context_config=ContextConfig(tool_result_limit=limit),
+                    offloader=offloader if storage != "none" else None,
+                )
+                events = []
+                expected = failure if fail_tool else disk_error
+                with self.assertRaises(type(expected)) as caught:
+                    async for event in agent.reply_stream(UserMsg("u", "go")):
+                        events.append(event)
+                self.assertIs(caught.exception, expected)
+                msg = agent.state.get_reply_message(agent.name)
+                replay = AssistantMsg(agent.name, [], id=msg.id)
+                for event in events:
+                    replay.append_event(event)
+                (full,) = list(replay.get_content_blocks("tool_result"))
+                (result,) = msg.get_content_blocks("tool_result")
+                self.assertEqual(
+                    (full.state, result.state, events[-1].finished_reason),
+                    ("interrupted", "interrupted", "error"),
+                )
+                self.assertEqual(
+                    "".join(b.text for b in full.output if b.type == "text"),
+                    text + interrupted,
+                )
+                self.assertEqual(
+                    [b.source for b in full.output if b.type == "data"],
+                    [source] if image else [],
+                )
+                prefix = text[: limit * 4]
+                path = (
+                    " You can refer to the file in 'saved.txt' "
+                    "for the truncated content if needed."
+                    if storage == "ok"
+                    else ""
+                )
+                (kept,) = result.output
+                self.assertEqual(
+                    kept.text,
+                    f"{prefix}\n<<<TRUNCATED>>>\n<system-reminder>The "
+                    "remaining content has been omitted for limited "
+                    f"context.{path}</system-reminder>{interrupted}",
+                )
+                if storage == "none":
+                    save.assert_not_awaited()
+                else:
+                    save.assert_awaited_once()
+                    remainder = save.await_args.args[1]
+                    tail, data = remainder.output
+                    self.assertEqual(
+                        (tail.text, data.source, remainder.state),
+                        (
+                            text[len(prefix) :],
+                            source,
+                            "interrupted" if fail_tool else "success",
+                        ),
+                    )
 
     async def test_below_limit(self) -> None:
         """Test when tool result is below the token limit."""

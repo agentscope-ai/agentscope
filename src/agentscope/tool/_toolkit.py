@@ -34,6 +34,7 @@ from ._types import RegisteredTool
 from .._utils._common import _describe_exception, _json_loads_with_repair
 from ..exception import (
     DeveloperOrientedException,
+    ModelGenerationError,
     ToolNotFoundError,
     ToolGroupInactiveError,
 )
@@ -567,11 +568,12 @@ class Toolkit:
             tool_response.append_chunk(chunk)
 
         except Exception as e:
-            # Raise the developer-oriented exception
-            if isinstance(e, DeveloperOrientedException):
-                raise e from None
-
-            # The exceptions should be handled by the agent
+            if isinstance(e, DeveloperOrientedException) or (
+                isinstance(e, ModelGenerationError)
+                and not e.can_retry_and_fallback
+            ):
+                raise
+            # Let the agent decide how to recover. Never rerun the tool here.
             chunk = ToolChunk(
                 content=[
                     TextBlock(
@@ -600,6 +602,7 @@ class Toolkit:
             yield chunk
             tool_response.append_chunk(chunk)
 
+        # A propagated exception must not publish a successful result.
         yield tool_response
 
     async def _get_available_skills(

@@ -7,7 +7,7 @@ OpenAI Responses API uses event-based streaming with response.completed.
 """
 import asyncio
 import json
-from typing import Any, cast
+from typing import Any, AsyncGenerator, cast
 import unittest
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock
@@ -17,9 +17,11 @@ from openai import APIError, AsyncOpenAI
 from openai.types.responses import Response, ResponseOutputMessage
 from pydantic import BaseModel
 
-from utils import AnyString, AnyValue
+from utils import AnyString, AnyValue, MockModel
 
 from agentscope.agent import Agent, ModelConfig
+from agentscope.event import ReplyEndEvent
+from agentscope.exception import ModelGenerationError
 from agentscope.formatter import OpenAIResponseFormatter
 from agentscope.message import (
     AssistantMsg,
@@ -40,7 +42,7 @@ from agentscope.model import (
     OpenAIResponseModel,
 )
 from agentscope.credential import OpenAICredential
-from agentscope.tool import ToolChoice
+from agentscope.tool import FunctionTool, ToolChoice, ToolChunk, Toolkit
 
 A = AnyString()
 
@@ -121,6 +123,7 @@ def _mock_completion(
         for fc in function_calls:
             fc_item = MagicMock()
             fc_item.type = "function_call"
+            fc_item.status = fc.get("status")
             fc_item.id = fc["id"]
             fc_item.call_id = fc["call_id"]
             fc_item.name = fc["name"]
@@ -130,6 +133,8 @@ def _mock_completion(
     resp = MagicMock()
     resp.id = response_id
     resp.status = "completed"
+    resp.error = None
+    resp.incomplete_details = None
     resp.output = output
     resp.usage = MagicMock()
     resp.usage.input_tokens = 10
@@ -205,6 +210,88 @@ class _MockAsyncEventStream:
 # ---------------------------------------------------------------------------
 
 
+class TestOpenAIResponseInTool(IsolatedAsyncioTestCase):
+    """Exercise nested model failures through the agent tool loop."""
+
+    async def test_generation_failure_in_streaming_tool(self) -> None:
+        """Preserve progress whether the main model can continue or not."""
+
+        nested = _make_model(stream=False)
+        self.addAsyncCleanup(nested.client.close)
+
+        async def lookup() -> AsyncGenerator[ToolChunk, None]:
+            """Look up a record."""
+            yield ToolChunk(content=[TextBlock(text="step one done")])
+            await nested([UserMsg("user", "lookup")])
+
+        for status in ("failed", "in_progress"):
+            response = _mock_completion(response_id="inner")
+            response.status = status
+            if status == "failed":
+                response.error = MagicMock(code="server_error", message="bad")
+            create = AsyncMock(return_value=response)
+            nested.client.responses.create = create
+            primary = MockModel()
+            call = ToolCallBlock(id="t", name="lookup", input="{}")
+            primary.set_responses(
+                [
+                    ChatResponse(content=[call], is_last=True),
+                    ChatResponse(
+                        content=[TextBlock(text="done")],
+                        is_last=True,
+                    ),
+                ],
+            )
+            tool = FunctionTool(
+                lookup,
+                is_read_only=True,
+                is_concurrency_safe=False,
+            )
+            agent = Agent(
+                name="test",
+                system_prompt="",
+                model=primary,
+                toolkit=Toolkit(tools=[tool]),
+            )
+            events = []
+            with self.subTest(status=status):
+                stream = agent.reply_stream(UserMsg("user", "test"))
+                if status == "failed":
+                    events = [event async for event in stream]
+                    ending = (
+                        "OpenAI response 'inner' failed: server_error: bad"
+                    )
+                    expected = ("error", "completed", 2)
+                else:
+                    with self.assertRaises(ModelGenerationError) as caught:
+                        async for event in stream:
+                            events.append(event)
+                    self.assertEqual(caught.exception.reason, status)
+                    ending = (
+                        "<system-reminder>The tool call has been interrupted "
+                        "by a failure.</system-reminder>"
+                    )
+                    expected = ("interrupted", "error", 1)
+                create.assert_awaited_once()
+                msg = agent.state.get_reply_message(agent.name)
+                replay = AssistantMsg(agent.name, [], id=msg.id)
+                for event in events:
+                    replay.append_event(event)
+                self.assertIsInstance(events[-1], ReplyEndEvent)
+                for message in (msg, replay):
+                    (result,) = message.get_content_blocks("tool_result")
+                    self.assertEqual(
+                        (
+                            result.state,
+                            events[-1].finished_reason,
+                            primary.cnt,
+                        ),
+                        expected,
+                    )
+                    (text,) = result.output
+                    self.assertEqual(text.text, f"step one done{ending}")
+
+
 class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
     """Tests for OpenAIResponseModel in non-streaming mode."""
 
@@ -231,7 +318,9 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
                     ],
                 )
                 terminal.status = "incomplete"
-                terminal.incomplete_details.reason = "max_output_tokens"
+                terminal.incomplete_details = MagicMock(
+                    reason="max_output_tokens",
+                )
                 item = terminal.output[0]
                 if not snapshot:
                     terminal.output = []
@@ -285,7 +374,7 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
         """Map an incomplete token-limited response to length."""
         response = _mock_completion()
         response.status = "incomplete"
-        response.incomplete_details.reason = "max_output_tokens"
+        response.incomplete_details = MagicMock(reason="max_output_tokens")
         create = AsyncMock(return_value=response)
         self.mock_client.responses.create = create
         complete = await self.model([])
@@ -343,6 +432,97 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
                 ):
                     await self.model([])
                 self.assertEqual(create.await_count, 1)
+
+    async def test_unfinished_call_invalidates_batch(self) -> None:
+        """Reject an unfinished item even in a completed response."""
+        for source in ("nonstream", "snapshot", "done", "added"):
+            for status in ("incomplete", "in_progress", "completed", None):
+                self.model.stream = source != "nonstream"
+                response = _mock_completion(
+                    function_calls=[
+                        {
+                            "id": f"fc_{i}",
+                            "call_id": f"call_{i}",
+                            "name": "lookup",
+                            "arguments": "{}",
+                            "status": value,
+                        }
+                        for i, value in enumerate(("completed", status))
+                    ],
+                )
+                events = []
+                if source in ("done", "added"):
+                    events.append(
+                        _make_event(
+                            f"response.output_item.{source}",
+                            item=response.output.pop(),
+                        ),
+                    )
+                events.append(
+                    _make_event("response.completed", response=response),
+                )
+                create = AsyncMock(
+                    return_value=_MockAsyncEventStream(events)
+                    if self.model.stream
+                    else response,
+                )
+                self.mock_client.responses.create = create
+                with self.subTest(source=source, status=status):
+                    if status in (None, "completed") or (
+                        source == "added" and status == "in_progress"
+                    ):
+                        result = await self.model([])
+                        if self.model.stream:
+                            result = [c async for c in result][-1]
+                        self.assertEqual(result.finished_reason, "completed")
+                    else:
+                        with self.assertRaises(ModelGenerationError) as ctx:
+                            result = await self.model([])
+                            if self.model.stream:
+                                await anext(result)
+                        error = ctx.exception
+                        self.assertEqual(
+                            (
+                                error.reason,
+                                error.request_id,
+                                error.fallback_allowed,
+                            ),
+                            (status, response.id, status != "in_progress"),
+                        )
+                    create.assert_awaited_once()
+
+    async def test_pending_response_is_never_replayed(self) -> None:
+        """A live background job must not create another generation."""
+        fallback = _make_model(stream=False)
+        self.addAsyncCleanup(fallback.client.close)
+        fallback.client.responses.create = AsyncMock()
+        agent = Agent(
+            name="test",
+            system_prompt="",
+            model=self.model,
+            model_config=ModelConfig(max_retries=2, fallback_model=fallback),
+        )
+        for status in ("queued", "in_progress"):
+            with self.subTest(status=status):
+                response = _mock_completion(text="partial")
+                response.status = status
+                create = AsyncMock(return_value=response)
+                self.mock_client.responses.create = create
+                with self.assertRaises(ModelGenerationError) as caught:
+                    await agent._call_model(messages=[], tools=[])
+                self.assertEqual(
+                    vars(caught.exception),
+                    {
+                        "provider": "openai",
+                        "reason": status,
+                        "request_id": response.id,
+                        "partial_output": False,
+                        "retryable": False,
+                        "fallback_allowed": False,
+                    },
+                )
+                self.assertEqual(create.await_count, 1)
+                fallback.client.responses.create.assert_not_awaited()
 
     async def test_cancelled_generation_uses_agent_fallback(self) -> None:
         """A cancelled primary response reaches the configured fallback."""
@@ -1083,14 +1263,42 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                     "\n".join(text for _, _, _, text in parts),
                 )
 
+    async def test_stream_event_must_match_status(self) -> None:
+        """Neither the event nor the snapshot can override the other."""
+        for event_type, status in (
+            ("response.completed", "incomplete"),
+            ("response.incomplete", "completed"),
+            ("response.cancelled", "cancelled"),
+        ):
+            with self.subTest(event_type=event_type, status=status):
+                response = _mock_completion()
+                response.status = status
+                if status == "incomplete":
+                    response.incomplete_details = MagicMock(
+                        reason="max_output_tokens",
+                    )
+                stream = _MockAsyncEventStream(
+                    [_make_event(event_type, response=response)],
+                )
+                self.mock_client.responses.create = AsyncMock(
+                    return_value=stream,
+                )
+                with self.assertRaises(ModelGenerationError):
+                    await anext(await self.model([]))
+                self.assertTrue(stream.exited)
+
     async def test_stream_errors_propagate(self) -> None:
-        """Failed stream events raise APIError instead of a partial reply."""
+        """Distinguish SDK errors from failed generation snapshots."""
         body = {"code": "server_error", "message": "Generation failed."}
-        error = _make_event("error", message="Generation failed.")
+        error = _make_event("error", **body)
         error.model_dump.return_value = body
+        failed = _mock_completion(text="Partial")
+        failed.status = "failed"
+        failed.error = error
         for failure in (
             error,
-            _make_event("response.failed", response=MagicMock(error=error)),
+            _make_event("response.failed", response=failed),
+            _make_event("response.completed", response=failed),
         ):
             with self.subTest(event_type=failure.type):
                 self.mock_client.responses.create = AsyncMock(
@@ -1106,6 +1314,31 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                 )
                 gen = await self.model([])
                 await anext(gen)
+                if failure.type != "error":
+                    with self.assertRaises(ModelGenerationError) as caught:
+                        await anext(gen)
+                    if failure.type == "response.failed":
+                        cause = caught.exception.__cause__
+                        self.assertIsInstance(cause, APIError)
+                        assert isinstance(cause, APIError)
+                        self.assertEqual(
+                            (cause.message, cause.body),
+                            (body["message"], body),
+                        )
+                        source = self.mock_client.responses.create.return_value
+                        self.assertIs(cause.request, source.response.request)
+                    self.assertEqual(
+                        vars(caught.exception),
+                        {
+                            "provider": "openai",
+                            "reason": "server_error",
+                            "request_id": failed.id,
+                            "partial_output": True,
+                            "retryable": True,
+                            "fallback_allowed": True,
+                        },
+                    )
+                    continue
                 with self.assertRaises(APIError) as ctx:
                     await anext(gen)
                 self.assertDictEqual(
@@ -1217,8 +1450,7 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
             reasoning_item_raw,
         )
 
-        completed_resp = MagicMock()
-        completed_resp.id = "resp-2"
+        completed_resp = _mock_completion(response_id="resp-2")
         completed_resp.output = [reasoning_item]
         completed_resp.usage = MagicMock()
         completed_resp.usage.input_tokens = 10
@@ -1485,8 +1717,9 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
             "type": "reasoning",
             "encrypted_content": "encrypted_second",
         }
-        completed_resp = MagicMock()
-        completed_resp.id = "resp-multiple-reasoning"
+        completed_resp = _mock_completion(
+            response_id="resp-multiple-reasoning",
+        )
         completed_resp.output = [
             _MockReasoningItem.model_validate(first_raw),
             _MockReasoningItem.model_validate(second_raw),
@@ -1568,8 +1801,7 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
         msg_item = MagicMock()
         msg_item.type = "message"
 
-        completed_resp = MagicMock()
-        completed_resp.id = "resp-empty"
+        completed_resp = _mock_completion(response_id="resp-empty")
         completed_resp.output = [reasoning_item, msg_item]
         completed_resp.usage = MagicMock()
         completed_resp.usage.input_tokens = 10
@@ -1647,8 +1879,7 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
         fc_item.call_id = "call-1"
         fc_item.name = "search"
 
-        completed_resp = MagicMock()
-        completed_resp.id = "resp-3"
+        completed_resp = _mock_completion(response_id="resp-3")
         completed_resp.output = []
         completed_resp.usage = MagicMock()
         completed_resp.usage.input_tokens = 10
@@ -1734,8 +1965,7 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
         fc_item.name = "get_current_time"
         fc_item.arguments = ""
 
-        completed_resp = MagicMock()
-        completed_resp.id = "resp-4"
+        completed_resp = _mock_completion(response_id="resp-4")
         completed_resp.output = []
         completed_resp.usage = MagicMock()
         completed_resp.usage.input_tokens = 10

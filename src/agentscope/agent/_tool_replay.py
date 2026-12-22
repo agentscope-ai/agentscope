@@ -1,13 +1,20 @@
 # -*- coding: utf-8 -*-
 """Resume or interrupt tool results reconstructed from streamed events."""
 import base64
+from collections.abc import Collection, Iterator
 
-from ..event import ToolResultEndEvent, ToolResultTextDeltaEvent
+from ..event import (
+    AgentEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+    ToolResultTextDeltaEvent,
+)
 from ..message import (
     Base64Source,
     DataBlock,
     Msg,
     TextBlock,
+    ToolCallBlock,
     ToolCallState,
     ToolResultBlock,
     ToolResultState,
@@ -63,6 +70,102 @@ def interrupt_running_results(
         reply.append_event(end)
         events.extend((delta, end))
     return events
+
+
+def close_unfinished_tool_calls(
+    state: AgentState,
+    name: str,
+    *,
+    started_tool_ids: Collection[str] = (),
+    reply_failed: bool = False,
+) -> list[AgentEvent]:
+    """Close the whole batch before a consumer can stop at an event."""
+    cause = "a failure" if reply_failed else "the user"
+    interruption_message = (
+        "<system-reminder>The tool call has been interrupted by "
+        f"{cause}.</system-reminder>"
+    )
+    reply = state.get_reply_message(name)
+    if reply is None:
+        return []
+    pending: dict[str, ToolCallBlock] = {}
+    running: set[str] = set()
+    for block in reply.content:
+        if isinstance(block, ToolCallBlock):
+            pending[block.id] = block
+        elif isinstance(block, ToolResultBlock):
+            if (
+                reply_failed
+                and block.id in started_tool_ids
+                and block.state == ToolResultState.RUNNING
+            ):
+                running.add(block.id)
+            else:
+                pending.pop(block.id, None)
+
+    events: list[AgentEvent] = []
+    for call in pending.values():
+        if reply_failed and call.state in (
+            ToolCallState.ASKING,
+            ToolCallState.SUBMITTED,
+        ):
+            continue
+        reply.set_confirmation_request(call.id, None)
+        state.reply_context.tool_approvals.pop(call.id, None)
+        closing = interrupted_tool_events(
+            state.reply_id,
+            call,
+            interruption_message,
+            result_started=(
+                call.state == ToolCallState.SUBMITTED
+                or call.id in started_tool_ids
+            ),
+        )
+        for event in closing:
+            if call.id in running:
+                reply.append_event(event)
+            events.append(event)
+        if call.id in running:
+            continue
+        state.append_context(
+            name,
+            [
+                ToolResultBlock(
+                    id=call.id,
+                    name=call.name,
+                    output=interruption_message,
+                    state=ToolResultState.INTERRUPTED,
+                ),
+            ],
+        )
+    return events
+
+
+def interrupted_tool_events(
+    reply_id: str,
+    call: ToolCallBlock,
+    interruption_message: str,
+    *,
+    result_started: bool = False,
+) -> Iterator[AgentEvent]:
+    """Close a tool call in the event stream without executing it."""
+    if not result_started:
+        yield ToolResultStartEvent(
+            reply_id=reply_id,
+            tool_call_id=call.id,
+            tool_call_name=call.name,
+        )
+    call.state = ToolCallState.FINISHED
+    yield ToolResultTextDeltaEvent(
+        reply_id=reply_id,
+        tool_call_id=call.id,
+        delta=interruption_message,
+    )
+    yield ToolResultEndEvent(
+        reply_id=reply_id,
+        tool_call_id=call.id,
+        state=ToolResultState.INTERRUPTED,
+    )
 
 
 def replayed_results(

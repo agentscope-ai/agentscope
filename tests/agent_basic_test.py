@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """The basic test of the agent class."""
+import asyncio
 import base64
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock
 
 from utils import AnyString, MockModel
 
@@ -28,6 +30,7 @@ from agentscope.message import (
     AssistantMsg,
     Base64Source,
     DataBlock,
+    SystemMsg,
     URLSource,
     TextBlock,
     ThinkingBlock,
@@ -137,6 +140,72 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             "metadata": {},
             "reply_id": reply_id,
         }
+
+    async def test_rejected_batch_skips_attachment_offload(self) -> None:
+        """Validate every input before saving any of its attachments."""
+        offloader = AsyncMock()
+        self.agent.offloader = offloader
+        attachment = UserMsg(
+            "user",
+            [
+                DataBlock(
+                    source=Base64Source(
+                        data="YQ==",
+                        media_type="application/octet-stream",
+                    ),
+                ),
+            ],
+        )
+        seed = UserMsg("user", "existing observation")
+        await self.agent.observe(seed)
+        batch = [attachment, SystemMsg("system", "invalid input")]
+        for submit in (self.agent.observe, self.agent.reply):
+            with self.subTest(submit=submit.__name__):
+                with self.assertRaisesRegex(ValueError, "Invalid message"):
+                    await submit(batch)
+                self.assertEqual(self.agent.state.context, [seed])
+                offloader.offload_data_block.assert_not_awaited()
+
+    async def test_cancelled_observation_keeps_concurrent_input(self) -> None:
+        """A retry after offloader cancellation inserts the batch once."""
+        entered = asyncio.Event()
+
+        async def blocked(_block: DataBlock) -> DataBlock:
+            entered.set()
+            return await asyncio.Future()
+
+        offloader = AsyncMock()
+        offloader.offload_data_block.side_effect = blocked
+        self.agent.offloader = offloader
+        attachment = UserMsg(
+            "user",
+            [
+                DataBlock(
+                    source=Base64Source(
+                        data="Yg==",
+                        media_type="application/octet-stream",
+                    ),
+                ),
+            ],
+        )
+        first = UserMsg("user", "first in batch")
+        other = UserMsg("user", "independently observed")
+        async with asyncio.timeout(10):
+            task = asyncio.create_task(self.agent.observe([first, attachment]))
+            try:
+                await entered.wait()
+                await self.agent.observe(other)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.agent.state.context, [other])
+        self.agent.offloader = None
+        await self.agent.observe([first, attachment])
+        self.assertEqual(
+            [msg.id for msg in self.agent.state.context],
+            [other.id, first.id, attachment.id],
+        )
+        self.assertIsInstance(attachment.content[0], DataBlock)
 
     async def test_failed_reply_stream(self) -> None:
         """Close the started reply with a safe error before propagating."""

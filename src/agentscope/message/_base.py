@@ -600,11 +600,17 @@ class Msg(BaseModel):
                         )
                 else:
                     assert isinstance(block, ToolResultBlock)
-                    if (
-                        event.state == ToolResultState.INTERRUPTED
-                        and event.metadata.get("content_filter") is True
+                    diagnostic = event.metadata.get("interrupted_tool_call")
+                    if event.state == ToolResultState.INTERRUPTED and (
+                        event.metadata.get("content_filter") is True
+                        or isinstance(diagnostic, dict)
                     ):
                         # This result withdraws a streamed, unexecuted call.
+                        if isinstance(diagnostic, dict):
+                            self.metadata.setdefault(
+                                "interrupted_tool_calls",
+                                [],
+                            ).append(diagnostic)
                         self.content = [
                             b
                             for b in self.content
