@@ -269,6 +269,7 @@ async def enqueue_run_trigger(
     client_external_tools: list[ClientExternalToolDefinition] | None = None,
     client_builtin_tools: list[ClientBuiltinToolName] | None = None,
     signal: bool = True,
+    session_generation: str | None = None,
 ) -> None:
     """Enqueue a typed run trigger and optionally signal dispatchers.
 
@@ -317,6 +318,8 @@ async def enqueue_run_trigger(
             Whether to publish the shared wakeup signal after pushing.
             Recovery sweeps pass ``False`` to batch many durable triggers
             behind one signal.
+        session_generation:
+            Original session generation for an inbox wake, if known.
     """
     payload: dict[str, object] = {
         "user_id": user_id,
@@ -325,6 +328,8 @@ async def enqueue_run_trigger(
         "kind": kind,
         "input": inputs.model_dump(mode="json") if inputs else None,
     }
+    if session_generation is not None:
+        payload["session_generation"] = session_generation
     if client_builtin_tools:
         payload["client_builtin_tools"] = client_builtin_tools
     if client_external_tools:
@@ -1742,6 +1747,7 @@ async def deliver_to_inbox(
     session_id: str,
     agent_id: str,
     payload: dict,
+    session_generation: str | None = None,
 ) -> None:
     """Push a payload to a session inbox and wake the session if no run
     is currently consuming it.
@@ -1758,6 +1764,8 @@ async def deliver_to_inbox(
         payload (`dict`):
             JSON-serialisable payload, normally a serialised
             :class:`~agentscope.message.HintBlock`.
+        session_generation:
+            Bind the wake to the session that produced this payload.
     """
     async with bus.acquire_lock(
         MessageBusKeys.inbox_lock(session_id),
@@ -1775,6 +1783,7 @@ async def deliver_to_inbox(
             user_id=user_id,
             session_id=session_id,
             agent_id=agent_id,
+            session_generation=session_generation,
         )
 
 
@@ -1862,6 +1871,7 @@ async def abandon_inbox_consumer(
     user_id: str,
     session_id: str,
     agent_id: str,
+    session_generation: str | None = None,
 ) -> None:
     """Give up the consumer registration without having drained the
     inbox, waking the session when payloads are still queued.
@@ -1880,6 +1890,8 @@ async def abandon_inbox_consumer(
             The session being abandoned.
         agent_id (`str`):
             The agent that owns the session.
+        session_generation:
+            Generation of the run handing back the inbox.
     """
     pending = await has_pending_inbox_or_release(bus, session_id)
     if not pending:
@@ -1894,10 +1906,23 @@ async def abandon_inbox_consumer(
         user_id=user_id,
         session_id=session_id,
         agent_id=agent_id,
+        session_generation=session_generation,
     )
 
 
 # ── enqueue_index_task ─────────────────────────────────────────────────
+
+
+def _index_payload(
+    owner: str,
+    kb: str,
+    doc: str,
+    batch: str | None,
+) -> dict[str, str]:
+    payload = {"user_id": owner, "knowledge_base_id": kb, "document_id": doc}
+    if batch is not None:
+        payload["reindex_id"] = batch
+    return payload
 
 
 async def enqueue_index_task(
@@ -1905,36 +1930,50 @@ async def enqueue_index_task(
     user_id: str,
     knowledge_base_id: str,
     document_id: str,
+    *,
+    reindex_id: str | None = None,
+    first_upload: bool = False,
 ) -> None:
-    """Enqueue a knowledge-document indexing task and signal consumers.
-
-    Pushes a structured payload onto the durable index-task queue and
-    publishes a signal so any subscribed
-    :class:`~agentscope.app._service.IndexTaskConsumer` drains it within
-    one ``subscribe`` round-trip.
-
-    The push happens *before* the publish so a worker woken by the
-    signal is guaranteed to find the entry on its drain.  Re-enqueuing
-    the same document is safe — the worker's lease CAS rejects
-    duplicates — so the queue may legitimately hold multiple entries
-    for the same document (one from upload, one from sweeper).
-
-    Args:
-        bus (`MessageBus`):
-            The application message bus.
-        user_id (`str`):
-            The owning user id.
-        knowledge_base_id (`str`):
-            The parent knowledge base id.
-        document_id (`str`):
-            The document id to index.
-    """
-    await bus.queue_push(
-        MessageBusKeys.index_tasks_queue(),
-        {
-            "user_id": user_id,
-            "knowledge_base_id": knowledge_base_id,
-            "document_id": document_id,
-        },
+    """Append a fresh upload directly; check for duplicates on recovery."""
+    if first_upload:
+        await bus.queue_push(
+            MessageBusKeys.index_tasks_queue(),
+            _index_payload(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                reindex_id,
+            ),
+        )
+        await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+        return
+    await enqueue_index_tasks(
+        bus,
+        [(user_id, knowledge_base_id, document_id, reindex_id)],
     )
+
+
+async def enqueue_index_tasks(
+    bus: "MessageBus",
+    tasks: list[tuple[str, str, str, str | None]],
+) -> int:
+    """Append missing tasks in order and retry the wake even on duplicates."""
+    queue = MessageBusKeys.index_tasks_queue()
+    if bus.supports_queue_deduplication:
+        added = await bus.queue_push_missing(
+            queue,
+            [_index_payload(*task) for task in tasks],
+            ("user_id", "knowledge_base_id", "document_id", "reindex_id"),
+        )
+    elif any(batch is not None for _, _, _, batch in tasks):
+        raise NotImplementedError(
+            "Rebuilds require queue deduplication.",
+        )
+    else:
+        # Ordinary uploads retain at-least-once recovery on write-only buses.
+        unique = dict.fromkeys(tasks)
+        for task in unique:
+            await bus.queue_push(queue, _index_payload(*task))
+        added = len(unique)
     await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+    return added

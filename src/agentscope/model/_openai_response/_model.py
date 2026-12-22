@@ -434,10 +434,8 @@ class OpenAIResponseModel(ChatModelBase):
 
         Each event yields only the *delta* content produced by that event so
         that the base ``ChatModelBase.__call__`` can accumulate the full
-        response. Because the Responses API only returns the upstream
-        response id on the final ``response.completed`` event, we assign a
-        locally-generated ``response_id`` up-front so every delta chunk
-        carries a stable id.
+        response. Use a local id until the provider supplies a response id,
+        usually in the ``response.created`` event.
 
         Args:
             start_datetime (`datetime`):
@@ -477,6 +475,8 @@ class OpenAIResponseModel(ChatModelBase):
                 if finished:
                     continue
                 event_type = event.type
+                snapshot = getattr(event, "response", None)
+                response_id = getattr(snapshot, "id", None) or response_id
                 if event_type in {
                     "response.failed",
                     "response.incomplete",
@@ -687,11 +687,8 @@ class OpenAIResponseModel(ChatModelBase):
                                         reasoning_item_raw=reasoning_item_raw,
                                     )
 
-                if (
-                    delta_res.content
-                    or usage
-                    or delta_res.finished_reason != FinishedReason.COMPLETED
-                ):
+                # A terminal event may carry only the response id.
+                if delta_res.content or finished:
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
@@ -724,7 +721,7 @@ class OpenAIResponseModel(ChatModelBase):
 
         Raises:
             `RuntimeError`:
-                If the response generation failed.
+                If the response generation does not complete successfully.
         """
         blocked_error = _openai_response_block_error(
             response,
@@ -748,6 +745,14 @@ class OpenAIResponseModel(ChatModelBase):
             )
 
         finish_reason = _response_finish_reason(response)
+        if response.status != "completed" and (
+            response.status != "incomplete"
+            or finish_reason == FinishedReason.COMPLETED
+        ):
+            raise RuntimeError(
+                f"OpenAI response '{response.id}' ended with status "
+                f"'{response.status}'.",
+            )
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
         for item in response.output:

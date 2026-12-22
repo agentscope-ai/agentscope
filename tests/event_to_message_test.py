@@ -15,7 +15,7 @@ Coverage
 * UserConfirmResultEvent (confirmed=False) → FINISHED state
 * ToolResultBlock text output : start / text-delta (×2) / end (SUCCESS)
 * RequireExternalExecutionEvent → SUBMITTED state
-* ExternalExecutionResultEvent  → ToolResultBlock appended directly
+* ExternalExecutionResultEvent  → ToolResultBlock appended, call finished
 * ToolResultBlock data output   : base-64 delta + URL delta / end (ERROR)
 * ModelCallEndEvent (×2) → usage initialized then accumulated
 * ReplyEndEvent → finished_at stamped
@@ -23,6 +23,8 @@ Coverage
 * Missing block  → warning, no crash
 """
 import base64
+import io
+import wave
 from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -30,6 +32,7 @@ from unittest.mock import patch
 
 from utils import AnyString
 
+from agentscope._utils._audio import _build_streaming_wav_header
 from agentscope.event import (
     ConfirmResult,
     CustomEvent,
@@ -60,6 +63,7 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    DataBlock,
     HintBlock,
     Msg,
     ToolCallBlock,
@@ -439,6 +443,19 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             ],
         )
 
+        # A misdirected external receipt must leave approval pending.
+        ev_result_before_approval = ExternalExecutionResultEvent(
+            reply_id=_REPLY_ID,
+            execution_results=[
+                ToolResultBlock(
+                    id=_TC_ALLOW,
+                    name="search",
+                    output="unexpected",
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        )
+
         # UserConfirmResultEvent (confirmed=True)  → state: asking → allowed
         ev_user_confirmed = UserConfirmResultEvent(
             reply_id=_REPLY_ID,
@@ -663,7 +680,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             execution_results=[_ext_result_block],
         )
         _s6b_prefix = _s6_prefix + [
-            _tcb(_TC_EXT, "run_code", "", "submitted", AnyString()),
+            _tcb(_TC_EXT, "run_code", "", "finished", AnyString()),
         ]
         gt_ext_result = _base(
             _s6b_prefix
@@ -897,6 +914,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             ev_tc_allow_delta2,
             ev_tc_allow_end,
             ev_require_confirm,
+            ev_result_before_approval,
             ev_user_confirmed,
             ev_result_start,
             ev_result_text1,
@@ -947,6 +965,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             gt_tc_allow_delta2,
             gt_tc_allow_end,
             gt_require_confirm,
+            gt_require_confirm,  # The external receipt is ignored.
             gt_user_confirmed,
             gt_result_start,
             gt_result_text1,
@@ -1091,6 +1110,43 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """No teardown needed."""
+
+
+class DataBlockReplayTest(TestCase):
+    """Tests for reconstructing streamed audio from events."""
+
+    def test_wav_sizes_are_finalized_at_block_end(self) -> None:
+        """Keep the live header until the last PCM chunk has arrived."""
+        msg = AssistantMsg("agent", [], id=_REPLY_ID)
+        msg.append_event(
+            DataBlockStartEvent(
+                reply_id=msg.id,
+                block_id=_B_DATA,
+                media_type="audio/wav",
+            ),
+        )
+        header = _build_streaming_wav_header(sample_rate=16000)
+        pcm = bytes(range(8))
+        for chunk in (header + pcm[:2], pcm[2:]):
+            msg.append_event(
+                DataBlockDeltaEvent(
+                    reply_id=msg.id,
+                    block_id=_B_DATA,
+                    media_type="audio/wav",
+                    data=base64.b64encode(chunk).decode("ascii"),
+                ),
+            )
+        block = msg.content[0]
+        self.assertIsInstance(block, DataBlock)
+        self.assertEqual(base64.b64decode(block.source.data), header + pcm)
+
+        msg.append_event(DataBlockEndEvent(reply_id=msg.id, block_id=_B_DATA))
+        audio = base64.b64decode(block.source.data)
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            self.assertEqual(wav.getnframes(), len(pcm) // 2)
+            self.assertEqual(wav.getframerate(), 16000)
+            self.assertEqual(wav.readframes(wav.getnframes()), pcm)
+        self.assertEqual(int.from_bytes(audio[4:8], "little"), len(audio) - 8)
 
 
 class HintBlockReplayTest(TestCase):

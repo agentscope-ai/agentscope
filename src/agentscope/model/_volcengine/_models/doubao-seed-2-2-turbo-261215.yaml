@@ -1,0 +1,32 @@
+# https://docs.volcengine.com/docs/ark/model-list?lang=zh
+name: doubao-seed-2-2-turbo-261215
+label: Doubao Seed 2.2 Turbo (261215)
+status: active
+# https://docs.volcengine.com/docs/ark/coze-seed-2-2-turbo?lang=zh
+release_date: 2026-12-16
+
+input_types:
+  - text/plain
+  - application/x-thinking
+  - image/*
+  - video/*
+  - audio/mpeg
+  - audio/mp3
+  - audio/wav
+  - audio/aac
+  - audio/mp4
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+context_size: 1024000
+output_size: 256000
+
+# https://ark.volcengine.com/region:cn-beijing/docs/deep-thinking
+parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [low, high, max]
+        type: string
+      - type: "null"

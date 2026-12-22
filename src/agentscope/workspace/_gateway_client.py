@@ -32,7 +32,7 @@ import os
 import re
 import secrets
 import uuid
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import quote, urlencode
 
 import mcp.types
@@ -53,6 +53,7 @@ from ._gateway_shim import (
 )
 
 if TYPE_CHECKING:
+    from ..mcp._config import MCPToolSummary
     from ..tool import BackendBase, ExecResult
 
 
@@ -272,7 +273,11 @@ class GatewayMCPClient(MCPClient):
         list[str] | None,
         list[str] | None,
     ] | None = PrivateAttr(default=None)
-    _cached_tools_filtered: bool = PrivateAttr(default=False)
+    _cached_tools_scope: Literal[
+        "complete",
+        "filtered",
+        "unverified",
+    ] | None = PrivateAttr(default=None)
 
     def model_post_init(self, __context: Any) -> None:
         """Leave configuration validation to the gateway-side MCP client."""
@@ -321,6 +326,7 @@ class GatewayMCPClient(MCPClient):
         self._pending_registration = None
         self._registration_generation += 1
         self._cached_tools = None
+        self._cached_tools_scope = None
         self._is_connected = connected
         if connected:
             spec = self.model_dump(include={"enable_tools", "disable_tools"})
@@ -396,6 +402,7 @@ class GatewayMCPClient(MCPClient):
         self._registration_generation += 1
         self._registration_id = registration_id
         self._cached_tools = None
+        self._cached_tools_scope = None
         self._is_connected = True
 
     async def close(self, ignore_errors: bool = True) -> None:
@@ -506,20 +513,25 @@ class GatewayMCPClient(MCPClient):
                 f"MCP {self.name!r} is not connected. Call connect() first.",
             )
         assert self._gateway is not None
+        registration = self._registration_generation
         # Preserve the acknowledged map if the caller mutates its dict
         # while the request is in flight. Leave validation to the gateway.
         request_headers = (
             dict(headers) if isinstance(headers, dict) else headers
         )
+        params = {
+            "agent_id": self._agent_id,
+            "session_id": self._session_id,
+        }
+        if self._registration_id is not None:
+            params["registration_id"] = self._registration_id
         status, body = await self._gateway.exec_request(
             "PUT",
             f"/mcps/{self.name}/runtime-headers",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
+            params=params,
             body={"headers": request_headers},
         )
+        self._require_registration(registration)
         if status == 404:
             raise RuntimeError(
                 f"gateway has no runtime-headers route, or no live client "
@@ -539,8 +551,15 @@ class GatewayMCPClient(MCPClient):
         self._runtime_headers = dict(request_headers)
         self._runtime_headers_generation += 1
         self._cached_tools = None
+        self._cached_tools_scope = None
 
     # ── tool discovery ────────────────────────────────────────────
+
+    def cached_tool_summaries(self) -> list[MCPToolSummary] | None:
+        """Return cached summaries only when they cover the full catalog."""
+        if self._cached_tools_scope != "complete":
+            return None
+        return super().cached_tool_summaries()
 
     def get_model_tool_name(self, name: str) -> str:
         """Return the gateway alias advertised to the model."""
@@ -637,12 +656,17 @@ class GatewayMCPClient(MCPClient):
             data = json.loads(body)
             raw_tools = [mcp.types.Tool.model_validate(d) for d in data]
             self._cached_tools = raw_tools
-            self._cached_tools_filtered = (
-                not require_catalog
-                and not include_disabled
-                and self._registered_filters is not None
-                and self._registered_filters != (None, None)
-            )
+            if require_catalog or self._registered_filters in (
+                (None, None),
+                (None, []),
+            ):
+                self._cached_tools_scope = "complete"
+            elif include_disabled:
+                # Legacy gateways may ignore this flag. Do not persist the
+                # result or retry the same request on a cache miss.
+                self._cached_tools_scope = "unverified"
+            else:
+                self._cached_tools_scope = "filtered"
             return list(raw_tools)
         raise RuntimeError(
             f"MCP {self.name!r} runtime headers changed during gateway "
@@ -668,7 +692,7 @@ class GatewayMCPClient(MCPClient):
         for raw in self._cached_tools or []:
             if raw.name == name:
                 return self._wrap_tool(raw)
-        if self._cached_tools_filtered:
+        if self._cached_tools_scope == "filtered":
             tools = await self._fetch_gateway_tools(
                 require_catalog=False,
                 include_disabled=True,
