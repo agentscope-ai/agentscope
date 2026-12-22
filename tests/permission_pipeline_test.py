@@ -10,7 +10,7 @@ from pipeline_team_test import _agent, _text, _tool_call
 from pipeline_goal_test import StubAgent, _report, _verdict, _no_output
 from permission_review_test import _review, _tool
 
-from agentscope.event import ReplyStartEvent, ToolResultStartEvent
+from agentscope.event import ReplyStartEvent, RequireExternalExecutionEvent
 from agentscope.message import ToolCallBlock, UserMsg
 from agentscope.permission import (
     PermissionBehavior,
@@ -166,6 +166,19 @@ class PipelineAuthorizationTest(IsolatedAsyncioTestCase):
                     [TeamMember(agent=worker, description="worker")],
                 )
                 observed = []
+                reply = leader.reply_stream
+
+                async def restrict_after_handoff(
+                    inputs: Any,
+                    stream: Any = reply,
+                    state: AgentState = leader.state,
+                ) -> AsyncGenerator:
+                    async for event in stream(inputs):
+                        if isinstance(event, RequireExternalExecutionEvent):
+                            state.permission_context.read_only = True
+                            state.permission_context.interactive = False
+                        yield event
+
                 for turn in range(2):
                     leader.state.permission_context = PermissionContext()
                     leader.model.set_responses(
@@ -178,17 +191,14 @@ class PipelineAuthorizationTest(IsolatedAsyncioTestCase):
                         ],
                     )
                     worker.model.set_responses([_text("done")])
+                    leader.reply_stream = (
+                        restrict_after_handoff
+                        if inherited and not turn
+                        else reply
+                    )
                     async for event in pipeline.reply_stream(
                         UserMsg("u", "go"),
                     ):
-                        if (
-                            isinstance(event, ToolResultStartEvent)
-                            and turn == 0
-                            and inherited
-                        ):
-                            # The leader has already approved the assignment.
-                            leader.state.permission_context.read_only = True
-                            leader.state.permission_context.interactive = False
                         if not isinstance(event, ReplyStartEvent):
                             continue
                         if event.name != "worker":

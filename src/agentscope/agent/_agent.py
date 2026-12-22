@@ -2693,12 +2693,18 @@ class Agent:
                 if event is sentinel:
                     break
                 yield event
-                if resume is not None:
+                if inspect.isasyncgen(resume):
+                    # Recheck at delivery, keeping the request next to START.
+                    async with aclosing(resume):
+                        async for result in resume:
+                            yield result
+                elif resume is not None:
                     resume.set()
-        except (asyncio.CancelledError, GeneratorExit) as exc:
+        except BaseException as exc:
+            # A failed client handoff must not strand local workers at START.
             gather_task.cancel()
             await asyncio.gather(gather_task, return_exceptions=True)
-            if isinstance(exc, GeneratorExit):
+            if not isinstance(exc, asyncio.CancelledError):
                 raise
             while True:
                 try:
@@ -2740,29 +2746,13 @@ class Agent:
         queue: Queue,
         kept_rules: list[PermissionRule] | None = None,
     ) -> None:
-        """Execute a single tool call and forward every event into *queue*.
-
-        Args:
-            tool_call (`ToolCallBlock`):
-                The tool call to execute.
-            queue (`Queue`):
-                The shared async queue that collects events from all
-                concurrent workers.
-            kept_rules (`list[PermissionRule] | None`, defaults to `None`):
-                The batch-shared accumulator of already-surfaced suggested
-                rules, forwarded to :meth:`_execute_tool_call` for
-                confirmation de-duplication within the concurrent batch.
-        """
-        stream = self._execute_tool_call(tool_call, kept_rules)
+        """Queue local events and let the consumer dispatch external calls."""
+        stream = self._execute_tool_call(tool_call, kept_rules, queue)
         async with aclosing(stream):
             async for evt in stream:
-                # Enqueuing START does not mean the caller has processed it.
-                # External calls only request execution on the client.
+                # A local tool cannot execute until START has been consumed.
                 resume = None
-                if (
-                    isinstance(evt, ToolResultStartEvent)
-                    and tool_call.state != ToolCallState.SUBMITTED
-                ):
+                if isinstance(evt, ToolResultStartEvent):
                     resume = asyncio.Event()
                 await queue.put((evt, resume))
                 if resume is not None:
@@ -2965,6 +2955,7 @@ class Agent:
         self,
         tool_call: ToolCallBlock,
         kept_rules: list[PermissionRule] | None = None,
+        queue: Queue | None = None,
     ) -> AsyncGenerator[
         RequireUserConfirmEvent
         | RequireExternalExecutionEvent
@@ -2975,27 +2966,10 @@ class Agent:
         | CustomEvent,
         None,
     ]:
-        """Approve a tool call, emit its events and persist its result.
+        """Approve one call and recheck it after the consumer handles START.
 
-        Local execution waits for the consumer to advance past START and
-        for a final policy check on the bound tool.
-
-        Args:
-            tool_call (`ToolCallBlock`):
-                The tool call block to be executed.
-            kept_rules (`list[PermissionRule] | None`, defaults to `None`):
-                A batch-scoped, shared accumulator of the suggested rules
-                already surfaced by earlier confirmations in the same
-                concurrent batch. Passed only by
-                :meth:`_execute_concurrent_tool_calls`; when provided, a
-                non-safety ASK whose invocation is already covered by an
-                accumulated rule is de-duplicated (left ``PENDING`` and
-                not surfaced again). ``None`` disables de-duplication
-                (e.g. sequential execution, which already parks at the
-                first ASK).
-
-        Yields:
-            Approval requests or the tool result stream.
+        Concurrent workers share suggested rules for prompt deduplication
+        and queue external handoffs for dispatch by the event consumer.
         """
         try:
             tool, parsed_input = await self._resolve_tool_call(tool_call)
@@ -3043,6 +3017,7 @@ class Agent:
         async with AsyncExitStack() as stack:
             rewritten_input = None
             chunks = None
+            external = None
             if decision.behavior == PermissionBehavior.ALLOW:
                 basis = (
                     None
@@ -3061,7 +3036,7 @@ class Agent:
                     cache_index: int | None = None,
                     retry: bool = False,
                 ) -> ToolBase | bool:
-                    nonlocal claimed
+                    nonlocal claimed, external
                     if not retry and (claimed or ready.done()):
                         return False
                     claimed = True
@@ -3164,10 +3139,19 @@ class Agent:
                             return False
                         if current.behavior == PermissionBehavior.ALLOW:
                             bound = target.bind_for_dispatch()
-                            self._mark_tool_dispatched(
-                                tool_call.id,
-                                bound if bound is not None else target,
-                            )
+                            if bound.is_external_tool:
+                                tool_call.input = json.dumps(
+                                    arguments,
+                                    ensure_ascii=False,
+                                )
+                                external = self._external_execution_events(
+                                    tool_call,
+                                    bound,
+                                    arguments,
+                                    current,
+                                    approved,
+                                    confirmed,
+                                )
                         ready.set_result(
                             (
                                 bound if bound is not None else target,
@@ -3247,7 +3231,8 @@ class Agent:
                 tool_call,
                 chunks,
                 rewritten_input,
-                parsed_input if tool.is_external_tool else None,
+                external,
+                queue,
             ):
                 yield evt
 
@@ -3340,30 +3325,24 @@ class Agent:
         tool_call: ToolCallBlock,
         chunks: AsyncIterator[ToolChunk | ToolResponse] | None,
         rewritten_input: str | None,
-        external_input: dict | None,
+        external: AsyncGenerator | None,
+        queue: Queue | None,
     ) -> AsyncGenerator:
         """Open the result stream and persist the final outcome."""
-        if external_input is not None:
-            tool_call.input = json.dumps(external_input, ensure_ascii=False)
-        else:
-            self._update_tool_call_state(
-                tool_call.id,
-                ToolCallState.ALLOWED,
-            )
-        yield ToolResultStartEvent(
+        self._update_tool_call_state(tool_call.id, ToolCallState.ALLOWED)
+        start = ToolResultStartEvent(
             reply_id=self.state.reply_id,
             tool_call_id=tool_call.id,
             tool_call_name=tool_call.name,
             tool_call_input=rewritten_input,
         )
-        if external_input is not None:
-            request = RequireExternalExecutionEvent(
-                reply_id=self.state.reply_id,
-                tool_calls=[tool_call],
-            )
-            approval = self.state.reply_context.approval_for(tool_call.id)
-            approval.external_request_id = request.id
-            yield request
+        if external is not None and queue is not None:
+            queue.put_nowait((start, external))
+            return
+        yield start
+        if external is not None:
+            async for event in external:
+                yield event
             return
         assert chunks is not None
         async for chunk in chunks:
@@ -3644,6 +3623,7 @@ class Agent:
         state: ToolResultState,
         *,
         rewritten_input: str | None = None,
+        result_started: bool = False,
     ) -> AsyncGenerator[
         ToolResultStartEvent
         | ToolResultTextDeltaEvent
@@ -3651,31 +3631,14 @@ class Agent:
         | ToolResultEndEvent,
         None,
     ]:
-        """A quick handling for the non-streaming tool results, and ends the
-        lifecycle of the tool call by updating its state to "finished".
-
-        Args:
-            tool_call (`ToolCallBlock`):
-                The tool call block that has errors.
-            message (`str`):
-                The error message to be returned for the tool call.
-            state (`ToolResultState`):
-                The state of the tool result, such as "error" or "denied".
-
-        Yields:
-            `ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent`:
-                The events generated for the error tool call.
-        """
-
-        yield ToolResultStartEvent(
-            reply_id=self.state.reply_id,
-            tool_call_id=tool_call.id,
-            tool_call_name=tool_call.name,
-            tool_call_input=rewritten_input,
-        )
+        """Finish an error or denial without repeating an emitted START."""
+        if not result_started:
+            yield ToolResultStartEvent(
+                reply_id=self.state.reply_id,
+                tool_call_id=tool_call.id,
+                tool_call_name=tool_call.name,
+                tool_call_input=rewritten_input,
+            )
 
         result = ToolChunk(
             content=[TextBlock(text=message)],
@@ -3700,15 +3663,14 @@ class Agent:
         ):
             yield evt
 
+        self._update_tool_call_state(
+            tool_call.id,
+            ToolCallState.FINISHED,
+        )
         yield ToolResultEndEvent(
             reply_id=self.state.reply_id,
             tool_call_id=tool_call.id,
             state=state,
-        )
-
-        self._update_tool_call_state(
-            tool_call.id,
-            ToolCallState.FINISHED,
         )
 
     # =======================================================================
@@ -4414,19 +4376,48 @@ class Agent:
         finally:
             await stream.aclose()
 
-    def _mark_tool_dispatched(self, call_id: str, tool: ToolBase) -> None:
-        """Park external calls with the metadata contract used at dispatch."""
-        if not tool.is_external_tool:
-            self._update_tool_call_state(call_id, ToolCallState.ALLOWED)
+    async def _external_execution_events(
+        self,
+        call: ToolCallBlock,
+        tool: ToolBase,
+        arguments: dict,
+        decision: PermissionDecision,
+        approved: PermissionContext,
+        confirmed: bool,
+    ) -> AsyncGenerator:
+        """Recheck the grant before parking a call for the client."""
+        current = await self._engine.check_execution(
+            self.state,
+            decision,
+            tool,
+            arguments,
+            approved,
+            confirmed,
+        )
+        if current.behavior != PermissionBehavior.ALLOW:
+            async for event in self._handle_error_tool_call(
+                call,
+                current.message,
+                ToolResultState.DENIED,
+                result_started=True,
+            ):
+                yield event
             return
-        self._update_tool_call_state(call_id, ToolCallState.SUBMITTED)
+
+        self._update_tool_call_state(call.id, ToolCallState.SUBMITTED)
+        request = RequireExternalExecutionEvent(
+            reply_id=self.state.reply_id,
+            tool_calls=[call],
+        )
+        approval = self.state.reply_context.approval_for(call.id)
+        approval.external_request_id = request.id
         validator = getattr(tool.check_external_result, "__func__", None)
         if validator is ToolBase.check_external_result:
             # Custom Python validators still require their tool instance.
-            approval = self.state.reply_context.approval_for(call_id)
             approval.external_result_schema = deepcopy(
                 tool.metadata_schema or {},
             )
+        yield request
 
     def _update_tool_call_state(
         self,

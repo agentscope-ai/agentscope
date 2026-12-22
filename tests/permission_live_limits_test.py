@@ -16,6 +16,10 @@ from schedule_router_test import _Scheduler
 from utils import MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig, RealtimeAgent
+from agentscope.app._client_external_tool import (
+    ClientExternalTool,
+    ClientExternalToolDefinition,
+)
 from agentscope.app._manager._scheduler._tools._schedule_create import (
     ScheduleCreate,
 )
@@ -24,13 +28,14 @@ from agentscope.app._service._session_permissions import (
 )
 from agentscope.app.message_bus import MessageBusKeys
 from agentscope.app.middleware import InboxMiddleware
-from agentscope.app.storage import ScheduleRecord
+from agentscope.app.storage import ScheduleRecord, TeamData, TeamRecord
 from agentscope.app._router._schedule import update_schedule
 from agentscope.app._router._schema._schedule import UpdateScheduleRequest
 from agentscope.event import (
     HintBlockEvent,
     ReplyEndEvent,
     ReplyStartEvent,
+    RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     ToolResultEndEvent,
     ToolResultStartEvent,
@@ -921,6 +926,121 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
             (reviewer.await_count, executed),
             (1, [] if restrict else [True]),
         )
+
+    async def test_external_dispatch_after_start(self) -> None:
+        """Only a still-authorized call may reach the client after START."""
+        for parallel, change in product(
+            (False, True),
+            ("schedule", "leader", "local", "rename"),
+        ):
+            with self.subTest(parallel=parallel, change=change):
+                record = _make_record()
+                record.data.permission_mode = PermissionMode.AUTO
+                await self.storage.upsert_schedule("u", record)
+                await self.manager._build_trigger(record)()
+                (session,) = await self.storage.list_sessions_by_schedule(
+                    "u",
+                    record.id,
+                )
+                if change == "leader":
+                    leader = await self.storage.upsert_session(
+                        "u",
+                        "leader",
+                        session.config,
+                        state=AgentState(
+                            permission_context=PermissionContext(
+                                mode=PermissionMode.AUTO,
+                            ),
+                        ),
+                    )
+                    team = TeamRecord(
+                        user_id="u",
+                        session_id=leader.id,
+                        data=TeamData(name="team"),
+                    )
+                    await self.storage.upsert_team("u", team)
+                    await self.storage.set_session_team_id(
+                        "u",
+                        leader.id,
+                        team.id,
+                    )
+                    session.team_id = team.id
+                await refresh_session_permissions(self.storage, "u", session)
+                tool = ClientExternalTool(
+                    ClientExternalToolDefinition(
+                        name="client__edit",
+                        description="Edit draft",
+                        input_schema={"type": "object", "properties": {}},
+                    ),
+                )
+                tool.is_concurrency_safe = parallel
+                reviewer = AsyncMock(return_value=_review())
+                agent = Agent(
+                    "agent",
+                    "Help",
+                    MockModel(),
+                    toolkit=Toolkit(tools=[tool]),
+                    state=session.state,
+                    permission_reviewer=reviewer,
+                )
+                call = ToolCallBlock(id="call", name=tool.name, input="{}")
+                agent.state.append_context(agent.name, [call])
+                execute = (
+                    agent._execute_concurrent_tool_calls
+                    if parallel
+                    else agent._execute_sequential_tool_calls
+                )
+                stream = execute([call])
+                start = await anext(stream)
+                self.assertIsInstance(start, ToolResultStartEvent)
+                reply = agent.state.reply_context
+                self.assertEqual(agent.state.get_awaiting_tool_calls(), [])
+                self.assertEqual(reply.tool_approvals, {})
+                if change == "leader":
+                    leader.state.permission_context.read_only = True
+                    await self.storage.update_session_state(
+                        "u",
+                        leader.agent_id,
+                        leader.id,
+                        leader.state,
+                    )
+                elif change == "local":
+                    agent.state.permission_context.read_only = True
+                else:
+                    record.data.read_only = change == "schedule"
+                    record.data.name = "Renamed"
+                    await self.storage.upsert_schedule("u", record)
+
+                if change == "rename":
+                    request = await anext(stream)
+                    self.assertIsInstance(
+                        request,
+                        RequireExternalExecutionEvent,
+                    )
+                    self.assertEqual(
+                        (
+                            reply.tool_approvals[call.id].external_request_id,
+                            call.state,
+                        ),
+                        (request.id, "submitted"),
+                    )
+                else:
+                    delta = await anext(stream)
+                    end = await anext(stream)
+                    self.assertEqual(
+                        (delta.type, end.type, end.state),
+                        (
+                            "TOOL_RESULT_TEXT_DELTA",
+                            "TOOL_RESULT_END",
+                            "denied",
+                        ),
+                    )
+                    self.assertEqual(
+                        (call.state, reply.tool_approvals),
+                        ("finished", {}),
+                    )
+                self.assertEqual([event async for event in stream], [])
+                reviewer.assert_awaited_once()
 
     async def test_schedule_patch_during_final_check(self) -> None:
         """A schedule restriction can arrive while a tool check awaits."""
