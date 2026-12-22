@@ -4422,7 +4422,8 @@ class Agent:
                 yield event
             return
 
-        self._update_tool_call_state(call.id, ToolCallState.SUBMITTED)
+        call.state = ToolCallState.SUBMITTED
+        self._update_tool_call_state(call.id, call.state, target=call)
         request = RequireExternalExecutionEvent(
             reply_id=self.state.reply_id,
             tool_calls=[call.model_copy()],
@@ -4447,10 +4448,9 @@ class Agent:
         """Update the stored call even if the caller holds a copy.
 
         Args:
-            tool_call_id (`str`):
-                The tool call id to be updated.
-            state (`ToolCallState`):
-                The new state of the tool call.
+            tool_call_id (`str`): ID of the stored call.
+            state (`ToolCallState`): New state of the call.
+            target (`ToolCallBlock | None`): Approved name and arguments.
         """
         approvals = self.state.reply_context.tool_approvals
         if state in (ToolCallState.FINISHED, ToolCallState.SUBMITTED):

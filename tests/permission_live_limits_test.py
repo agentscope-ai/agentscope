@@ -931,7 +931,7 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
         """Only a still-authorized call may reach the client after START."""
         for parallel, change in product(
             (False, True),
-            ("schedule", "leader", "local", "rename", "mutate"),
+            ("schedule", "leader", "local", "rename", "mutate", "replace"),
         ):
             with self.subTest(parallel=parallel, change=change):
                 record = _make_record()
@@ -1015,6 +1015,14 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
                     call.id = "other"
                     call.name = "client__other"
                     call.input = '{"draft": "B"}'
+                elif change == "replace":
+                    msg = agent.state.get_reply_message(agent.name)
+                    msg.content[0] = call.model_copy(
+                        update={
+                            "name": "client__other",
+                            "input": '{"draft": "B"}',
+                        },
+                    )
                 elif change == "local":
                     agent.state.permission_context.read_only = True
                 else:
@@ -1022,7 +1030,7 @@ class ScheduledDenyInheritanceTest(_SchedulerFireTestBase):
                     record.data.name = "Renamed"
                     await self.storage.upsert_schedule("u", record)
 
-                if change in ("rename", "mutate"):
+                if change in ("rename", "mutate", "replace"):
                     request = await anext(stream)
                     self.assertIsInstance(
                         request,
