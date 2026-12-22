@@ -5,7 +5,8 @@ import asyncio
 import gc
 import json
 import weakref
-from typing import Any, AsyncGenerator
+from contextlib import aclosing
+from typing import Any, AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -32,6 +33,7 @@ from agentscope.message import (
     ToolResultState,
     UserMsg,
 )
+from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse
 from agentscope.permission import (
     PermissionContext,
@@ -1036,3 +1038,179 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             task.result()
         self.assertListEqual(records, ["cancelled"])
+
+    async def test_foreground_completion_runs_inner_middleware_post_hook(
+        self,
+    ) -> None:
+        """Normal foreground completion must let inner post-hooks finish."""
+        completed: list[bool] = []
+        cancelled: list[bool] = []
+
+        class _PostHookMiddleware(MiddlewareBase):
+            """Record whether post-yield work finishes without cancellation."""
+
+            async def on_acting(  # type: ignore[override]
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                try:
+                    async with aclosing(
+                        next_handler(**input_kwargs),
+                    ) as stream:
+                        async for item in stream:
+                            yield item
+                    await asyncio.sleep(0)
+                    completed.append(True)
+                except asyncio.CancelledError:
+                    cancelled.append(True)
+                    raise
+
+        message_bus = MagicMock(spec=MessageBus)
+        message_bus.registry_get = AsyncMock(return_value=None)
+        offload_mw = ToolOffloadMiddleware(
+            bg_manager=self.bg_manager,
+            message_bus=message_bus,
+            user_id="u",
+            agent_id="a",
+            timeout_secs=5.0,
+        )
+        agent = Agent(
+            name="test_agent",
+            system_prompt="test prompt",
+            model=self.mock_model,
+            toolkit=Toolkit(tools=[FastTool()]),
+            middlewares=[offload_mw, _PostHookMiddleware()],
+        )
+        tool_call = ToolCallBlock(
+            id="call_post_hook",
+            name="fast_tool",
+            input=json.dumps({"value": "ok"}),
+        )
+
+        results = [item async for item in agent._acting(tool_call)]
+        await asyncio.sleep(0)
+
+        responses = [r for r in results if isinstance(r, ToolResponse)]
+        self.assertEqual(len(responses), 1)
+        self.assertIn("FastTool: ok", responses[0].content[0].text)
+        self.assertEqual(completed, [True])
+        self.assertEqual(cancelled, [])
+        self.assertEqual(len(self.bg_manager.tasks), 0)
+
+    async def test_foreground_post_hook_after_deadline_completes_no_offload(
+        self,
+    ) -> None:
+        """A post-hook finishing past the deadline must not offload."""
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[FastTool()]),
+            timeout_secs=0.05,
+        )
+        completed: list[bool] = []
+        cancelled: list[bool] = []
+
+        async def handler(**_kwargs: Any) -> AsyncGenerator:
+            try:
+                yield ToolResponse(
+                    id="call_slow_hook",
+                    content=[TextBlock(text="finished")],
+                    state=ToolResultState.SUCCESS,
+                )
+                await asyncio.sleep(0.08)
+                completed.append(True)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        tool_call = ToolCallBlock(
+            id="call_slow_hook",
+            name="fast_tool",
+            input="{}",
+        )
+        results = [
+            item
+            async for item in middleware.on_acting(
+                agent,
+                {"tool_call": tool_call},
+                handler,
+            )
+        ]
+
+        self.assertEqual(len(results), 1)
+        self.assertIsInstance(results[0], ToolResponse)
+        self.assertEqual(results[0].content[0].text, "finished")
+        self.assertEqual(completed, [True])
+        self.assertEqual(cancelled, [])
+        self.assertEqual(len(self.bg_manager.tasks), 0)
+
+    async def test_foreground_post_hook_exception_propagates(self) -> None:
+        """An exception raised in a post-yield hook must propagate."""
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[FastTool()]),
+            timeout_secs=5.0,
+        )
+
+        async def handler(**_kwargs: Any) -> AsyncGenerator:
+            yield ToolResponse(
+                id="call_hook_err",
+                content=[TextBlock(text="partial")],
+                state=ToolResultState.SUCCESS,
+            )
+            await asyncio.sleep(0)
+            raise RuntimeError("post-hook failed")
+
+        tool_call = ToolCallBlock(
+            id="call_hook_err",
+            name="fast_tool",
+            input="{}",
+        )
+        with self.assertRaisesRegex(RuntimeError, "post-hook failed"):
+            async for _ in middleware.on_acting(
+                agent,
+                {"tool_call": tool_call},
+                handler,
+            ):
+                pass
+
+    async def test_foreground_early_close_on_bypass_closes_next_handler(
+        self,
+    ) -> None:
+        """Closing a bypassed stream early must close next_handler."""
+
+        class _StateTool(FastTool):
+            """Bypass offload because the tool uses live agent state."""
+
+            name: str = "state_tool"
+            is_state_injected: bool = True
+
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[_StateTool()]),
+            timeout_secs=5.0,
+        )
+        closed: list[bool] = []
+
+        async def handler(**_kwargs: Any) -> AsyncGenerator:
+            try:
+                yield ToolChunk(content=[TextBlock(text="first")])
+                yield ToolChunk(content=[TextBlock(text="second")])
+            finally:
+                closed.append(True)
+
+        tool_call = ToolCallBlock(
+            id="call_bypass_close",
+            name="state_tool",
+            input="{}",
+        )
+        async with aclosing(
+            middleware.on_acting(
+                agent,
+                {"tool_call": tool_call},
+                handler,
+            ),
+        ) as stream:
+            first = await anext(stream)
+            self.assertEqual(first.content[0].text, "first")
+            self.assertEqual(closed, [])
+
+        self.assertEqual(closed, [True])

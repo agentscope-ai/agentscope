@@ -25,7 +25,7 @@ bus/wakeup infrastructure, which works correctly across processes.
 import asyncio
 import json
 import time
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from copy import deepcopy
 from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
@@ -66,12 +66,16 @@ async def _collect_foreground(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_secs
     items: list[ToolChunk | ToolResponse] = []
-    while loop.time() < deadline:
+    has_response = False
+    while has_response or loop.time() < deadline:
         try:
-            # On Python 3.11 wait_for can lose cancellation when its
-            # inner task finishes on the same loop turn.
-            async with asyncio.timeout_at(deadline):
+            if has_response:
                 item = await queue.get()
+            else:
+                # On Python 3.11 wait_for can lose cancellation when its
+                # inner task finishes on the same loop turn.
+                async with asyncio.timeout_at(deadline):
+                    item = await queue.get()
         except asyncio.TimeoutError:
             return None
         except asyncio.CancelledError:
@@ -103,11 +107,12 @@ async def _collect_foreground(
         if item is _QUEUE_SENTINEL:
             return items
         if isinstance(item, BaseException):
-            task.cancel()
+            if not task.done():
+                task.cancel()
             raise item
         items.append(item)
         if isinstance(item, ToolResponse):
-            return items
+            has_response = True
     return None
 
 
@@ -332,8 +337,9 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         if tool is not None and (
             tool.is_state_injected or tool.is_external_tool
         ):
-            async for item in next_handler(**input_kwargs):
-                yield item
+            async with aclosing(next_handler(**input_kwargs)) as stream:
+                async for item in stream:
+                    yield item
             return
 
         # ----------------------------------------------------------------
@@ -345,12 +351,13 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             """Drain output and return the terminal tool outcome."""
             response = None
             try:
-                async for item in next_handler(**input_kwargs):
-                    if isinstance(item, ToolResponse):
-                        response = item
-                    if queue is not None:
-                        queue.put_nowait(item)
-                    del item
+                async with aclosing(next_handler(**input_kwargs)) as stream:
+                    async for item in stream:
+                        if isinstance(item, ToolResponse):
+                            response = item
+                        if queue is not None:
+                            queue.put_nowait(item)
+                        del item
             except Exception as exc:  # pylint: disable=broad-except
                 if queue is not None:
                     queue.put_nowait(exc)
@@ -383,9 +390,12 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             queue = None
 
         if items is not None:
-            for item in items:
-                yield item
-            drain_task.cancel()
+            try:
+                for item in items:
+                    yield item
+            finally:
+                if not drain_task.done():
+                    drain_task.cancel()
             return
 
         # ----------------------------------------------------------------
