@@ -38,6 +38,13 @@ else:
     ToolBase = Any
 
 
+def _cleanup_timeout(timeout: float | None) -> float:
+    """Keep cleanup finite even when HTTP requests have no deadline."""
+    if timeout is None or not math.isfinite(timeout):
+        return DEFAULT_HTTP_TIMEOUT
+    return timeout
+
+
 class _HTTPSessionCleanupTimeout(TimeoutError):
     """A DELETE timeout, chained from any operation that triggered teardown."""
 
@@ -313,11 +320,7 @@ class MCPClient(BaseModel):
         """Create an owned HTTP client that runtime headers can update."""
         config = self.mcp_config
         timeout = config.timeout
-        cleanup_timeout = (
-            timeout
-            if timeout is not None and math.isfinite(timeout)
-            else DEFAULT_HTTP_TIMEOUT
-        )
+        cleanup_timeout = _cleanup_timeout(timeout)
         # Use the SDK factory to keep the transport's own client defaults
         client = create_mcp_http_client(
             headers=config.headers,
@@ -755,7 +758,16 @@ class MCPClient(BaseModel):
                     if not task.done():
                         # No callers remain to use the temporary connection.
                         task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
+                        # Drain late errors even if cleanup exceeds its budget.
+                        cleanup = asyncio.gather(task, return_exceptions=True)
+                        timeout = _cleanup_timeout(self.mcp_config.timeout)
+                        try:
+                            with anyio.CancelScope(shield=True):
+                                await asyncio.wait((cleanup,), timeout=timeout)
+                        finally:
+                            # Do not wait again if the SDK defers cancellation.
+                            if not task.done():
+                                task.cancel()
                     elif not task.cancelled():
                         task.exception()
 

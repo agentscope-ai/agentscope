@@ -6,6 +6,7 @@ from typing import Literal, List, overload, Sequence, Self, TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from .._utils._audio import _finalize_streaming_wav
 from .._utils._common import _generate_id, _generate_timestamp
 from ._block import (
     TextBlock,
@@ -393,6 +394,14 @@ class Msg(BaseModel):
                         existing + incoming,
                     ).decode("ascii")
                 elif event.type == EventType.DATA_BLOCK_END:
+                    if (
+                        isinstance(block.source, Base64Source)
+                        and block.source.media_type == "audio/wav"
+                    ):
+                        data = base64.b64decode(block.source.data)
+                        block.source.data = base64.b64encode(
+                            _finalize_streaming_wav(data),
+                        ).decode("ascii")
                     block.finished_at = event.created_at
 
             case EventType.THINKING_BLOCK_START:
@@ -551,11 +560,17 @@ class Msg(BaseModel):
                         )
                 else:
                     assert isinstance(block, ToolResultBlock)
-                    if (
-                        event.state == ToolResultState.INTERRUPTED
-                        and event.metadata.get("content_filter") is True
+                    diagnostic = event.metadata.get("interrupted_tool_call")
+                    if event.state == ToolResultState.INTERRUPTED and (
+                        event.metadata.get("content_filter") is True
+                        or isinstance(diagnostic, dict)
                     ):
                         # This result withdraws a streamed, unexecuted call.
+                        if isinstance(diagnostic, dict):
+                            self.metadata.setdefault(
+                                "interrupted_tool_calls",
+                                [],
+                            ).append(diagnostic)
                         self.content = [
                             b
                             for b in self.content
@@ -613,8 +628,8 @@ class Msg(BaseModel):
                         b.input = tool_call.input
 
             case EventType.EXTERNAL_EXECUTION_RESULT:
-                # Skip results whose tool_call already has a tool_result
-                # (e.g. late arrival after an interrupt).
+                # Skip late receipts and let TOOL_RESULT_END finish any
+                # streamed result after the agent validates the receipt.
                 existing_ids = {
                     b.id
                     for b in self.content
@@ -623,6 +638,12 @@ class Msg(BaseModel):
                 for result in event.execution_results:
                     if result.id in existing_ids:
                         continue
+                    call_block = self._find_block("tool_call", result.id)
+                    if call_block is not None:
+                        assert isinstance(call_block, ToolCallBlock)
+                        if call_block.state != ToolCallState.SUBMITTED:
+                            continue
+                        call_block.state = ToolCallState.FINISHED
                     if result.finished_at is None:
                         result.finished_at = event.created_at
                     self.content.append(result)

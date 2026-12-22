@@ -443,7 +443,7 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
         )
 
     async def test_session_read_failure_uses_agent_name(self) -> None:
-        """The display name is already known when the session read fails."""
+        """A failed session read still reports the agent's display name."""
         with patch.object(
             self.storage,
             "get_session",
@@ -451,6 +451,25 @@ class TeamFailureReportTest(IsolatedAsyncioTestCase):
         ):
             await self._run(self.worker_session, self.worker_agent.id, [])
         await self._assert_failure_reply_name(self.worker_agent.data.name)
+
+    async def test_name_lookup_failure_preserves_session_error(self) -> None:
+        """A failed name lookup must not replace the session error."""
+        with (
+            patch.object(
+                self.storage,
+                "get_session",
+                side_effect=RuntimeError("session read failed"),
+            ),
+            patch.object(
+                self.storage,
+                "get_agent",
+                side_effect=ConnectionError("agent read failed"),
+            ) as get_agent,
+        ):
+            await self._run(self.worker_session, self.worker_agent.id, [])
+        get_agent.assert_awaited_once_with(_USER, self.worker_agent.id)
+        await self._assert_failure_reply_name(self.worker_agent.id)
+        self.assertEqual(self.storage.messages[0].error.type, ErrorType.SETUP)
 
     async def test_agent_read_failure_uses_agent_id(self) -> None:
         """Fall back to the ID when the agent record cannot be loaded."""

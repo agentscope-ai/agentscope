@@ -26,9 +26,11 @@ from .._utils._common import _json_loads_with_repair
 from ..credential import CredentialBase
 from ..exception import (
     ContentBlockedError,
+    ModelGenerationError,
     StructuredOutputError,
     ToolJSONDecodeError,
 )
+from ..exception._model import _IncompleteStructuredOutputError
 from ..message import (
     Msg,
     TextBlock,
@@ -49,8 +51,10 @@ _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
 
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
     """Repair incomplete tool arguments in a final model response."""
-    if response.finished_reason == FinishedReason.LENGTH:
-        # Truncated calls are kept verbatim for diagnostics, never dispatched.
+    if not response.is_last or (
+        response.finished_reason != FinishedReason.COMPLETED
+    ):
+        # Keep incomplete calls verbatim for diagnostics.
         return response
     for block in response.content:
         if not isinstance(block, ToolCallBlock):
@@ -374,6 +378,11 @@ class ChatModelBase:
                     error.partial_output |= emitted
                     raise
                 except Exception as error:
+                    if isinstance(error, ModelGenerationError) and (
+                        not error.fallback_allowed
+                    ):
+                        error.partial_output |= emitted
+                        raise
                     if combined is None or partial is None:
                         raise
                     logger.warning(
@@ -498,6 +507,10 @@ class ChatModelBase:
                     finished_reason=FinishedReason.INTERRUPTED,
                 )
 
+            except ModelGenerationError:
+                # The agent owns generation retries, even for adapters
+                # with broad SDK retry types.
+                raise
             except Exception as e:
                 normalized_error = self._normalize_exception(e)
                 if not isinstance(normalized_error, retryable):
@@ -566,7 +579,10 @@ class ChatModelBase:
                 yield_acc_res = True
             except Exception as e:
                 normalized_error = self._normalize_exception(e)
-                if isinstance(normalized_error, ContentBlockedError):
+                if isinstance(
+                    normalized_error,
+                    (ContentBlockedError, ModelGenerationError),
+                ):
                     normalized_error.partial_output |= emitted
                 if normalized_error is not e:
                     raise normalized_error from e
@@ -843,6 +859,11 @@ class ChatModelBase:
                             name,
                         )
                     return result
+                except (
+                    _IncompleteStructuredOutputError,
+                    ModelGenerationError,
+                ):
+                    raise
                 except Exception as e:  # pylint: disable=broad-except
                     # CancelledError / KeyboardInterrupt derive from
                     # BaseException and are not caught here, so they
@@ -990,16 +1011,28 @@ class ChatModelBase:
         else:
             completed_response = res
 
-        if completed_response is None or not completed_response.content:
+        if completed_response is None:
             raise StructuredOutputError(
-                f"Failed to get the completed response from model "
-                f"{model_name}.",
+                f"Failed to get a response from model {model_name}.",
             )
-
+        if completed_response.finished_reason == FinishedReason.INTERRUPTED:
+            raise asyncio.CancelledError()
         if completed_response.finished_reason == FinishedReason.LENGTH:
             raise StructuredOutputError(
                 f"Structured output from model {model_name} reached "
                 "the output token limit.",
+            )
+        if not completed_response.is_last or (
+            completed_response.finished_reason != FinishedReason.COMPLETED
+        ):
+            raise _IncompleteStructuredOutputError(
+                f"Incomplete structured output from model {model_name}: "
+                f"{completed_response.finished_reason}.",
+            )
+        if not completed_response.content:
+            raise StructuredOutputError(
+                f"Failed to get the completed response from model "
+                f"{model_name}.",
             )
 
         structured_output: dict[str, Any] | None = None

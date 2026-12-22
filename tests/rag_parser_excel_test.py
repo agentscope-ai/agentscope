@@ -5,7 +5,6 @@ import json
 import os
 import warnings
 import zipfile
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -13,12 +12,17 @@ from unittest.mock import patch
 from rag_parser_test_support.fixtures import (
     _PNG_PIXEL,
     _PNG_PIXEL_B64,
+    _make_xls_native_values,
     _make_xlsx_simple,
 )
 from utils import AnyString
 
+from agentscope.message import TextBlock
 from agentscope.rag import ExcelParser
-from agentscope.rag._parser._excel import _restore_native_excel_values
+from agentscope.rag._parser._excel import (
+    _restore_native_excel_values,
+    _sheet_is_visible,
+)
 
 
 class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
@@ -66,12 +70,11 @@ class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
 
     async def test_binary_xls_preserves_native_cell_values(self) -> None:
         """Both sheets contain BIFF error cells, blanks and mixed 0/1/bools."""
-        fixture = Path(__file__).with_name("fixtures") / "native-values.xls"
         sections = await ExcelParser(
             table_format="json",
             separate_sheet=True,
             include_sheet_names=False,
-        ).parse(fixture.read_bytes(), fixture.name)
+        ).parse(_make_xls_native_values(), "native-values.xls")
         self.assertEqual(len(sections), 2)
         for section, leading_values in zip(
             sections,
@@ -810,6 +813,236 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
         """Unknown ``table_format`` raises :class:`ValueError`."""
         with self.assertRaises(ValueError):
             ExcelParser(table_format="csv")  # type: ignore[arg-type]
+
+
+class ExcelParserVisibleSheetsTest(IsolatedAsyncioTestCase):
+    """Regression coverage for the ``visible_sheets_only`` option."""
+
+    @staticmethod
+    def _workbook_bytes() -> bytes:
+        """Build a workbook with hidden sheets between visible ones."""
+        from openpyxl import Workbook
+        from openpyxl.drawing.image import Image
+
+        book = Workbook()
+        report = book.active
+        report.title = "Report"
+        report.append(["visible-marker"])
+
+        inputs = book.create_sheet("Inputs")
+        inputs.append(["hidden-marker"])
+        inputs.sheet_state = "hidden"
+
+        summary = book.create_sheet("Summary")
+        summary.append(["second-visible-marker"])
+
+        calc = book.create_sheet("Calc")
+        calc.append(["very-hidden-marker"])
+        calc.sheet_state = "veryHidden"
+
+        hidden_images = book.create_sheet("HiddenImages")
+        hidden_images.sheet_state = "hidden"
+        hidden_images.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A1")
+
+        payload = io.BytesIO()
+        book.save(payload)
+        book.close()
+        return payload.getvalue()
+
+    async def test_default_indexes_every_sheet(self) -> None:
+        """Without the option, hidden sheets keep their existing place."""
+        for table_format in ("markdown", "json"):
+            with self.subTest(table_format=table_format):
+                sections = await ExcelParser(
+                    table_format=table_format,
+                    separate_sheet=True,
+                    include_image=True,
+                ).parse(self._workbook_bytes(), "book.xlsx")
+                self.assertEqual(
+                    [section.metadata.get("sheet") for section in sections],
+                    ["Report", "Inputs", "Summary", "Calc", "HiddenImages"],
+                )
+                text = "\n".join(
+                    section.content.text
+                    for section in sections
+                    if isinstance(section.content, TextBlock)
+                )
+                for marker in (
+                    "visible-marker",
+                    "hidden-marker",
+                    "second-visible-marker",
+                    "very-hidden-marker",
+                ):
+                    self.assertIn(marker, text)
+
+    async def test_visible_sheets_only_skips_hidden_sheets(self) -> None:
+        """Hidden and very hidden sheets drop their text and images."""
+        for table_format in ("markdown", "json"):
+            with self.subTest(table_format=table_format):
+                sections = await ExcelParser(
+                    table_format=table_format,
+                    separate_sheet=True,
+                    include_image=True,
+                    visible_sheets_only=True,
+                ).parse(self._workbook_bytes(), "book.xlsx")
+                self.assertEqual(
+                    [section.metadata.get("sheet") for section in sections],
+                    ["Report", "Summary"],
+                )
+                text = "\n".join(section.content.text for section in sections)
+                self.assertIn("Sheet: Report", text)
+                self.assertIn("Sheet: Summary", text)
+                self.assertIn("visible-marker", text)
+                self.assertIn("second-visible-marker", text)
+                self.assertEqual(
+                    [
+                        section.content
+                        for section in sections
+                        if not isinstance(section.content, TextBlock)
+                    ],
+                    [],
+                )
+                self.assertNotIn(
+                    "hidden",
+                    "\n".join(section.content.text for section in sections),
+                )
+
+    async def test_missing_hidden_image_keeps_visible_image(self) -> None:
+        """A missing image on a skipped sheet cannot affect visible images."""
+        from openpyxl import Workbook
+        from openpyxl.drawing.image import Image
+
+        expected = [
+            {
+                "content": {
+                    "type": "text",
+                    "text": "Sheet: Report\n| Total |\n| --- |\n",
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                "source": "report.xlsx",
+                "metadata": {"sheet": "Report"},
+            },
+            {
+                "content": {
+                    "type": "data",
+                    "id": AnyString(),
+                    "source": {
+                        "type": "base64",
+                        "data": _PNG_PIXEL_B64,
+                        "media_type": "image/png",
+                    },
+                    "name": "report.xlsx",
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                "source": "report.xlsx",
+                "metadata": {
+                    "sheet": "Report",
+                    "media_type": "image/png",
+                },
+            },
+        ]
+
+        for state in ("hidden", "veryHidden"):
+            book = Workbook()
+            report = book.active
+            report.title = "Report"
+            report.append(["Total"])
+            report.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A2")
+            hidden = book.create_sheet("Inputs")
+            hidden.sheet_state = state
+            hidden.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A1")
+            original = io.BytesIO()
+            book.save(original)
+            book.close()
+
+            damaged = io.BytesIO()
+            with zipfile.ZipFile(original) as source:
+                missing = "xl/media/image2.png"
+                self.assertIn(missing, source.namelist())
+                with zipfile.ZipFile(damaged, "w") as target:
+                    for name in source.namelist():
+                        if name != missing:
+                            target.writestr(name, source.read(name))
+
+            for split in (False, True):
+                with self.subTest(state=state, separate_sheet=split):
+                    sections = await ExcelParser(
+                        include_image=True,
+                        visible_sheets_only=True,
+                        separate_sheet=split,
+                    ).parse(damaged.getvalue(), "report.xlsx")
+                    expected[0]["metadata"] = (
+                        {"sheet": "Report"} if split else {}
+                    )
+                    self.assertEqual(
+                        [s.model_dump() for s in sections],
+                        expected,
+                    )
+
+    async def test_visible_sheets_only_merges_visible_sheets(self) -> None:
+        """Merged mode concatenates the visible sheets only."""
+        sections = await ExcelParser(
+            visible_sheets_only=True,
+        ).parse(self._workbook_bytes(), "book.xlsx")
+        self.assertEqual(len(sections), 1)
+        self.assertEqual(sections[0].metadata, {})
+        self.assertIn("visible-marker", sections[0].content.text)
+        self.assertIn("second-visible-marker", sections[0].content.text)
+        self.assertNotIn("hidden-marker", sections[0].content.text)
+        self.assertNotIn("very-hidden-marker", sections[0].content.text)
+
+    def test_sheet_visibility_follows_the_excel_engine(self) -> None:
+        """openpyxl states and xlrd codes map to the same answer."""
+
+        class _OpenpyxlBook(dict):
+            """Minimal stand-in for an openpyxl workbook."""
+
+            sheetnames = ["Visible", "Hidden", "VeryHidden"]
+
+        book = _OpenpyxlBook(
+            Visible=SimpleNamespace(sheet_state="visible"),
+            Hidden=SimpleNamespace(sheet_state="hidden"),
+            VeryHidden=SimpleNamespace(sheet_state="veryHidden"),
+        )
+        excel_file = SimpleNamespace(book=book)
+        self.assertTrue(_sheet_is_visible(excel_file, "Visible"))
+        self.assertFalse(_sheet_is_visible(excel_file, "Hidden"))
+        self.assertFalse(_sheet_is_visible(excel_file, "VeryHidden"))
+
+        for visibility, expected in ((0, True), (1, False), (2, False)):
+            xlrd_file = SimpleNamespace(
+                book=SimpleNamespace(
+                    sheet_by_name=lambda _name, v=visibility: SimpleNamespace(
+                        visibility=v,
+                    ),
+                ),
+            )
+            self.assertEqual(
+                _sheet_is_visible(xlrd_file, "Sheet"),
+                expected,
+            )
+
+    def test_unknown_visibility_keeps_the_sheet(self) -> None:
+        """A missing or unreadable visibility never drops content."""
+        self.assertTrue(
+            _sheet_is_visible(SimpleNamespace(book=None), "Sheet"),
+        )
+        self.assertTrue(_sheet_is_visible(SimpleNamespace(), "Sheet"))
+
+        def _raise(_name: str) -> None:
+            raise KeyError(_name)
+
+        self.assertTrue(
+            _sheet_is_visible(
+                SimpleNamespace(
+                    book=SimpleNamespace(sheet_by_name=_raise),
+                ),
+                "Sheet",
+            ),
+        )
 
 
 class ExcelParserPandasCompatibilityTest(IsolatedAsyncioTestCase):

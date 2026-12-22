@@ -1079,11 +1079,12 @@ class TestQueueFailureScope(IsolatedAsyncioTestCase):
             _FakeStorage(),
             _FakeChatService(),
         )
-        for name, state, with_result, expected in (
-            ("agent", "asking", False, True),
-            ("other", "asking", False, False),
-            ("agent", "submitted", False, True),
-            ("agent", "submitted", True, False),
+        for name, state, result_state, expected in (
+            ("agent", "asking", None, True),
+            ("other", "asking", None, False),
+            ("agent", "submitted", None, True),
+            ("agent", "submitted", "running", True),
+            ("agent", "submitted", "success", False),
         ):
             blocks = [
                 ToolCallBlock(
@@ -1093,9 +1094,14 @@ class TestQueueFailureScope(IsolatedAsyncioTestCase):
                     state=state,
                 ),
             ]
-            if with_result:
+            if result_state is not None:
                 blocks.append(
-                    ToolResultBlock(id="tool", name="external", output="done"),
+                    ToolResultBlock(
+                        id="tool",
+                        name="external",
+                        output="done",
+                        state=result_state,
+                    ),
                 )
             session = SimpleNamespace(
                 state=AgentState(
