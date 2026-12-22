@@ -1156,15 +1156,24 @@ export function useMessages(
 					if (signal.aborted) return;
 					reconcileReceipts(history.messages, sid);
 					if (!externalSubmissionsRef.current.has(requestId)) return;
+					let historyChanged = false;
 					for await (const update of sessionApi.streamEvents(
 						sid,
 						aid,
 						signal,
 						history.event_cursor,
+						undefined,
+						{
+							silent: true,
+							onHistoryStatus: (status) => {
+								historyChanged = status === 'changed';
+							},
+						},
 					)) {
 						if (signal.aborted) return;
 						processReceipt(update, sid);
 					}
+					if (historyChanged) continue;
 				} catch (error) {
 					if (error instanceof ApiError && error.status === 404) {
 						externalSubmissionsRef.current.get(requestId)?.reject(error);
