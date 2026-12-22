@@ -201,11 +201,20 @@ class FileEmbeddingCache(EmbeddingCacheBase):
                 )
                 rejected_oversized = True
 
-        files = []
+        files: list[tuple] = []
+        links: list[tuple[str, int]] = []
         with os.scandir(self.cache_dir) as entries:
             for entry in entries:
-                if entry.name.endswith(".npy") and entry.is_file():
-                    info = entry.stat()
+                if not entry.name.endswith(".npy") or not entry.is_file():
+                    continue
+                info = entry.stat()
+                if self.max_cache_size is None or rejected_oversized:
+                    files.append((entry.name, info.st_mtime))
+                elif entry.is_symlink():
+                    # A target can be evicted before its links.
+                    links.append((entry.path, info.st_size))
+                    files.append((entry.name, info.st_mtime, 0))
+                else:
                     files.append((entry.name, info.st_mtime, info.st_size))
         files.sort(key=lambda item: item[1])
 
@@ -214,7 +223,8 @@ class FileEmbeddingCache(EmbeddingCacheBase):
             and len(files) > self.max_file_number
         ):
             excess = len(files) - self.max_file_number
-            for file_name, _, _ in files[:excess]:
+            for entry_info in files[:excess]:
+                file_name = entry_info[0]
                 os.remove(os.path.join(self.cache_dir, file_name))
                 logger.info(
                     "Remove cached embedding file %s for limited number "
@@ -229,14 +239,20 @@ class FileEmbeddingCache(EmbeddingCacheBase):
 
         if self.max_cache_size is not None:
             limit_bytes = self.max_cache_size * 1024 * 1024
-            total_bytes = sum(size for _, _, size in files)
+            regular_bytes = sum(size for _, _, size in files)
             removed_files = []
             for filename, _, size in files:
-                if total_bytes <= limit_bytes:
-                    break
+                if regular_bytes <= limit_bytes:
+                    linked_bytes = sum(
+                        link_size
+                        for path, link_size in links
+                        if os.path.isfile(path)
+                    )
+                    if regular_bytes + linked_bytes <= limit_bytes:
+                        break
                 os.remove(os.path.join(self.cache_dir, filename))
                 removed_files.append(filename)
-                total_bytes -= size
+                regular_bytes -= size
 
             if removed_files:
                 logger.info(

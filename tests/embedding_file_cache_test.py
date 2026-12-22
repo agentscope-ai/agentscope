@@ -5,8 +5,9 @@ import os
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agentscope.embedding import FileEmbeddingCache
 
@@ -123,6 +124,24 @@ class FileEmbeddingCacheEvictionTest(IsolatedAsyncioTestCase):
                         await cache.retrieve("entry"),
                         None if limit == 0 else embeddings,
                     )
+
+    async def test_count_only_eviction_skips_file_sizes(self) -> None:
+        """A count limit needs only names and modification times."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir, max_file_number=1)
+            entries = []
+            for name, mtime in (("new.npy", 2), ("old.npy", 1)):
+                entry = Mock()
+                entry.name = name
+                entry.is_file.return_value = True
+                entry.stat.return_value = SimpleNamespace(st_mtime=mtime)
+                entries.append(entry)
+
+            with patch("os.scandir") as scan, patch("os.remove") as remove:
+                scan.return_value.__enter__.return_value = entries
+                await cache._maintain_cache_dir()
+
+            remove.assert_called_once_with(os.path.join(cache_dir, "old.npy"))
 
     async def test_file_count_limits(self) -> None:
         """Only None is unlimited; zero and positive limits are enforced."""
@@ -296,6 +315,54 @@ class FileEmbeddingCacheEvictionTest(IsolatedAsyncioTestCase):
                 self.assertEqual(retained, expected)
                 self.assertEqual(await cache.retrieve("new"), _vectors(60))
                 self.assertLessEqual(cache._get_cache_size(), 1)
+
+    async def test_size_eviction_stops_counting_dangling_links(self) -> None:
+        """Evicting a target also drops its links from the size budget."""
+        for new_kib in (300, 600):
+            with (
+                self.subTest(new_kib=new_kib),
+                tempfile.TemporaryDirectory() as cache_dir,
+            ):
+                cache = FileEmbeddingCache(cache_dir, max_cache_size=1)
+                for name, kib in (
+                    ("target.npy", 400),
+                    ("keep.npy", 300),
+                    ("new.npy", new_kib),
+                ):
+                    path = os.path.join(cache_dir, name)
+                    with open(path, "wb") as file:
+                        file.truncate(kib * 1024)
+                    mtime = 2000 if name == "new.npy" else 1000
+                    os.utime(path, (mtime, mtime))
+
+                link = os.path.join(cache_dir, "link.npy")
+                try:
+                    os.symlink("target.npy", link)
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"Symlinks unavailable: {exc}")
+
+                # Pin the scan order for entries with identical mtimes.
+                with os.scandir(cache_dir) as entries:
+                    by_name = {entry.name: entry for entry in entries}
+                with patch("os.scandir") as scan, patch("os.listdir") as ls:
+                    scan.return_value.__enter__.return_value = [
+                        by_name["target.npy"],
+                        by_name["keep.npy"],
+                        by_name["link.npy"],
+                        by_name["new.npy"],
+                    ]
+                    await cache._maintain_cache_dir()
+
+                scan.assert_called_once_with(cache_dir)
+                ls.assert_not_called()
+                self.assertEqual(
+                    sorted(os.listdir(cache_dir)),
+                    ["keep.npy", "link.npy", "new.npy"],
+                )
+                self.assertEqual(
+                    cache._get_cache_size(),
+                    (300 + new_kib) / 1024,
+                )
 
     async def test_size_limit_still_evicts_the_oldest_entries(self) -> None:
         """Fitting a new entry keeps evicting oldest-first, newest intact."""
