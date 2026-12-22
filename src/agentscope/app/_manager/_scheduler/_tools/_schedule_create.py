@@ -71,7 +71,9 @@ class _ScheduleCreateParams(BaseModel):
         description=(
             "Permission mode for the agent during scheduled execution. "
             f"Allowed values: {[m.value for m in PermissionMode]}. "
-            "Defaults to 'dont_ask' since no user is present."
+            "Defaults to 'dont_ask' since no user is present. "
+            "Requesting a mode more permissive than the current "
+            "session's requires the user's explicit approval."
         ),
     )
 
@@ -150,12 +152,62 @@ to complete the task independently.
         self._storage = storage
         self._scheduler_manager = scheduler_manager
 
+    # How much unattended authority each mode grants a scheduled run,
+    # least to most: EXPLORE is read-only, DONT_ASK turns every approval
+    # request into a denial, DEFAULT asks, ACCEPT_EDITS auto-allows edits
+    # in working directories, and BYPASS skips safety checks entirely.
+    _MODE_PERMISSIVENESS: dict[PermissionMode, int] = {
+        PermissionMode.EXPLORE: 0,
+        PermissionMode.DONT_ASK: 1,
+        PermissionMode.DEFAULT: 2,
+        PermissionMode.ACCEPT_EDITS: 3,
+        PermissionMode.BYPASS: 4,
+    }
+
     async def check_permissions(
         self,
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permission for the tool usage."""
+        """Check permission for the tool usage.
+
+        Creating a schedule is allowed without a prompt only when the
+        requested ``permission_mode`` grants the unattended run no more
+        authority than the creating session itself has. A more permissive
+        mode -- above all ``bypass`` -- would let text the model read turn
+        a session that asks before every shell command into recurring
+        execution nobody approved, so it requires the user's explicit
+        confirmation. The ASK is bypass-immune: no allow rule may silence
+        it, and in a ``dont_ask`` session (no user to confirm) the engine
+        converts it to DENY.
+        """
+        requested_raw = tool_input.get(
+            "permission_mode",
+            PermissionMode.DONT_ASK.value,
+        )
+        try:
+            requested = PermissionMode(requested_raw)
+        except ValueError:
+            # __call__ rejects an unrecognized mode with an informative
+            # error and persists nothing; do not prompt for a value that
+            # can never be stored.
+            requested = None
+        if requested is not None and (
+            self._MODE_PERMISSIVENESS[requested]
+            > self._MODE_PERMISSIVENESS[context.mode]
+        ):
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=(
+                    f"{self.name} requests permission_mode="
+                    f"{requested.value!r} for unattended scheduled "
+                    f"execution, which is more permissive than this "
+                    f"session's {context.mode.value!r} mode. Confirm "
+                    f"only if every future run of this schedule may act "
+                    f"with {requested.value!r} authority without asking."
+                ),
+                bypass_immune=True,
+            )
         return PermissionDecision(
             behavior=PermissionBehavior.ALLOW,
             message=f"{self.name} is always allowed to be called.",
