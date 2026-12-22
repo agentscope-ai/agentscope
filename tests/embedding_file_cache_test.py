@@ -2,12 +2,13 @@
 # pylint: disable=protected-access
 """Tests for :class:`FileEmbeddingCache`."""
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 
 import numpy as np
@@ -387,6 +388,36 @@ class FileEmbeddingCacheClearTest(IsolatedAsyncioTestCase):
 
 class FileEmbeddingCacheAtomicTest(IsolatedAsyncioTestCase):
     """Test atomic cache writes."""
+
+    @skipUnless(os.name == "posix", "Requires POSIX permissions")
+    async def test_new_entry_respects_umask(self) -> None:
+        """New entries use the same permissions as a direct NumPy save."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            reference = Path(directory, "reference.npy")
+            np.save(reference, [[1.0]])
+
+            await cache.store([[1.0]], "key")
+
+            entry = Path(directory, cache._get_filename("key"))
+            self.assertEqual(
+                stat.S_IMODE(entry.stat().st_mode),
+                stat.S_IMODE(reference.stat().st_mode),
+            )
+
+    @skipUnless(os.name == "posix", "Requires POSIX permissions")
+    async def test_overwrite_preserves_permissions(self) -> None:
+        """Replacement keeps shared and private entries' access modes."""
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            await cache.store([[1.0]], "key")
+            entry = Path(directory, cache._get_filename("key"))
+            for mode in (0o640, 0o600, 0o660):
+                with self.subTest(mode=oct(mode)):
+                    entry.chmod(mode)
+                    await cache.store([[2.0]], "key", overwrite=True)
+                    self.assertEqual(stat.S_IMODE(entry.stat().st_mode), mode)
+                    self.assertEqual(await cache.retrieve("key"), [[2.0]])
 
     async def test_serialization_failure_preserves_cache(self) -> None:
         """Invalid vectors leave the cache unchanged."""

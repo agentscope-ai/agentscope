@@ -4,8 +4,8 @@ embeddings in binary files."""
 import hashlib
 import json
 import os
-import tempfile
 from typing import Any, List
+from uuid import uuid4
 
 from ._cache_base import EmbeddingCacheBase
 from .._logging import logger
@@ -86,6 +86,7 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         filename = self._get_filename(identifier)
         path_file = os.path.join(self.cache_dir, filename)
 
+        mode = None
         if os.path.exists(path_file):
             if not os.path.isfile(path_file):
                 raise RuntimeError(
@@ -94,21 +95,24 @@ class FileEmbeddingCache(EmbeddingCacheBase):
 
             if not overwrite:
                 return
+            if os.name == "posix":
+                mode = os.stat(path_file).st_mode & 0o777
 
         import numpy as np
 
-        # Use the same directory for atomic replacement and close the
-        # temporary file first for Windows compatibility.
-        temp_path = None
+        # Let umask govern new entries and keep replacements private
+        # until the original permissions are restored.
+        temp_path = os.path.join(self.cache_dir, ".embedding-" + uuid4().hex)
+        fd = os.open(
+            temp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o666 if mode is None else 0o600,
+        )
         try:
-            with tempfile.NamedTemporaryFile(
-                dir=self.cache_dir,
-                prefix=".embedding-",
-                suffix=".tmp",
-                delete=False,
-            ) as temp_file:
-                temp_path = temp_file.name
+            with os.fdopen(fd, "wb") as temp_file:
                 np.save(temp_file, embeddings)
+                if mode is not None:
+                    os.fchmod(fd, mode)
             os.replace(temp_path, path_file)
             temp_path = None
         finally:
