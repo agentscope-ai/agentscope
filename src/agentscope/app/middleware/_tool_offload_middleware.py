@@ -27,7 +27,14 @@ import json
 import time
 from contextlib import nullcontext
 from copy import deepcopy
-from typing import Any, AsyncGenerator, Awaitable, Callable, TYPE_CHECKING
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    TYPE_CHECKING,
+    cast,
+)
 
 from .._manager import BackgroundTaskManager
 from ...middleware import MiddlewareBase
@@ -484,8 +491,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                         metadata=response.metadata,
                     ),
                 )
-                content_blocks: list[TextBlock | DataBlock] = deepcopy(
-                    result.output,
+                # A list stays a list when it is truncated.
+                content_blocks = cast(
+                    list[TextBlock | DataBlock],
+                    deepcopy(result.output),
                 )
 
                 prefix = (
