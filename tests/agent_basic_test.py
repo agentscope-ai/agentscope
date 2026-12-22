@@ -166,6 +166,27 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 self.assertEqual(self.agent.state.context, [seed])
                 offloader.offload_data_block.assert_not_awaited()
 
+    async def test_failed_offload_preserves_authorization(self) -> None:
+        """A failed batch must not invalidate existing review evidence."""
+        block = DataBlock(
+            source=Base64Source(
+                data="YQ==",
+                media_type="application/octet-stream",
+            ),
+        )
+        offloader = AsyncMock()
+        offloader.offload_data_block.side_effect = [block, OSError("failed")]
+        self.agent.offloader = offloader
+        msg = UserMsg("user", [block, block.model_copy(deep=True)])
+        before = self.agent.state.model_dump()
+        with self.assertRaisesRegex(OSError, "failed"):
+            await self.agent.observe(msg)
+        self.assertEqual(self.agent.state.model_dump(), before)
+
+        self.agent.offloader = None
+        await self.agent.observe(msg)
+        self.assertFalse(self.agent.state.authorization_evidence_complete)
+
     async def test_cancelled_observation_keeps_concurrent_input(self) -> None:
         """A retry after offloader cancellation inserts the batch once."""
         entered = asyncio.Event()

@@ -2483,8 +2483,8 @@ class Agent:
                         f"tool results or thinking blocks.",
                     )
 
+            removed_authority = False
             for msg in copied_msgs:
-                # Handle the unsupported input data
                 supported = self.model.formatter.supported_input_media_types
                 for i, block in enumerate(msg.content):
                     if not isinstance(block, DataBlock) or any(
@@ -2516,11 +2516,12 @@ class Agent:
                             f"'{block.source.media_type}'.</system-reminder>"
                         )
                     if contains_authorization_media(msg, block):
-                        self.state.authorization_evidence_complete = False
+                        removed_authority = True
                     msg.content[i] = TextBlock(type="text", text=text)
 
-            # Publish together after all preparation succeeds. Other
-            # observations can arrive while the offloader is running.
+            # Commit evidence and messages only after all offloads succeed.
+            if removed_authority:
+                self.state.authorization_evidence_complete = False
             self.state.context.extend(copied_msgs)
 
     async def _batch_tool_calls(
