@@ -29,7 +29,7 @@ from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
 )
-from agentscope.tool import ToolBase, ToolChunk, Toolkit
+from agentscope.tool import Edit, ToolBase, ToolChunk, Toolkit, Write
 
 
 class _RecordingMockModel(MockModel):
@@ -925,6 +925,153 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 "structured_call_count": 0,
             },
         )
+
+
+class MemoryIndexReadCacheTest(IsolatedAsyncioTestCase):
+    """The ``MEMORY.md`` shown in the prompt counts as read."""
+
+    async def asyncSetUp(self) -> None:
+        """Create a workspace whose index already has one entry."""
+        self.temp_dir = tempfile.mkdtemp()
+        self.index = os.path.join(self.temp_dir, "Memory", "MEMORY.md")
+        self._write_index(b"- [Pet](pet.md) - cat\n", mtime=1000)
+
+    async def asyncTearDown(self) -> None:
+        """Remove the workspace."""
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _write_index(self, content: bytes, mtime: int) -> None:
+        """Write the index outside of the agent, with a fixed mtime."""
+        os.makedirs(os.path.dirname(self.index), exist_ok=True)
+        with open(self.index, "wb") as f:
+            f.write(content)
+        os.utime(self.index, (mtime, mtime))
+
+    def _read_index(self) -> bytes:
+        """Return the raw bytes of the index."""
+        with open(self.index, "rb") as f:
+            return f.read()
+
+    async def _start_session(self, **parameters: Any) -> Agent:
+        """Run one reply in a new session, so the prompt shows the index."""
+        model = _RecordingMockModel()
+        model.set_responses([_text_response("ok"), _text_response("ok")])
+        agent = Agent(
+            name="assistant",
+            system_prompt="You are helpful.",
+            model=model,
+            toolkit=Toolkit(tools=[Write(), Edit()]),
+            middlewares=[
+                AgenticMemoryMiddleware(
+                    workdir=self.temp_dir,
+                    parameters=AgenticMemoryMiddleware.Parameters(
+                        retrieval_async=False,
+                        **parameters,
+                    ),
+                ),
+            ],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        await agent.reply(UserMsg("user", "hello"))
+        return agent
+
+    async def _write(self, agent: Agent) -> str:
+        """Overwrite the index with the ``Write`` tool."""
+        chunk = await Write()(
+            file_path=self.index,
+            content="new\n",
+            _agent_state=agent.state,
+        )
+        return chunk.content[0].text
+
+    async def test_first_save_in_empty_workdir(self) -> None:
+        """The index created by the middleware can be written directly."""
+        shutil.rmtree(os.path.dirname(self.index))
+        agent = await self._start_session()
+
+        self.assertIn("written successfully", await self._write(agent))
+        self.assertEqual(self._read_index(), b"new\n")
+
+    async def test_write_existing_index_in_new_session(self) -> None:
+        """An index from an earlier session can be written directly."""
+        agent = await self._start_session()
+
+        self.assertIn("written successfully", await self._write(agent))
+        self.assertEqual(self._read_index(), b"new\n")
+
+    async def test_edit_keeps_the_rest_of_the_index(self) -> None:
+        """``Edit`` rebuilds the file from the recorded lines, so everything
+        but the edited text must survive, including a BOM."""
+        self._write_index(
+            b"\xef\xbb\xbf- [Pet](pet.md) - cat\n\n- [Job](job.md) - work",
+            mtime=1000,
+        )
+        agent = await self._start_session()
+
+        await Edit()(
+            file_path=self.index,
+            old_string="cat",
+            new_string="dog",
+            _agent_state=agent.state,
+        )
+        self.assertEqual(
+            self._read_index(),
+            b"\xef\xbb\xbf- [Pet](pet.md) - dog\n\n- [Job](job.md) - work",
+        )
+
+    async def test_edit_matches_across_crlf_lines(self) -> None:
+        """Line endings are normalized as in ``Read``, so a multi-line edit
+        matches an index written on Windows."""
+        self._write_index(b"- cat\r\n- work\r\n", mtime=1000)
+        agent = await self._start_session()
+
+        chunk = await Edit()(
+            file_path=self.index,
+            old_string="- cat\n- work",
+            new_string="- dog\n- job",
+            _agent_state=agent.state,
+        )
+        self.assertNotIn("Error", chunk.content[0].text)
+        self.assertEqual(self._read_index().split(), b"- dog - job".split())
+
+    async def test_index_changed_after_the_prompt_is_rejected(self) -> None:
+        """A change the model has not seen must not be overwritten."""
+        agent = await self._start_session()
+        self._write_index(b"other session\n", mtime=2000)
+
+        self.assertIn("has not been read", await self._write(agent))
+        self.assertEqual(self._read_index(), b"other session\n")
+
+    async def test_compression_does_not_mark_a_change_as_read(self) -> None:
+        """Compression also builds the system prompt, but not for the model
+        to act on. ``Write`` can follow it in the same reasoning step."""
+        agent = await self._start_session()
+        self._write_index(b"other session\n", mtime=2000)
+        await agent.compress_context()
+
+        self.assertIn("has not been read", await self._write(agent))
+        self.assertEqual(self._read_index(), b"other session\n")
+
+    async def test_next_step_shows_and_records_the_change(self) -> None:
+        """Once the prompt shows the change, the index can be written."""
+        agent = await self._start_session()
+        self._write_index(b"other session\n", mtime=2000)
+        await agent.reply(UserMsg("user", "hello again"))
+
+        self.assertIn("written successfully", await self._write(agent))
+
+    async def test_truncated_index_is_rejected(self) -> None:
+        """The model has only seen a part of the index."""
+        agent = await self._start_session(memory_max_tokens=1)
+
+        self.assertIn("has not been read", await self._write(agent))
+
+    async def test_lossy_decoded_index_is_rejected(self) -> None:
+        """Invalid UTF-8 is shown with replacement characters."""
+        self._write_index(b"- \xff\n", mtime=1000)
+        agent = await self._start_session()
+
+        self.assertIn("has not been read", await self._write(agent))
 
 
 class FrontmatterParseTest(TestCase):
