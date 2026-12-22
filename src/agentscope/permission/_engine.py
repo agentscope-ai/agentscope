@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Shared tool policy evaluation and approval dispatch."""
 import asyncio
+import fnmatch
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import cache, partial
@@ -964,6 +965,27 @@ class PermissionEngine:
                     message=f"Permission to use {tool.name} has been denied",
                     decision_reason=f"Rule: {rule.rule_content}",
                 )
+        path_rules = [
+            (name, rule)
+            for name in ("Write", "Edit")
+            for rule in self.context.deny_rules.get(name, [])
+            if rule.rule_content
+        ]
+        if path_rules:
+            paths = await tool.get_write_paths(input_data)
+            for name, rule in path_rules:
+                for path in paths:
+                    if fnmatch.fnmatch(path, rule.rule_content):
+                        return PermissionDecision(
+                            behavior=PermissionBehavior.DENY,
+                            message=(
+                                f"Permission to use {tool.name} has been "
+                                "denied"
+                            ),
+                            decision_reason=(
+                                f"Rule: {name}: {rule.rule_content}"
+                            ),
+                        )
         return None
 
     async def _check_ask_rules(
