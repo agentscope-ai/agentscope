@@ -5,6 +5,7 @@ import asyncio
 import json
 import warnings
 from itertools import product
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, PropertyMock, patch
@@ -25,6 +26,7 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.permission import (
+    AdditionalWorkingDirectory,
     PermissionBehavior,
     PermissionContext,
     PermissionDecision,
@@ -39,7 +41,7 @@ from agentscope.permission.reviewer import (
 )
 from agentscope.state import AgentState
 from agentscope.model import StructuredResponse
-from agentscope.tool import ToolBase, ToolChunk, Toolkit
+from agentscope.tool import ToolBase, ToolChunk, Toolkit, Write
 from agentscope.event import RequireUserConfirmEvent, ToolResultEndEvent
 
 
@@ -982,6 +984,10 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(decision.behavior, expected)
 
+
+class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
+    """Legacy SDK inputs and permission preset transitions."""
+
     def test_legacy_context_and_settings_round_trip(self) -> None:
         """Old modes retain restrictions and grants after serialization."""
         for mode, read_only, edits, interactive in (
@@ -1033,7 +1039,7 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
                 self.assertEqual(channel.to_permission_context(), context)
 
     def test_legacy_mode_assignment(self) -> None:
-        """Assignment must apply the preset before the next tool check."""
+        """Each mode replaces only the previous preset's switches."""
         context = PermissionContext()
         with self.assertWarnsRegex(DeprecationWarning, "read_only=True"):
             context.mode = PermissionMode.EXPLORE
@@ -1042,12 +1048,66 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
             context.mode = PermissionMode("dont_ask")
         self.assertEqual(
             context,
-            PermissionContext(
-                read_only=True,
-                allow_workspace_edits=True,
-                interactive=False,
-            ),
+            PermissionContext(allow_workspace_edits=True, interactive=False),
         )
+        context.mode = PermissionMode.ASK
+        self.assertEqual(context, PermissionContext())
+        context.mode = PermissionMode.ACCEPT_EDITS
+        self.assertEqual(
+            context,
+            PermissionContext(allow_workspace_edits=True),
+        )
+
+    def test_legacy_switch_preserves_explicit_settings(self) -> None:
+        """Explicit settings survive even when equal to a preset value."""
+        context = PermissionContext(
+            mode=PermissionMode.DONT_ASK,
+            read_only=True,
+            allow_workspace_edits=False,
+        )
+        context.interactive = False
+        context.mode = PermissionMode.DEFAULT
+        self.assertEqual(
+            context,
+            PermissionContext(read_only=True, interactive=False),
+        )
+        context.mode = PermissionMode.ACCEPT_EDITS
+        self.assertFalse(context.allow_workspace_edits)
+
+    async def test_legacy_default_restores_write_approval(self) -> None:
+        """Returning to DEFAULT must revoke preset grants and limits."""
+        root = Path.cwd()
+        directories = {
+            str(root): AdditionalWorkingDirectory(
+                path=str(root),
+                source="test",
+            ),
+        }
+        tool = Write()
+        inputs = {"file_path": str(root / "draft.txt"), "content": "draft"}
+        for mode, before in (
+            (PermissionMode.EXPLORE, PermissionBehavior.DENY),
+            (PermissionMode.ACCEPT_EDITS, PermissionBehavior.ALLOW),
+            (PermissionMode.DONT_ASK, PermissionBehavior.ALLOW),
+        ):
+            for assign in (False, True):
+                with self.subTest(mode=mode, assign=assign):
+                    context = PermissionContext(
+                        mode=PermissionMode.ASK if assign else mode,
+                        working_directories=directories,
+                    )
+                    if assign:
+                        context.mode = mode
+                    engine = PermissionEngine(context)
+                    decision = await engine.check_permission(tool, inputs)
+                    self.assertEqual(decision.behavior, before)
+                    context.mode = PermissionMode.DEFAULT
+                    decision = await engine.check_permission(tool, inputs)
+                    self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                    self.assertEqual(
+                        context,
+                        PermissionContext(working_directories=directories),
+                    )
 
     def test_permission_mode_compatibility_boundary(self) -> None:
         """Old names are input-only and typos remain invalid."""

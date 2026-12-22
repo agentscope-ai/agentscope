@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The permission context module."""
 import warnings
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -95,43 +95,69 @@ class PermissionContext(BaseModel):
     interactive: bool = True
     """Whether unresolved approval requests can be sent to a user."""
 
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_legacy_mode(cls, data: Any) -> Any:
-        """Preserve legacy restrictions and grants when loading state."""
-        preset = legacy_preset(data, "mode")
-        if not preset or not preset.updates:
-            return data
-        mode = data["mode"]
-        switches = "".join(
-            f", {key}={value}"
-            for key, value in preset.updates.items()
-            if key != "mode"
-        )
-        warnings.warn(
-            f"Permission mode {getattr(mode, 'value', mode)!r} is deprecated. "
-            f"Use mode=PermissionMode.ASK{switches} instead.",
-            DeprecationWarning,
-            stacklevel=3,
-        )
-        return {**data, **preset.updates}
+    @model_validator(mode="after")
+    def _migrate_legacy_mode(self) -> Self:
+        """Apply legacy presets to the validated switch values."""
+        if self.mode.value in LEGACY_MODES:
+            self._switch_mode(self.mode, {})
+        return self
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Apply old presets on direct SDK assignments as well."""
+        """Undo only changes still owned by the previous SDK preset."""
+        previous = self.__dict__.get("_preset_originals")
         if name == "mode":
             value = PermissionMode(value)
-            if value.value in LEGACY_MODES:
-                switches = self.model_dump(
-                    include=_SWITCHES,
-                    exclude_unset=True,
-                )
-                updates = self._migrate_legacy_mode(
-                    {"mode": value, **switches},
-                )
-                for field, setting in updates.items():
-                    super().__setattr__(field, setting)
+            if previous or value.value in LEGACY_MODES:
+                self._switch_mode(value, previous or {})
                 return
+        elif previous and name in previous:
+            # Even assigning the same value makes the switch explicit.
+            self.__dict__["_preset_originals"] = {
+                k: v for k, v in previous.items() if k != name
+            }
         super().__setattr__(name, value)
+
+    def _switch_mode(
+        self,
+        mode: PermissionMode,
+        previous: dict[str, bool | None],
+    ) -> None:
+        """Restore explicit settings before applying the next preset."""
+        explicit = {
+            key: getattr(self, key)
+            for key in _SWITCHES & self.model_fields_set
+            if key not in previous
+        }
+        explicit.update({k: v for k, v in previous.items() if v is not None})
+        preset = legacy_preset({"mode": mode, **explicit}, "mode")
+        updates = preset.updates if preset else {"mode": mode}
+        if preset:
+            options = "".join(
+                f", {key}={value}"
+                for key, value in updates.items()
+                if key != "mode"
+            )
+            warnings.warn(
+                f"Permission mode {mode.value!r} is deprecated. "
+                f"Use mode=PermissionMode.ASK{options} instead.",
+                DeprecationWarning,
+                stacklevel=4 if self.mode.value in LEGACY_MODES else 3,
+            )
+        # This SDK-only cache must not affect policy equality or dumps.
+        # None distinguishes an omitted switch from an explicit False.
+        originals = {k: explicit.get(k) for k in updates if k in _SWITCHES}
+        if originals:
+            self.__dict__["_preset_originals"] = originals
+        else:
+            self.__dict__.pop("_preset_originals", None)
+        for key, original in previous.items():
+            if original is None:
+                super().__setattr__(key, type(self).model_fields[key].default)
+                self.model_fields_set.discard(key)
+            else:
+                super().__setattr__(key, original)
+        for key, setting in updates.items():
+            super().__setattr__(key, setting)
 
     working_directories: dict[str, AdditionalWorkingDirectory] = Field(
         default_factory=dict,
