@@ -1629,23 +1629,31 @@ class GeminiToolInteractionTest(IsolatedAsyncioTestCase):
                     UserConfirmResultEvent(
                         reply_id="r1",
                         confirm_results=[
-                            ConfirmResult(tool_call=old_call, confirmed=True),
+                            ConfirmResult(
+                                request_id="previous",
+                                tool_call=old_call,
+                                confirmed=True,
+                            ),
                         ],
                     ),
                 )
             warning.assert_called_once_with(
                 "RealtimeAgent: ignored confirmation for tool %s "
-                "from reply %s; expected reply %s",
+                "for reply/prompt %s; expected %s",
                 "old",
-                "r1",
-                "r2",
+                ("r1", "previous"),
+                ("r2", agent._confirmation_replies["old"][1]),
             )
             self.assertFalse(agent._confirmations["old"].done())
             await agent.send(
                 UserConfirmResultEvent(
                     reply_id="r2",
                     confirm_results=[
-                        ConfirmResult(tool_call=new_call, confirmed=True),
+                        ConfirmResult(
+                            request_id=agent._confirmation_replies["old"][1],
+                            tool_call=new_call,
+                            confirmed=True,
+                        ),
                     ],
                 ),
             )
