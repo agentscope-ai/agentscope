@@ -1162,6 +1162,7 @@ class Agent:
                         )
                     else:
                         for part in parts:
+                            assert not isinstance(part, str)
                             partial.append_event(part)
                 result = partial.content[0]
                 assert isinstance(result, ToolResultBlock)
