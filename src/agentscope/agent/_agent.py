@@ -285,7 +285,7 @@ class Agent:
 
         # Set when a `ReplyEndEvent` escapes the reply middleware chain; the
         # reply loop only exits after the event is delivered (not swallowed)
-        self._receive_reply_end: bool = False
+        self._released_reply_end: ReplyEndEvent | None = None
 
     def _validate_configs(self) -> None:
         """Validate the config combinations that a single config class cannot
@@ -1007,9 +1007,13 @@ class Agent:
                                     )
                                 else:
                                     open_tools[item.tool_call_id].append(item)
+                        elif isinstance(item, Msg):
+                            self._apply_released_reply_end(item)
                         yield item
             except asyncio.CancelledError:
                 for item in self._interruption_events(open_tools.keys()):
+                    if isinstance(item, Msg):
+                        self._apply_released_reply_end(item)
                     yield item
                 if self.react_config.interruption_raise_cancelled_error:
                     raise
@@ -1059,13 +1063,24 @@ class Agent:
 
             agen = execute_chain()
 
-        self._receive_reply_end = False
+        self._released_reply_end = None
         async with aclosing(agen):
             async for item in agen:
                 # Set before yielding so the suspended loop can observe it.
                 if isinstance(item, ReplyEndEvent):
-                    self._receive_reply_end = True
+                    self._released_reply_end = item
                 yield item
+
+    def _apply_released_reply_end(self, msg: Msg) -> None:
+        """Align the final message with the ``ReplyEndEvent`` that escaped
+        the middleware chain, which a middleware may have rewritten."""
+        end_event = self._released_reply_end
+        if end_event is None:
+            # Parked on HITL: the reply is not finished
+            return
+        # The event stores a bare string (EventBase sets ``use_enum_values``)
+        msg.finished_reason = ReplyFinishedReason(end_event.finished_reason)
+        msg.error = end_event.error
 
     @staticmethod
     def _interrupt_running_results(
@@ -1425,7 +1440,7 @@ class Agent:
 
                         # Exit unless a middleware swallowed the ReplyEndEvent
                         # to force another reasoning-acting round
-                        if self._receive_reply_end:
+                        if self._released_reply_end:
                             yield exit_msg
                             return
 
@@ -1534,7 +1549,7 @@ class Agent:
                     self.state.cur_iter += 1
 
         except Exception as exc:
-            if (reply_active or is_awaiting) and not self._receive_reply_end:
+            if (reply_active or is_awaiting) and not self._released_reply_end:
                 if reply_active:
                     for cleanup_event in await self._close_failed_tool_calls(
                         open_tools,

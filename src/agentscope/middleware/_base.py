@@ -80,6 +80,10 @@ class MiddlewareBase:  # pylint: disable=unused-argument
         first (e.g. adjust ``cur_iter`` or ``max_iters``). Interrupted
         ends cannot be swallowed to continue the reply.
 
+        Yielding a different ``ReplyEndEvent`` in its place changes how the
+        reply ends: the final ``Msg`` takes its ``finished_reason`` and
+        ``error`` from the event that escapes.
+
         Args:
             agent: The Agent instance executing this middleware
             input_kwargs: Dictionary containing:

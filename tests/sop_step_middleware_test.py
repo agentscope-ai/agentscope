@@ -17,8 +17,13 @@ from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.app._tool import SubmitVerdict
 from agentscope.app.middleware import SOPStepSubmitMiddleware
 from agentscope.event import HintBlockEvent, ReplyEndEvent
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
-from agentscope.message import UserMsg
+from agentscope.message import (
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultState,
+    UserMsg,
+)
 from agentscope.model import ChatResponse
 from agentscope.permission import (
     PermissionBehavior,
@@ -139,7 +144,13 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
             middlewares=[SOPStepSubmitMiddleware(max_nudges=max_nudges)],
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
-        return [_ async for _ in agent.reply_stream(UserMsg("sop", "do it"))]
+        return [
+            _
+            async for _ in agent.reply_stream(
+                UserMsg("sop", "do it"),
+                yield_final_msg=True,
+            )
+        ]
 
     @staticmethod
     def _end_events(items: list) -> list[ReplyEndEvent]:
@@ -203,6 +214,11 @@ class SOPStepSubmitMiddlewareTest(IsolatedAsyncioTestCase):
             [ReplyFinishedReason.ERROR],
         )
         self.assertIn("without submitting", ends[0].error.message)
+        self.assertIsInstance(items[-1], Msg)
+        self.assertEqual(
+            (items[-1].finished_reason, items[-1].error),
+            (ReplyFinishedReason.ERROR, ends[0].error),
+        )
         self.assertListEqual(self.submit.calls, [])
 
     async def test_a_later_tool_call_undoes_the_handover(self) -> None:
