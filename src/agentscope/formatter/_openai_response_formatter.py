@@ -231,21 +231,22 @@ class OpenAIResponseFormatter(_OpenAIResponseFormatterBase):
                         )
                         content_parts = []
 
-                    if isinstance(block.hint, str):
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
                         items.append(
                             {
                                 "role": "user",
                                 "content": [
                                     {
                                         "type": "input_text",
-                                        "text": block.hint,
+                                        "text": hint,
                                     },
                                 ],
                             },
                         )
                     else:
                         hint_parts: list[dict] = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 hint_parts.append(
                                     {
