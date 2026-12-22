@@ -13,7 +13,11 @@ from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from ..._utils._common import _generate_id
 from ...credential import AnthropicCredential
-from ...exception import ContentBlockedError, ContentBlockedPhase
+from ...exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ...formatter import FormatterBase, AnthropicChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -57,6 +61,57 @@ def _build_chat_usage(usage: Any, start_datetime: datetime) -> ChatUsage:
         or 0,
         cache_input_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
     )
+
+
+def _record_pause_delta(
+    index: int,
+    delta: Any,
+    fragments: dict[int, list[str]],
+    extras: list[tuple[int, Any]],
+) -> None:
+    """Retain fragment references without keeping full SDK events."""
+    if index not in fragments:
+        return
+    if delta.type == "text_delta":
+        fragments[index].append(delta.text)
+    elif delta.type == "thinking_delta":
+        fragments[index].append(delta.thinking)
+    elif delta.type == "input_json_delta" and delta.partial_json:
+        fragments[index].append(delta.partial_json)
+    elif delta.type in ("signature_delta", "citations_delta"):
+        extras.append((index, delta))
+
+
+def _paused_content(
+    blocks: dict[int, Any],
+    fragments: dict[int, list[str]],
+    extras: list[tuple[int, Any]],
+) -> list[dict]:
+    """Rebuild provider blocks, including server tools absent from chat."""
+    content = {
+        i: block.model_dump(exclude_unset=True) for i, block in blocks.items()
+    }
+    for index, parts in fragments.items():
+        block = content[index]
+        value = "".join(parts)
+        if block["type"] in ("text", "thinking"):
+            key = block["type"]
+            block[key] = block.get(key, "") + value
+        elif value:
+            try:
+                block["input"] = json.loads(value)
+            except json.JSONDecodeError:
+                # Preserve malformed input for diagnosis without repair.
+                block["input"] = value
+    for index, delta in extras:
+        block = content[index]
+        if delta.type == "signature_delta":
+            block["signature"] = delta.signature
+        elif delta.type == "citations_delta":
+            citations = block.get("citations") or []
+            citations.append(delta.citation.model_dump(exclude_unset=True))
+            block["citations"] = citations
+    return [content[i] for i in sorted(content)]
 
 
 class AnthropicChatModel(ChatModelBase):
@@ -379,6 +434,30 @@ class AnthropicChatModel(ChatModelBase):
 
         return parsed_response
 
+    def _finish_reason(
+        self,
+        reason: str | None,
+        request_id: str | None,
+        continuation_content: list[dict] | None = None,
+    ) -> FinishedReason:
+        """Accept only a terminal message, never a paused server turn."""
+        if reason in ("end_turn", "stop_sequence", "tool_use"):
+            return FinishedReason.COMPLETED
+        if reason in ("max_tokens", "model_context_window_exceeded"):
+            return FinishedReason.LENGTH
+        if reason == "refusal":
+            return FinishedReason.CONTENT_FILTER
+        error = ModelGenerationError(
+            f"{self._content_block_provider} generation stopped: {reason}.",
+            provider=self._content_block_provider,
+            reason=reason,
+            request_id=request_id,
+            fallback_allowed=reason != "pause_turn",
+        )
+        if reason == "pause_turn":
+            error.continuation_content = continuation_content
+        raise error
+
     async def _parse_anthropic_completion_response(
         self,
         start_datetime: datetime,
@@ -398,10 +477,15 @@ class AnthropicChatModel(ChatModelBase):
                 A single ``ChatResponse`` with ``is_last=True`` containing
                 the extracted content blocks and usage.
         """
-        if (
-            self.raise_on_refusal
-            and getattr(response, "stop_reason", None) == "refusal"
-        ):
+        stop_reason = getattr(response, "stop_reason", None)
+        reason = self._finish_reason(
+            stop_reason,
+            getattr(response, "id", None),
+            [b.model_dump(exclude_unset=True) for b in response.content]
+            if stop_reason == "pause_turn"
+            else None,
+        )
+        if self.raise_on_refusal and reason == FinishedReason.CONTENT_FILTER:
             stop_details = getattr(response, "stop_details", None)
             explanation = getattr(stop_details, "explanation", None)
             raise ContentBlockedError(
@@ -478,14 +562,8 @@ class AnthropicChatModel(ChatModelBase):
             "content": content_blocks,
             "is_last": True,
             "usage": usage,
+            "finished_reason": reason,
         }
-        if getattr(response, "stop_reason", None) == "refusal":
-            resp_kwargs["finished_reason"] = FinishedReason.CONTENT_FILTER
-        elif getattr(response, "stop_reason", None) in (
-            "max_tokens",
-            "model_context_window_exceeded",
-        ):
-            resp_kwargs["finished_reason"] = FinishedReason.LENGTH
         response_id = getattr(response, "id", None)
         if response_id:
             resp_kwargs["id"] = response_id
@@ -523,6 +601,10 @@ class AnthropicChatModel(ChatModelBase):
         tool_call_mapping: dict = OrderedDict()
         # The indexes of the tool calls that received argument text
         tool_call_with_input: set[int] = set()
+        # Only join provider content on pause_turn.
+        blocks: dict[int, Any] = {}
+        fragments: dict[int, list[str]] = {}
+        extras: list[tuple[int, Any]] = []
         has_output = False
         finished = False
 
@@ -552,6 +634,8 @@ class AnthropicChatModel(ChatModelBase):
                         usage = _build_chat_usage(u, start_datetime)
 
                 elif event.type == "content_block_start":
+                    blocks[event.index] = event.content_block
+                    fragments[event.index] = []
                     if event.content_block.type in ("text", "thinking"):
                         block_id_mapping[event.index] = _generate_id()
 
@@ -583,6 +667,7 @@ class AnthropicChatModel(ChatModelBase):
                 elif event.type == "content_block_delta":
                     block_index = event.index
                     delta = event.delta
+                    _record_pause_delta(block_index, delta, fragments, extras)
 
                     # Text block
                     if delta.type == "text_delta":
@@ -641,24 +726,15 @@ class AnthropicChatModel(ChatModelBase):
                         if finished
                         else getattr(event.delta, "stop_reason", None)
                     )
-                    finished = finished or stop_reason in (
-                        "end_turn",
-                        "max_tokens",
-                        "stop_sequence",
-                        "tool_use",
-                        "pause_turn",
-                        "refusal",
-                        "model_context_window_exceeded",
-                    )
-                    if stop_reason == "refusal":
-                        delta_res.finished_reason = (
-                            FinishedReason.CONTENT_FILTER
+                    if stop_reason is not None:
+                        delta_res.finished_reason = self._finish_reason(
+                            stop_reason,
+                            response_id if has_response_id else None,
+                            _paused_content(blocks, fragments, extras)
+                            if stop_reason == "pause_turn"
+                            else None,
                         )
-                    if stop_reason in (
-                        "max_tokens",
-                        "model_context_window_exceeded",
-                    ):
-                        delta_res.finished_reason = FinishedReason.LENGTH
+                        finished = True
                     if self.raise_on_refusal and stop_reason == "refusal":
                         stop_details = getattr(
                             event.delta,

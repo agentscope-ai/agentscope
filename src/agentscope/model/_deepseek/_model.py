@@ -12,11 +12,7 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._utils import (
-    _CHAT_TERMINAL_REASONS,
-    _chat_finish_reason,
-    _iter_chat_choices,
-)
+from .._utils import _chat_choice, _chat_finish_reason, _iter_chat_choices
 from ..._utils._common import _generate_id
 from ...credential import DeepSeekCredential
 from ...formatter import FormatterBase, DeepSeekChatFormatter
@@ -315,7 +311,7 @@ class DeepSeekChatModel(ChatModelBase):
         has_output = False
 
         async with response as stream:
-            async for chunk, choice in _iter_chat_choices(stream):
+            async for chunk, choice, terminal in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -351,7 +347,6 @@ class DeepSeekChatModel(ChatModelBase):
                         yield delta_res
                     continue
 
-                delta_res.finished_reason = _chat_finish_reason([choice])
                 blocked_error = _openai_compatible_response_block_error(
                     choice,
                     include_content_filter=self.raise_on_content_filter,
@@ -361,6 +356,12 @@ class DeepSeekChatModel(ChatModelBase):
                 )
                 if blocked_error is not None:
                     raise blocked_error
+                if terminal:
+                    delta_res.finished_reason = _chat_finish_reason(
+                        choice,
+                        "deepseek",
+                        response_id,
+                    )
                 delta = choice.delta
 
                 # Thinking block
@@ -428,22 +429,21 @@ class DeepSeekChatModel(ChatModelBase):
         """
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
-        if response.choices:
-            choice = response.choices[0]
-            blocked_error = _openai_compatible_response_block_error(
-                choice,
-                include_content_filter=self.raise_on_content_filter,
-                provider="deepseek",
-                request_id=getattr(response, "id", None),
-            )
-            if blocked_error is not None:
-                raise blocked_error
-            # DeepSeek also reports interrupted generations, e.g.
-            # ``insufficient_system_resource`` and ``aborted``; their partial
-            # output must not be returned as a completed reply.
-            reason = getattr(choice, "finish_reason", None)
-            if reason not in _CHAT_TERMINAL_REASONS:
-                raise RuntimeError(f"DeepSeek generation failed: {reason}.")
+        choice = _chat_choice(response)
+        blocked_error = _openai_compatible_response_block_error(
+            choice,
+            include_content_filter=self.raise_on_content_filter,
+            provider="deepseek",
+            request_id=getattr(response, "id", None),
+        )
+        if blocked_error is not None:
+            raise blocked_error
+        reason = _chat_finish_reason(
+            choice,
+            "deepseek",
+            getattr(response, "id", None),
+        )
+        if choice is not None:
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -476,7 +476,7 @@ class DeepSeekChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
-            "finished_reason": _chat_finish_reason(response.choices),
+            "finished_reason": reason,
             "content": content_blocks,
             "is_last": True,
             "usage": usage,

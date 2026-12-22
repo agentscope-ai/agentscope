@@ -58,6 +58,8 @@ def _mock_completion(
 
     resp = MagicMock()
     resp.message = msg
+    resp.done = True
+    resp.done_reason = "stop"
     resp.prompt_eval_count = 10
     resp.eval_count = 5
     resp.id = None
@@ -91,6 +93,7 @@ def _make_stream_chunk(
     chunk.prompt_eval_count = 10
     chunk.eval_count = 5
     chunk.done = done
+    chunk.done_reason = "stop" if done else None
     chunk.id = None
     return chunk
 
@@ -236,6 +239,27 @@ class TestOllamaStream(IsolatedAsyncioTestCase):
         # instance so chat() hits it instead of the network.
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
+
+    async def test_early_length_is_not_lost(self) -> None:
+        """Never dispatch a truncated tool even if a later frame says stop."""
+        for final_reason in (None, "stop"):
+            first = _make_stream_chunk(
+                tool_calls=[{"name": "record", "args": {"value": "Paris"}}],
+            )
+            first.done_reason = "length"
+            last = _make_stream_chunk(done=True)
+            last.done_reason = final_reason
+            self.mock_client.chat = AsyncMock(
+                return_value=_MockAsyncStream([first, last]),
+            )
+            with self.subTest(final_reason=final_reason):
+                agent = Agent(name="test", system_prompt="", model=self.model)
+                reply = await agent.reply(UserMsg("user", "test"))
+                self.assertEqual(
+                    (reply.finished_reason, reply.content),
+                    ("length", []),
+                )
+                self.mock_client.chat.assert_awaited_once()
 
     async def test_stream_text(self) -> None:
         """Stream text yields deltas then full content."""
