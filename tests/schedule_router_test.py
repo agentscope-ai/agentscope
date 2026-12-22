@@ -34,6 +34,7 @@ from agentscope.app.deps import (
 from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
+    PermissionDecision,
     PermissionMode,
 )
 
@@ -977,7 +978,10 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
             scheduler_manager=_Scheduler(),
         )
 
-        async def decide(session: PermissionMode, requested: str | None):
+        async def decide(
+            session: PermissionMode,
+            requested: str | None,
+        ) -> PermissionDecision:
             tool_input = (
                 {} if requested is None else {"permission_mode": requested}
             )
