@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """The permission context module."""
+import warnings
 from typing import Any, NamedTuple
 
 from pydantic import BaseModel, Field, model_validator
 
 from ._rule import PermissionRule
-from ._types import PermissionMode
+from ._types import LEGACY_MODES, PermissionMode
 
 _SWITCHES = {"read_only", "allow_workspace_edits", "interactive"}
 
@@ -32,7 +33,9 @@ def legacy_preset(
     # the session inherited it from a stateful schedule.
     if mode == "bypass" and not patch and _SWITCHES.isdisjoint(data):
         return LegacyPreset({}, None, mode)
-    if mode not in ("default", "explore", "accept_edits", "dont_ask"):
+    if isinstance(mode, PermissionMode):
+        mode = mode.value
+    if mode not in LEGACY_MODES:
         return None
     if patch:
         # A null PATCH field leaves the existing value unchanged.
@@ -97,7 +100,38 @@ class PermissionContext(BaseModel):
     def _migrate_legacy_mode(cls, data: Any) -> Any:
         """Preserve legacy restrictions and grants when loading state."""
         preset = legacy_preset(data, "mode")
-        return {**data, **preset.updates} if preset else data
+        if not preset or not preset.updates:
+            return data
+        mode = data["mode"]
+        switches = "".join(
+            f", {key}={value}"
+            for key, value in preset.updates.items()
+            if key != "mode"
+        )
+        warnings.warn(
+            f"Permission mode {getattr(mode, 'value', mode)!r} is deprecated. "
+            f"Use mode=PermissionMode.ASK{switches} instead.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        return {**data, **preset.updates}
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Apply old presets on direct SDK assignments as well."""
+        if name == "mode":
+            value = PermissionMode(value)
+            if value.value in LEGACY_MODES:
+                switches = self.model_dump(
+                    include=_SWITCHES,
+                    exclude_unset=True,
+                )
+                updates = self._migrate_legacy_mode(
+                    {"mode": value, **switches},
+                )
+                for field, setting in updates.items():
+                    super().__setattr__(field, setting)
+                return
+        super().__setattr__(name, value)
 
     working_directories: dict[str, AdditionalWorkingDirectory] = Field(
         default_factory=dict,

@@ -13,6 +13,9 @@ strategies depending on the tool type:
 """
 
 from enum import Enum
+from typing import Self
+
+LEGACY_MODES = ("default", "explore", "accept_edits", "dont_ask")
 
 
 class PermissionMode(Enum):
@@ -27,12 +30,31 @@ class PermissionMode(Enum):
     AUTO = "auto"
     BYPASS = "bypass"
 
+    @classmethod
+    def _missing_(cls, value: object) -> Self | None:
+        """Keep old preset values intact until context validation."""
+        if not isinstance(value, str) or value not in LEGACY_MODES:
+            return None
+        name = value.upper()
+        if not hasattr(cls, name):
+            preset = object.__new__(cls)
+            preset._name_ = name
+            preset._value_ = value
+            setattr(cls, name, preset)
+        return getattr(cls, name)
+
     def restricted_by(self, other: "PermissionMode") -> "PermissionMode":
         """Choose the more restrictive of two approval modes."""
         for mode in (PermissionMode.ASK, PermissionMode.AUTO):
             if mode in (self, other):
                 return mode
         return PermissionMode.BYPASS
+
+
+# Keep deprecated SDK constants out of iteration and generated schemas.
+# Aliasing them to ASK would discard the preset's restrictions.
+for _value in LEGACY_MODES:
+    PermissionMode(_value)
 
 
 class PermissionBehavior(Enum):

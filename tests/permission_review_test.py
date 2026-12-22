@@ -3,6 +3,7 @@
 # pylint: disable=protected-access
 import asyncio
 import json
+import warnings
 from itertools import product
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -990,7 +991,11 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
             ("dont_ask", False, True, False),
         ):
             with self.subTest(mode=mode):
-                context = PermissionContext(mode=mode)
+                with self.assertWarnsRegex(
+                    DeprecationWarning,
+                    f"{mode!r} is deprecated.*PermissionMode.ASK",
+                ):
+                    context = PermissionContext(mode=mode)
                 expected = {
                     "mode": "ask",
                     "read_only": read_only,
@@ -1002,6 +1007,17 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
                     "ask_rules": {},
                 }
                 self.assertEqual(context.model_dump(mode="json"), expected)
+                legacy = getattr(PermissionMode, mode.upper())
+                self.assertIs(PermissionMode(mode), legacy)
+                self.assertEqual(legacy.value, mode)
+                with self.assertWarns(DeprecationWarning):
+                    self.assertEqual(PermissionContext(mode=legacy), context)
+                self.assertEqual(
+                    PermissionSettings(
+                        permission_mode=legacy,
+                    ).to_permission_context(),
+                    context,
+                )
                 self.assertEqual(
                     PermissionContext.model_validate_json(
                         context.model_dump_json(),
@@ -1016,11 +1032,51 @@ class PermissionReviewTest(IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(channel.to_permission_context(), context)
 
+    def test_legacy_mode_assignment(self) -> None:
+        """Assignment must apply the preset before the next tool check."""
+        context = PermissionContext()
+        with self.assertWarnsRegex(DeprecationWarning, "read_only=True"):
+            context.mode = PermissionMode.EXPLORE
+        self.assertEqual(context, PermissionContext(read_only=True))
+        with self.assertWarnsRegex(DeprecationWarning, "interactive=False"):
+            context.mode = PermissionMode("dont_ask")
+        self.assertEqual(
+            context,
+            PermissionContext(
+                read_only=True,
+                allow_workspace_edits=True,
+                interactive=False,
+            ),
+        )
+
+    def test_permission_mode_compatibility_boundary(self) -> None:
+        """Old names are input-only and typos remain invalid."""
+        schema = PermissionContext.model_json_schema()
+        self.assertEqual(
+            schema["$defs"]["PermissionMode"]["enum"],
+            ["ask", "auto", "bypass"],
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            for mode in PermissionMode:
+                self.assertIs(PermissionContext(mode=mode.value).mode, mode)
+            with self.assertRaises(ValueError):
+                PermissionMode("explroe")
+            with self.assertRaises(ValueError):
+                PermissionContext(mode="explroe")
+        with self.assertWarnsRegex(DeprecationWarning, "read_only=True"):
+            context = PermissionContext(mode=PermissionMode.EXPLORE)
+        self.assertEqual(context, PermissionContext(read_only=True))
+
     def test_legacy_mode_respects_disabled_edits(self) -> None:
         """A legacy grant applies only when the edit flag is omitted."""
         for mode in ("accept_edits", "dont_ask"):
             with self.subTest(mode=mode):
                 expected = PermissionContext(interactive=mode != "dont_ask")
+                context = PermissionContext(allow_workspace_edits=False)
+                with self.assertWarns(DeprecationWarning):
+                    context.mode = PermissionMode(mode)
+                self.assertEqual(context, expected)
                 self.assertEqual(
                     PermissionContext(mode=mode, allow_workspace_edits=False),
                     expected,
