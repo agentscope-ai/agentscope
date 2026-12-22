@@ -1343,6 +1343,53 @@ class BashCommandParser:
 
         return prefixes
 
+    def split_substitution_bodies(self, command: str) -> List[str]:
+        """Return the commands hidden inside shell substitution syntax.
+
+        Walks the tree-sitter AST and collects the inner commands of
+        ``command_substitution`` (``$(...)`` and backticks) and
+        ``process_substitution`` (``<(...)`` / ``>(...)``) nodes. These
+        bodies are executed by bash even though the outer command may
+        match a benign prefix allow-rule, so permission evaluation must
+        see them as their own segments (see get_permission_inputs).
+
+        Args:
+            command (`str`):
+                A single (already split) subcommand string.
+
+        Returns:
+            `List[str]`:
+                Inner command strings, in source order. Empty when the
+                segment contains no substitution syntax or parsing fails.
+        """
+        if not command or not command.strip():
+            return []
+        if not ("$(" in command or "`" in command or "<(" in command or ">(" in command):
+            return []
+        bodies: List[str] = []
+
+        def _walk(node: "Node") -> None:  # noqa: F821
+            if node.type == "command_substitution":
+                inner = command[node.start_byte + 2:node.end_byte - 1] if command[node.start_byte:node.start_byte + 2] == "$(" else command[node.start_byte + 1:node.end_byte - 1]
+                if inner.strip():
+                    bodies.append(inner)
+            elif node.type == "process_substitution":
+                inner = command[node.start_byte + 2:node.end_byte - 1]
+                if inner.strip():
+                    bodies.append(inner)
+            for child in node.children:
+                _walk(child)
+
+        try:
+            tree = self.parser.parse(bytes(command, "utf8"))
+            _walk(tree.root_node)
+        except Exception:
+            return []
+        out: List[str] = []
+        for body in bodies:
+            out.extend(self.split_into_subcommands(body))
+        return out
+
     def split_into_subcommands(self, command: str) -> List[str]:
         """Parse a command string and split it into subcommands.
 

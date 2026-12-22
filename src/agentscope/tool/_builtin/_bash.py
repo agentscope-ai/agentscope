@@ -470,12 +470,22 @@ easier to review tool calls and give permission.
         self,
         tool_input: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        """Return complete subcommands for permission rule evaluation."""
+        """Return complete subcommands for permission rule evaluation.
+
+        Commands hidden inside shell substitution syntax (``$(...)``,
+        backticks, ``<(...)`` / ``>(...)``) are emitted as their own
+        segments: bash executes them even when the outer command matches
+        a benign prefix allow-rule, so every string that will actually
+        run must be individually evaluated.
+        """
         command = tool_input.get("command", "")
-        return [
-            {**tool_input, "command": subcommand}
-            for subcommand in self._bash_parser.split_into_subcommands(command)
+        segments = self._bash_parser.split_into_subcommands(command)
+        segments = segments + [
+            body
+            for segment in segments
+            for body in self._bash_parser.split_substitution_bodies(segment)
         ]
+        return [{**tool_input, "command": segment} for segment in segments]
 
     async def match_rule(
         self,
