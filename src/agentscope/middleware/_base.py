@@ -5,7 +5,7 @@ from typing import AsyncGenerator, Awaitable, Callable, TYPE_CHECKING
 from ..tool import ToolBase
 
 if TYPE_CHECKING:
-    from ..agent import Agent
+    from ..agent import Agent, RealtimeAgent
     from ..model import ChatResponse
     from ..permission import PermissionDecision
 
@@ -169,7 +169,7 @@ class MiddlewareBase:  # pylint: disable=unused-argument
 
     async def on_check_permission(
         self,
-        agent: "Agent",
+        agent: "Agent | RealtimeAgent",
         input_kwargs: dict,
         next_handler: Callable[..., Awaitable["PermissionDecision"]],
     ) -> "PermissionDecision":
@@ -189,8 +189,9 @@ class MiddlewareBase:  # pylint: disable=unused-argument
             permission resolution for that call.
 
         Args:
-            agent (`Agent`):
-                The Agent instance performing the permission check.
+            agent (`Agent | RealtimeAgent`):
+                The agent instance performing the permission check. It is
+                a ``RealtimeAgent`` for tools a voice agent runs itself.
             input_kwargs (`dict`):
                 Dictionary containing:
 

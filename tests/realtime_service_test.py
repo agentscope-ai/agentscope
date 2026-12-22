@@ -91,6 +91,10 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
         background_tasks = object()
         message_bus = object()
         extra_factory = AsyncMock()
+        middleware = SimpleNamespace(
+            is_implemented=lambda name: name == "on_check_permission",
+        )
+        middleware_factory = AsyncMock(return_value=[middleware])
         templates = {"researcher": object()}
         toolkit = object()
         model = SimpleNamespace(
@@ -104,6 +108,7 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
             background_task_manager=background_tasks,
             message_bus=message_bus,
             resource_access_service=access,
+            extra_agent_middlewares=middleware_factory,
             extra_agent_tools=extra_factory,
             custom_subagent_templates=templates,
             channel_clients=channel_clients,
@@ -159,6 +164,16 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
                     },
                 },
             },
+        )
+        self.assertListEqual(
+            agent._check_permission_middlewares,
+            [middleware],
+        )
+        middleware_factory.assert_awaited_once_with(
+            user_id,
+            agent_id,
+            session_id,
+            workspace,
         )
         access.resolve_agent.assert_awaited_once_with(user_id, agent_id)
         storage.get_session.assert_awaited_once_with(
@@ -409,7 +424,8 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
         )
         workspace = SimpleNamespace(workdir="/workspace/session-1")
         middleware = SimpleNamespace(
-            is_implemented=lambda name: name == "on_reply",
+            is_implemented=lambda name: name
+            in ("on_reply", "on_check_permission"),
         )
         middleware_calls: list[tuple] = []
 
@@ -483,6 +499,12 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
                     is not session.state.context[0]
                 ),
                 "reply_middlewares": delegated_agent._reply_middlewares,
+                "delegated_permission_middlewares": (
+                    delegated_agent._check_permission_middlewares
+                ),
+                "realtime_permission_middlewares": (
+                    realtime_agent._check_permission_middlewares
+                ),
                 "middleware_calls": middleware_calls,
             },
             {
@@ -499,6 +521,8 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
                 "state_isolated": True,
                 "message_isolated": True,
                 "reply_middlewares": [notifier, middleware],
+                "delegated_permission_middlewares": [middleware],
+                "realtime_permission_middlewares": [middleware],
                 "middleware_calls": [
                     (user_id, agent_id, session_id, workspace),
                 ],
