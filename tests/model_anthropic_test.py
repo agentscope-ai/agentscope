@@ -21,6 +21,7 @@ from anthropic import types as anthropic_types
 from utils import AnyString
 
 from agentscope.agent import Agent, InjectionConfig
+from agentscope.exception import ModelGenerationError
 from agentscope.message import (
     AssistantMsg,
     TextBlock,
@@ -83,6 +84,7 @@ def _mock_completion(
     resp = MagicMock()
     resp.id = response_id
     resp.content = blocks
+    resp.stop_reason = "tool_use" if tool_calls else "end_turn"
     resp.usage = MagicMock()
     resp.usage.input_tokens = 10
     resp.usage.output_tokens = 5
@@ -117,7 +119,7 @@ def _completion_events(completion: anthropic_types.Message) -> list:
         ),
     ]
     for index, block in enumerate(completion.content):
-        start = block.model_dump()
+        start = block.model_dump(exclude_unset=True)
         deltas = []
         if block.type in ("text", "thinking"):
             value = start[block.type]
@@ -133,7 +135,7 @@ def _completion_events(completion: anthropic_types.Message) -> list:
                 deltas.append(
                     {"type": "signature_delta", "signature": block.signature},
                 )
-        elif block.type == "tool_use":
+        elif block.type in ("tool_use", "server_tool_use"):
             start["input"] = {}
             deltas.append(
                 {
@@ -219,6 +221,57 @@ class _MockAsyncEventStream:
 
 class TestAnthropicNonStream(IsolatedAsyncioTestCase):
     """Tests for AnthropicChatModel in non-streaming mode."""
+
+    async def test_pause_preserves_server_tool_input(self) -> None:
+        """A paused turn needs its original blocks for manual resumption."""
+        expected = [
+            {"type": "thinking", "thinking": "Plan", "signature": "sig"},
+            {"type": "text", "text": "Researching"},
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {"query": "example"},
+            },
+        ]
+        response = anthropic_types.Message.model_validate(
+            {
+                "id": "msg-1",
+                "type": "message",
+                "role": "assistant",
+                "model": self.model.model,
+                "content": expected,
+                "stop_reason": "pause_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+        events = _completion_events(response)
+        for stream in (False, True):
+            self.model.stream = stream
+            create = AsyncMock(
+                return_value=_MockAsyncEventStream(events)
+                if stream
+                else response,
+            )
+            self.mock_client.messages.create = create
+            with self.subTest(stream=stream):
+                with self.assertRaises(ModelGenerationError) as ctx:
+                    result = await self.model([])
+                    if stream:
+                        async for _ in result:
+                            pass
+                error = ctx.exception
+                self.assertEqual(
+                    (
+                        error.request_id,
+                        error.reason,
+                        error.retryable,
+                        error.fallback_allowed,
+                        error.continuation_content,
+                    ),
+                    (response.id, "pause_turn", False, False, expected),
+                )
+                create.assert_awaited_once()
 
     async def test_max_tokens_finish_reason(self) -> None:
         """Propagate the token limit in both response modes."""
@@ -421,6 +474,7 @@ class TestAnthropicNonStream(IsolatedAsyncioTestCase):
 
         resp = MagicMock()
         resp.id = "msg-redacted"
+        resp.stop_reason = "end_turn"
         resp.content = [thinking, redacted, text]
         resp.usage = MagicMock()
         resp.usage.input_tokens = 10
@@ -926,6 +980,7 @@ class TestAnthropicThinkingMode(IsolatedAsyncioTestCase):
                     "role": "assistant",
                     "model": self.model.model,
                     "content": [],
+                    "stop_reason": "end_turn",
                     "usage": {"input_tokens": 1, "output_tokens": 0},
                 },
             )

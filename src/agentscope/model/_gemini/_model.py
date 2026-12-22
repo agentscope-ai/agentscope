@@ -17,7 +17,11 @@ from .._content_block import _enum_name
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from ...credential import GeminiCredential
-from ...exception import ContentBlockedError, ContentBlockedPhase
+from ...exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ...formatter import FormatterBase, GeminiChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -88,7 +92,12 @@ def _gemini_finish_reason(
         "IMAGE_PROHIBITED_CONTENT",
     ):
         return FinishedReason.CONTENT_FILTER
-    raise RuntimeError(f"Gemini generation failed: {reason}.")
+    raise ModelGenerationError(
+        f"Gemini generation failed: {reason}.",
+        provider="gemini",
+        reason=reason,
+        request_id=getattr(response, "response_id", None),
+    )
 
 
 def _gemini_content_block_error(
@@ -969,7 +978,7 @@ class GeminiChatModel(ChatModelBase):
 
         candidate = _first_candidate(response)
         reason = _gemini_finish_reason(response, candidate)
-        if candidate is not None and reason is None:
+        if reason is None:
             raise EOFError("Gemini response is missing its finish reason.")
         if candidate and candidate.content and candidate.content.parts:
             for part in candidate.content.parts:
@@ -1002,7 +1011,7 @@ class GeminiChatModel(ChatModelBase):
 
         return ChatResponse(
             id=getattr(response, "response_id", None) or _generate_id(),
-            finished_reason=reason or FinishedReason.COMPLETED,
+            finished_reason=reason,
             content=content_blocks,
             is_last=True,
             usage=usage,
