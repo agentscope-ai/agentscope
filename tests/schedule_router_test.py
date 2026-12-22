@@ -308,7 +308,7 @@ class ScheduleHttpEndTimeTest(TestCase):
                 )
 
     def test_legacy_schedule_patches(self) -> None:
-        """Only EXPLORE adds a restriction when changing modes."""
+        """Legacy DEFAULT revokes edits without lifting read-only."""
         payload = _request("0 9 * * *").model_dump(exclude_unset=True)
         response = self.client.post(
             "/schedule/",
@@ -325,10 +325,20 @@ class ScheduleHttpEndTimeTest(TestCase):
             ({"name": "renamed", "permission_mode": None}, (True, False)),
             ({"read_only": False}, (False, False)),
             ({"allow_workspace_edits": True}, (False, True)),
+            ({"permission_mode": "ask"}, (False, True)),
+            ({"name": "updated"}, (False, True)),
             ({"permission_mode": "dont_ask"}, (False, True)),
             ({"read_only": True}, (True, True)),
             ({"permission_mode": "explore"}, (True, True)),
-            ({"permission_mode": "default"}, (True, True)),
+            ({"permission_mode": "default"}, (True, False)),
+            (
+                {"permission_mode": "default", "allow_workspace_edits": True},
+                (True, True),
+            ),
+            (
+                {"permission_mode": "default", "allow_workspace_edits": None},
+                (True, False),
+            ),
         ):
             self.storage.existing = ScheduleRecord.model_validate_json(
                 record.model_dump_json(),
@@ -1045,13 +1055,13 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
     """Invalid schedules must fail before any state mutation."""
 
     async def test_restored_schedule_workspace_edits(self) -> None:
-        """Only old grants survive, and an explicit opt-out always wins."""
+        """Old grants survive until disabled or reset by legacy DEFAULT."""
         root = Path.cwd()
         inputs = {"file_path": str(root / "draft.txt"), "content": "x"}
         for mode, shared, limit in product(
             ("dont_ask", "accept_edits"),
             (False, True),
-            (None, "schedule", "session"),
+            (None, "schedule", "session", "default"),
         ):
             if limit == "session" and not shared:
                 continue
@@ -1072,6 +1082,24 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
                 state = AgentState.model_validate(
                     {"permission_context": local} if shared else {},
                 )
+                if limit == "default":
+                    if shared:
+                        record.apply_to_session(state)
+                        state = AgentState.model_validate_json(
+                            state.model_dump_json(),
+                        )
+                    updated = await update_schedule(
+                        record.id,
+                        UpdateScheduleRequest(permission_mode="default"),
+                        record.user_id,
+                        _Storage(record),
+                        _Scheduler(),
+                        InMemoryMessageBus(),
+                    )
+                    record = ScheduleRecord.model_validate_json(
+                        updated.model_dump_json(),
+                    )
+                    self.assertFalse(record.data.allow_workspace_edits)
                 record.apply_to_session(state, new_session=not shared)
                 context = state.permission_context
                 context.working_directories[
