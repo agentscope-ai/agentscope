@@ -66,13 +66,9 @@ async def _stream_through_middleware(
 ) -> AsyncGenerator:
     """Run one middleware layer and close every stream it opens.
 
-    A middleware reaches the rest of the chain through ``next_handler`` and
-    usually drains it with a bare ``async for``. When its own stream is closed
-    early, that loop is abandoned and the delegated generator stays suspended,
-    so the ``finally`` blocks of the inner middleware never run. The handler
-    handed to the middleware therefore registers each generator it returns.
-    Suspended streams close innermost first. An active background read must
-    be stopped by the middleware that owns it before its stream can close.
+    Let the hook signal or cancel its readers and explicitly close streams
+    first. Then close any streams left suspended by a bare ``async for``.
+    If the hook failed, attach fallback cleanup errors to its exception.
 
     Args:
         hook (`Callable[[Callable[..., AsyncGenerator]], AsyncGenerator]`):
@@ -86,46 +82,34 @@ async def _stream_through_middleware(
     Yields:
         The items produced by the middleware.
     """
-    # Unwind downstream first, then the hook, then any wrappers the hook
-    # did not close itself.
-    async with AsyncExitStack() as wrappers:
+    async with AsyncExitStack() as fallback:
 
         async def forward(kwargs: dict[str, Any]) -> AsyncGenerator:
             # Merge only when the middleware starts iterating.
-            inner: AsyncGenerator | None = run_next(
-                **{**input_kwargs, **kwargs},
-            )
-            cleanup_error: BaseException | None = None
-
-            async def close_inner() -> None:
-                nonlocal inner, cleanup_error
-                # Leave active reads for the hook to cancel first.
-                if inner is None or inner.ag_running:
-                    return
-                stream, inner = inner, None
-                try:
-                    await stream.aclose()
-                except BaseException as exc:
-                    # Deliver the error at the hook's own aclose() site.
-                    cleanup_error = exc
-
-            downstream.push_async_callback(close_inner)
-            try:
+            inner = run_next(**{**input_kwargs, **kwargs})
+            async with aclosing(inner):
                 async for item in inner:
                     yield item
-            finally:
-                await close_inner()
-                if cleanup_error is not None:
-                    raise cleanup_error
 
         def next_handler(**kwargs: Any) -> AsyncGenerator:
             stream = forward(kwargs)
-            wrappers.push_async_callback(stream.aclose)
+
+            async def close_stream(
+                _exc_type: Any,
+                error: BaseException | None,
+                _traceback: Any,
+            ) -> None:
+                try:
+                    await stream.aclose()
+                except Exception as exc:
+                    # GeneratorExit is the normal signal from aclose().
+                    if error is None or isinstance(error, GeneratorExit):
+                        raise
+                    error.add_note(f"Reply stream cleanup failed: {exc!r}")
+
+            fallback.push_async_exit(close_stream)
             return stream
 
-        async with (
-            aclosing(hook(next_handler)) as own,
-            AsyncExitStack() as downstream,
-        ):
+        async with aclosing(hook(next_handler)) as own:
             async for item in own:
                 yield item

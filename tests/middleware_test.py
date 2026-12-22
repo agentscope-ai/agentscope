@@ -1498,8 +1498,8 @@ class MiddlewareCloseTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(log, ["inner"])
 
-    async def test_closing_a_reply_unwinds_from_the_inside_out(self) -> None:
-        """Each layer is cleaned up exactly once, innermost first."""
+    async def test_closing_a_reply_cleans_up_each_layer_once(self) -> None:
+        """All layers finish cleanup before the reply closes."""
         log: list[str] = []
         agent = self._agent(
             [
@@ -1516,7 +1516,68 @@ class MiddlewareCloseTest(IsolatedAsyncioTestCase):
         ) as stream:
             await anext(stream)
 
-        self.assertEqual(log, ["inner", "middle", "outer"])
+        self.assertCountEqual(log, ["inner", "middle", "outer"])
+
+    async def test_hook_can_signal_before_closing_downstream(self) -> None:
+        """The hook can release a resource needed by downstream cleanup."""
+        stop = asyncio.Event()
+        log: list[str] = []
+
+        async def downstream() -> AsyncGenerator:
+            try:
+                yield "first"
+            finally:
+                await stop.wait()
+                log.append("closed")
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            async with aclosing(next_handler()) as stream:
+                try:
+                    async for item in stream:
+                        yield item
+                finally:
+                    log.append("signal")
+                    stop.set()
+
+        reply = _stream_through_middleware(hook, downstream, {})
+        self.assertEqual(await anext(reply), "first")
+        await asyncio.wait_for(reply.aclose(), timeout=5)
+        self.assertEqual(log, ["signal", "closed"])
+
+    async def test_fallback_cleanup_preserves_hook_error(self) -> None:
+        """Keep a hook failure primary if its abandoned stream also fails."""
+
+        async def downstream() -> AsyncGenerator:
+            try:
+                yield "first"
+            finally:
+                raise OSError("downstream cleanup")
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            async for item in next_handler():
+                try:
+                    if fail_on_close:
+                        yield item
+                finally:
+                    raise ValueError("hook failed")
+
+        for fail_on_close in (False, True):
+            with self.subTest(fail_on_close=fail_on_close):
+                reply = _stream_through_middleware(hook, downstream, {})
+                with self.assertRaisesRegex(ValueError, "hook failed") as ctx:
+                    async with aclosing(reply):
+                        await anext(reply)
+                self.assertEqual(
+                    ctx.exception.__notes__,
+                    [
+                        "Reply stream cleanup failed: "
+                        "OSError('downstream cleanup')",
+                    ],
+                )
 
     async def test_a_completed_reply_runs_every_cleanup_once(self) -> None:
         """Draining the stream must not run a cleanup twice."""
