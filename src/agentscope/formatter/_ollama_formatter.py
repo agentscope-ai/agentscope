@@ -129,6 +129,8 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        # Position of each tool call, used to order its result below.
+        tool_call_order: dict[str, int] = {}
         for msg in msgs:
             content_parts = []
             images = []
@@ -198,6 +200,10 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     pass
 
                 elif isinstance(block, ToolCallBlock):
+                    tool_call_order.setdefault(
+                        block.id,
+                        len(tool_call_order),
+                    )
                     formatted_call = self._format_tool_call_message(
                         msg.role,
                         content_parts,
@@ -250,6 +256,8 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                             "role": "tool",
                             "tool_name": block.name,
                             "content": textual_output,
+                            # Internal tag, removed before returning.
+                            "_tool_result_id": block.id,
                         },
                     )
 
@@ -297,7 +305,45 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     msg_ollama["images"] = images
                 messages.append(msg_ollama)
 
-        return messages
+        return self._order_tool_results(messages, tool_call_order)
+
+    @staticmethod
+    def _order_tool_results(
+        messages: list[dict],
+        tool_call_order: dict[str, int],
+    ) -> list[dict]:
+        """Order tool results to match their tool calls.
+
+        Ollama tool messages carry only ``tool_name``, no call id, so
+        the model correlates parallel results by position. Results
+        arrive in completion order, which swaps same-tool results
+        when a later call finishes first. Reorder each run of
+        consecutive tool messages by the position of the call each
+        result answers; results without a known call keep their
+        relative order after the known ones.
+        """
+        ordered: list[dict] = []
+        index = 0
+        while index < len(messages):
+            if messages[index].get("role") != "tool":
+                ordered.append(messages[index])
+                index += 1
+                continue
+            end = index
+            while end < len(messages) and messages[end]["role"] == "tool":
+                end += 1
+            run = messages[index:end]
+            run.sort(
+                key=lambda m: tool_call_order.get(
+                    m.get("_tool_result_id"),
+                    len(tool_call_order),
+                ),
+            )
+            for message in run:
+                message.pop("_tool_result_id", None)
+            ordered.extend(run)
+            index = end
+        return ordered
 
     def _format_tool_call_message(
         self,
