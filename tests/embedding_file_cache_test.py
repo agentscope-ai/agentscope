@@ -258,31 +258,44 @@ class FileEmbeddingCacheEvictionTest(IsolatedAsyncioTestCase):
             self.assertEqual(await cache.retrieve("after"), _vectors(10))
 
     async def test_size_eviction_scans_cache_directory_once(self) -> None:
-        """Removing several old entries does not rescan the directory."""
-        with tempfile.TemporaryDirectory() as cache_dir:
-            cache = FileEmbeddingCache(cache_dir=cache_dir, max_cache_size=1)
-            for index in range(6):
-                identifier = f"old-{index}"
-                await cache.store(_vectors(10), identifier)
-                path = os.path.join(
-                    cache_dir,
-                    FileEmbeddingCache._get_filename(identifier),
-                )
-                os.utime(path, (1000 + index, 1000 + index))
-
+        """Count and size eviction share one scan and keep the newest files."""
+        identifiers = [f"old-{index}" for index in range(6)]
+        for limit, expected in (
+            (None, ["old-4", "old-5"]),
+            (4, ["old-4", "old-5"]),
+            (2, ["old-5"]),
+        ):
             with (
-                patch("os.scandir", wraps=os.scandir) as scan,
-                patch("os.listdir", wraps=os.listdir) as listdir,
+                self.subTest(max_file_number=limit),
+                tempfile.TemporaryDirectory() as cache_dir,
             ):
-                await cache.store(_vectors(60), "new")
+                cache = FileEmbeddingCache(cache_dir, max_cache_size=1)
+                for index, identifier in enumerate(identifiers):
+                    await cache.store(_vectors(10), identifier)
+                    path = os.path.join(
+                        cache_dir,
+                        cache._get_filename(identifier),
+                    )
+                    os.utime(path, (1000 + index, 1000 + index))
 
-            scan.assert_called_once_with(cache_dir)
-            listdir.assert_not_called()
-            self.assertIsNone(await cache.retrieve("old-0"))
-            self.assertIsNone(await cache.retrieve("old-1"))
-            self.assertIsNotNone(await cache.retrieve("old-5"))
-            self.assertEqual(await cache.retrieve("new"), _vectors(60))
-            self.assertLessEqual(cache._get_cache_size(), 1)
+                # Apply both limits to the same six existing entries.
+                cache.max_file_number = limit
+                with (
+                    patch("os.scandir", wraps=os.scandir) as scan,
+                    patch("os.listdir", wraps=os.listdir) as listdir,
+                ):
+                    await cache.store(_vectors(60), "new")
+
+                scan.assert_called_once_with(cache_dir)
+                listdir.assert_not_called()
+                retained = [
+                    key
+                    for key in identifiers
+                    if await cache.retrieve(key) is not None
+                ]
+                self.assertEqual(retained, expected)
+                self.assertEqual(await cache.retrieve("new"), _vectors(60))
+                self.assertLessEqual(cache._get_cache_size(), 1)
 
     async def test_size_limit_still_evicts_the_oldest_entries(self) -> None:
         """Fitting a new entry keeps evicting oldest-first, newest intact."""

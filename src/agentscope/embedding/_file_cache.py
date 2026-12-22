@@ -201,20 +201,20 @@ class FileEmbeddingCache(EmbeddingCacheBase):
                 )
                 rejected_oversized = True
 
+        files = []
         with os.scandir(self.cache_dir) as entries:
-            files = [
-                (entry.name, entry.stat())
-                for entry in entries
-                if entry.name.endswith(".npy") and entry.is_file()
-            ]
-        files.sort(key=lambda item: item[1].st_mtime)
+            for entry in entries:
+                if entry.name.endswith(".npy") and entry.is_file():
+                    info = entry.stat()
+                    files.append((entry.name, info.st_mtime, info.st_size))
+        files.sort(key=lambda item: item[1])
 
         if (
             self.max_file_number is not None
             and len(files) > self.max_file_number
         ):
             excess = len(files) - self.max_file_number
-            for file_name, _ in files[:excess]:
+            for file_name, _, _ in files[:excess]:
                 os.remove(os.path.join(self.cache_dir, file_name))
                 logger.info(
                     "Remove cached embedding file %s for limited number "
@@ -229,14 +229,14 @@ class FileEmbeddingCache(EmbeddingCacheBase):
 
         if self.max_cache_size is not None:
             limit_bytes = self.max_cache_size * 1024 * 1024
-            total_bytes = sum(info.st_size for _, info in files)
+            total_bytes = sum(size for _, _, size in files)
             removed_files = []
-            for filename, info in files:
+            for filename, _, size in files:
                 if total_bytes <= limit_bytes:
                     break
                 os.remove(os.path.join(self.cache_dir, filename))
                 removed_files.append(filename)
-                total_bytes -= info.st_size
+                total_bytes -= size
 
             if removed_files:
                 logger.info(
