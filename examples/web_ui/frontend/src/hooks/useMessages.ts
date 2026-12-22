@@ -10,7 +10,7 @@ import type {
 	ToolResultEndEvent,
 	UserConfirmResultEvent,
 } from '@agentscope-ai/agentscope/event';
-import { AssistantMsg, UserMsg } from '@agentscope-ai/agentscope/message';
+import { AssistantMsg, getContentBlocks, UserMsg } from '@agentscope-ai/agentscope/message';
 import type { Msg, ContentBlock } from '@agentscope-ai/agentscope/message';
 import type { ToolCallBlock, ToolResultBlock } from '@agentscope-ai/agentscope/message';
 import { useQueryClient } from '@tanstack/react-query';
@@ -19,7 +19,7 @@ import { toast } from 'sonner';
 
 import { chatApi, sessionApi, takeFreshlyCreated } from '@/api';
 import type { ChatQueueItem } from '@/api/chat';
-import { ApiError } from '@/api/client';
+import { ApiError, type ApiRequestOptions } from '@/api/client';
 import { useAudioManager, useReplayController } from '@/context/AudioContext';
 import {
 	getQueueMessages,
@@ -31,7 +31,19 @@ import { sessionSearchKey } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n';
 import { ASK_USER_TOOL_NAME, formatAskUserOutput, parseAskUserResult } from '@/lib/ask-user';
 import type { ClientExternalToolResult } from '@/lib/client-external-tools';
-import { appendMessageEvent, audioDeltaUrl, STEERING_HINT_SOURCE } from '@/lib/message-events';
+import {
+	EXTERNAL_REQUEST_ID,
+	settleToolResult,
+	waitForExternalReceipt,
+	type ExternalSubmission,
+	type ToolSubmissionIssue,
+} from '@/lib/external-receipt';
+import {
+	appendMessageEvent,
+	audioDeltaUrl,
+	confirmationId,
+	STEERING_HINT_SOURCE,
+} from '@/lib/message-events';
 import { getPendingHitlCalls } from '@/lib/pendingToolCalls';
 import type { VoicePlayback, VoiceSubmissionObserver } from '@/lib/pipelineVoiceSession';
 
@@ -48,13 +60,37 @@ export type SubagentHitlEntry = {
 	worker_agent_name: string;
 	reply_id: string;
 	event_type: 'require_user_confirm' | 'require_external_execution';
-	/** The original ``RequireUserConfirmEvent`` payload (serialized). */
-	event: { tool_calls?: ToolCallBlock[] } & Record<string, unknown>;
+	/** The original confirmation or external execution request. */
+	event: { id: string; tool_calls?: ToolCallBlock[] } & Record<string, unknown>;
 	created_at: string;
 };
 
-const hitlKey = (e: { worker_session_id: string; reply_id: string }) =>
-	`${e.worker_session_id}:${e.reply_id}`;
+function postToolReceipt(
+	agentId: string,
+	sessionId: string,
+	input: UserConfirmResultEvent | ExternalExecutionResultEvent,
+	member?: SubagentHitlEntry,
+	options?: ApiRequestOptions,
+) {
+	const toolSession = member && {
+		agent_id: member.worker_agent_id,
+		session_id: member.worker_session_id,
+	};
+	const session = { agent_id: agentId, session_id: sessionId };
+	return input.type === EventType.EXTERNAL_EXECUTION_RESULT
+		? chatApi.submitExternalResult({ ...session, input }, options, toolSession)
+		: chatApi.trigger({ ...session, input }, options, toolSession);
+}
+
+type MemberCardKey = Pick<SubagentHitlEntry, 'worker_session_id' | 'reply_id'> & {
+	request_id: string;
+};
+export const memberCardKey = (entry: SubagentHitlEntry | MemberCardKey) =>
+	JSON.stringify([
+		entry.worker_session_id,
+		entry.reply_id,
+		'event' in entry ? entry.event.id : entry.request_id,
+	]);
 
 /**
  * Lifecycle phase of the reply currently owned by this session.
@@ -75,60 +111,11 @@ export type ReplyPhase = 'idle' | 'streaming' | 'interrupting';
 /** Safety fallback: force phase back to idle if REPLY_END is not seen. */
 const INTERRUPT_TIMEOUT_MS = 10_000;
 
-const EXTERNAL_REQUEST_ID = '_agentscope_external_request_id';
-
-type ToolSubmissionIssue = 'superseded' | 'unconfirmed' | 'rejected';
-
 /** The tool call has finished, but this submission has no success receipt. */
 export class UnacknowledgedToolSubmission extends Error {
 	constructor(reason: ToolSubmissionIssue) {
 		super(reason);
 	}
-}
-
-interface ExternalSubmission {
-	replyId: string;
-	pendingResults: Map<string, ToolResultBlock>;
-	ambiguousCalls: Set<string>;
-	issue?: ToolSubmissionIssue;
-	allowRetry: () => void;
-	finish: (issue?: ToolSubmissionIssue) => void;
-	reject: (error: Error) => void;
-}
-
-function settleToolResult(
-	submission: ExternalSubmission,
-	requestId: string,
-	callId: string,
-	{ state, metadata }: Pick<ToolResultEndEvent, 'state' | 'metadata'>,
-): boolean {
-	const expected = submission.pendingResults.get(callId);
-	if (!expected || state === 'running') return false;
-	submission.pendingResults.delete(callId);
-	const owner = metadata?.[EXTERNAL_REQUEST_ID];
-	if (state !== expected.state) {
-		submission.finish('rejected');
-		return true;
-	}
-	if (typeof owner === 'string' && owner !== requestId) {
-		submission.issue = 'superseded';
-	} else if (owner !== requestId) {
-		// Older servers echo AskUser answers without a submission ID.
-		const answers = parseAskUserResult(metadata);
-		if (
-			owner !== undefined ||
-			submission.ambiguousCalls.has(callId) ||
-			(expected.name === ASK_USER_TOOL_NAME &&
-				(!answers ||
-					JSON.stringify(answers) !==
-						JSON.stringify(parseAskUserResult(expected.metadata))))
-		) {
-			submission.issue ??= 'unconfirmed';
-		}
-	}
-	if (submission.pendingResults.size) return false;
-	submission.finish(submission.issue);
-	return true;
 }
 
 /**
@@ -208,6 +195,8 @@ export function useMessages(
 	const onSendAccepted = options?.onSendAccepted;
 	// A new identity for each visit also rejects late responses after A -> B -> A.
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
+	const [missingSession, setMissingSession] = useState<typeof session | null>(null);
+	const sessionMissing = missingSession === session;
 	const pendingChatPosts = useRef(
 		new Map<string, { messageId: string; confirm: (queueId: string | null) => void }>(),
 	);
@@ -304,7 +293,7 @@ export function useMessages(
 		steerQueued,
 		moveQueued,
 		reorderQueued,
-	} = useChatQueue(agentId, sessionId, setError, removeProvisional);
+	} = useChatQueue(agentId, sessionMissing ? null : sessionId, setError, removeProvisional);
 
 	const removeUnstartedInput = useCallback(
 		(value: ChatInputTerminalValue) => {
@@ -313,12 +302,9 @@ export function useMessages(
 		[retireItem, removeProvisional],
 	);
 
-	/** Apply a single AgentEvent to the in-progress reply. */
-	const processEvent = useCallback(
-		(event: AgentEvent) => {
-			const voicePlayback = optionsRef.current?.onVoiceEvent?.(event) ?? false;
-			// Custom events are service-layer notifications, not agent
-			// reply content — route them to callbacks and skip appendEvent.
+	// A member form is acknowledged on the worker stream that consumes it.
+	const processReceipt = useCallback(
+		(event: AgentEvent, sourceSession: string) => {
 			if (event.type === EventType.CUSTOM) {
 				const custom = event as CustomEvent;
 				if (custom.name === 'external_execution_result_rejected') {
@@ -326,18 +312,73 @@ export function useMessages(
 						request_id: string;
 						reply_id: string;
 						tool_call_ids: string[];
+						unavailable_tool?: string;
 					};
 					const pending = externalSubmissionsRef.current.get(failure.request_id);
 					if (
-						pending?.replyId === failure.reply_id &&
+						pending?.sourceSession === sourceSession &&
+						pending.replyId === failure.reply_id &&
 						failure.tool_call_ids.some((id) => pending.pendingResults.has(id))
 					) {
 						externalSubmissionsRef.current.delete(failure.request_id);
-						const error = new Error(t('chat.externalExecution.rejected'));
+						const error = new Error(
+							failure.unavailable_tool
+								? t('chat.externalExecution.restoreTool', {
+										name: failure.unavailable_tool,
+									})
+								: t('chat.externalExecution.rejected'),
+						);
 						pending.reject(error);
 						toast.error(error.message);
 					}
-				} else if (custom.name === 'tts_error') {
+				}
+			}
+			if (event.type === EventType.TOOL_RESULT_END) {
+				const result = event as ToolResultEndEvent & { external_request_id?: string };
+				for (const [requestId, pending] of externalSubmissionsRef.current) {
+					if (
+						pending.sourceSession !== sourceSession ||
+						pending.replyId !== result.reply_id ||
+						!pending.pendingResults.has(result.tool_call_id)
+					)
+						continue;
+					if (
+						settleToolResult(
+							pending,
+							requestId,
+							result.tool_call_id,
+							result,
+							result.external_request_id,
+						)
+					) {
+						externalSubmissionsRef.current.delete(requestId);
+					}
+				}
+			} else if (event.type === EventType.REPLY_END) {
+				for (const [requestId, pending] of externalSubmissionsRef.current) {
+					if (
+						pending.sourceSession !== sourceSession ||
+						pending.replyId !== event.reply_id
+					)
+						continue;
+					externalSubmissionsRef.current.delete(requestId);
+					pending.reject(new Error(t('chat.externalExecution.rejected')));
+				}
+			}
+		},
+		[t],
+	);
+
+	/** Apply a single AgentEvent to the in-progress reply. */
+	const processEvent = useCallback(
+		(event: AgentEvent) => {
+			const voicePlayback = optionsRef.current?.onVoiceEvent?.(event) ?? false;
+			if (sessionId) processReceipt(event, sessionId);
+			// Custom events are service-layer notifications, not agent
+			// reply content — route them to callbacks and skip appendEvent.
+			if (event.type === EventType.CUSTOM) {
+				const custom = event as CustomEvent;
+				if (custom.name === 'tts_error') {
 					const failure = custom.value as { stage?: string; reply_id?: string };
 					const sessionKey = JSON.stringify([agentId, sessionId]);
 					if (failure.stage === 'configuration') {
@@ -364,16 +405,26 @@ export function useMessages(
 				} else if (custom.name === 'subagent_require_user_confirm') {
 					// A team member is asking for confirmation; show (or
 					// refresh) its card on this leader view. Dedup by
-					// (worker_session_id, reply_id).
+					// worker, reply and request so sibling cards stay independent.
 					const e = custom.value as unknown as SubagentHitlEntry;
 					setSubagentHitl((prev) => [
-						...prev.filter((x) => hitlKey(x) !== hitlKey(e)),
+						...prev.filter((x) => memberCardKey(x) !== memberCardKey(e)),
 						e,
 					]);
+				} else if (custom.name === 'subagent_hitl_snapshot') {
+					const { pending } = custom.value as {
+						pending: MemberCardKey[];
+					};
+					const keys = new Set(pending.map(memberCardKey));
+					setSubagentHitl((prev) =>
+						prev.filter((entry) => keys.has(memberCardKey(entry))),
+					);
 				} else if (custom.name === 'subagent_user_confirm_result') {
 					// The member resolved (or its run ended); clear the card.
-					const v = custom.value as { worker_session_id: string; reply_id: string };
-					setSubagentHitl((prev) => prev.filter((x) => hitlKey(x) !== hitlKey(v)));
+					const v = custom.value as MemberCardKey;
+					setSubagentHitl((prev) =>
+						prev.filter((x) => memberCardKey(x) !== memberCardKey(v)),
+					);
 				} else if (custom.name === 'chat_input_started') {
 					const value = custom.value as ChatInputStartedValue;
 					startingQueueRef.current = value.queue_item_id ?? null;
@@ -438,23 +489,6 @@ export function useMessages(
 				}
 				return;
 			}
-			if (event.type === EventType.TOOL_RESULT_END) {
-				const result = event as ToolResultEndEvent;
-				for (const [id, request] of externalSubmissionsRef.current) {
-					if (
-						request.replyId === result.reply_id &&
-						settleToolResult(request, id, result.tool_call_id, result)
-					) {
-						externalSubmissionsRef.current.delete(id);
-					}
-				}
-			} else if (event.type === EventType.REPLY_END) {
-				for (const [requestId, pending] of externalSubmissionsRef.current) {
-					if (pending.replyId !== event.reply_id) continue;
-					externalSubmissionsRef.current.delete(requestId);
-					pending.reject(new Error(t('chat.externalExecution.rejected')));
-				}
-			}
 			if (event.type === EventType.REPLY_START) {
 				const e = event as ReplyStartEvent;
 				if (e.role === 'assistant') {
@@ -497,7 +531,24 @@ export function useMessages(
 						: (msgsRef.current.find((message) => message.id === event.reply_id) ?? null)
 					: currentReplyRef.current;
 				if (reply) {
-					appendMessageEvent(reply, event);
+					if (event.type === EventType.EXTERNAL_EXECUTION_RESULT) {
+						// The echo precedes consumption. Older cards may lack START.
+						const existing = getContentBlocks(reply, 'tool_result');
+						for (const result of event.execution_results) {
+							if (!existing.some((r) => r.id === result.id)) {
+								appendMessageEvent(reply, {
+									type: EventType.TOOL_RESULT_START,
+									id: event.id,
+									created_at: event.created_at,
+									reply_id: event.reply_id,
+									tool_call_id: result.id,
+									tool_call_name: result.name,
+								});
+							}
+						}
+					} else {
+						appendMessageEvent(reply, event);
+					}
 					// ``appendEvent`` mutates in place, which would leave
 					// every Msg identical across renders and force the whole
 					// list to re-render on each delta. Republish just the
@@ -589,6 +640,7 @@ export function useMessages(
 			scheduleUpdate();
 		},
 		[
+			processReceipt,
 			scheduleUpdate,
 			audioManager,
 			stopReplay,
@@ -604,8 +656,43 @@ export function useMessages(
 		],
 	);
 
+	// A persisted reply may already be parked on another tool or completed.
+	const applyHistory = useCallback((messages: Msg[], isRunning: boolean) => {
+		const pending = getPendingHitlCalls(messages)[0];
+		const tail = messages.at(-1);
+		const active = isRunning && !pending && tail?.role === 'assistant' ? tail : null;
+		msgsRef.current = messages;
+		currentReplyRef.current = pending
+			? (messages.find((message) => message.id === pending.replyId) ?? null)
+			: active;
+		setActiveReplyId(active?.id ?? null);
+		setPhase(isRunning || pending ? 'streaming' : 'idle');
+		setMsgs([...messages]);
+	}, []);
+
+	const reconcileReceipts = useCallback((messages: Msg[], sourceSession: string) => {
+		const submissions = externalSubmissionsRef.current;
+		for (const [id, pending] of submissions) {
+			if (pending.sourceSession !== sourceSession) continue;
+			const reply = messages.find((m) => m.id === pending.replyId);
+			const accepted = reply?.metadata?.external_result_receipts as
+				| Record<string, string>
+				| undefined;
+			const terminal = reply
+				? getContentBlocks(reply, 'tool_result').filter((r) => r.state !== 'running')
+				: [];
+			for (const block of terminal) {
+				if (settleToolResult(pending, id, block.id, block, accepted?.[block.id])) {
+					submissions.delete(id);
+					break;
+				}
+			}
+		}
+	}, []);
+
 	// ── Lifecycle: fetch history + open SSE stream ──────────────────
 	useEffect(() => {
+		if (sessionMissing) return;
 		setLoadedKey(null);
 		setHasEarlierMessages(false);
 		setStreamConnected(false);
@@ -627,6 +714,7 @@ export function useMessages(
 
 		const controller = new AbortController();
 		abortRef.current = controller;
+		const submissions = externalSubmissionsRef.current;
 		let retryTimer: ReturnType<typeof setTimeout> | undefined;
 		let retryDelay = 1000;
 		let oldestVisible: string | null | undefined;
@@ -734,20 +822,7 @@ export function useMessages(
 							: messages;
 						if (controller.signal.aborted) return;
 						oldestVisible = messages[0]?.id ?? null;
-						for (const [id, request] of requests) {
-							if (externalSubmissionsRef.current.get(id) !== request) continue;
-							const reply = messages.find((msg) => msg.id === request.replyId);
-							for (const block of reply?.content ?? []) {
-								if (
-									block.type === 'tool_result' &&
-									settleToolResult(request, id, block.id, block)
-								) {
-									externalSubmissionsRef.current.delete(id);
-									requests.delete(id);
-									break;
-								}
-							}
-						}
+						reconcileReceipts(messages, sessionId);
 						msgsRef.current = restored;
 						startingQueueRef.current = null;
 						replyQueueRef.current = null;
@@ -804,7 +879,7 @@ export function useMessages(
 					}
 					for (const [id, request] of requests) {
 						if (externalSubmissionsRef.current.get(id) !== request) continue;
-						request.allowRetry();
+						if (request.sourceSession === sessionId) request.allowRetry();
 					}
 					requests.clear();
 				};
@@ -837,7 +912,15 @@ export function useMessages(
 				if (controller.signal.aborted) return;
 				setLoadedKey(`${agentId}:${sessionId}`);
 				setError(e as Error);
-				if (e instanceof ApiError && [401, 403, 404].includes(e.status)) return;
+				if (e instanceof ApiError && e.status === 404) {
+					setMissingSession(session);
+					for (const pending of submissions.values()) pending.reject(e);
+					submissions.clear();
+					applyHistory([], false);
+					setSubagentHitl([]);
+					return;
+				}
+				if (e instanceof ApiError && [401, 403].includes(e.status)) return;
 			} finally {
 				if (!controller.signal.aborted && connected) {
 					setStreamConnected(false);
@@ -858,6 +941,10 @@ export function useMessages(
 	}, [
 		agentId,
 		sessionId,
+		session,
+		sessionMissing,
+		reconcileReceipts,
+		applyHistory,
 		processEvent,
 		restoreConversation,
 		scheduleUpdate,
@@ -1019,18 +1106,25 @@ export function useMessages(
 		) => {
 			if (!agentId || !sessionId) return;
 
-			// Restore the ref so continuation events (no REPLY_START)
-			// have a target.
-			currentReplyRef.current = msgsRef.current.find((m) => m.id === replyId) ?? null;
+			const reply = msgsRef.current.find((message) => message.id === replyId);
+			// Reject a card superseded between render and click.
+			if (toolCall.state !== 'asking' || !reply?.content.includes(toolCall)) {
+				throw new Error('This confirmation is no longer current.');
+			}
+			currentReplyRef.current = reply;
+			const answer = {
+				confirmed: confirm,
+				tool_call: toolCall,
+				rules: rules ?? null,
+				request_id: confirmationId(reply, toolCall.id),
+			};
 
 			const event: UserConfirmResultEvent = {
 				type: EventType.USER_CONFIRM_RESULT,
 				id: crypto.randomUUID(),
 				created_at: new Date().toISOString(),
 				reply_id: replyId,
-				confirm_results: [
-					{ confirmed: confirm, tool_call: toolCall, rules: rules ?? null },
-				],
+				confirm_results: [answer],
 			};
 
 			try {
@@ -1040,11 +1134,7 @@ export function useMessages(
 				) {
 					await optionsRef.current.sendRealtimeUserConfirm(event);
 				} else {
-					await chatApi.trigger({
-						agent_id: agentId,
-						session_id: sessionId,
-						input: event,
-					});
+					await postToolReceipt(agentId, sessionId, event);
 				}
 			} catch (e) {
 				setError(e as Error);
@@ -1054,95 +1144,166 @@ export function useMessages(
 		[agentId, sessionId],
 	);
 
+	const watchMemberReceipt = useCallback(
+		async (member: SubagentHitlEntry, requestId: string, signal: AbortSignal) => {
+			const { worker_session_id: sid, worker_agent_id: aid } = member;
+			while (!signal.aborted) {
+				try {
+					const history = await sessionApi.messages(sid, aid, undefined, {
+						signal,
+						silent: true,
+					});
+					if (signal.aborted) return;
+					reconcileReceipts(history.messages, sid);
+					if (!externalSubmissionsRef.current.has(requestId)) return;
+					let historyChanged = false;
+					for await (const update of sessionApi.streamEvents(
+						sid,
+						aid,
+						signal,
+						history.event_cursor,
+						undefined,
+						{
+							silent: true,
+							onHistoryStatus: (status) => {
+								historyChanged = status === 'changed';
+							},
+						},
+					)) {
+						if (signal.aborted) return;
+						processReceipt(update, sid);
+					}
+					if (historyChanged) continue;
+				} catch (error) {
+					if (error instanceof ApiError && error.status === 404) {
+						externalSubmissionsRef.current.get(requestId)?.reject(error);
+						return;
+					}
+				}
+				if (!signal.aborted) await new Promise((r) => setTimeout(r, 1000));
+			}
+		},
+		[processReceipt, reconcileReceipts],
+	);
+
 	const onExternalExecutionResult = useCallback(
-		async (event: ExternalExecutionResultEvent, onUnconfirmed?: (error: Error) => void) => {
+		async (
+			event: ExternalExecutionResultEvent,
+			member?: SubagentHitlEntry,
+			onUnconfirmed?: (error: Error) => void,
+		) => {
 			if (!agentId || !sessionId || activeSessionRef.current !== session) return;
+
+			const timeoutError = new Error(t('chat.externalExecution.unconfirmed'));
 			try {
-				if (
-					optionsRef.current?.isRealtimeAudioActive?.() &&
-					optionsRef.current.sendRealtimeExternalExecutionResult
-				) {
-					if (!streamConnected) throw new Error(t('chat.externalExecution.reconnecting'));
-					// Sending a DataChannel frame does not acknowledge its result.
-					// Register first so even an immediate SSE response is matched.
-					const receipt = new Promise<void>((resolve, reject) => {
-						let notice: Error | undefined;
-						const pendingResults = new Map(
-							event.execution_results.map((result) => [result.id, result] as const),
-						);
-						const ambiguousCalls = new Set<string>();
-						// An untagged legacy result stays ambiguous even after one attempt settles.
-						for (const previous of externalSubmissionsRef.current.values()) {
-							if (previous.replyId !== event.reply_id) continue;
-							for (const callId of pendingResults.keys()) {
-								if (previous.pendingResults.has(callId)) {
-									previous.ambiguousCalls.add(callId);
-									ambiguousCalls.add(callId);
-								}
+				const options = optionsRef.current;
+				const sendRealtime =
+					!member && options?.isRealtimeAudioActive?.()
+						? options.sendRealtimeExternalExecutionResult
+						: undefined;
+				if (sendRealtime && !streamConnected)
+					throw new Error(t('chat.externalExecution.reconnecting'));
+				// Both transports acknowledge acceptance on the session event stream.
+				const receipt = new Promise<void>((resolve, reject) => {
+					let notice: Error | undefined;
+					const pendingResults = new Map(
+						event.execution_results.map((result) => [result.id, result] as const),
+					);
+					const ambiguousCalls = new Set<string>();
+					// An untagged legacy result stays ambiguous even after one attempt settles.
+					for (const previous of externalSubmissionsRef.current.values()) {
+						if (
+							previous.sourceSession !== (member?.worker_session_id ?? sessionId) ||
+							previous.replyId !== event.reply_id
+						)
+							continue;
+						for (const callId of pendingResults.keys()) {
+							if (previous.pendingResults.has(callId)) {
+								previous.ambiguousCalls.add(callId);
+								ambiguousCalls.add(callId);
 							}
 						}
-						externalSubmissionsRef.current.set(event.id, {
-							replyId: event.reply_id,
-							pendingResults,
-							ambiguousCalls,
-							allowRetry: () => {
-								if (notice) return;
-								notice = new Error(t('chat.externalExecution.unconfirmed'));
-								setError(notice);
-								onUnconfirmed?.(notice);
-							},
-							finish: (issue) => {
-								if (notice)
-									setError((current) => (current === notice ? null : current));
-								if (issue === 'unconfirmed') {
-									toast.info(t('chat.externalExecution.unknownAnswer'), {
-										id: JSON.stringify([
-											'unknown-answer',
-											agentId,
-											sessionId,
-											event.reply_id,
-										]),
-									});
-								}
-								if (issue === 'rejected') {
-									const error = new Error(
-										t('chat.externalExecution.endedWithoutResult'),
-									);
-									toast.error(error.message, { id: event.id });
-									reject(error);
-								} else if (issue) reject(new UnacknowledgedToolSubmission(issue));
-								else resolve();
-							},
-							reject,
-						});
+					}
+					externalSubmissionsRef.current.set(event.id, {
+						realtime: !!sendRealtime,
+						replyId: event.reply_id,
+						sourceSession: member?.worker_session_id ?? sessionId,
+						pendingResults,
+						ambiguousCalls,
+						allowRetry: () => {
+							if (notice) return;
+							notice = new Error(t('chat.externalExecution.unconfirmed'));
+							setError(notice);
+							onUnconfirmed?.(notice);
+						},
+						finish: (issue) => {
+							if (notice)
+								setError((current) => (current === notice ? null : current));
+							if (issue === 'unconfirmed') {
+								toast.info(t('chat.externalExecution.unknownAnswer'), {
+									id: JSON.stringify([
+										'unknown-answer',
+										agentId,
+										sessionId,
+										event.reply_id,
+									]),
+								});
+							}
+							if (issue === 'rejected') {
+								const error = new Error(
+									t('chat.externalExecution.endedWithoutResult'),
+								);
+								toast.error(error.message, { id: event.id });
+								reject(error);
+							} else if (issue) reject(new UnacknowledgedToolSubmission(issue));
+							else resolve();
+						},
+						reject,
 					});
-					await Promise.all([
-						receipt,
-						optionsRef.current.sendRealtimeExternalExecutionResult({
-							...event,
-							metadata: { ...event.metadata, [EXTERNAL_REQUEST_ID]: event.id },
-						}),
-					]);
-				} else {
-					await chatApi.trigger({
-						agent_id: agentId,
-						session_id: sessionId,
-						input: event,
-					});
-				}
+				});
+				await waitForExternalReceipt(
+					receipt,
+					async (signal) => {
+						if (sendRealtime) {
+							return sendRealtime({
+								...event,
+								metadata: { ...event.metadata, [EXTERNAL_REQUEST_ID]: event.id },
+							});
+						}
+						if (member) void watchMemberReceipt(member, event.id, signal);
+						try {
+							await postToolReceipt(agentId, sessionId, event, member, {
+								signal,
+								silent: true,
+							});
+						} catch (error) {
+							// A lost response doesn't tell us whether the server accepted
+							// the result. Leave the receipt listener alive until the deadline.
+							if (
+								error instanceof ApiError &&
+								(error.status === 0 || error.status === 408 || error.status >= 500)
+							)
+								return;
+							throw error;
+						}
+					},
+					timeoutError,
+				);
 			} catch (e) {
 				if (
 					activeSessionRef.current === session &&
 					!(e instanceof UnacknowledgedToolSubmission)
-				)
+				) {
+					if (e === timeoutError) toast.error(timeoutError.message);
+					else if (e instanceof ApiError) toast.error(e.message);
 					setError(e as Error);
+				}
 				throw e;
 			} finally {
-				if (activeSessionRef.current === session)
-					externalSubmissionsRef.current.delete(event.id);
+				externalSubmissionsRef.current.delete(event.id);
 			}
 		},
-		[agentId, sessionId, session, streamConnected, t],
+		[agentId, sessionId, session, streamConnected, t, watchMemberReceipt],
 	);
 
 	/** Return a client-executed tool result and resume the parked reply. */
@@ -1152,14 +1313,17 @@ export function useMessages(
 			result: ClientExternalToolResult,
 			replyId: string,
 			onUnconfirmed?: (error: Error) => void,
+			member?: SubagentHitlEntry,
+			state: 'success' | 'interrupted' = 'success',
 		) => {
 			if (!agentId || !sessionId || activeSessionRef.current !== session) return;
 
-			currentReplyRef.current = msgsRef.current.find((msg) => msg.id === replyId) ?? null;
+			if (!member)
+				currentReplyRef.current = msgsRef.current.find((msg) => msg.id === replyId) ?? null;
 			const createdAt = new Date().toISOString();
-			const nativeResult =
-				toolCall.name === ASK_USER_TOOL_NAME ? parseAskUserResult(result) : null;
-			if (toolCall.name === ASK_USER_TOOL_NAME && !nativeResult) {
+			const isAnswer = toolCall.name === ASK_USER_TOOL_NAME && state === 'success';
+			const nativeResult = isAnswer ? parseAskUserResult(result) : null;
+			if (isAnswer && !nativeResult) {
 				throw new Error('Invalid AskUser answers');
 			}
 			const toolResult: ToolResultBlock = {
@@ -1179,7 +1343,7 @@ export function useMessages(
 						finished_at: createdAt,
 					},
 				],
-				state: 'success',
+				state,
 				metadata: nativeResult ?? {},
 				created_at: createdAt,
 				finished_at: createdAt,
@@ -1192,7 +1356,7 @@ export function useMessages(
 				execution_results: [toolResult],
 			};
 
-			await onExternalExecutionResult(event, onUnconfirmed);
+			await onExternalExecutionResult(event, member, onUnconfirmed);
 		},
 		[agentId, sessionId, session, onExternalExecutionResult],
 	);
@@ -1247,12 +1411,8 @@ export function useMessages(
 	 * Confirm or deny a tool call that a *team member* is awaiting,
 	 * from this leader view (design §3.6 — backend routing).
 	 *
-	 * The result is POSTed to the **leader** session (the
-	 * ``(agentId, sessionId)`` this hook is bound to), NOT the worker.
-	 * The backend resolves ``reply_id`` → worker session via the
-	 * leader's pending hash and forwards the event to the worker's
-	 * continuation. The client never addresses the worker directly —
-	 * ``entry.worker_*`` ids are used only for local dedup / clearing.
+	 * The leader endpoint routes the receipt to the worker. The worker's
+	 * tool selection supplies the definitions needed to resume its call.
 	 *
 	 * @param entry - The pending subagent HITL entry being resolved.
 	 * @param toolCall - The tool call block to confirm/deny.
@@ -1268,45 +1428,27 @@ export function useMessages(
 		) => {
 			if (!agentId || !sessionId) return;
 
+			const answer = {
+				confirmed: confirm,
+				tool_call: toolCall,
+				rules: rules ?? null,
+				request_id: entry.event.id,
+			};
 			const event: UserConfirmResultEvent = {
 				type: EventType.USER_CONFIRM_RESULT,
 				id: crypto.randomUUID(),
 				created_at: new Date().toISOString(),
 				reply_id: entry.reply_id, // worker's reply_id; backend maps it
-				confirm_results: [
-					{ confirmed: confirm, tool_call: toolCall, rules: rules ?? null },
-				],
+				confirm_results: [answer],
 			};
 
 			try {
-				// Post to the leader front door — backend routes to the
-				// worker session (§3.6). Do NOT address the worker here.
-				await chatApi.trigger({
-					agent_id: agentId,
-					session_id: sessionId,
-					input: event,
-				});
+				await postToolReceipt(agentId, sessionId, event, entry);
 			} catch (e) {
 				setError(e as Error);
 				// Rethrow so the card can re-enable itself and be retried.
 				throw e;
 			}
-
-			// Drop only the call just answered — an entry can carry several
-			// pending tool calls, and clearing the whole entry would take the
-			// unanswered siblings' cards down with it. The backend's clear
-			// event removes whatever is left.
-			setSubagentHitl((prev) =>
-				prev.flatMap((x) => {
-					if (hitlKey(x) !== hitlKey(entry)) return [x];
-					const remaining = (x.event.tool_calls ?? []).filter(
-						(tc) => tc.id !== toolCall.id,
-					);
-					return remaining.length > 0
-						? [{ ...x, event: { ...x.event, tool_calls: remaining } }]
-						: [];
-				}),
-			);
 		},
 		[agentId, sessionId],
 	);
@@ -1335,7 +1477,6 @@ export function useMessages(
 		send,
 		onUserConfirm,
 		onClientExternalToolResult,
-		onExternalExecutionResult,
 		onSubagentConfirm,
 		subagentHitl: ownsConversation ? subagentHitl : [],
 		abort,

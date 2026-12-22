@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """The unified agent class in AgentScope library."""
 import asyncio
-import base64
 import collections
 import inspect
 import json
@@ -11,13 +10,16 @@ import warnings
 from asyncio import Queue
 from collections.abc import Collection
 from copy import deepcopy
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from fnmatch import fnmatch
 from datetime import datetime
 from itertools import groupby
 from typing import (
     Any,
+    Awaitable,
+    Callable,
     AsyncGenerator,
+    AsyncIterator,
     Iterator,
     Sequence,
     List,
@@ -29,6 +31,17 @@ import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
+from ._tool_dispatch import (
+    check_dispatch_inputs,
+    dispatch_stream,
+    input_failure,
+)
+from ._tool_replay import (
+    close_unfinished_tool_calls,
+    interrupted_tool_events,
+    interrupt_running_results,
+    replayed_results,
+)
 from ._config import (
     ContextConfig,
     ReActConfig,
@@ -37,7 +50,13 @@ from ._config import (
     _validate_context_config_ratios,
 )
 from ..state import AgentState, ReplyContext
-from ._utils import _ToolCallBatch, Acting, Exit, Reasoning, _resolve_timezone
+from ..permission import PermissionContext, PermissionReviewer
+from ..permission._evidence import contains_authorization_media
+from ..permission._engine import ApprovalRecheck
+from ..permission._review import ReviewInstructions
+from ..permission.reviewer import ChatPermissionReviewer
+from ._utils import _ToolCallBatch, Acting, Exit, Reasoning
+from ._utils import _resolve_timezone, _stream_through_middleware
 from .._logging import logger
 from .._utils._common import (
     _generate_id,
@@ -76,6 +95,7 @@ from ..event import (
     UserInterruptEvent,
     HintBlockEvent,
 )
+from ..exception._tool import ExternalToolUnavailableError
 from ..exception import (
     AgentOrientedException,
     ContentBlockedError,
@@ -90,6 +110,7 @@ from ..model import (
     ChatModelBase,
     FinishedReason,
 )
+from ..state._state import ActingRewrite
 from ..message import (
     Msg,
     AssistantMsg,
@@ -120,6 +141,7 @@ from ..tool import (
 from ..permission import (
     PermissionBehavior,
     PermissionEngine,
+    PermissionMode,
     PermissionDecision,
     PermissionRule,
 )
@@ -166,6 +188,7 @@ class Agent:
         context_config: ContextConfig | None = None,
         react_config: ReActConfig | None = None,
         injection_config: InjectionConfig | None = None,
+        permission_reviewer: PermissionReviewer | None = None,
     ) -> None:
         """Initialize the agent class in AgentScope.
 
@@ -202,6 +225,9 @@ class Agent:
                 The runtime state injection config, which controls how the
                 time, (plan) tasks and context usage are injected into the
                 context to help the agent better reason and act.
+            permission_reviewer (`PermissionReviewer | None`, optional):
+                Independent reviewer for AUTO approvals. Defaults to an
+                isolated structured-output call using this agent's model.
         """
         self.name = name
         self._system_prompt = system_prompt
@@ -227,7 +253,16 @@ class Agent:
         self._validate_configs()
 
         # The permission engine
-        self._engine = PermissionEngine(self.state.permission_context)
+        self._engine = PermissionEngine(
+            self.state.effective_permission_context,
+            reviewer=permission_reviewer or ChatPermissionReviewer(model),
+            context_provider=lambda: self.state.effective_permission_context,
+            rule_context_provider=lambda: self.state.permission_context,
+            authorization_provider=lambda: {
+                "messages": self.state.context,
+                **self.state.permission_review_context(),
+            },
+        )
 
         # The offloader/workspace
         self.offloader = offloader
@@ -236,6 +271,7 @@ class Agent:
         # The Tool-related logics
         # ====================================================================
         self.toolkit = toolkit or Toolkit()
+        self._prepared_receipt: ExternalExecutionResultEvent | None = None
         # Built here rather than in ``_prepare_model_input``, so that the
         # registration can tell this agent's tool from a tool of the same
         # name, e.g. another agent sharing the toolkit
@@ -263,6 +299,11 @@ class Agent:
         self._check_permission_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_check_permission")
         ]
+        self._dispatch_guards = [
+            mw
+            for mw in middlewares
+            if mw.is_implemented("tool_dispatch_guard")
+        ]
         self._acting_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_acting")
         ]
@@ -271,6 +312,12 @@ class Agent:
         ]
         self._system_prompt_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_system_prompt")
+        ]
+        self._permission_prompt_middlewares = [
+            mw
+            for mw in middlewares
+            if mw.is_implemented("on_permission_prompt")
+            or mw.is_implemented("on_system_prompt")
         ]
         self._compress_context_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_compress_context")
@@ -766,6 +813,7 @@ class Agent:
             current_reply_usage = self._get_reply_usage()
 
             # Update the context and summary
+            self.state.retain_authorization(msgs_to_compress)
             self.state.summary = new_summary
             self.state.context = msgs_to_reserve
 
@@ -850,12 +898,21 @@ class Agent:
             ) and block.source.media_type.startswith("image/")
 
         # Collect all the image data blocks in chronological order, recorded
-        # as (container list, index, block, is_top_level, role)
-        images: list[tuple[list, int, DataBlock, bool, str]] = []
+        # with their container, replacement position and authorization source.
+        images: list[tuple[list, int, DataBlock, bool, str, bool]] = []
         for msg in self.state.context:
             for i, block in enumerate(msg.content):
                 if _is_image(block):
-                    images.append((msg.content, i, block, True, msg.role))
+                    images.append(
+                        (
+                            msg.content,
+                            i,
+                            block,
+                            True,
+                            msg.role,
+                            contains_authorization_media(msg, block),
+                        ),
+                    )
                 elif isinstance(block, ToolResultBlock) and isinstance(
                     block.output,
                     list,
@@ -863,16 +920,24 @@ class Agent:
                     for j, sub in enumerate(block.output):
                         if _is_image(sub):
                             images.append(
-                                (block.output, j, sub, False, msg.role),
+                                (block.output, j, sub, False, msg.role, False),
                             )
                 elif isinstance(block, HintBlock) and isinstance(
                     block.hint,
                     list,
                 ):
+                    authority = contains_authorization_media(msg, block)
                     for j, sub in enumerate(block.hint):
                         if _is_image(sub):
                             images.append(
-                                (block.hint, j, sub, False, msg.role),
+                                (
+                                    block.hint,
+                                    j,
+                                    sub,
+                                    False,
+                                    msg.role,
+                                    authority,
+                                ),
                             )
 
         n_exceed = len(images) - max_image_num
@@ -892,7 +957,11 @@ class Agent:
         # the replacements together to avoid partial modification on
         # interruption
         replacements: list[tuple[list, int, HintBlock | TextBlock]] = []
-        for container, idx, block, is_top_level, role in images[:n_exceed]:
+        removed_authority = False
+        for container, idx, block, is_top_level, role, authority in images[
+            :n_exceed
+        ]:
+            removed_authority |= authority
             url = ""
             if isinstance(block.source, URLSource):
                 url = str(block.source.url)
@@ -924,6 +993,8 @@ class Agent:
                 new_block = TextBlock(type="text", text=text)
             replacements.append((container, idx, new_block))
 
+        if removed_authority:
+            self.state.authorization_evidence_complete = False
         for container, idx, new_block in replacements:
             container[idx] = new_block
 
@@ -935,13 +1006,23 @@ class Agent:
     def interrupt_reply(
         state: AgentState,
         name: str,
-        **kwargs: Any,
+        *,
+        started_tool_ids: Collection[str] = (),
     ) -> Iterator[AgentEvent]:
         """Close pending calls, including results already opened by replay."""
         # Commit the entire batch before exposing the first event.
         events = [
-            *Agent._interrupt_running_results(state, name, resuming=False),
-            *Agent._interrupt_pending_reply(state, name, **kwargs),
+            *interrupt_running_results(state, name, resuming=False),
+            *close_unfinished_tool_calls(
+                state,
+                name,
+                started_tool_ids=started_tool_ids,
+            ),
+            ReplyEndEvent(
+                session_id=state.session_id,
+                reply_id=state.reply_id,
+                finished_reason=ReplyFinishedReason.INTERRUPTED,
+            ),
         ]
         yield from events
 
@@ -1033,24 +1114,18 @@ class Agent:
                         "inputs": inputs,
                         "structured_schema": structured_schema,
                     }
-
-                    async def next_handler(
-                        **kwargs: Any,
-                    ) -> AsyncGenerator[AgentEvent | Msg, None]:
-                        async with aclosing(
-                            execute_chain(
-                                index + 1,
-                                **{**input_kwargs, **kwargs},
-                            ),
-                        ) as stream:
-                            async for item in stream:
-                                yield item
-
                     async with aclosing(
-                        mw.on_reply(
-                            agent=self,
-                            input_kwargs=input_kwargs,
-                            next_handler=next_handler,
+                        _stream_through_middleware(
+                            lambda next_handler: mw.on_reply(
+                                agent=self,
+                                input_kwargs=input_kwargs,
+                                next_handler=next_handler,
+                            ),
+                            lambda **kwargs: execute_chain(
+                                index + 1,
+                                **kwargs,
+                            ),
+                            input_kwargs,
                         ),
                     ) as stream:
                         async for item in stream:
@@ -1065,75 +1140,6 @@ class Agent:
                 if isinstance(item, ReplyEndEvent):
                     self._receive_reply_end = True
                 yield item
-
-    @staticmethod
-    def _interrupt_running_results(
-        state: AgentState,
-        name: str,
-        *,
-        resuming: bool,
-    ) -> list[ToolResultTextDeltaEvent | ToolResultEndEvent]:
-        """Close replayed results without emitting another START."""
-        reply = state.get_reply_message(name)
-        if reply is None:
-            return []
-
-        running = {
-            result.id
-            for result in reply.get_content_blocks("tool_result")
-            if result.state == ToolResultState.RUNNING
-        }
-        events: list[ToolResultTextDeltaEvent | ToolResultEndEvent] = []
-        for call in state.get_unfinished_tool_calls(name):
-            if call.id not in running:
-                continue
-            # A restored local execution cannot be resumed or safely retried.
-            # Other external calls and confirmations are still awaiting input.
-            if resuming and call.state not in (
-                ToolCallState.PENDING,
-                ToolCallState.ALLOWED,
-            ):
-                continue
-            delta = ToolResultTextDeltaEvent(
-                reply_id=state.reply_id,
-                tool_call_id=call.id,
-                delta=(
-                    "<system-reminder>Tool execution was interrupted."
-                    "</system-reminder>"
-                    if resuming
-                    else "<system-reminder>The tool call has been interrupted "
-                    "by the user.</system-reminder>"
-                ),
-            )
-            end = ToolResultEndEvent(
-                reply_id=state.reply_id,
-                tool_call_id=call.id,
-                state=ToolResultState.INTERRUPTED,
-            )
-            reply.append_event(delta)
-            reply.append_event(end)
-            events.extend((delta, end))
-        return events
-
-    @staticmethod
-    def _interrupt_pending_reply(
-        state: AgentState,
-        name: str,
-        *,
-        started_tool_ids: Collection[str] = (),
-    ) -> Iterator[AgentEvent]:
-        """Close the current reply's unfinished tools and emit its end."""
-        reply_id = state.reply_id
-        yield from Agent._close_unfinished_tool_calls(
-            state,
-            name,
-            started_tool_ids=started_tool_ids,
-        )
-        yield ReplyEndEvent(
-            session_id=state.session_id,
-            reply_id=reply_id,
-            finished_reason=ReplyFinishedReason.INTERRUPTED,
-        )
 
     async def _close_failed_tool_calls(
         self,
@@ -1174,105 +1180,11 @@ class Agent:
                     call_id,
                     exc_info=True,
                 )
-        return self._close_unfinished_tool_calls(
+        return close_unfinished_tool_calls(
             self.state,
             self.name,
             started_tool_ids=open_tools.keys(),
             reply_failed=True,
-        )
-
-    @staticmethod
-    def _close_unfinished_tool_calls(
-        state: AgentState,
-        name: str,
-        *,
-        started_tool_ids: Collection[str] = (),
-        reply_failed: bool = False,
-    ) -> list[AgentEvent]:
-        """Close the whole batch before a consumer can stop at an event."""
-        cause = "a failure" if reply_failed else "the user"
-        interruption_message = (
-            "<system-reminder>The tool call has been interrupted by "
-            f"{cause}.</system-reminder>"
-        )
-        reply = state.get_reply_message(name)
-        if reply is None:
-            return []
-        pending: dict[str, ToolCallBlock] = {}
-        running: set[str] = set()
-        for block in reply.content:
-            if isinstance(block, ToolCallBlock):
-                pending[block.id] = block
-            elif isinstance(block, ToolResultBlock):
-                if (
-                    reply_failed
-                    and block.id in started_tool_ids
-                    and block.state == ToolResultState.RUNNING
-                ):
-                    running.add(block.id)
-                else:
-                    pending.pop(block.id, None)
-
-        events: list[AgentEvent] = []
-        for call in pending.values():
-            if reply_failed and call.state in (
-                ToolCallState.ASKING,
-                ToolCallState.SUBMITTED,
-            ):
-                continue
-            closing = Agent._interrupted_tool_events(
-                state.reply_id,
-                call,
-                interruption_message,
-                result_started=(
-                    call.state == ToolCallState.SUBMITTED
-                    or call.id in started_tool_ids
-                ),
-            )
-            for event in closing:
-                if call.id in running:
-                    reply.append_event(event)
-                events.append(event)
-            if call.id in running:
-                continue
-            state.append_context(
-                name,
-                [
-                    ToolResultBlock(
-                        id=call.id,
-                        name=call.name,
-                        output=interruption_message,
-                        state=ToolResultState.INTERRUPTED,
-                    ),
-                ],
-            )
-        return events
-
-    @staticmethod
-    def _interrupted_tool_events(
-        reply_id: str,
-        call: ToolCallBlock,
-        interruption_message: str,
-        *,
-        result_started: bool = False,
-    ) -> Iterator[AgentEvent]:
-        """Close a tool call in the event stream without executing it."""
-        if not result_started:
-            yield ToolResultStartEvent(
-                reply_id=reply_id,
-                tool_call_id=call.id,
-                tool_call_name=call.name,
-            )
-        call.state = ToolCallState.FINISHED
-        yield ToolResultTextDeltaEvent(
-            reply_id=reply_id,
-            tool_call_id=call.id,
-            delta=interruption_message,
-        )
-        yield ToolResultEndEvent(
-            reply_id=reply_id,
-            tool_call_id=call.id,
-            state=ToolResultState.INTERRUPTED,
         )
 
     def _interruption_events(
@@ -1294,6 +1206,7 @@ class Agent:
         )
 
     async def _reply_impl(  # pylint: disable=too-many-branches
+        # pylint: disable=too-many-statements
         self,
         inputs: Msg
         | list[Msg]
@@ -1330,6 +1243,27 @@ class Agent:
                     "schema is used instead.",
                 )
 
+            # ===================================================================
+            # Step 1: Checking agent input:
+            #  - if incoming event and agent is waiting for an event
+            #  - if event is None and agent is not waiting for an event
+            # ===================================================================
+            if event is not None and event.reply_id == self.state.reply_id:
+                # Receive cancellation redirected by the service before a
+                # continuation can apply a decision or execute a tool.
+                await asyncio.sleep(0)
+            if isinstance(event, ExternalExecutionResultEvent):
+                event = self.state.pending_external_results(self.name, event)
+                if event is None:
+                    message = self.state.get_reply_message(self.name)
+                    if message is not None:
+                        yield message
+                    return
+            pending = await self._parked_reply_updates(event)
+            if pending is not None:
+                for update in pending:
+                    yield update
+                return
             if isinstance(inputs, UserInterruptEvent):
                 if (
                     inputs.reply_id == self.state.reply_id
@@ -1339,15 +1273,6 @@ class Agent:
                         yield item
                 return
 
-            # ===================================================================
-            # Step 1: Checking agent input:
-            #  - if incoming event and agent is waiting for an event
-            #  - if event is None and agent is not waiting for an event
-            # ===================================================================
-            if event is not None:
-                # Receive cancellation redirected by the service before a
-                # continuation can apply a decision or execute a tool.
-                await asyncio.sleep(0)
             is_awaiting = await self._check_incoming_event(event)
 
             # ===================================================================
@@ -1500,24 +1425,24 @@ class Agent:
 
                             break_execution_for_hitl = False
                             break_execution_for_interruption = False
-                            async for evt in evt_generator:
-                                yield evt
-                                if isinstance(
-                                    evt,
-                                    (
-                                        RequireUserConfirmEvent,
-                                        RequireExternalExecutionEvent,
-                                    ),
-                                ):
-                                    break_execution_for_hitl = True
+                            async with aclosing(evt_generator):
+                                async for evt in evt_generator:
+                                    yield evt
+                                    if isinstance(
+                                        evt,
+                                        (
+                                            RequireUserConfirmEvent,
+                                            RequireExternalExecutionEvent,
+                                        ),
+                                    ):
+                                        break_execution_for_hitl = True
 
-                                elif (
-                                    isinstance(evt, ToolResultEndEvent)
-                                    and evt.state
-                                    == ToolResultState.INTERRUPTED
-                                ):
-                                    # Handle the interruption event
-                                    break_execution_for_interruption = True
+                                    elif (
+                                        isinstance(evt, ToolResultEndEvent)
+                                        and evt.state
+                                        == ToolResultState.INTERRUPTED
+                                    ):
+                                        break_execution_for_interruption = True
 
                             if break_execution_for_interruption:
                                 raise asyncio.CancelledError()
@@ -2071,9 +1996,7 @@ class Agent:
                 content = list(completed_response.content)
                 if reason == FinishedReason.CONTENT_FILTER:
                     content = [
-                        b
-                        for b in content
-                        if not isinstance(b, ToolCallBlock)
+                        b for b in content if not isinstance(b, ToolCallBlock)
                     ]
                 self._save_to_context(content, completed_response.usage)
 
@@ -2112,7 +2035,7 @@ class Agent:
             )
             for call_id, name in started_tools.items():
                 call = ToolCallBlock(id=call_id, name=name, input="")
-                for event in self._interrupted_tool_events(
+                for event in interrupted_tool_events(
                     self.state.reply_id,
                     call,
                     detail,
@@ -2150,7 +2073,7 @@ class Agent:
                 else "Tool call truncated at the model output limit."
             )
             for call, diagnostic in zip(calls, diagnostics):
-                for event in self._interrupted_tool_events(
+                for event in interrupted_tool_events(
                     self.state.reply_id,
                     call,
                     detail,
@@ -2198,6 +2121,42 @@ class Agent:
                 usage=self._get_reply_usage(),
                 finished_reason=ReplyFinishedReason.COMPLETED,
             )
+
+    async def _parked_reply_updates(
+        self,
+        event: UserConfirmResultEvent
+        | UserInterruptEvent
+        | ExternalExecutionResultEvent
+        | None,
+    ) -> list[RequireUserConfirmEvent | Msg] | None:
+        """Return parked reply updates, or None to process the input."""
+        message = self.state.get_reply_message(self.name)
+        if event is not None and event.reply_id != self.state.reply_id:
+            return [message] if message else []
+        if isinstance(
+            event,
+            (UserInterruptEvent, ExternalExecutionResultEvent),
+        ):
+            return None
+        if event is not None:
+            status = self.state.confirmation_status(self.name, event)
+            if status == "stale":
+                return [message] if message else []
+            if status != "reissue":
+                return None
+        if message is None:
+            return None
+        prompts = RequireUserConfirmEvent.reissue_missing(message)
+        for prompt in prompts:
+            (call,) = prompt.tool_calls
+            try:
+                tool, _ = await self._resolve_tool_call(call)
+            except AgentOrientedException:
+                continue
+            self.state.reply_context.approval_for(
+                call.id,
+            ).confirmation_target = tool.confirmation_identity()
+        return [*prompts, message] if prompts else None
 
     async def _check_incoming_event(
         self,
@@ -2257,85 +2216,117 @@ class Agent:
             extra_ids = set(
                 _.tool_call.id for _ in event.confirm_results
             ) - set(awaiting_confirmations)
+            message = self.state.get_reply_message(self.name)
+            if message:
+                extra_ids.difference_update(
+                    call.id
+                    for call in message.get_content_blocks("tool_call")
+                    if call.state
+                    in (
+                        ToolCallState.FINISHED,
+                        ToolCallState.SUBMITTED,
+                    )
+                )
             if extra_ids:
                 raise ValueError(
                     f"Received UserConfirmResultEvent with tool call ids "
                     f"{extra_ids} that are not waiting for confirmation.",
                 )
 
-        if isinstance(event, ExternalExecutionResultEvent):
-            if not awaiting_external_executions:
-                raise ValueError(
-                    f"Agent is not waiting for external execution result, "
-                    f"but received ExternalExecutionResultEvent: {event}",
-                )
-
-            extra_ids = set(_.id for _ in event.execution_results) - set(
-                awaiting_external_executions,
-            )
-            if extra_ids:
-                raise ValueError(
-                    f"Received ExternalExecutionResultEvent with tool call "
-                    f"ids {extra_ids} that are not waiting for external "
-                    f"execution results.",
-                )
-
         return event is not None
 
-    @staticmethod
-    def _remaining_tool_output(
-        previous: ToolResultBlock,
-        result: ToolResultBlock,
-    ) -> list[TextBlock | DataBlock]:
-        """Return the part of a full receipt missing from the replay."""
+    async def _resolve_tool_call(
+        self,
+        tool_call: ToolCallBlock,
+    ) -> tuple[ToolBase, dict]:
+        """Resolve and validate the arguments used for execution and grants."""
+        # Check if the tool is available
+        tool = await self.toolkit.check_tool_available(
+            tool_call.name,
+            self.state.tool_context.activated_groups,
+        )
 
-        def blocks(value: ToolResultBlock) -> list[TextBlock | DataBlock]:
-            if isinstance(value.output, str):
-                return [TextBlock(text=value.output)]
-            # Replay joins adjacent text deltas across chunk boundaries.
-            chunk = ToolChunk(content=value.output)
-            return ToolResponse().append_chunk(chunk).content
+        # Try to parse the input with the tool schema
+        parsed_input = _json_loads_with_repair(
+            tool_call.input,
+            tool.input_schema,
+        )
 
-        prefix = blocks(previous)
-        output = blocks(result)
-        remaining: list[TextBlock | DataBlock] = []
-        for i, old in enumerate(prefix):
-            new = output[i] if i < len(output) else None
-            if isinstance(old, TextBlock) and isinstance(new, TextBlock):
-                if old.text == new.text:
-                    continue
-                if i == len(prefix) - 1 and new.text.startswith(old.text):
-                    new.text = new.text[len(old.text) :]
-                    remaining.append(new)
-                    continue
-            elif (
-                isinstance(old, DataBlock)
-                and isinstance(new, DataBlock)
-                and old.id == new.id
-                and old.name == new.name
+        # Validate the parsed input with the tool schema
+        # TODO: Maybe some logic to mix the validation error in runtime
+        try:
+            jsonschema.validate(parsed_input, tool.input_schema)
+            if isinstance(tool, AskUser):
+                # JSON Schema omits the model's uniqueness validators.
+                AskUserParams.model_validate(parsed_input)
+        except jsonschema.ValidationError as e:
+            raise AgentOrientedException(
+                f"Input validation failed for tool '{tool_call.name}': "
+                f"{e.message} (at {e.json_path})",
+            ) from e
+        except ValidationError as e:
+            raise AgentOrientedException(
+                f"Input validation failed for tool '{tool_call.name}': "
+                f"{e}",
+            ) from e
+        except Exception as e:
+            raise AgentOrientedException(
+                f"Input schema evaluation failed for tool "
+                f"'{tool_call.name}': {e}",
+            ) from e
+        return tool, parsed_input
+
+    async def _confirmed_rule_target(
+        self,
+        call: ToolCallBlock,
+        confirmation_target: str | None,
+    ) -> ToolBase | None:
+        """Find the current tool if it still matches the card."""
+        try:
+            target, _ = await self._resolve_tool_call(call)
+        except AgentOrientedException:
+            return None
+        if target.confirmation_identity() == confirmation_target:
+            return target
+        return None
+
+    async def _check_external_result(self, result: ToolResultBlock) -> None:
+        """Apply the dispatched contract or the tool's custom validator."""
+        approval = self.state.reply_context.tool_approvals.get(result.id)
+        if (
+            approval is not None
+            and approval.external_result_schema is not None
+        ):
+            if (
+                result.state == ToolResultState.SUCCESS
+                and approval.external_result_schema
             ):
-                if old.source == new.source:
-                    continue
-                if (
-                    isinstance(old.source, Base64Source)
-                    and isinstance(new.source, Base64Source)
-                    and old.source.media_type == new.source.media_type
-                ):
-                    # Same-ID fragments can have independent Base64 padding.
-                    seen = base64.b64decode(old.source.data, validate=True)
-                    full = base64.b64decode(new.source.data, validate=True)
-                    if full.startswith(seen):
-                        if len(full) > len(seen):
-                            new.source.data = base64.b64encode(
-                                full[len(seen) :],
-                            ).decode("ascii")
-                            remaining.append(new)
-                        continue
-            raise ValueError(
-                f"Replayed output for {result.id} must be a prefix of "
-                "the external execution result.",
-            )
-        return remaining + output[len(prefix) :]
+                jsonschema.validate(
+                    result.metadata,
+                    approval.external_result_schema,
+                )
+            return
+        tool = await self.toolkit.get_tool(result.name)
+        if tool is None and result.name == AskUser.name:
+            tool = AskUser()
+        if tool is None or not tool.is_external_tool:
+            raise ExternalToolUnavailableError(result.name)
+        await tool.check_external_result(result)
+
+    async def prepare_external_results(
+        self,
+        event: ExternalExecutionResultEvent,
+    ) -> None:
+        """Validate a pending batch before a service acknowledges it."""
+        self._prepared_receipt = None
+        # Isolate the checked values from edits by the caller or middleware.
+        receipt = event.model_copy(deep=True)
+        message = self.state.get_reply_message(self.name)
+        if message is not None:
+            replayed_results(message, receipt.execution_results)
+        for result in receipt.execution_results:
+            await self._check_external_result(result)
+        self._prepared_receipt = receipt
 
     async def _handle_incoming_event(
         self,
@@ -2367,72 +2358,70 @@ class Agent:
             return
 
         if isinstance(event, UserConfirmResultEvent):
-            # The confirmed tool calls
-            confirmed_tool_calls = {
-                _.tool_call.id: _ for _ in event.confirm_results
-            }
-
-            # Update the state with the confirmed tool calls
-            for tool_call in last_msg.get_content_blocks("tool_call"):
-                if len(confirmed_tool_calls) == 0:
-                    break
-
-                if tool_call.id in confirmed_tool_calls:
-                    confirmation = confirmed_tool_calls[tool_call.id]
-                    if confirmation.confirmed:
-                        # Update state and wait for execution in the next step
-                        self._update_tool_call_state(
-                            tool_call.id,
-                            ToolCallState.ALLOWED,
+            for tool_call, confirmation in event.matching_results(last_msg):
+                if confirmation.confirmed:
+                    approval = self.state.reply_context.approval_for(
+                        tool_call.id,
+                    )
+                    if confirmation.rules:
+                        target = await self._confirmed_rule_target(
+                            confirmation.tool_call,
+                            approval.confirmation_target,
                         )
-
-                        # Update name and  input in case user modification is
-                        # allowed
-                        tool_call.name = confirmation.tool_call.name
-                        tool_call.input = confirmation.tool_call.input
-
-                        # Update the permission rule if accepted
-                        if confirmation.rules:
-                            for rule in confirmation.rules:
-                                self._engine.add_rule(rule)
-
-                    else:
-                        # Update the state to deny and handling
-                        async for evt in self._handle_error_tool_call(
+                        if last_msg is not self.state.get_reply_message(
+                            self.name,
+                        ) or not confirmation.answers(
                             tool_call,
-                            message=(
-                                "<system-reminder>The execution of tool "
-                                f'"{tool_call.name}" is denied by user!'
-                                "</system-reminder>"
-                            ),
-                            state=ToolResultState.DENIED,
+                            last_msg.confirmation_request(tool_call.id),
                         ):
-                            yield evt
+                            continue
+                        if target is not None:
+                            self._engine.add_confirmed_rules(
+                                target,
+                                confirmation.rules,
+                            )
+                    # Update state and wait for execution in the next step
+                    approval.user_confirmed = True
+                    self._update_tool_call_state(
+                        tool_call.id,
+                        ToolCallState.ALLOWED,
+                    )
 
-                    # Delete for quick lookup and later processing
-                    confirmed_tool_calls.pop(tool_call.id)
+                    # Update name and  input in case user modification is
+                    # allowed
+                    tool_call.name = confirmation.tool_call.name
+                    tool_call.input = confirmation.tool_call.input
+
+                else:
+                    self._update_tool_call_state(
+                        tool_call.id,
+                        ToolCallState.FINISHED,
+                    )
+                    # Record the denied result.
+                    async for evt in self._handle_error_tool_call(
+                        tool_call,
+                        message=(
+                            "<system-reminder>The execution of tool "
+                            f'"{tool_call.name}" is denied by user!'
+                            "</system-reminder>"
+                        ),
+                        state=ToolResultState.DENIED,
+                    ):
+                        yield evt
 
         elif isinstance(event, ExternalExecutionResultEvent):
-            # Replayed replies already contain a block for each START.
-            running = {
-                block.id: (index, block)
-                for index, block in enumerate(last_msg.content)
-                if isinstance(block, ToolResultBlock)
-                and block.state == ToolResultState.RUNNING
-            }
-            # Reject conflicting prefixes before emitting any batch results.
-            remaining = {
-                result.id: self._remaining_tool_output(
-                    running[result.id][1],
-                    result,
-                )
-                for result in event.execution_results
-                if result.id in running and running[result.id][1].output
-            }
-            for tool_result in event.execution_results:
-                tool = await self.toolkit.get_tool(tool_result.name)
-                if tool is not None:
-                    await tool.check_external_result(tool_result)
+            receipt = self._prepared_receipt
+            self._prepared_receipt = None
+            prepared = receipt is not None and event == receipt
+            results = (
+                receipt.execution_results
+                if prepared
+                else event.execution_results
+            )
+            running, remaining = replayed_results(last_msg, results)
+            for tool_result in results:
+                if not prepared:
+                    await self._check_external_result(tool_result)
 
                 # Correlate requested receipts after validating tool metadata.
                 if event.metadata.get(_EXTERNAL_REQUEST_ID) == event.id:
@@ -2451,29 +2440,30 @@ class Agent:
                 ):
                     yield evt
 
+                if tool_result.id in running:
+                    index, _ = running[tool_result.id]
+                    last_msg.content[index] = tool_result
+                else:
+                    self._save_to_context([tool_result])
+                self._update_tool_call_state(
+                    tool_result.id,
+                    ToolCallState.FINISHED,
+                )
+                message = self.state.get_reply_message(self.name)
+                if message is not None:
+                    message.record_external_receipt(tool_result.id, event.id)
                 yield ToolResultEndEvent(
                     reply_id=self.state.reply_id,
                     tool_call_id=tool_result.id,
                     state=tool_result.state,
                     metadata=tool_result.metadata,
-                )
-
-                if tool_result.id not in running:
-                    self._save_to_context([tool_result])
-                else:
-                    index, _ = running[tool_result.id]
-                    last_msg.content[index] = tool_result
-
-                # Update the state according to the execution result state
-                self._update_tool_call_state(
-                    tool_result.id,
-                    ToolCallState.FINISHED,
+                    external_request_id=event.id,
                 )
 
         else:
             raise ValueError(f"Invalid event type: {event}")
         # Close replayed local calls before counting the resumed round.
-        for evt in self._interrupt_running_results(
+        for evt in interrupt_running_results(
             self.state,
             self.name,
             resuming=True,
@@ -2509,8 +2499,8 @@ class Agent:
                         f"tool results or thinking blocks.",
                     )
 
+            removed_authority = False
             for msg in copied_msgs:
-                # Handle the unsupported input data
                 supported = self.model.formatter.supported_input_media_types
                 for i, block in enumerate(msg.content):
                     if not isinstance(block, DataBlock) or any(
@@ -2541,10 +2531,13 @@ class Agent:
                             f"{name}is attached with media type "
                             f"'{block.source.media_type}'.</system-reminder>"
                         )
+                    if contains_authorization_media(msg, block):
+                        removed_authority = True
                     msg.content[i] = TextBlock(type="text", text=text)
 
-            # Publish together after all preparation succeeds. Other
-            # observations can arrive while the offloader is running.
+            # Commit evidence and messages only after all offloads succeed.
+            if removed_authority:
+                self.state.authorization_evidence_complete = False
             self.state.context.extend(copied_msgs)
 
     async def _batch_tool_calls(
@@ -2620,24 +2613,21 @@ class Agent:
             | CustomEvent`:
                 The events generated during the execution of the tool calls.
         """
-        break_execution = False
         for tool_call in tool_calls:
-            async for evt in self._execute_tool_call(tool_call):
-                yield evt
-                if isinstance(
-                    evt,
-                    (
-                        RequireUserConfirmEvent,
-                        RequireExternalExecutionEvent,
-                    ),
-                ) or (
-                    isinstance(evt, ToolResultEndEvent)
-                    and evt.state == ToolResultState.INTERRUPTED
-                ):
-                    break_execution = True
-                    break
-            if break_execution:
-                break
+            async with aclosing(self._execute_tool_call(tool_call)) as stream:
+                async for evt in stream:
+                    yield evt
+                    if isinstance(
+                        evt,
+                        (
+                            RequireUserConfirmEvent,
+                            RequireExternalExecutionEvent,
+                        ),
+                    ) or (
+                        isinstance(evt, ToolResultEndEvent)
+                        and evt.state == ToolResultState.INTERRUPTED
+                    ):
+                        return
 
     async def _execute_concurrent_tool_calls(
         self,
@@ -2652,24 +2642,11 @@ class Agent:
         | CustomEvent,
         None,
     ]:
-        """Execute the given tool calls concurrently and yield the events.
+        """Execute concurrent calls and collect failures after all finish.
 
-        All tool calls are executed concurrently. If one or more tool calls
-        fail, the remaining ones are **not** cancelled and will run to
-        completion. After all tool calls finish, every exception is collected
-        and re-raised together as an :py:exc:`ExceptionGroup` so the caller
-        can inspect each failure individually.
-
-        The event stream is guaranteed to be complete: the loop exits only
-        after a sentinel value placed by the gather task is received, which
-        means every ``queue.put`` from every worker has already finished
-        before the generator returns.
-
-        If the caller task is cancelled from outside, the concurrent worker
-        tasks are cancelled explicitly (to avoid orphan tasks), any events
-        already queued by the workers (including interruption chunks emitted
-        by ``toolkit.call_tool`` when it catches ``CancelledError``) are
-        flushed to the caller before re-raising ``CancelledError``.
+        Each worker waits until the consumer advances past its result start.
+        Cancelling the batch drains queued interruption events, while closing
+        the stream cancels the workers without emitting further events.
 
         Args:
             tool_calls (`list[ToolCallBlock]`):
@@ -2696,11 +2673,7 @@ class Agent:
                 raised an ordinary exception. Each individual exception is
                 included in the group.
         """
-        # A sentinel object that signals all worker tasks have finished and
-        # all events have already been put into the queue.
         sentinel = object()
-
-        # Create a queue to collect events from all concurrent workers.
         queue: Queue = Queue()
 
         # Batch-shared accumulator for confirmation de-duplication: the
@@ -2712,13 +2685,7 @@ class Agent:
         kept_rules: list[PermissionRule] = []
 
         async def _run_all() -> list[BaseException | None]:
-            """Run all tool calls concurrently and push the sentinel when done.
-
-            Returns:
-                `list[BaseException | None]`:
-                    One entry per tool call. Each entry is either ``None``
-                    (success) or the exception raised by that tool call.
-            """
+            """Return one outcome per call and signal the end of the queue."""
             # return_exceptions=True keeps all tasks running even when some
             # fail, and returns exceptions as values instead of re-raising.
             results = await asyncio.gather(
@@ -2730,7 +2697,7 @@ class Agent:
             )
             # The sentinel is placed AFTER gather returns, which guarantees
             # that every queue.put inside _into_queue has already completed.
-            await queue.put(sentinel)
+            await queue.put((sentinel, None))
             return results  # type: ignore[return-value]
 
         gather_task = asyncio.create_task(_run_all())
@@ -2738,20 +2705,26 @@ class Agent:
         try:
             # Drain the queue until the sentinel is encountered.
             while True:
-                event = await queue.get()
+                event, resume = await queue.get()
                 if event is sentinel:
                     break
                 yield event
-        except asyncio.CancelledError:
-            # Cancel the gather tasks, which will be handled within the toolkit
+                if inspect.isasyncgen(resume):
+                    # Recheck at delivery, keeping the request next to START.
+                    async with aclosing(resume):
+                        async for result in resume:
+                            yield result
+                elif resume is not None:
+                    resume.set()
+        except BaseException as exc:
+            # A failed client handoff must not strand local workers at START.
             gather_task.cancel()
-            try:
-                await gather_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(gather_task, return_exceptions=True)
+            if not isinstance(exc, asyncio.CancelledError):
+                raise
             while True:
                 try:
-                    event = queue.get_nowait()
+                    event, _ = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
                 if event is sentinel:
@@ -2789,34 +2762,33 @@ class Agent:
         queue: Queue,
         kept_rules: list[PermissionRule] | None = None,
     ) -> None:
-        """Execute a single tool call and forward every event into *queue*.
-
-        Args:
-            tool_call (`ToolCallBlock`):
-                The tool call to execute.
-            queue (`Queue`):
-                The shared async queue that collects events from all
-                concurrent workers.
-            kept_rules (`list[PermissionRule] | None`, defaults to `None`):
-                The batch-shared accumulator of already-surfaced suggested
-                rules, forwarded to :meth:`_execute_tool_call` for
-                confirmation de-duplication within the concurrent batch.
-        """
-        async for evt in self._execute_tool_call(tool_call, kept_rules):
-            await queue.put(evt)
+        """Queue local events and let the consumer dispatch external calls."""
+        stream = self._execute_tool_call(tool_call, kept_rules, queue)
+        async with aclosing(stream):
+            async for evt in stream:
+                # A local tool cannot execute until START has been consumed.
+                resume = None
+                if isinstance(evt, ToolResultStartEvent):
+                    resume = asyncio.Event()
+                await queue.put((evt, resume))
+                if resume is not None:
+                    await resume.wait()
 
     async def _check_permission(
         self,
         tool_call: ToolCallBlock,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        dispatch_rechecks: list[ApprovalRecheck] | None = None,
+        *,
+        at_dispatch: bool = False,
     ) -> PermissionDecision:
         """Run permission checking through the middleware onion.
 
         The middleware chain receives copies of the tool call and tool input;
-        changes to these copies do not alter the eventual tool invocation. A
-        call already allowed by user confirmation still traverses the
-        middleware chain, but skips re-evaluation by the built-in engine.
+        AUTO and final dispatch check the validated invocation even if
+        middleware forwards a different preview. Human confirmation still
+        traverses middleware and the engine's current hard restrictions.
 
         Args:
             tool_call (`ToolCallBlock`):
@@ -2836,25 +2808,45 @@ class Agent:
                 tool_call,
                 tool,
                 tool_input,
+                dispatch_rechecks,
             )
 
         # Copy so middleware cannot mutate what the agent consumes later.
-        tool_call = deepcopy(tool_call)
-        tool_input = deepcopy(tool_input)
+        validated = (
+            tool_call.model_copy(deep=True),
+            tool,
+            deepcopy(tool_input),
+        )
+
+        rechecks: list[ApprovalRecheck] = []
+        engine_allowed = False
+
+        def current_policy() -> PermissionContext:
+            if self._engine.context_provider:
+                return self._engine.context_provider()
+            return self.state.effective_permission_context
+
+        policy_before = current_policy().model_copy(deep=True)
 
         async def execute_chain(
             index: int = 0,
-            tool_call: ToolCallBlock = tool_call,
+            tool_call: ToolCallBlock = deepcopy(tool_call),
             tool: ToolBase = tool,
-            tool_input: dict[str, Any] = tool_input,
+            tool_input: dict[str, Any] = deepcopy(tool_input),
         ) -> PermissionDecision:
             """Execute the check_permission middleware chain."""
+            nonlocal engine_allowed
             if index >= len(self._check_permission_middlewares):
-                return await self._check_permission_impl(
+                if at_dispatch or current_policy().mode == PermissionMode.AUTO:
+                    tool_call, tool, tool_input = validated
+                result = await self._check_permission_impl(
                     tool_call,
                     tool,
                     tool_input,
+                    rechecks,
                 )
+                engine_allowed = result.behavior == PermissionBehavior.ALLOW
+                return result
 
             mw = self._check_permission_middlewares[index]
             input_kwargs = {
@@ -2875,31 +2867,98 @@ class Agent:
                 next_handler=next_handler,
             )
 
-        return await execute_chain()
+        async def recheck_grant(
+            grant: PermissionDecision,
+        ) -> PermissionDecision:
+            """Recheck policy without consuming an application grant twice."""
+            if policy_before != current_policy():
+                return await self._check_permission(
+                    *validated,
+                    at_dispatch=True,
+                )
+            if engine_allowed:
+                live = await self._check_permission_impl(*validated)
+                if live.behavior != PermissionBehavior.ALLOW:
+                    return live
+                return grant
+            # An application may resolve a soft ASK or skip the engine.
+            return await check_hard_limits(grant)
+
+        async def check_hard_limits(
+            grant: PermissionDecision,
+        ) -> PermissionDecision:
+            """An application grant never overrides a hard denial."""
+            current = await self._engine.check_permission(
+                validated[1],
+                validated[2],
+                confirmed=True,
+            )
+            if current.behavior == PermissionBehavior.DENY:
+                return current
+            return grant
+
+        decision = await execute_chain()
+        if not rechecks and decision.behavior == PermissionBehavior.ALLOW:
+            if at_dispatch:
+                return await check_hard_limits(decision)
+            if dispatch_rechecks is not None:
+                rechecks.append(ApprovalRecheck(recheck_grant))
+        if dispatch_rechecks is not None:
+            dispatch_rechecks.extend(rechecks)
+            return decision
+        if decision.behavior == PermissionBehavior.ALLOW:
+            for recheck in rechecks:
+                decision = await recheck(decision)
+                if decision.behavior != PermissionBehavior.ALLOW:
+                    break
+        return decision
 
     async def _check_permission_impl(
         self,
         tool_call: ToolCallBlock,
         tool: ToolBase,
         tool_input: dict[str, Any],
+        rechecks: list[ApprovalRecheck] | None = None,
     ) -> PermissionDecision:
         """Core permission resolution, wrapped by ``on_check_permission``.
 
-        A call already allowed by user confirmation short-circuits to ALLOW;
-        otherwise the built-in engine evaluates the tool and its input. See
+        User confirmation skips approval, but never current hard policy. See
         :meth:`_check_permission` for the argument and return semantics.
         """
-        if tool_call.state == ToolCallState.ALLOWED:
-            return PermissionDecision(
-                behavior=PermissionBehavior.ALLOW,
-                message="Already allowed by user confirmation.",
-            )
-        return await self._engine.check_permission(tool, tool_input)
+        return await self._engine.check_permission(
+            tool,
+            tool_input,
+            messages=self.state.context,
+            instructions=self._get_permission_instructions,
+            confirmed=self.state.reply_context.has_user_confirmation(
+                tool_call,
+            ),
+            rechecks=rechecks,
+        )
+
+    async def _guard_inputs(
+        self,
+        decision: PermissionDecision,
+        guards: AsyncExitStack,
+    ) -> tuple[PermissionDecision, list[Callable[[], bool]]]:
+        """Keep the input guards active across the final policy lookup."""
+        try:
+            async with asyncio.timeout(self._engine.review_timeout):
+                checks = [
+                    await guards.enter_async_context(
+                        mw.tool_dispatch_guard(self),
+                    )
+                    for mw in self._dispatch_guards
+                ]
+        except Exception as exc:
+            return input_failure(self.state, decision, exc), []
+        return decision, checks
 
     async def _execute_tool_call(
         self,
         tool_call: ToolCallBlock,
         kept_rules: list[PermissionRule] | None = None,
+        queue: Queue | None = None,
     ) -> AsyncGenerator[
         RequireUserConfirmEvent
         | RequireExternalExecutionEvent
@@ -2910,84 +2969,14 @@ class Agent:
         | CustomEvent,
         None,
     ]:
-        """Execute a single tool call with permission checking and context
-        management.
+        """Approve one call and recheck it after the consumer handles START.
 
-        This method handles the full tool call lifecycle: input validation,
-        permission checking, event emission, and context writes.  The raw
-        tool execution (``toolkit.call_tool``) is delegated to
-        :meth:`_acting`, which is the hook point for ``on_acting``
-        middleware.
-
-        Args:
-            tool_call (`ToolCallBlock`):
-                The tool call block to be executed.
-            kept_rules (`list[PermissionRule] | None`, defaults to `None`):
-                A batch-scoped, shared accumulator of the suggested rules
-                already surfaced by earlier confirmations in the same
-                concurrent batch. Passed only by
-                :meth:`_execute_concurrent_tool_calls`; when provided, a
-                non-safety ASK whose invocation is already covered by an
-                accumulated rule is de-duplicated (left ``PENDING`` and
-                not surfaced again). ``None`` disables de-duplication
-                (e.g. sequential execution, which already parks at the
-                first ASK).
-
-        Yields:
-            `RequireUserConfirmEvent \
-            | RequireExternalExecutionEvent \
-            | ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent \
-            | CustomEvent`:
-                The events generated during the tool call execution.
+        Concurrent workers share suggested rules for prompt deduplication
+        and queue external handoffs for dispatch by the event consumer.
         """
-        # ===================================================================
-        # Step 1: Check and parse the tool call input:
-        #  - if failed, directly return the error message to the agent
-        #  - if success, continue to permission checking and tool execution
-        # ===================================================================
         try:
-            # Check if the tool is available
-            tool = await self.toolkit.check_tool_available(
-                tool_call.name,
-                self.state.tool_context.activated_groups,
-            )
+            tool, parsed_input = await self._resolve_tool_call(tool_call)
 
-            # Try to parse the input with the tool schema
-            parsed_input = _json_loads_with_repair(
-                tool_call.input,
-                tool.input_schema,
-            )
-
-            # Validate the parsed input with the tool schema
-            # TODO: Maybe some logic to mix the validation error in runtime
-            try:
-                jsonschema.validate(parsed_input, tool.input_schema)
-                if isinstance(tool, AskUser):
-                    # JSON Schema omits the model's uniqueness validators.
-                    AskUserParams.model_validate(parsed_input)
-            except jsonschema.ValidationError as e:
-                raise AgentOrientedException(
-                    f"Input validation failed for tool '{tool_call.name}': "
-                    f"{e.message} (at {e.json_path})",
-                ) from e
-            except ValidationError as e:
-                raise AgentOrientedException(
-                    f"Input validation failed for tool '{tool_call.name}': "
-                    f"{e}",
-                ) from e
-            except Exception as e:
-                raise AgentOrientedException(
-                    f"Input schema evaluation failed for tool "
-                    f"'{tool_call.name}': {e}",
-                ) from e
-
-        # The exceptions that
-        #  - cannot found tool
-        #  - tool not available
-        #  - input parsing failure
         except AgentOrientedException as e:
             async for evt in self._handle_error_tool_call(
                 tool_call,
@@ -2998,19 +2987,277 @@ class Agent:
 
             return
 
-        # ===================================================================
-        # Step 2: Check permission by toolkit and permission engine
-        # ===================================================================
+        reply = self.state.reply_context
+        approval = reply.tool_approvals.get(tool_call.id)
+        if (
+            approval is not None
+            and reply.has_user_confirmation(tool_call)
+            and approval.confirmation_target != tool.confirmation_identity()
+        ):
+            approval.user_confirmed = False
+            self._update_tool_call_state(tool_call.id, ToolCallState.PENDING)
+        invocation = tool_call.model_copy(
+            update={
+                "name": tool.name,
+                "input": json.dumps(parsed_input, ensure_ascii=False),
+            },
+        )
+        was_confirmed = self.state.reply_context.has_user_confirmation(
+            invocation,
+        )
+        identity = tool.approval_identity()
+        rechecks: list[ApprovalRecheck] = []
         decision = await self._check_permission(
             tool_call,
             tool,
             parsed_input,
+            rechecks,
         )
 
-        # ===================================================================
-        # Step 3: Handle the permission and execute the tool call if allowed
-        # ===================================================================
+        async with AsyncExitStack() as stack:
+            rewritten_input = None
+            chunks = None
+            external = None
+            if decision.behavior == PermissionBehavior.ALLOW:
+                basis = (
+                    None
+                    if was_confirmed
+                    else self._engine.dispatch_basis(rechecks)
+                )
+                ready = asyncio.get_running_loop().create_future()
+                start = ready.get_loop().create_future()
+                dispatched = ready.get_loop().create_future()
+                claimed = False
 
+                async def authorize(
+                    target: ToolBase,
+                    arguments: dict,
+                    forwarded: tuple[str, str],
+                    cache_index: int | None = None,
+                    retry: bool = False,
+                ) -> ToolBase | bool:
+                    nonlocal claimed, external
+                    if not retry and (claimed or ready.done()):
+                        return False
+                    claimed = True
+                    changed = target.name != invocation.name or json.dumps(
+                        arguments,
+                        sort_keys=True,
+                    ) != json.dumps(parsed_input, sort_keys=True)
+                    target_identity = target.approval_identity()
+                    replaced = target_identity != identity
+                    confirmed = was_confirmed and not changed and not replaced
+                    current, snapshot = decision, basis
+                    approved = self._engine.dispatch_policy(snapshot)
+                    if changed or replaced:
+                        jsonschema.validate(arguments, target.input_schema)
+                        if isinstance(target, AskUser):
+                            AskUserParams.model_validate(arguments)
+                        if changed:
+                            approval = reply.approval_for(tool_call.id)
+                            approval.acting_rewrite = ActingRewrite(
+                                source=approval.acting_rewrite.source
+                                if approval.acting_rewrite
+                                else (invocation.name, invocation.input),
+                                forwarded=forwarded,
+                                cache_index=cache_index,
+                                final_input=json.dumps(
+                                    arguments,
+                                    sort_keys=True,
+                                ),
+                            )
+                            tool_call.name = target.name
+                            tool_call.input = json.dumps(
+                                arguments,
+                                ensure_ascii=False,
+                            )
+                            approval.user_confirmed = False
+                            self._update_tool_call_state(
+                                tool_call.id,
+                                ToolCallState.PENDING,
+                                target=tool_call,
+                            )
+                        rechecks.clear()
+                    if not rechecks:
+                        current = await self._check_permission(
+                            tool_call
+                            if confirmed or not was_confirmed
+                            else tool_call.model_copy(
+                                update={"state": ToolCallState.PENDING},
+                            ),
+                            target,
+                            deepcopy(arguments),
+                            rechecks,
+                            at_dispatch=True,
+                        )
+                        if changed or replaced:
+                            snapshot = self._engine.dispatch_basis(
+                                rechecks,
+                            )
+                    if was_confirmed and not confirmed:
+                        policy = self.state.effective_permission_context
+                        if (
+                            policy.mode == PermissionMode.ASK
+                            and current.behavior == PermissionBehavior.ALLOW
+                        ):
+                            current = PermissionDecision(
+                                behavior=PermissionBehavior.ASK
+                                if policy.interactive
+                                else PermissionBehavior.DENY,
+                                message="The confirmed tool call changed.",
+                            )
+                    for recheck in rechecks:
+                        if current.behavior != PermissionBehavior.ALLOW:
+                            break
+                        current = await recheck(current)
+                    bound = checks = None
+                    async with AsyncExitStack() as guards:
+                        if (
+                            self._dispatch_guards
+                            and current.behavior == PermissionBehavior.ALLOW
+                            and not confirmed
+                            and self.state.effective_permission_context.mode
+                            == PermissionMode.AUTO
+                        ):
+                            current, checks = await self._guard_inputs(
+                                current,
+                                guards,
+                            )
+                        current = await self._engine.check_dispatch(
+                            self.state,
+                            current,
+                            target,
+                            target_identity,
+                            snapshot,
+                            confirmed,
+                            approved,
+                        )
+                        if checks:
+                            current = check_dispatch_inputs(
+                                self.state,
+                                current,
+                                checks,
+                            )
+                        if retry:
+                            if current.behavior != PermissionBehavior.ALLOW:
+                                raise PermissionError("Tool retry not allowed")
+                            return target.bind_for_dispatch()
+                        if ready.done():
+                            return False
+                        if current.behavior == PermissionBehavior.ALLOW:
+                            bound = target.bind_for_dispatch()
+                            if bound.is_external_tool:
+                                tool_call.input = json.dumps(
+                                    arguments,
+                                    ensure_ascii=False,
+                                )
+                                external = self._external_execution_events(
+                                    tool_call,
+                                    (
+                                        invocation.id,
+                                        bound.name,
+                                        tool_call.input,
+                                    ),
+                                    bound,
+                                    arguments,
+                                    current,
+                                    approved,
+                                    confirmed,
+                                )
+                        ready.set_result(
+                            (
+                                bound if bound is not None else target,
+                                deepcopy(arguments),
+                                current,
+                                changed,
+                            ),
+                        )
+                    if bound is None or bound.is_external_tool:
+                        return False
+                    # Release approval guards before waiting for the consumer.
+                    await start
+                    current = await self._engine.check_execution(
+                        self.state,
+                        current,
+                        bound,
+                        arguments,
+                        approved,
+                        confirmed,
+                    )
+                    if current.behavior != PermissionBehavior.ALLOW:
+                        dispatched.set_result(current.message)
+                        return False
+                    if bound is target and (
+                        target.approval_identity() != target_identity
+                    ):
+                        raise PermissionError("Approved tool changed")
+                    dispatched.set_result(None)
+                    return bound
+
+                if tool.is_external_tool:
+                    await authorize(
+                        tool,
+                        parsed_input,
+                        (invocation.name, invocation.input),
+                    )
+                else:
+                    try:
+                        chunks = await stack.enter_async_context(
+                            dispatch_stream(
+                                self._acting(
+                                    invocation.model_copy(deep=True),
+                                    before_call=authorize,
+                                ),
+                                ready,
+                                start,
+                                dispatched,
+                            ),
+                        )
+                    except AgentOrientedException as exc:
+                        async for evt in self._handle_error_tool_call(
+                            tool_call,
+                            exc.message,
+                            state=ToolResultState.ERROR,
+                        ):
+                            yield evt
+                        return
+
+                if ready.result() is not None:
+                    tool, parsed_input, decision, changed = ready.result()
+                    if changed:
+                        rewritten_input = tool_call.input
+
+            if decision.behavior != PermissionBehavior.ALLOW:
+                async for evt in self._permission_events(
+                    tool_call,
+                    tool,
+                    parsed_input,
+                    decision,
+                    kept_rules,
+                    rewritten_input,
+                ):
+                    yield evt
+                return
+
+            async for evt in self._tool_result_events(
+                tool_call,
+                chunks,
+                rewritten_input,
+                external,
+                queue,
+            ):
+                yield evt
+
+    async def _permission_events(
+        self,
+        tool_call: ToolCallBlock,
+        tool: ToolBase,
+        parsed_input: dict,
+        decision: PermissionDecision,
+        kept_rules: list[PermissionRule] | None,
+        rewritten_input: str | None,
+    ) -> AsyncGenerator:
+        """Park or finish a call before opening its result stream."""
         # Case 1: Ask for user confirmation if needed
         if decision.behavior in [
             PermissionBehavior.ASK,
@@ -3046,18 +3293,27 @@ class Agent:
                 # batch can be de-duplicated against them.
                 kept_rules.extend(decision.suggested_rules or [])
 
+            self.state.reply_context.approval_for(
+                tool_call.id,
+            ).confirmation_target = tool.confirmation_identity()
+            tool_call.suggested_rules = decision.suggested_rules or []
+            tool_call.state = ToolCallState.ASKING
+            prompt = RequireUserConfirmEvent.issue(
+                self.state.reply_id,
+                tool_call,
+            )
             # Set the state of the tool call to "ask"
             # **Note** the update must be done before yielding the event
             self._update_tool_call_state(
                 tool_call.id,
                 ToolCallState.ASKING,
+                target=tool_call,
             )
 
-            tool_call.suggested_rules = decision.suggested_rules or []
-            yield RequireUserConfirmEvent(
-                reply_id=self.state.reply_id,
-                tool_calls=[tool_call],
-            )
+            message = self.state.get_reply_message(self.name)
+            if message:
+                message.set_confirmation_request(tool_call.id, prompt.id)
+            yield prompt
             return
 
         # Case 2: Denied by the permission system
@@ -3066,93 +3322,9 @@ class Agent:
                 tool_call,
                 decision.message,
                 state=ToolResultState.DENIED,
+                rewritten_input=rewritten_input,
             ):
                 yield evt
-
-            return
-
-        # Case 3: Allowed by the permission system, execute the tool call and
-        #  yield the events
-        if decision.behavior == PermissionBehavior.ALLOW:
-            self._update_tool_call_state(
-                tool_call.id,
-                ToolCallState.ALLOWED,
-            )
-            # Send start event
-            yield ToolResultStartEvent(
-                reply_id=self.state.reply_id,
-                tool_call_id=tool_call.id,
-                tool_call_name=tool_call.name,
-            )
-            # Send requiring external execution event if it's an external tool
-            if tool.is_external_tool:
-                # External clients should receive the same repaired and
-                # schema-validated JSON that permission checks consumed.
-                tool_call.input = json.dumps(
-                    parsed_input,
-                    ensure_ascii=False,
-                )
-                # Update the state to "submitted" BEFORE yielding
-                # because the outer loop will break immediately after
-                # receiving this event, preventing any code after yield
-                # from executing
-                self._update_tool_call_state(
-                    tool_call.id,
-                    ToolCallState.SUBMITTED,
-                )
-                yield RequireExternalExecutionEvent(
-                    reply_id=self.state.reply_id,
-                    tool_calls=[tool_call],
-                )
-                return
-
-            # ================================================================
-            # Step 4: Delegate raw execution to _acting (middleware hook point)
-            # ================================================================
-            async for chunk in self._acting(tool_call):
-                # The ToolResponse is the last and completed tool result here
-                if isinstance(chunk, ToolResponse):
-                    tool_result_block = ToolResultBlock(
-                        id=tool_call.id,
-                        name=tool_call.name,
-                        output=[TextBlock(text=chunk.content)]
-                        if isinstance(chunk.content, str)
-                        else chunk.content,
-                        state=chunk.state,
-                        metadata=chunk.metadata,
-                    )
-
-                    await self._save_tool_result(tool_result_block)
-                    # Ends the tool call lifecycle.
-                    self._update_tool_call_state(
-                        tool_call.id,
-                        ToolCallState.FINISHED,
-                    )
-                    # The ended event for the tool result
-                    yield ToolResultEndEvent(
-                        reply_id=self.state.reply_id,
-                        tool_call_id=tool_call.id,
-                        state=chunk.state,
-                        metadata=chunk.metadata,
-                    )
-
-                else:
-                    # Intermediate ToolChunk — convert to streaming events
-                    progress = chunk.metadata.get("mcp_progress")
-                    if progress is not None:
-                        yield CustomEvent(
-                            name="mcp_progress",
-                            value={
-                                **progress,
-                                "reply_id": self.state.reply_id,
-                                "tool_call_id": tool_call.id,
-                            },
-                        )
-                    async for evt in self._convert_tool_chunk_to_event(
-                        tool_call.id,
-                        chunk.content,
-                    ):
-                        yield evt
 
             return
 
@@ -3160,17 +3332,91 @@ class Agent:
             f"Invalid permission decision behavior: {decision.behavior}",
         )
 
+    async def _tool_result_events(
+        self,
+        tool_call: ToolCallBlock,
+        chunks: AsyncIterator[ToolChunk | ToolResponse] | None,
+        rewritten_input: str | None,
+        external: AsyncGenerator | None,
+        queue: Queue | None,
+    ) -> AsyncGenerator:
+        """Open the result stream and persist the final outcome."""
+        self._update_tool_call_state(tool_call.id, ToolCallState.ALLOWED)
+        start = ToolResultStartEvent(
+            reply_id=self.state.reply_id,
+            tool_call_id=tool_call.id,
+            tool_call_name=tool_call.name,
+            tool_call_input=rewritten_input,
+        )
+        if external is not None and queue is not None:
+            queue.put_nowait((start, external))
+            return
+        yield start
+        if external is not None:
+            async for event in external:
+                yield event
+            return
+        assert chunks is not None
+        async for chunk in chunks:
+            # The ToolResponse is the last and completed tool result here
+            if isinstance(chunk, ToolResponse):
+                tool_result_block = ToolResultBlock(
+                    id=tool_call.id,
+                    name=tool_call.name,
+                    output=[TextBlock(text=chunk.content)]
+                    if isinstance(chunk.content, str)
+                    else chunk.content,
+                    state=chunk.state,
+                    metadata=chunk.metadata,
+                )
+
+                await self._save_tool_result(tool_result_block)
+                # Ends the tool call lifecycle.
+                self._update_tool_call_state(
+                    tool_call.id,
+                    ToolCallState.FINISHED,
+                )
+                # The ended event for the tool result
+                yield ToolResultEndEvent(
+                    reply_id=self.state.reply_id,
+                    tool_call_id=tool_call.id,
+                    state=chunk.state,
+                    metadata=chunk.metadata,
+                )
+
+            else:
+                # Intermediate ToolChunk — convert to streaming events
+                progress = chunk.metadata.get("mcp_progress")
+                if progress is not None:
+                    yield CustomEvent(
+                        name="mcp_progress",
+                        value={
+                            **progress,
+                            "reply_id": self.state.reply_id,
+                            "tool_call_id": tool_call.id,
+                        },
+                    )
+                async for evt in self._convert_tool_chunk_to_event(
+                    tool_call.id,
+                    chunk.content,
+                ):
+                    yield evt
+
     async def _acting(
         self,
         tool_call: ToolCallBlock,
+        *,
+        before_call: Callable[
+            [ToolBase, dict, tuple[str, str], int | None, bool],
+            Awaitable[ToolBase | bool],
+        ]
+        | None = None,
     ) -> AsyncGenerator["ToolChunk | ToolResponse", None]:
         """Raw tool execution entry point (maybe wrapped by middleware).
 
-        This method is the hook point for ``on_acting`` middleware.  It
-        delegates to :meth:`_acting_impl` which wraps
-        ``toolkit.call_tool`` directly.  Permission checking and context
-        writes are **not** part of this method — they are handled by
-        :meth:`_execute_tool_call` before and after this call.
+        Acting middleware can transform the invocation. When AUTO supplies
+        a dispatch check, the toolkit applies it to the final target and
+        parsed arguments immediately before invocation.
 
         Args:
             tool_call (`ToolCallBlock`):
@@ -3181,23 +3427,95 @@ class Agent:
                 Intermediate :class:`~agentscope.tool.ToolChunk` objects
                 followed by a final :class:`~agentscope.tool.ToolResponse`.
         """
+
+        call_id = tool_call.id
+        approval = self.state.reply_context.tool_approvals.get(call_id)
+        rewrite = approval.acting_rewrite if approval else None
+        source = tool_call.model_copy(deep=True) if before_call else tool_call
+        if rewrite:
+            source.name, source.input = rewrite.source
+
+        def invoke(call: ToolCallBlock) -> AsyncGenerator:
+            if before_call is None:
+                return self._acting_impl(call)
+            forwarded = (call.name, call.input)
+            replay = rewrite and forwarded == rewrite.forwarded
+            if replay and (
+                rewrite.final_input is None or call.name != tool_call.name
+            ):
+                # Replay the middleware from its original input. At its exit,
+                # use the exact target the user saw (including user edits).
+                call = tool_call
+
+            def edit_input(target: ToolBase, arguments: dict) -> dict | None:
+                if (
+                    replay
+                    and call.name == tool_call.name
+                    and json.dumps(arguments, sort_keys=True)
+                    == rewrite.final_input
+                ):
+                    edited = _json_loads_with_repair(
+                        tool_call.input,
+                        target.input_schema,
+                    )
+                    jsonschema.validate(edited, target.input_schema)
+                    return edited
+                return None
+
+            retry = False
+
+            async def check(target: ToolBase, args: dict) -> ToolBase | bool:
+                nonlocal retry
+                result = await before_call(
+                    target,
+                    args,
+                    forwarded,
+                    None,
+                    retry,
+                )
+                retry = isinstance(result, ToolBase)
+                return result
+
+            return self.toolkit.call_tool(
+                call.model_copy(update={"id": call_id}, deep=True),
+                self.state,
+                before_call=check,
+                edit_input=edit_input if replay else None,
+            )
+
         if not self._acting_middlewares:
-            async for item in self._acting_impl(tool_call):
+            async for item in invoke(source):
                 yield item
         else:
+            confirmed_call = tool_call
+            cached: ToolCallBlock | None = None
+            cache_index = None
 
             async def execute_chain(
                 index: int = 0,
-                tool_call: ToolCallBlock = tool_call,
+                tool_call: ToolCallBlock = source,
             ) -> AsyncGenerator:
+                nonlocal cached, cache_index
                 if index >= len(self._acting_middlewares):
-                    async for item in self._acting_impl(tool_call):
+                    cached = None
+                    async for item in invoke(tool_call):
                         yield item
                 else:
+                    forwarded = False
+                    if (
+                        rewrite
+                        and index == rewrite.cache_index
+                        and (tool_call.name, tool_call.input)
+                        == rewrite.forwarded
+                    ):
+                        # Query this cache with the invocation on the card.
+                        tool_call = confirmed_call.model_copy(deep=True)
                     mw = self._acting_middlewares[index]
                     input_kwargs = {"tool_call": tool_call}
 
                     async def next_handler(**kwargs: Any) -> AsyncGenerator:
+                        nonlocal forwarded
+                        forwarded = True
                         async for item in execute_chain(
                             index + 1,
                             **{**input_kwargs, **kwargs},
@@ -3211,8 +3529,21 @@ class Agent:
                     ):
                         yield item
 
+                    if not forwarded and before_call is not None:
+                        cached = tool_call.model_copy(deep=True)
+                        cache_index = index
+
             async for item in execute_chain():
                 yield item
+            if cached is not None and before_call is not None:
+                target, arguments = await self._resolve_tool_call(cached)
+                await before_call(
+                    target,
+                    arguments,
+                    (cached.name, cached.input),
+                    cache_index,
+                    False,
+                )
 
     async def _acting_impl(
         self,
@@ -3249,6 +3580,9 @@ class Agent:
         tool_call: ToolCallBlock,
         message: str,
         state: ToolResultState,
+        *,
+        rewritten_input: str | None = None,
+        result_started: bool = False,
     ) -> AsyncGenerator[
         ToolResultStartEvent
         | ToolResultTextDeltaEvent
@@ -3256,30 +3590,14 @@ class Agent:
         | ToolResultEndEvent,
         None,
     ]:
-        """A quick handling for the non-streaming tool results, and ends the
-        lifecycle of the tool call by updating its state to "finished".
-
-        Args:
-            tool_call (`ToolCallBlock`):
-                The tool call block that has errors.
-            message (`str`):
-                The error message to be returned for the tool call.
-            state (`ToolResultState`):
-                The state of the tool result, such as "error" or "denied".
-
-        Yields:
-            `ToolResultStartEvent \
-            | ToolResultTextDeltaEvent \
-            | ToolResultDataDeltaEvent \
-            | ToolResultEndEvent`:
-                The events generated for the error tool call.
-        """
-
-        yield ToolResultStartEvent(
-            reply_id=self.state.reply_id,
-            tool_call_id=tool_call.id,
-            tool_call_name=tool_call.name,
-        )
+        """Finish an error or denial without repeating an emitted START."""
+        if not result_started:
+            yield ToolResultStartEvent(
+                reply_id=self.state.reply_id,
+                tool_call_id=tool_call.id,
+                tool_call_name=tool_call.name,
+                tool_call_input=rewritten_input,
+            )
 
         result = ToolChunk(
             content=[TextBlock(text=message)],
@@ -3304,15 +3622,14 @@ class Agent:
         ):
             yield evt
 
+        self._update_tool_call_state(
+            tool_call.id,
+            ToolCallState.FINISHED,
+        )
         yield ToolResultEndEvent(
             reply_id=self.state.reply_id,
             tool_call_id=tool_call.id,
             state=state,
-        )
-
-        self._update_tool_call_state(
-            tool_call.id,
-            ToolCallState.FINISHED,
         )
 
     # =======================================================================
@@ -3776,7 +4093,19 @@ class Agent:
     # ======================================================================
     # Agent internal utility methods
     # ======================================================================
-    async def _get_system_prompt(self) -> str:
+    async def _get_permission_instructions(self) -> ReviewInstructions:
+        """Collect application policy separately from contextual material."""
+        context: list[str] = []
+        prompt = await self._get_system_prompt(context)
+        fields: ReviewInstructions = {"application_instructions": prompt}
+        if context:
+            fields["untrusted_context"] = context
+        return fields
+
+    async def _get_system_prompt(
+        self,
+        untrusted_context: list[str] | None = None,
+    ) -> str:
         """Get the system prompt of the agent."""
         prompt = [self._system_prompt]
 
@@ -3795,9 +4124,16 @@ class Agent:
 
         result = "\n".join(prompt)
 
-        # Apply system_prompt middlewares sequentially (transformer pattern)
-        for mw in self._system_prompt_middlewares:
-            result = await mw.on_system_prompt(self, result)
+        if untrusted_context is None:
+            for mw in self._system_prompt_middlewares:
+                result = await mw.on_system_prompt(self, result)
+        else:
+            for mw in self._permission_prompt_middlewares:
+                result = await mw.on_permission_prompt(
+                    self,
+                    result,
+                    untrusted_context,
+                )
 
         return result
 
@@ -4068,27 +4404,82 @@ class Agent:
         finally:
             await stream.aclose()
 
+    async def _external_execution_events(
+        self,
+        call: ToolCallBlock,
+        snapshot: tuple[str, str, str],
+        tool: ToolBase,
+        arguments: dict,
+        decision: PermissionDecision,
+        approved: PermissionContext,
+        confirmed: bool,
+    ) -> AsyncGenerator:
+        """Recheck the grant before parking a call for the client."""
+        current = await self._engine.check_execution(
+            self.state,
+            decision,
+            tool,
+            arguments,
+            approved,
+            confirmed,
+        )
+        # Restore the approved fields after START and the async recheck.
+        call.id, call.name, call.input = snapshot
+        if current.behavior != PermissionBehavior.ALLOW:
+            async for event in self._handle_error_tool_call(
+                call,
+                current.message,
+                ToolResultState.DENIED,
+                result_started=True,
+            ):
+                yield event
+            return
+
+        call.state = ToolCallState.SUBMITTED
+        self._update_tool_call_state(call.id, call.state, target=call)
+        request = RequireExternalExecutionEvent(
+            reply_id=self.state.reply_id,
+            tool_calls=[call.model_copy()],
+        )
+        approval = self.state.reply_context.approval_for(call.id)
+        approval.external_request_id = request.id
+        validator = getattr(tool.check_external_result, "__func__", None)
+        if validator is ToolBase.check_external_result:
+            # Custom Python validators still require their tool instance.
+            approval.external_result_schema = deepcopy(
+                tool.metadata_schema or {},
+            )
+        yield request
+
     def _update_tool_call_state(
         self,
         tool_call_id: str,
         state: ToolCallState,
+        *,
+        target: ToolCallBlock | None = None,
     ) -> None:
-        """Update the tool call state. This function is to avoid the update
-        not reflected in the context due to the shallow copy of the content
-        blocks somewhere in the code.
+        """Update the stored call even if the caller holds a copy.
 
         Args:
-            tool_call_id (`str`):
-                The tool call id to be updated.
-            state (`ToolCallState`):
-                The new state of the tool call.
+            tool_call_id (`str`): ID of the stored call.
+            state (`ToolCallState`): New state of the call.
+            target (`ToolCallBlock | None`): Approved name and arguments.
         """
+        approvals = self.state.reply_context.tool_approvals
+        if state in (ToolCallState.FINISHED, ToolCallState.SUBMITTED):
+            approvals.pop(tool_call_id, None)
+        elif state != ToolCallState.ALLOWED and tool_call_id in approvals:
+            approvals[tool_call_id].user_confirmed = False
         last_msg = self.state.get_reply_message(self.name)
         if last_msg is None:
             return
         for block in last_msg.get_content_blocks():
             if isinstance(block, ToolCallBlock) and block.id == tool_call_id:
+                if target is not None:
+                    block.name, block.input = target.name, target.input
                 block.state = state
+                if state != ToolCallState.ASKING:
+                    last_msg.set_confirmation_request(tool_call_id, None)
                 break
 
     def _save_to_context(
@@ -4138,6 +4529,9 @@ class Agent:
         if not persisted_blocks and msg_usage is None:
             return
 
+        for block in persisted_blocks:
+            if isinstance(block, ToolCallBlock):
+                self.state.reply_context.tool_approvals.pop(block.id, None)
         self.state.append_context(self.name, persisted_blocks)
 
         if msg_usage is not None:

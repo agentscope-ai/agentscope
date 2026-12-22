@@ -22,6 +22,7 @@ from utils import AnyString, MockModel
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.event import (
     EventBase,
+    ExternalExecutionResultEvent,
     ModelCallEndEvent,
     ReplyEndEvent,
     ToolResultEndEvent,
@@ -497,7 +498,11 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
 
         async def act(
             call: ToolCallBlock,
+            *,
+            before_call: Callable,
         ) -> AsyncGenerator[ToolResponse | ToolChunk, None]:
+            # Stream partial output only after the tool has been dispatched.
+            await before_call(tool, {}, (call.name, call.input), None, False)
             if call.id == "failed":
                 yield ToolChunk(content=[TextBlock(text="part")])
                 yield ToolChunk(content=[TextBlock(text=" one"), data])
@@ -1690,6 +1695,24 @@ class AgentInterruptEventTest(IsolatedAsyncioTestCase):
         )
         reply_id = agent.state.reply_id
         session_id = agent.state.session_id
+
+        parked = agent.state.model_dump()
+        for late in (
+            UserInterruptEvent(reply_id="previous"),
+            ExternalExecutionResultEvent(
+                reply_id="previous",
+                execution_results=[],
+            ),
+        ):
+            self.assertEqual(
+                [evt async for evt in agent.reply_stream(late)],
+                [],
+            )
+            self.assertEqual(
+                await agent.reply(late),
+                agent.state.get_reply_message(agent.name),
+            )
+            self.assertEqual(agent.state.model_dump(), parked)
 
         events = []
         async for evt in agent.reply_stream(
