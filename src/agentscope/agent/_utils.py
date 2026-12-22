@@ -70,8 +70,9 @@ async def _stream_through_middleware(
     usually drains it with a bare ``async for``. When its own stream is closed
     early, that loop is abandoned and the delegated generator stays suspended,
     so the ``finally`` blocks of the inner middleware never run. The handler
-    handed to the middleware therefore registers each generator it returns,
-    and they are closed innermost first, before the middleware itself.
+    handed to the middleware therefore registers each generator it returns.
+    Suspended streams close innermost first. An active background read must
+    be stopped by the middleware that owns it before its stream can close.
 
     Args:
         hook (`Callable[[Callable[..., AsyncGenerator]], AsyncGenerator]`):
@@ -87,9 +88,22 @@ async def _stream_through_middleware(
     """
     async with AsyncExitStack() as stack:
 
+        async def forward(kwargs: dict[str, Any]) -> AsyncGenerator:
+            # Merge only when the middleware starts iterating.
+            inner = run_next(**{**input_kwargs, **kwargs})
+            async with aclosing(inner):
+                async for item in inner:
+                    yield item
+
+        async def close_stream(stream: AsyncGenerator) -> None:
+            if stream.ag_running:
+                # Let the hook cancel and await its pending anext() first.
+                await own.aclose()
+            await stream.aclose()
+
         def next_handler(**kwargs: Any) -> AsyncGenerator:
-            stream = run_next(**{**input_kwargs, **kwargs})
-            stack.push_async_exit(aclosing(stream))
+            stream = forward(kwargs)
+            stack.push_async_callback(close_stream, stream)
             return stream
 
         own = await stack.enter_async_context(aclosing(hook(next_handler)))

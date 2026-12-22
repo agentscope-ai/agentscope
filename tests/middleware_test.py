@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=abstract-method,protected-access
 """Unit tests for middleware system."""
+import asyncio
+from contextlib import aclosing, suppress
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from typing import Any, AsyncGenerator, Awaitable, Callable, Union
 
 from utils import AnyString, MockModel
 from pydantic import BaseModel
-from agentscope.event import AgentEvent, ReplyEndEvent
+from agentscope.event import AgentEvent, ReplyEndEvent, ReplyStartEvent
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
+from agentscope.agent._utils import _stream_through_middleware
 from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse
 from agentscope.message import (
@@ -1424,6 +1427,159 @@ class TestMiddleware(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
         self.execution_log.clear()
+
+
+class _Passthrough(MiddlewareBase):
+    """Forwards the chain with a bare ``async for``, like most middleware."""
+
+    async def on_reply(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Callable[..., AsyncGenerator],
+    ) -> AsyncGenerator:
+        """Forward the reply stream."""
+        async for item in next_handler():
+            yield item
+
+
+class _Recording(MiddlewareBase):
+    """Records when the ``finally`` block of its reply hook runs."""
+
+    def __init__(self, name: str, log: list[str]) -> None:
+        """Initialize the recording middleware."""
+        self.name = name
+        self.log = log
+
+    async def on_reply(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Callable[..., AsyncGenerator],
+    ) -> AsyncGenerator:
+        """Record the cleanup of the reply hook."""
+        try:
+            async for item in next_handler():
+                yield item
+        finally:
+            self.log.append(self.name)
+
+
+class MiddlewareCloseTest(IsolatedAsyncioTestCase):
+    """Test the cleanup of inner middleware on an early close."""
+
+    def _agent(self, middlewares: list[MiddlewareBase]) -> Agent:
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="hello")], is_last=True)],
+        )
+        return Agent(
+            name="agent",
+            system_prompt="prompt",
+            model=model,
+            middlewares=middlewares,
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+    async def test_closing_a_reply_runs_inner_middleware_cleanup(
+        self,
+    ) -> None:
+        """An outer middleware that drains ``next_handler`` with a bare
+        ``async for`` must not keep the inner middleware suspended."""
+        log: list[str] = []
+        agent = self._agent([_Passthrough(), _Recording("inner", log)])
+
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            event = await anext(stream)
+            self.assertIsInstance(event, ReplyStartEvent)
+            self.assertEqual(log, [])
+
+        self.assertEqual(log, ["inner"])
+
+    async def test_closing_a_reply_unwinds_from_the_inside_out(self) -> None:
+        """Each layer is cleaned up exactly once, innermost first."""
+        log: list[str] = []
+        agent = self._agent(
+            [
+                _Recording("outer", log),
+                _Passthrough(),
+                _Recording("middle", log),
+                _Passthrough(),
+                _Recording("inner", log),
+            ],
+        )
+
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            await anext(stream)
+
+        self.assertEqual(log, ["inner", "middle", "outer"])
+
+    async def test_a_completed_reply_runs_every_cleanup_once(self) -> None:
+        """Draining the stream must not run a cleanup twice."""
+        log: list[str] = []
+        agent = self._agent([_Passthrough(), _Recording("inner", log)])
+
+        await agent.reply(UserMsg("user", "hi"))
+
+        self.assertEqual(log, ["inner"])
+
+    async def test_next_handler_merges_kwargs_on_first_iteration(self) -> None:
+        """Read the latest inputs while preserving explicit overrides."""
+        inputs = {"inputs": "original", "structured_schema": None}
+
+        async def downstream(**kwargs: object) -> AsyncGenerator:
+            yield kwargs
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            stream = next_handler(structured_schema="override")
+            inputs.update(inputs="rewritten", structured_schema="default")
+            async for item in stream:
+                yield item
+
+        reply = _stream_through_middleware(hook, downstream, inputs)
+        self.assertEqual(
+            [item async for item in reply],
+            [{"inputs": "rewritten", "structured_schema": "override"}],
+        )
+
+    async def test_close_during_background_prefetch(self) -> None:
+        """Let the hook cancel its pending read before closing the stream."""
+        started = asyncio.Event()
+        log: list[str] = []
+
+        async def downstream() -> AsyncGenerator:
+            try:
+                yield "first"
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                log.append("downstream")
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            stream = next_handler()
+            first = await anext(stream)
+            pending = asyncio.ensure_future(anext(stream))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                yield first
+            finally:
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+                log.append("hook")
+
+        reply = _stream_through_middleware(hook, downstream, {})
+        async with aclosing(reply):
+            self.assertEqual(await anext(reply), "first")
+        self.assertEqual(log, ["downstream", "hook"])
 
 
 class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
