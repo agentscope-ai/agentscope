@@ -244,16 +244,20 @@ class ScheduleHttpEndTimeTest(TestCase):
 
     def test_stateful_auto_after_legacy_reload(self) -> None:
         """Only a matching unsplit preset proves schedule inheritance."""
-        cases: list[tuple[str, str, dict[str, bool], str]] = [
-            ("dont_ask", "dont_ask", {}, "auto"),
-            ("accept_edits", "accept_edits", {}, "auto"),
-            ("default", "default", {}, "auto"),
-            ("dont_ask", "default", {}, "ask"),
-            ("dont_ask", "ask", {}, "ask"),
-            ("default", "default", {"read_only": True}, "ask"),
-            ("explore", "explore", {"allow_workspace_edits": False}, "ask"),
+        no_edits = {"allow_workspace_edits": False}
+        cases: list[tuple[str, str, dict[str, bool], str, bool]] = [
+            ("dont_ask", "dont_ask", {}, "auto", True),
+            ("accept_edits", "accept_edits", {}, "auto", True),
+            ("default", "default", {}, "auto", True),
+            ("bypass", "bypass", {}, "auto", True),
+            ("default", "bypass", {}, "auto", False),
+            ("dont_ask", "default", {}, "ask", False),
+            ("dont_ask", "ask", {}, "ask", False),
+            ("default", "default", {"read_only": True}, "ask", False),
+            ("explore", "explore", no_edits, "ask", False),
+            ("bypass", "bypass", no_edits, "auto", False),
         ]
-        for original, local, extra, expected in cases:
+        for original, local, extra, expected, edits in cases:
             with self.subTest(original=original, local=local, extra=extra):
                 raw = _record().model_dump(mode="json")
                 raw["data"].pop("read_only")
@@ -288,7 +292,7 @@ class ScheduleHttpEndTimeTest(TestCase):
                     (
                         expected,
                         local == "explore" or extra.get("read_only", False),
-                        expected == "auto",
+                        edits,
                         False,
                     ),
                 )

@@ -7,6 +7,8 @@ from pydantic import BaseModel, Field, model_validator
 from ._rule import PermissionRule
 from ._types import PermissionMode
 
+_SWITCHES = {"read_only", "allow_workspace_edits", "interactive"}
+
 
 class LegacyPreset(NamedTuple):
     """Settings supplied by an old mode and the limit it alone imposed."""
@@ -26,6 +28,10 @@ def legacy_preset(
     if not isinstance(data, dict):
         return None
     mode = data.get(mode_key)
+    # BYPASS kept its name. Only an unsplit stored pair can prove that
+    # the session inherited it from a stateful schedule.
+    if mode == "bypass" and not patch and _SWITCHES.isdisjoint(data):
+        return LegacyPreset({}, None, mode)
     if mode not in ("default", "explore", "accept_edits", "dont_ask"):
         return None
     if patch:
@@ -48,8 +54,7 @@ def legacy_preset(
         # Switching presets revokes an earlier edit grant.
         updates["allow_workspace_edits"] = False
     # Explicit switches are independent limits, even at their default values.
-    switches = {"read_only", "allow_workspace_edits", "interactive"}
-    unsplit_mode = mode if switches.isdisjoint(data) else None
+    unsplit_mode = mode if _SWITCHES.isdisjoint(data) else None
     return LegacyPreset(updates, limit, unsplit_mode)
 
 
