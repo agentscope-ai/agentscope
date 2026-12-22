@@ -38,6 +38,18 @@ SAFE_COMMANDS: Set[str] = {
     "grep",
 }
 
+_COMMAND_INTRODUCERS = {
+    "!",
+    "{",
+    "if",
+    "then",
+    "elif",
+    "else",
+    "while",
+    "until",
+    "do",
+}
+
 _FILE_COMMANDS = {
     "rm",
     "mv",
@@ -51,6 +63,29 @@ _FILE_COMMANDS = {
     "tee",
     "mkdir",
     "rmdir",
+}
+
+# Options that preserve direct command invocation, grouped by value arity.
+# A flag ending in "=" takes its value in the same argument.
+_WRAPPER_OPTIONS: dict[str, tuple[set[str], set[str]]] = {
+    "env": (
+        {"-i", "--ignore-environment", "-v", "--debug"},
+        {"-u", "--unset", "-C", "--chdir"},
+    ),
+    "sudo": (
+        {
+            "-n",
+            "--non-interactive",
+            "-H",
+            "--set-home",
+            "-E",
+            "--preserve-env",
+            "--preserve-env=",
+        },
+        {"-u", "--user", "-g", "--group"},
+    ),
+    "command": ({"-p"}, set()),
+    "exec": ({"-c", "-l"}, {"-a"}),
 }
 
 # Safe environment variables that can be skipped when extracting command prefix
@@ -273,9 +308,6 @@ READ_ONLY_COMMANDS = {
     "wc",
     "grep",
     "rg",
-    "ag",
-    "ack",
-    "find",
     "tree",
     "pwd",
     "which",
@@ -306,29 +338,87 @@ READ_ONLY_COMMANDS = {
     "pip show",
 }
 
-FIND_MUTATING_PREDICATES = {
-    "-delete",
-    "-exec",
-    "-execdir",
-    "-fls",
-    "-fprint",
-    "-fprint0",
-    "-fprintf",
-    "-ok",
-    "-okdir",
-}
-
 # Only split shell text whose words have literal values. Quoted globs are
 # literal; unquoted globs, expansions and line continuations need review.
-_LITERAL_SHELL_TEXT = re.compile(
-    r"""(?:
+_LITERAL_SHELL_PART = r"""
         [\w./:+,=@% \t-]             # Unquoted literal or word separator
         | '[^']*'                    # Single-quoted literal
         | "(?:[^"$`\\!]|\\[^\n$`!])*"  # Static double-quoted literal
         | \\[^\n]                     # One escaped character
-    )+""",
+"""
+_LITERAL_SHELL_TEXT = re.compile(rf"(?:{_LITERAL_SHELL_PART})+", re.VERBOSE)
+# cmd.exe and the search tool agree on these unquoted argument boundaries.
+_WINDOWS_LITERAL_SEARCH = re.compile(r"[a-zA-Z0-9_.:\\ \t-]+")
+# A standalone exclamation mark is also a literal find expression operator.
+_LITERAL_FIND_TEXT = re.compile(
+    rf"(?:{_LITERAL_SHELL_PART}|(?<=[ \t])!(?=[ \t]|\Z))+",
     re.VERBOSE,
 )
+
+# Read-only find predicates grouped by the number of operands they consume.
+FIND_NO_VALUE_PREDICATES = {
+    "!",
+    "(",
+    ")",
+    ",",
+    "-a",
+    "-and",
+    "-o",
+    "-or",
+    "-not",
+    "-daystart",
+    "-depth",
+    "-empty",
+    "-executable",
+    "-false",
+    "-ls",
+    "-mount",
+    "-nogroup",
+    "-nouser",
+    "-print",
+    "-print0",
+    "-prune",
+    "-quit",
+    "-readable",
+    "-true",
+    "-writable",
+    "-xdev",
+}
+
+FIND_VALUE_PREDICATES = {
+    "-printf",
+    "-name",
+    "-iname",
+    "-lname",
+    "-ilname",
+    "-path",
+    "-wholename",
+    "-ipath",
+    "-regex",
+    "-iregex",
+    "-regextype",
+    "-type",
+    "-xtype",
+    "-perm",
+    "-size",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-mmin",
+    "-mtime",
+    "-amin",
+    "-atime",
+    "-cmin",
+    "-ctime",
+    "-inum",
+    "-samefile",
+    "-maxdepth",
+    "-mindepth",
+    "-newer",
+    "-anewer",
+    "-cnewer",
+}
 
 
 # Include quoted and concatenated operands so no target is silently lost.
@@ -442,6 +532,14 @@ class BashCommandParser:
                 True if the command (and all subcommands) are read-only,
                 False otherwise
         """
+        # Check the whole cmd.exe search before Bash parsing can discard text.
+        if self._os_name == "nt":
+            words = command.split()
+            if words and words[0] in {"ag", "ack"}:
+                if not _WINDOWS_LITERAL_SEARCH.fullmatch(command):
+                    return False
+                return self._has_read_only_search_options(iter(words))
+
         # Normalize command (strip leading/trailing whitespace)
         cmd = command.strip()
 
@@ -479,8 +577,8 @@ class BashCommandParser:
         if cmd in READ_ONLY_COMMANDS:
             return True
 
-        if self._is_mutating_find_command(cmd):
-            return False
+        if cmd == "find" or cmd.startswith(("find ", "find\t")):
+            return self._is_read_only_find_command(cmd)
 
         # ``git grep -O<cmd>`` runs a command, ``--output=<file>`` writes one
         if cmd.startswith("git "):
@@ -495,8 +593,12 @@ class BashCommandParser:
             ):
                 return False
 
-        if cmd.startswith(("rg ", "tree ")):
-            return self._is_read_only_search_command(cmd)
+        if cmd.startswith(("rg ", "tree ")) or (
+            self._os_name != "nt" and re.match(r"(?:ag|ack)(?:[ \t]|$)", cmd)
+        ):
+            if not _LITERAL_SHELL_TEXT.fullmatch(cmd):
+                return False
+            return self._has_read_only_search_options(iter(shlex.split(cmd)))
 
         # Check if it starts with a read-only prefix
         for readonly_cmd in READ_ONLY_COMMANDS:
@@ -521,12 +623,10 @@ class BashCommandParser:
         return False
 
     @staticmethod
-    def _is_read_only_search_command(cmd: str) -> bool:
-        """Allow common rg/tree invocations with literal arguments."""
-        if not _LITERAL_SHELL_TEXT.fullmatch(cmd):
-            return False
-        args = iter(shlex.split(cmd))
-        if next(args) == "rg":
+    def _has_read_only_search_options(args: Iterator[str]) -> bool:
+        """Allow known search options after literal arguments are split."""
+        command = next(args)
+        if command == "rg":
             flags = {
                 "-n",
                 "-i",
@@ -538,6 +638,26 @@ class BashCommandParser:
                 "--pretty",
             }
             options_with_value = {"-e", "--regexp", "-g", "--glob"}
+        elif command in {"ag", "ack"}:
+            flags = {
+                "-c",
+                "--count",
+                "-i",
+                "--ignore-case",
+                "-l",
+                "--files-with-matches",
+                "-Q",
+                "--literal",
+                "-v",
+                "--invert-match",
+                "-w",
+                "--word-regexp",
+                "--nopager",
+            }
+            options_with_value = set()
+            if command == "ag":
+                flags.update({"-F", "--fixed-strings"})
+                options_with_value = {"-G", "--file-search-regex"}
         else:
             flags = {"-a", "-d", "-f"}
             options_with_value = {"-I", "-P", "-L"}
@@ -552,29 +672,35 @@ class BashCommandParser:
                 return False
         return True
 
-    def _is_mutating_find_command(self, cmd: str) -> bool:
-        """Check if a find command contains mutating predicates via AST."""
-        try:
-            tree = self.parser.parse(bytes(cmd, "utf8"))
-        except Exception:
+    @staticmethod
+    def _is_read_only_find_command(cmd: str) -> bool:
+        """Allow literal paths followed by known read-only find predicates."""
+        if not _LITERAL_FIND_TEXT.fullmatch(cmd):
             return False
-
-        root = tree.root_node
-        cmd_node = self._find_first_simple_command(root)
-        if cmd_node is None:
+        args = iter(shlex.split(cmd)[1:])
+        in_options = True
+        in_expression = False
+        for arg in args:
+            if in_options:
+                if arg in {"-H", "-L", "-P"}:
+                    continue
+                in_options = False
+                if arg == "--":
+                    continue
+            if not in_expression:
+                if not arg.startswith("-") and arg not in {"!", "(", ")"}:
+                    continue
+                in_expression = True
+            if arg in FIND_NO_VALUE_PREDICATES:
+                continue
+            if arg in FIND_VALUE_PREDICATES or re.fullmatch(
+                r"-newer[aBcm][aBcmt]",
+                arg,
+            ):
+                if next(args, None) is not None:
+                    continue
             return False
-
-        name_node = cmd_node.child_by_field_name("name")
-        if name_node is None or name_node.text.decode("utf8") != "find":
-            return False
-
-        for child in cmd_node.children:
-            if child.type == "word":
-                text = child.text.decode("utf8")
-                if text in FIND_MUTATING_PREDICATES:
-                    return True
-
-        return False
+        return True
 
     def extract_file_paths(
         self,
@@ -931,59 +1057,173 @@ class BashCommandParser:
             `List[Tuple[str, str]]`:
                 List of tuples (command_name, file_path)
         """
-        paths = []
-        lexer = shlex.shlex(command, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        if self._os_name == "nt":
-            lexer.quotes = '"'
-            lexer.escape = ""
+        paths: List[Tuple[str, str]] = []
         try:
-            tokens = list(lexer)
+            for parts in self._fallback_commands(command):
+                paths.extend(self._fallback_command_paths(parts))
         except ValueError:
             return []
-        i = 0
+        return paths
 
-        while i < len(tokens):
-            token = tokens[i]
-
-            # Check for output redirections
-            if token in [">", ">>", "2>", "&>"]:
-                if i + 1 < len(tokens):
-                    path = tokens[i + 1]
-                    paths.append(("redirect", path))
-                i += 2
+    def _fallback_commands(
+        self,
+        command: str,
+    ) -> Iterator[list[tuple[str, str]]]:
+        """Read shell words and operators, skipping literal input data."""
+        # Consume a whole word before testing for a comment at its boundary.
+        word = (
+            r"""(?:[^ \t\r\n|;&()<>'"\\]|\\[\s\S]|'[^']*'|"""
+            r'"(?:\\[\s\S]|[^"\\])*")+'
+        )
+        ignored = r"[ \t\r]+|\#[^\n]*|\\\n"
+        if self._os_name == "nt":
+            word = r'(?:[^ \t\r\n|;&()<>"]|"[^"]*")+'
+            ignored = r"[ \t\r]+"
+        token = re.compile(
+            rf"(?P<ignored>{ignored})"
+            r"|(?P<redirect>&>>?|\d*(?:<<<|<<-?|<>|>>|>\||[<>]&?))"
+            r"|(?P<boundary>[|;&()\n])"
+            rf"|(?P<word>{word})",
+        )
+        parts: list[tuple[str, str]] = []
+        heredocs: list[tuple[str, bool, bool]] = []
+        pos = 0
+        redirect = ""
+        while pos < len(command):
+            match = token.match(command, pos)
+            if match is None:
+                raise ValueError("Incomplete shell word")
+            pos = match.end()
+            raw = match.group()
+            if match.lastgroup == "ignored":
+                continue
+            if match.lastgroup == "boundary":
+                if parts:
+                    yield parts
+                    parts = []
+                if raw == "\n" and heredocs:
+                    pos = self._skip_heredocs(command, pos, heredocs)
+                    heredocs.clear()
+                redirect = ""
+                continue
+            if match.lastgroup == "redirect":
+                redirect = raw.lstrip("0123456789")
                 continue
 
-            # Check for file-manipulating commands
-            if token in [
-                "rm",
-                "mv",
-                "cp",
-                "ln",
-                "chmod",
-                "chown",
-                "sed",
-                "touch",
-                "mkdir",
-                "rmdir",
-            ]:
-                cmd_name = token
-                args = tokens[i + 1 :]
-                if cmd_name in _TRANSFER_FLAGS:
-                    operands, _, _ = _transfer_operands(cmd_name, args)
-                    for candidates in operands.values():
-                        paths.extend((cmd_name, arg) for arg in candidates)
-                else:
-                    paths.extend(
-                        (cmd_name, arg)
-                        for arg in args
-                        if not arg.startswith("-")
-                    )
-                break
+            if self._os_name != "nt":
+                if "\\\n" in raw:
+                    raw = self._join_word_lines(raw)
+                # Unquoted shell keywords can introduce another command.
+                if not parts and not redirect and raw in _COMMAND_INTRODUCERS:
+                    continue
+            lexer = shlex.shlex(raw, posix=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            if self._os_name == "nt":
+                lexer.quotes = '"'
+                lexer.escape = ""
+            value = next(lexer, None)
+            if value is None:
+                continue
+            if redirect in ("<<", "<<-"):
+                # Quoting the delimiter disables here-document line joining.
+                join_lines = self._os_name != "nt" and raw == value
+                heredocs.append((value, redirect == "<<-", join_lines))
+            elif not redirect:
+                assignment = re.match(r"[A-Za-z_][A-Za-z_0-9]*\+?=", raw)
+                parts.append(("assignment" if assignment else "word", value))
+            elif redirect != "<<<" and not (
+                redirect in ("<&", ">&") and re.fullmatch(r"\d+-?|-", value)
+            ):
+                parts.append(("redirect", value))
+            redirect = ""
+        if parts:
+            yield parts
 
-            i += 1
+    @staticmethod
+    def _join_word_lines(word: str) -> str:
+        """Remove active line continuations while retaining shell quoting."""
+        chars = iter(word)
+        result = []
+        quote = ""
+        for char in chars:
+            if char == "\\" and quote != "'":
+                escaped = next(chars, "")
+                if escaped != "\n":
+                    result.extend((char, escaped))
+                continue
+            if char == quote:
+                quote = ""
+            elif not quote and char in ("'", '"'):
+                quote = char
+            result.append(char)
+        return "".join(result)
 
+    @staticmethod
+    def _skip_heredocs(
+        command: str,
+        pos: int,
+        heredocs: list[tuple[str, bool, bool]],
+    ) -> int:
+        """Consume pending here-documents in shell declaration order."""
+        for delimiter, strip_tabs, join_lines in heredocs:
+            fragments = []
+            while pos < len(command):
+                end = command.find("\n", pos)
+                if end == -1:
+                    end = len(command)
+                line = command[pos:end]
+                pos = min(end + 1, len(command))
+                if join_lines and end < len(command):
+                    slashes = len(line) - len(line.rstrip("\\"))
+                    if slashes % 2:
+                        fragments.append(line[:-1])
+                        continue
+                if fragments:
+                    fragments.append(line)
+                    line = "".join(fragments)
+                    fragments.clear()
+                if line == delimiter or (
+                    strip_tabs and line.lstrip("\t") == delimiter
+                ):
+                    break
+        return pos
+
+    @staticmethod
+    def _fallback_command_paths(
+        parts: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        """Extract paths from one command, keeping redirects separate."""
+        paths: list[tuple[str, str]] = []
+        owner = ""
+        options = True
+        command_position = True
+        transfer_args = []
+        for kind, word in parts:
+            if kind == "redirect":
+                paths.append((kind, word))
+            elif not owner:
+                if kind == "assignment" and command_position:
+                    continue
+                if word in _FILE_COMMANDS and (
+                    word != "tee" or command_position
+                ):
+                    owner = word
+                command_position = False
+            elif owner in _TRANSFER_FLAGS:
+                transfer_args.append(word)
+            elif owner == "tee" and options and word == "--":
+                options = False
+            elif (
+                not options
+                or not word.startswith("-")
+                or (owner, word) == ("tee", "-")
+            ):
+                paths.append((owner, word))
+        if owner in _TRANSFER_FLAGS:
+            operands, _, _ = _transfer_operands(owner, transfer_args)
+            for candidates in operands.values():
+                paths.extend((owner, arg) for arg in candidates)
         return paths
 
     def extract_redirections(self, command: str) -> List[str]:
@@ -1258,38 +1498,212 @@ class BashCommandParser:
         return None
 
     def check_dangerous_command(self, command: str) -> Optional[str]:
-        """Check if command contains dangerous patterns.
-
-        Uses word-boundary aware matching to avoid false positives like
-        'git add' matching 'dd' pattern.
+        """Check for dangerous commands and output redirections.
 
         Args:
             command (`str`):
-                The bash command to check
+                The Bash command to check.
 
         Returns:
             `Optional[str]`:
-                The matched dangerous pattern if found, None otherwise
+                The matched pattern or a parse error requiring review.
+                Return None if no dangerous operation was found.
         """
+        root = self.file_root(command)
+        if root.has_error:
+            return "Cannot statically analyze Bash syntax"
 
-        # Normalize command for matching
-        normalized = " ".join(command.split())
-
-        # Check each dangerous pattern
-        for pattern in DANGEROUS_COMMANDS:
-            # For single-word patterns like "dd", use word boundary matching
-            # to avoid false positives (e.g., "git add" shouldn't match "dd")
-            if " " not in pattern and len(pattern) <= 4:
-                # Single word pattern - use word boundaries
-                regex = r"\b" + re.escape(pattern) + r"\b"
-                if re.search(regex, normalized):
-                    return pattern
+        for node in self._nodes_of_type(root, "command", "file_redirect"):
+            if node.type == "file_redirect":
+                target, _ = self._redirect_words(node)
+                if target is None or target.prev_sibling is None:
+                    continue
+                operator = target.prev_sibling.type
+                if operator in (">", ">>", ">|", "&>", "&>>", ">&"):
+                    path = self._dangerous_command_word(target)
+                    if path is not None and path.startswith("/dev/"):
+                        return "> /dev/"
             else:
-                # Multi-word pattern or longer pattern - use substring match
-                if pattern in normalized:
+                pattern = self._dangerous_command_pattern(node)
+                if pattern is not None:
+                    return pattern
+        return None
+
+    def _dangerous_command_pattern(self, node: Node) -> Optional[str]:
+        """Match an executable and its arguments within a simple command."""
+        name = node.child_by_field_name("name")
+        if name is None or not name.named_children:
+            return None
+        nodes = [name.named_children[0], *self._command_arg_words(node)]
+        args = [self._dangerous_command_word(word) for word in nodes]
+        index = 0
+        chain = []
+        while True:
+            executable = (args[index] or "").rsplit("/", 1)[-1]
+            chain.append(executable)
+            if executable not in _WRAPPER_OPTIONS:
+                break
+            child = self._wrapper_command_index(executable, args, index + 1)
+            if child is None:
+                return f"Cannot determine the command invoked by {executable}"
+            if child == len(args):
+                return None
+            index = child
+        argv = [*chain, *args[index + 1 :]]
+        for pattern in DANGEROUS_COMMANDS:
+            words = pattern.split()
+            if words[0] == ">":
+                continue
+            for offset in range(len(chain)):
+                if argv[offset] != words[0]:
+                    continue
+                if len(words) == 1:
+                    return pattern
+                end = offset + len(words) - 1
+                if end >= len(argv) or argv[offset + 1 : end] != words[1:-1]:
+                    continue
+                value = argv[end] or ""
+                if value == words[-1] or (
+                    words[-1] in {"-rf", "-R", "777"}
+                    and value.startswith(words[-1])
+                ):
                     return pattern
 
+        # Opaque commands may run their arguments as shell code.
+        if executable not in _FILE_COMMANDS | SAFE_COMMANDS:
+            spelling = (
+                " ".join(word.text.decode("utf8") for word in nodes[index:])
+                if index
+                else node.text.decode("utf8")
+            )
+            raw = f"{executable}\n{' '.join(spelling.split())}"
+            for pattern in DANGEROUS_COMMANDS:
+                regex = re.escape(pattern)
+                if pattern == "sudo rm":
+                    regex = rf"\b{regex}(?=$|[\s;&|()<>])"
+                elif " " not in pattern and len(pattern) <= 4:
+                    regex = rf"\b{regex}\b"
+                if re.search(regex, raw):
+                    return pattern
         return None
+
+    @staticmethod
+    def _wrapper_command_index(
+        wrapper: str,
+        argv: list[Optional[str]],
+        index: int,
+    ) -> Optional[int]:
+        """Return the delegated command index, or None for opaque options."""
+        if index + 1 == len(argv) and (wrapper, argv[index]) in {
+            ("env", "--help"),
+            ("env", "--version"),
+            ("sudo", "--version"),
+            ("sudo", "-V"),
+        }:
+            return len(argv)
+        flags, value_options = _WRAPPER_OPTIONS[wrapper]
+        while index < len(argv):
+            arg = argv[index]
+            if arg is None:
+                return None
+            if arg == "--":
+                index += 1
+                break
+            if not arg.startswith("-"):
+                break
+            index += 1
+            needs_value = False
+            if arg.startswith("--"):
+                option, equals, _ = arg.partition("=")
+                if option in value_options:
+                    needs_value = not equals
+                elif f"{option}{equals}" not in flags:
+                    return None
+            elif arg == "-":
+                if wrapper != "env":
+                    return None
+            else:
+                for pos, char in enumerate(arg[1:], start=2):
+                    option = f"-{char}"
+                    if wrapper == "command" and option in ("-v", "-V"):
+                        return len(argv)
+                    if option in value_options:
+                        needs_value = pos == len(arg)
+                        break
+                    if option not in flags:
+                        return None
+            if needs_value:
+                if index == len(argv) or argv[index] is None:
+                    return None
+                index += 1
+        if wrapper in ("env", "sudo"):
+            while index < len(argv) and "=" in (argv[index] or ""):
+                if wrapper == "sudo" and not re.match(
+                    r"[A-Za-z_][A-Za-z0-9_]*=",
+                    argv[index] or "",
+                ):
+                    return None
+                index += 1
+        if index < len(argv) and argv[index] is None:
+            return None
+        return index
+
+    @classmethod
+    def _dangerous_command_word(cls, word: Node) -> Optional[str]:
+        """Read a literal argument without expanding shell expressions."""
+        if word.type == "concatenation":
+            fragments = []
+            for child in word.named_children:
+                value = cls._dangerous_command_word(child)
+                if value is None:
+                    return None
+                fragments.append(value)
+            return "".join(fragments)
+        if word.type == "ansi_c_string":
+            decoded = re.sub(
+                rb"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|"
+                rb"U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c.|.)",
+                cls._decode_ansi_c_escape,
+                word.text[2:-1],
+                flags=re.DOTALL,
+            )
+            return decoded.split(b"\0", 1)[0].decode("utf8", "surrogateescape")
+        return cls._literal_sed_arg(word)
+
+    @staticmethod
+    def _decode_ansi_c_escape(match: re.Match[bytes]) -> bytes:
+        """Decode an escape within a Bash ANSI-C quoted word."""
+        escape = match[1]
+        marker = escape[:1]
+        if marker in (b"x", b"u", b"U") and len(escape) > 1:
+            code = int(escape[1:], 16)
+            if marker == b"x":
+                return bytes([code])
+            if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                return match[0]
+            return chr(code).encode("utf8")
+        if marker in b"01234567":
+            return bytes([int(escape, 8) & 0xFF])
+        if marker == b"c" and len(escape) == 2:
+            if escape == b"c?":
+                return b"\x7f"
+            return bytes([escape[1] & 0x1F])
+        return {
+            b"a": b"\a",
+            b"b": b"\b",
+            b"e": b"\x1b",
+            b"E": b"\x1b",
+            b"f": b"\f",
+            b"n": b"\n",
+            b"r": b"\r",
+            b"t": b"\t",
+            b"v": b"\v",
+            b"\\": b"\\",
+            b"'": b"'",
+            b'"': b'"',
+            b"?": b"?",
+            b"\n": b"",
+        }.get(escape, match[0])
 
     def check_sed_constraints(
         self,
@@ -1317,19 +1731,19 @@ class BashCommandParser:
         if root.has_error:
             return "sed command has invalid shell syntax"
 
-        for node in self._command_nodes(root):
+        for node in self._nodes_of_type(root, "command"):
             error = self._check_sed_command(node, dangerous_files)
             if error is not None:
                 return error
         return None
 
     @staticmethod
-    def _command_nodes(root: Node) -> Iterator[Node]:
-        """Yield simple commands in source order, including nested ones."""
+    def _nodes_of_type(root: Node, *types: str) -> Iterator[Node]:
+        """Yield matching nodes in source order, including nested ones."""
         pending = [root]
         while pending:
             node = pending.pop()
-            if node.type == "command":
+            if node.type in types:
                 yield node
             pending.extend(reversed(node.named_children))
 
@@ -1753,7 +2167,7 @@ class BashCommandParser:
                 return "Command parsing failed, cannot verify file targets"
             # Expansion can change argv before an option consumes its value.
             # Inspect the original words before selecting file operands.
-            for node in self._command_nodes(root):
+            for node in self._nodes_of_type(root, "command"):
                 name = node.child_by_field_name("name")
                 if name is None:
                     continue

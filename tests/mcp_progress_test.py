@@ -458,6 +458,7 @@ class MCPProgressTest(unittest.IsolatedAsyncioTestCase):
                                 },
                             ),
                             gateway=_GatewayFacade(final),
+                            binding="current",
                             agent_id="agent",
                             session_id="session",
                         )
@@ -812,7 +813,7 @@ class MCPProgressTest(unittest.IsolatedAsyncioTestCase):
                         "url": "https://example.com/file",
                         "media_type": "application/octet-stream",
                     },
-                    "name": None,
+                    "name": "download",
                 },
             ],
         )
@@ -826,8 +827,9 @@ class MCPProgressTest(unittest.IsolatedAsyncioTestCase):
                         TextContent(type="text", text="before"),
                         ResourceLink(name="report", uri=uri),
                         ResourceLink(
-                            name="valid",
+                            name="quarterly report",
                             uri="https://example.com/file",
+                            mime_type="application/pdf",
                         ),
                         TextContent(type="text", text="after"),
                     ],
@@ -864,9 +866,9 @@ class MCPProgressTest(unittest.IsolatedAsyncioTestCase):
                             "source": {
                                 "type": "url",
                                 "url": "https://example.com/file",
-                                "media_type": "application/octet-stream",
+                                "media_type": "application/pdf",
                             },
-                            "name": None,
+                            "name": "quarterly report",
                         },
                         {"type": "text", "text": "after"},
                     ],
