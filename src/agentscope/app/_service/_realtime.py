@@ -228,7 +228,12 @@ class RealtimeService:
                 workspace=workspace,
             )
             if uses_session_chat
-            else []
+            else await self._build_extra_middlewares(
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                workspace=workspace,
+            )
         )
         toolkit = await get_toolkit(
             storage=self._storage,
@@ -237,7 +242,9 @@ class RealtimeService:
             scheduler_manager=self._scheduler_manager,
             background_task_manager=self._background_task_manager,
             message_bus=self._message_bus,
-            middlewares=middlewares,
+            # Without a chat backend only the permission hooks of the
+            # middlewares apply, so they contribute no tools.
+            middlewares=middlewares if uses_session_chat else [],
             user_id=user_id,
             agent_record=agent_record,
             session_record=session,
@@ -298,7 +305,24 @@ class RealtimeService:
             toolkit=toolkit,
             state=session.state,
             delegation_agent_factory=delegation_agent_factory,
+            middlewares=middlewares,
         )
+
+    async def _build_extra_middlewares(
+        self,
+        *,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        workspace: WorkspaceBase,
+    ) -> list[MiddlewareBase]:
+        """Build the operator's ``extra_agent_middlewares``."""
+        if self._extra_agent_middlewares is None:
+            return []
+        factory_args: tuple = (user_id, agent_id, session_id)
+        if self._middlewares_take_workspace:
+            factory_args += (workspace,)
+        return list(await self._extra_agent_middlewares(*factory_args))
 
     async def _build_delegation_middlewares(
         self,
@@ -316,13 +340,14 @@ class RealtimeService:
                 session_id=session_id,
             ),
         ]
-        if self._extra_agent_middlewares is not None:
-            factory_args: tuple = (user_id, agent_id, session_id)
-            if self._middlewares_take_workspace:
-                factory_args += (workspace,)
-            middlewares.extend(
-                await self._extra_agent_middlewares(*factory_args),
-            )
+        middlewares.extend(
+            await self._build_extra_middlewares(
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                workspace=workspace,
+            ),
+        )
 
         config = session.config.knowledge_config
         if (

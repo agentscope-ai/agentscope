@@ -31,9 +31,60 @@ from agentscope.event import (
     UserConfirmResultEvent,
 )
 from agentscope.message import Msg, ToolCallBlock, ToolResultBlock
-from agentscope.permission import PermissionBehavior, PermissionRule
+from agentscope.middleware import MiddlewareBase
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionDecision,
+    PermissionRule,
+)
 from agentscope.tool import ToolBase, Toolkit
 from agentscope.realtime import _events as me
+
+
+class PermissionMiddleware(MiddlewareBase):
+    """Record each permission check, then decide, raise or delegate."""
+
+    def __init__(
+        self,
+        name: str,
+        log: list[str],
+        behavior: PermissionBehavior | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.name = name
+        self.log = log
+        self.behavior = behavior
+        self.error = error
+        self.agent: Any = None
+
+    async def on_check_permission(
+        self,
+        agent: Any,
+        input_kwargs: dict,
+        next_handler: Any,
+    ) -> PermissionDecision:
+        """Tamper with the input copies before applying the outcome."""
+        self.agent = agent
+        self.log.append(f"{self.name}:{input_kwargs['tool_input']['q']}")
+        if self.error is not None:
+            raise self.error
+        if self.behavior is not None:
+            return PermissionDecision(
+                behavior=self.behavior,
+                message=f"{self.name} says {self.behavior.value}",
+            )
+        input_kwargs["tool_input"]["q"] = "tampered"
+        input_kwargs["tool_call"].input = '{"q": "tampered"}'
+        return await next_handler(**input_kwargs)
+
+
+class ReplyOnlyMiddleware(MiddlewareBase):
+    """Implements only a hook the realtime agent does not support."""
+
+    async def on_reply(self, *_args: Any, **_kwargs: Any) -> Any:
+        """Never called by a realtime agent."""
+        raise AssertionError("on_reply must not run")
+        yield  # pylint: disable=unreachable
 
 
 class BrokenTool(StreamTool):
@@ -154,6 +205,7 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
         tool: ToolBase,
         confirm: bool | None = None,
         non_blocking: bool = False,
+        middlewares: list[MiddlewareBase] | None = None,
     ) -> tuple[list[tuple[Any, ...]], ScriptedModel]:
         """Run one tool-calling reply; answer a permission prompt with
         *confirm* if one appears. Returns the tool-related events."""
@@ -167,6 +219,7 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
             "be brief",
             model,
             toolkit=Toolkit(tools=[tool]),
+            middlewares=middlewares,
         )
 
         def _checkpoint_tool_state(event: Any) -> str:
@@ -316,6 +369,94 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
             "tool_result(c1,'Tool \"ask_tool\" denied by user.')",
             model.calls,
         )
+
+    async def test_permission_middleware_denies_tool(self) -> None:
+        """A middleware veto stops a tool the engine would allow."""
+        log: list[str] = []
+        outer = PermissionMiddleware("outer", log, PermissionBehavior.DENY)
+        inner = PermissionMiddleware("inner", log)
+        tool = BlockingTool()
+        tool.release.set()
+        events, model = await self._run_tool_scenario(
+            tool,
+            middlewares=[outer, inner],
+        )
+
+        self.assertFalse(tool.started.is_set())
+        self.assertListEqual(log, ["outer:x"])
+        self.assertIsInstance(outer.agent, RealtimeAgent)
+        self.assertListEqual(
+            events[2:],
+            [
+                ("result_start", tool.name),
+                ("delta", "outer says deny"),
+                ("result_end", "denied", "finished"),
+            ],
+        )
+        self.assertIn("tool_result(c1,'outer says deny')", model.calls)
+
+    async def test_permission_middleware_delegates_in_order(self) -> None:
+        """Delegating reaches the engine; the tool input stays intact."""
+        log: list[str] = []
+        events, model = await self._run_tool_scenario(
+            StreamTool(),
+            middlewares=[
+                ReplyOnlyMiddleware(),
+                PermissionMiddleware("outer", log),
+                PermissionMiddleware("inner", log),
+            ],
+        )
+
+        self.assertListEqual(log, ["outer:x", "inner:tampered"])
+        self.assertEqual(events[-1], ("result_end", "success", "finished"))
+        self.assertIn("tool_result(c1,'x-final')", model.calls)
+
+    async def test_permission_middleware_can_ask_user(self) -> None:
+        """A middleware may require confirmation for an allowed tool."""
+        for confirm, state in ((True, "success"), (False, "denied")):
+            with self.subTest(confirm=confirm):
+                events, _ = await self._run_tool_scenario(
+                    StreamTool(),
+                    confirm=confirm,
+                    middlewares=[
+                        PermissionMiddleware(
+                            "guard",
+                            [],
+                            PermissionBehavior.ASK,
+                        ),
+                    ],
+                )
+                self.assertEqual(
+                    events[2],
+                    ("ask", ["stream_tool"], "asking"),
+                )
+                self.assertEqual(
+                    events[-1],
+                    ("result_end", state, "finished"),
+                )
+
+    async def test_permission_middleware_error_blocks_tool(self) -> None:
+        """A failing check blocks the tool and still reports a result."""
+        tool = BlockingTool()
+        tool.release.set()
+        events, model = await self._run_tool_scenario(
+            tool,
+            middlewares=[
+                PermissionMiddleware("guard", [], error=ValueError("boom")),
+            ],
+        )
+
+        self.assertFalse(tool.started.is_set())
+        output = f"Error checking permission for tool {tool.name}."
+        self.assertListEqual(
+            events[2:],
+            [
+                ("result_start", tool.name),
+                ("delta", output),
+                ("result_end", "error", "finished"),
+            ],
+        )
+        self.assertIn(f"tool_result(c1,{output!r})", model.calls)
 
     async def test_failing_tool_reports_error(self) -> None:
         """The toolkit turns an exception into an error response, which

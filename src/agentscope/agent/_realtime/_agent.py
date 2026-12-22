@@ -67,13 +67,18 @@ from ...message import (
     Usage,
     UserMsg,
 )
-from ...permission import PermissionBehavior, PermissionEngine
+from ...permission import (
+    PermissionBehavior,
+    PermissionDecision,
+    PermissionEngine,
+)
 from ...state import AgentState
-from ...tool import ToolChunk, ToolResponse, Toolkit
+from ...tool import ToolBase, ToolChunk, ToolResponse, Toolkit
 from ...types import ReplyFinishedReason
 
 if TYPE_CHECKING:
     from .._agent import Agent
+    from ...middleware import MiddlewareBase
 
 # Audio buffered while the model is being reconnected: 10 s at 100 ms chunks.
 _BACKLOG_FRAMES = 100
@@ -190,6 +195,7 @@ class RealtimeAgent:
         delegation_agent_factory: (
             Callable[[AgentState], "Agent"] | None
         ) = None,
+        middlewares: "list[MiddlewareBase] | None" = None,
     ) -> None:
         """Initialize the realtime agent.
 
@@ -233,6 +239,12 @@ class RealtimeAgent:
                 as this realtime agent so tool routing and checkpoint
                 recovery use the same assistant identity. A mismatched
                 name fails the delegation before backend execution.
+            middlewares (`list[MiddlewareBase] | None`, optional):
+                Middlewares applied to the tools this agent runs itself.
+                Only the ``on_check_permission`` hook is supported; it
+                receives this realtime agent as ``agent``. Other hooks
+                are ignored. They are not passed on to the agent built by
+                ``delegation_agent_factory``, which owns its own list.
         """
         self.name = name
         self.system_prompt = system_prompt
@@ -251,6 +263,11 @@ class RealtimeAgent:
             )
 
         self._engine = PermissionEngine(self.state.permission_context)
+        self._check_permission_middlewares = [
+            _
+            for _ in middlewares or []
+            if _.is_implemented("on_check_permission")
+        ]
         self._transport: TransportBase | None = None
         self._out: asyncio.Queue[_QueuedEvent] = asyncio.Queue()
         self._yielded_checkpoint: tuple[str, AgentState] | None = None
@@ -2713,7 +2730,20 @@ class RealtimeAgent:
             await self._report_tool(reply_id, call, str(exc))
             return
 
-        decision = await self._engine.check_permission(tool, tool_input)
+        try:
+            decision = await self._check_permission(call, tool, tool_input)
+        except Exception:  # noqa: BLE001
+            # Fail closed: a broken check must never let the tool run.
+            logger.exception(
+                "RealtimeAgent: permission check for tool %s failed",
+                call.name,
+            )
+            await self._report_tool(
+                reply_id,
+                call,
+                f"Error checking permission for tool {call.name}.",
+            )
+            return
         if self._closing or self._reply_id != reply_id:
             await self._report_tool(
                 reply_id,
@@ -2798,6 +2828,67 @@ class RealtimeAgent:
             "".join(parts) or "Tool executed successfully.",
             state=result_state,
             started=True,
+        )
+
+    async def _check_permission(
+        self,
+        tool_call: ToolCallBlock,
+        tool: ToolBase,
+        tool_input: dict[str, Any],
+    ) -> PermissionDecision:
+        """Run permission checking through the middleware onion.
+
+        Mirrors :class:`~agentscope.agent.Agent`: middlewares receive
+        copies of the tool call and its input, so changing them does not
+        alter the eventual tool invocation, and the built-in engine
+        decides only when every middleware delegates.
+
+        Args:
+            tool_call (`ToolCallBlock`):
+                The tool call metadata.
+            tool (`ToolBase`):
+                The resolved tool instance.
+            tool_input (`dict[str, Any]`):
+                The parsed tool input.
+
+        Returns:
+            `PermissionDecision`:
+                The decision that the agent should consume.
+        """
+        if not self._check_permission_middlewares:
+            return await self._engine.check_permission(tool, tool_input)
+
+        async def execute_chain(
+            index: int,
+            input_kwargs: dict[str, Any],
+        ) -> PermissionDecision:
+            """Execute the check_permission middleware chain."""
+            if index >= len(self._check_permission_middlewares):
+                return await self._engine.check_permission(
+                    input_kwargs["tool"],
+                    input_kwargs["tool_input"],
+                )
+
+            async def next_handler(**kwargs: Any) -> PermissionDecision:
+                return await execute_chain(
+                    index + 1,
+                    {**input_kwargs, **kwargs},
+                )
+
+            middleware = self._check_permission_middlewares[index]
+            return await middleware.on_check_permission(
+                agent=self,
+                input_kwargs=input_kwargs,
+                next_handler=next_handler,
+            )
+
+        return await execute_chain(
+            0,
+            {
+                "tool_call": deepcopy(tool_call),
+                "tool": tool,
+                "tool_input": deepcopy(tool_input),
+            },
         )
 
     def _emit_tool_delta(self, reply_id: str, call_id: str, text: str) -> None:
