@@ -3007,59 +3007,11 @@ class Agent:
                     # ========================================================
                     # Step 5: Truncate the tool result if exceed
                     # ========================================================
-                    (
-                        reserved_tool_result_block,
-                        offload_tool_result_block,
-                    ) = await self._split_tool_result_for_compression(
+                    tool_result_block = await self.truncate_tool_result(
                         tool_result_block,
                     )
 
-                    # If offload result is not empty, attach reminder to the
-                    # reserved context
-                    if offload_tool_result_block is not None:
-                        reminder = (
-                            "\n<<<TRUNCATED>>>\n<system-reminder>The "
-                            "remaining content has been omitted for "
-                            "limited context.{offload_reminder}"
-                            "</system-reminder>"
-                        )
-
-                        offload_reminder = ""
-                        if self.offloader:
-                            path = await self.offloader.offload_tool_result(
-                                self.state.session_id,
-                                offload_tool_result_block,
-                            )
-
-                            offload_reminder = (
-                                f" You can refer to the file in '{path}' "
-                                f"for the truncated content if needed."
-                            )
-
-                        reminder = reminder.format(
-                            offload_reminder=offload_reminder,
-                        )
-
-                        # Insert the reminder to the tool result output
-                        if isinstance(reserved_tool_result_block.output, str):
-                            reserved_tool_result_block.output += reminder
-
-                        elif len(
-                            reserved_tool_result_block.output,
-                        ) > 0 and isinstance(
-                            reserved_tool_result_block.output[-1],
-                            TextBlock,
-                        ):
-                            reserved_tool_result_block.output[
-                                -1
-                            ].text += reminder
-
-                        else:
-                            reserved_tool_result_block.output += [
-                                TextBlock(text=reminder),
-                            ]
-
-                    self._save_to_context([reserved_tool_result_block])
+                    self._save_to_context([tool_result_block])
                     # Ends the tool call lifecycle.
                     self._update_tool_call_state(
                         tool_call.id,
@@ -3443,6 +3395,70 @@ class Agent:
         await self.state.tool_context.clean_file_cache(
             reserved_file_paths=reserved_paths,
         )
+
+    async def truncate_tool_result(
+        self,
+        tool_result: ToolResultBlock,
+    ) -> ToolResultBlock:
+        """Fit a tool result within ``ContextConfig.tool_result_limit``.
+
+        The part that exceeds the limit is saved with the offloader (if any)
+        and replaced by a reminder. If saving fails, the reminder has no path.
+
+        Args:
+            tool_result (`ToolResultBlock`):
+                The tool result block.
+
+        Returns:
+            `ToolResultBlock`:
+                The given block if it is within the limit, otherwise a
+                truncated copy that ends with the reminder.
+        """
+        reserved, omitted = await self._split_tool_result_for_compression(
+            tool_result,
+        )
+        if omitted is None:
+            return reserved
+
+        offload_reminder = ""
+        if self.offloader:
+            try:
+                path = await self.offloader.offload_tool_result(
+                    self.state.session_id,
+                    omitted,
+                )
+                offload_reminder = (
+                    f" You can refer to the file in '{path}' "
+                    f"for the truncated content if needed."
+                )
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "Failed to save the omitted output of tool '%s'",
+                    tool_result.name,
+                    exc_info=True,
+                )
+
+        reminder = (
+            "\n<<<TRUNCATED>>>\n<system-reminder>The "
+            "remaining content has been omitted for "
+            f"limited context.{offload_reminder}"
+            "</system-reminder>"
+        )
+
+        # Insert the reminder to the tool result output
+        if isinstance(reserved.output, str):
+            reserved.output += reminder
+
+        elif len(reserved.output) > 0 and isinstance(
+            reserved.output[-1],
+            TextBlock,
+        ):
+            reserved.output[-1].text += reminder
+
+        else:
+            reserved.output += [TextBlock(text=reminder)]
+
+        return reserved
 
     async def _split_tool_result_for_compression(
         self,
