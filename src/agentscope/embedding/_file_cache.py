@@ -240,7 +240,10 @@ class FileEmbeddingCache(EmbeddingCacheBase):
                     files.append((entry.name, info.st_mtime, 0))
                 else:
                     files.append((entry.name, info.st_mtime, info.st_size))
-        files.sort(key=lambda item: item[1])
+        new_name = os.path.basename(new_file) if new_file else None
+        # Filesystem timestamp precision can make consecutive writes tie.
+        # Keep the entry just written ahead of other entries at the same time.
+        files.sort(key=lambda item: (item[1], item[0] == new_name))
 
         if (
             self.max_file_number is not None
