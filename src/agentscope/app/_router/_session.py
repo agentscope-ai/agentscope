@@ -63,6 +63,7 @@ from ..storage import (
     SessionConfig,
     SessionNaming,
     ScheduleOrigin,
+    ScheduleRecord,
     SessionRecord,
     StorageBase,
     TeamRecord,
@@ -338,8 +339,23 @@ async def list_sessions(
         offset=offset,
     )
     views: list[SessionView] = []
+    schedules: dict[str, ScheduleRecord | None] = {}
     for item in sessions:
         session = item.session
+        if isinstance(session.origin, ScheduleOrigin):
+            schedule_id = session.origin.schedule_id
+            if schedule_id not in schedules:
+                schedules[schedule_id] = await storage.get_schedule(
+                    user_id,
+                    schedule_id,
+                )
+            if schedule := schedules[schedule_id]:
+                # The list projection can share its policy with stored state.
+                state = session.state.model_copy()
+                policy = state.permission_context
+                state.permission_context = policy.model_copy(deep=True)
+                schedule.apply_to_session(state)
+                session = session.model_copy(update={"state": state})
         team_detail = None
         if session.team_id:
             team_record = await storage.get_team(user_id, session.team_id)

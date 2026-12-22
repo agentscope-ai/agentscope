@@ -12,12 +12,17 @@ from utils import MockModel
 from agentscope.agent import Agent
 from agentscope.app._service import ChatService
 from agentscope.app._router._schema._session import UpdateSessionRequest
-from agentscope.app._router._session import update_session
+from agentscope.app._router._session import list_sessions, update_session
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
-from agentscope.app.storage import ScheduleOrigin, SessionConfig, SessionRecord
+from agentscope.app.storage import (
+    ScheduleOrigin,
+    SessionConfig,
+    SessionListItem,
+    SessionRecord,
+)
 from agentscope.event import ReplyEndEvent, UserInterruptEvent
 from agentscope.message import ToolCallBlock, UserMsg
-from agentscope.permission import PermissionContext
+from agentscope.permission import PermissionContext, PermissionMode
 
 
 class SessionPermissionPatchTest(IsolatedAsyncioTestCase):
@@ -170,6 +175,54 @@ class SessionPermissionPatchTest(IsolatedAsyncioTestCase):
                 False,
             ),
         )
+
+    async def test_list_reflects_schedule_edits_before_run(self) -> None:
+        """Use the latest schedule without changing stored session limits."""
+        schedule = _record()
+        schedule.data.read_only = True
+        schedule.data.allow_workspace_edits = False
+        session = SessionRecord(
+            user_id=schedule.user_id,
+            agent_id=schedule.agent_id,
+            config=SessionConfig(workspace_id="workspace"),
+            origin=ScheduleOrigin(schedule_id=schedule.id),
+        )
+        schedule.apply_to_session(session.state, new_session=True)
+        restricted = session.model_copy(deep=True, update={"id": "limited"})
+        restricted.state.schedule_session_limits.read_only = True
+        items = [SessionListItem.from_record(s) for s in (session, restricted)]
+        original = session.state.model_dump()
+        schedule.data.permission_mode = PermissionMode.BYPASS
+        schedule.data.read_only = False
+        schedule.data.allow_workspace_edits = True
+        storage = AsyncMock()
+        storage.list_sessions_page.return_value = (items, len(items))
+        storage.get_schedule.return_value = schedule
+
+        page = await list_sessions(
+            schedule.agent_id,
+            schedule.user_id,
+            storage,
+            AsyncMock(),
+            InMemoryMessageBus(),
+            limit=50,
+            offset=0,
+        )
+
+        expected = PermissionContext(
+            mode=PermissionMode.BYPASS,
+            interactive=False,
+            allow_workspace_edits=True,
+        )
+        self.assertEqual(
+            [view.session.state.permission_context for view in page.sessions],
+            [expected, expected.model_copy(update={"read_only": True})],
+        )
+        storage.get_schedule.assert_awaited_once_with(
+            schedule.user_id,
+            schedule.id,
+        )
+        self.assertEqual(session.state.model_dump(), original)
 
     async def test_schedule_patch_survives_policy_refresh(self) -> None:
         """Session restrictions survive later schedule edits."""
