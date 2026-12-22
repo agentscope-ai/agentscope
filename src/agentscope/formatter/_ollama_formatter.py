@@ -333,12 +333,17 @@ class OllamaChatFormatter(_OllamaFormatterBase):
             while end < len(messages) and messages[end]["role"] == "tool":
                 end += 1
             run = messages[index:end]
-            run.sort(
-                key=lambda m: tool_call_order.get(
-                    m.get("_tool_result_id"),
-                    len(tool_call_order),
-                ),
-            )
+
+            def order_key(message: dict) -> int:
+                result_id = message.get("_tool_result_id")
+                if isinstance(result_id, str):
+                    return tool_call_order.get(
+                        result_id,
+                        len(tool_call_order),
+                    )
+                return len(tool_call_order)
+
+            run.sort(key=order_key)
             for message in run:
                 message.pop("_tool_result_id", None)
             ordered.extend(run)
