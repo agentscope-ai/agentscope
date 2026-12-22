@@ -233,7 +233,7 @@ class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
 
     async def test_channel_hint_preserves_sender_name(self) -> None:
         """Issue #5006: channel HintBlock keeps the sender prefix."""
-        hints = (
+        hints: tuple[str | list[TextBlock | DataBlock], ...] = (
             _CHANNEL_HINT_TEXT,
             [TextBlock(text=_CHANNEL_HINT_TEXT)],
         )
@@ -255,7 +255,7 @@ class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
 
     async def test_hint_source_without_sender_is_unchanged(self) -> None:
         """Missing or invalid source metadata must not add a prefix."""
-        hints = (
+        hints: tuple[str | list[TextBlock | DataBlock], ...] = (
             _CHANNEL_HINT_TEXT,
             [TextBlock(text=_CHANNEL_HINT_TEXT)],
         )
