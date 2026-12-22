@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The utility classes used in building the agent class."""
+import asyncio
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Callable, Literal
@@ -101,10 +102,16 @@ async def _stream_through_middleware(
             ) -> None:
                 try:
                     await stream.aclose()
-                except Exception as exc:
+                except (Exception, asyncio.CancelledError) as exc:
                     # GeneratorExit is the normal signal from aclose().
                     if error is None or isinstance(error, GeneratorExit):
                         raise
+                    if isinstance(exc, asyncio.CancelledError):
+                        # Awaiting a cancelled worker does not increment
+                        # the current task's cancellation count.
+                        task = asyncio.current_task()
+                        if task is None or task.cancelling():
+                            raise
                     error.add_note(f"Reply stream cleanup failed: {exc!r}")
 
             fallback.push_async_exit(close_stream)

@@ -1579,6 +1579,53 @@ class MiddlewareCloseTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
+    async def test_fallback_cleanup_distinguishes_worker_cancellation(
+        self,
+    ) -> None:
+        """Only cancellation of the reply itself overrides a hook error."""
+        closing = asyncio.Event()
+
+        async def downstream() -> AsyncGenerator:
+            worker = asyncio.create_task(asyncio.Event().wait())
+            try:
+                yield "first"
+            finally:
+                closing.set()
+                if not cancel_reply:
+                    worker.cancel()
+                await worker
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            try:
+                async for item in next_handler():
+                    yield item
+            finally:
+                raise ValueError("hook failed")
+
+        for cancel_reply in (False, True):
+            with self.subTest(cancel_reply=cancel_reply):
+                closing.clear()
+                reply = _stream_through_middleware(hook, downstream, {})
+                self.assertEqual(await anext(reply), "first")
+                task = asyncio.ensure_future(reply.aclose())
+                await asyncio.wait_for(closing.wait(), timeout=5)
+                if cancel_reply:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertTrue(task.cancelled())
+                else:
+                    with self.assertRaises(ValueError) as ctx:
+                        await task
+                    self.assertFalse(task.cancelled())
+                    self.assertEqual(ctx.exception.args, ("hook failed",))
+                    self.assertEqual(
+                        ctx.exception.__notes__,
+                        ["Reply stream cleanup failed: CancelledError()"],
+                    )
+
     async def test_a_completed_reply_runs_every_cleanup_once(self) -> None:
         """Draining the stream must not run a cleanup twice."""
         log: list[str] = []
