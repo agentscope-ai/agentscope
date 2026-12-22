@@ -362,3 +362,20 @@ class FileEmbeddingCacheClearTest(IsolatedAsyncioTestCase):
             self.assertTrue(os.path.isfile(nested_file))
             with open(unrelated, encoding="utf-8") as file:
                 self.assertEqual(file.read(), "keep me")
+
+    async def test_clear_removes_dangling_symlink(self) -> None:
+        """A dangling link must not prevent reusing the key after clear."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            link = os.path.join(cache_dir, cache._get_filename("key"))
+            target = os.path.join(cache_dir, "missing", "target.npy")
+            try:
+                os.symlink(target, link)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"File symlinks are unavailable: {error}")
+
+            await cache.clear()
+
+            self.assertEqual(os.listdir(cache_dir), [])
+            await cache.store([[1.0]], "key")
+            self.assertEqual(await cache.retrieve("key"), [[1.0]])
