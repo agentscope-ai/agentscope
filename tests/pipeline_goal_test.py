@@ -3,7 +3,6 @@
 # pylint: disable=too-many-public-methods
 import asyncio
 import json
-from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -34,6 +33,7 @@ from agentscope.message import (
 from agentscope.model import ChatResponse
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.pipeline import GoalPipeline
+from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
 from agentscope.types import ReplyFinishedReason
 
@@ -88,7 +88,7 @@ def _instruction(name: str, *blocks: str | dict) -> dict:
             for block in blocks
         ],
         "id": AnyString(),
-        "metadata": {},
+        "metadata": {"authorization_source": "generated"},
         "created_at": AnyString(),
         "finished_at": AnyString(),
         "usage": None,
@@ -132,12 +132,8 @@ class StubAgent:
         """Initialize the stub with one script entry per call."""
         self.name = name
         self.script = script
-        self.state = SimpleNamespace(
-            reply_id=f"{name}-reply",
-            context=[],
-            summary="",
-            has_awaiting_tool_calls=lambda name: False,
-        )
+        self.state = AgentState()
+        self.state.reply_id = f"{name}-reply"
         self.received: list[Any] = []
         self.conversation_before_calls: list[tuple[list[Any], Any]] = []
 
@@ -578,7 +574,11 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         answer = UserConfirmResultEvent(
             reply_id="executor-reply",
             confirm_results=[
-                ConfirmResult(confirmed=True, tool_call=request.tool_calls[0]),
+                ConfirmResult(
+                    request_id=request.id,
+                    confirmed=True,
+                    tool_call=request.tool_calls[0],
+                ),
             ],
         )
         await self._run(pipe, answer)
@@ -653,7 +653,10 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
                 UserConfirmResultEvent(
                     reply_id="verifier-reply",
                     confirm_results=[
-                        ConfirmResult(confirmed=True, tool_call=tool_call),
+                        ConfirmResult(
+                            confirmed=True,
+                            tool_call=tool_call,
+                        ),
                     ],
                 ),
             ),
@@ -806,7 +809,14 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         confirm = UserConfirmResultEvent(
             reply_id=verifier.state.reply_id,
             confirm_results=[
-                ConfirmResult(confirmed=True, tool_call=parked_call),
+                ConfirmResult(
+                    request_id=verifier.state.confirmation_request(
+                        None,
+                        parked_call.id,
+                    ),
+                    confirmed=True,
+                    tool_call=parked_call,
+                ),
             ],
         )
         events = await self._run(pipe, confirm)
@@ -985,7 +995,14 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
             UserConfirmResultEvent(
                 reply_id=pipe.verifier.state.reply_id,
                 confirm_results=[
-                    ConfirmResult(confirmed=True, tool_call=calls[0]),
+                    ConfirmResult(
+                        request_id=pipe.verifier.state.confirmation_request(
+                            None,
+                            calls[0].id,
+                        ),
+                        confirmed=True,
+                        tool_call=calls[0],
+                    ),
                 ],
             ),
         )
@@ -1050,7 +1067,14 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
                         event = UserConfirmResultEvent(
                             reply_id=reply_id,
                             confirm_results=[
-                                ConfirmResult(confirmed=True, tool_call=call),
+                                ConfirmResult(
+                                    request_id=state.confirmation_request(
+                                        None,
+                                        call.id,
+                                    ),
+                                    confirmed=True,
+                                    tool_call=call,
+                                ),
                             ],
                         )
                     await self._run(pipe, event)
