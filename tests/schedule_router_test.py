@@ -996,15 +996,11 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
         self.assertIn("bypass", escalated.message)
 
         self.assertEqual(
-            (
-                await decide(PermissionMode.DEFAULT, "accept_edits")
-            ).behavior,
+            (await decide(PermissionMode.DEFAULT, "accept_edits")).behavior,
             PermissionBehavior.ASK,
         )
         self.assertEqual(
-            (
-                await decide(PermissionMode.DONT_ASK, "default")
-            ).behavior,
+            (await decide(PermissionMode.DONT_ASK, "default")).behavior,
             PermissionBehavior.ASK,
         )
         # At or below the session's own authority: no prompt.
