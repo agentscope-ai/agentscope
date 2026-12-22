@@ -139,10 +139,12 @@ class FileEmbeddingCache(EmbeddingCacheBase):
             raise FileNotFoundError(f"File {path_file} does not exist.")
 
     async def clear(self) -> None:
-        """Clear the cache directory by removing all files."""
+        """Remove top-level .npy files and symlinks from the cache."""
         for filename in os.listdir(self.cache_dir):
             if filename.endswith(".npy"):
-                os.remove(os.path.join(self.cache_dir, filename))
+                path_file = os.path.join(self.cache_dir, filename)
+                if os.path.islink(path_file) or os.path.isfile(path_file):
+                    os.remove(path_file)
 
     def _get_cache_size(self) -> float:
         """Get the current size of the cache directory in MB."""

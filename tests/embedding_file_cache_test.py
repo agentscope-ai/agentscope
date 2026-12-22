@@ -326,3 +326,56 @@ class FileEmbeddingCacheKeyOrderTest(IsolatedAsyncioTestCase):
             await cache.remove(reordered)
 
             self.assertIsNone(await cache.retrieve(stored))
+
+
+class FileEmbeddingCacheClearTest(IsolatedAsyncioTestCase):
+    """``clear`` must remove only cache files and ignore directories."""
+
+    async def test_clear_skips_directories_and_non_cache_files(self) -> None:
+        """A ``.npy`` directory must not abort clearing cached files."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            await cache.store(_vectors(1), "first")
+            await cache.store(_vectors(1), "second")
+
+            plain_dir = os.path.join(cache_dir, "subdir")
+            os.makedirs(plain_dir)
+            npy_dir = os.path.join(cache_dir, "0000.npy")
+            os.makedirs(npy_dir)
+            nested_file = os.path.join(npy_dir, "nested.npy")
+            with open(nested_file, "w", encoding="utf-8") as file:
+                file.write("keep nested")
+            unrelated = os.path.join(cache_dir, "notes.txt")
+            with open(unrelated, "w", encoding="utf-8") as file:
+                file.write("keep me")
+
+            await cache.clear()
+
+            self.assertIsNone(await cache.retrieve("first"))
+            self.assertIsNone(await cache.retrieve("second"))
+            self.assertEqual(
+                sorted(os.listdir(cache_dir)),
+                ["0000.npy", "notes.txt", "subdir"],
+            )
+            self.assertTrue(os.path.isdir(plain_dir))
+            self.assertTrue(os.path.isdir(npy_dir))
+            self.assertTrue(os.path.isfile(nested_file))
+            with open(unrelated, encoding="utf-8") as file:
+                self.assertEqual(file.read(), "keep me")
+
+    async def test_clear_removes_dangling_symlink(self) -> None:
+        """A dangling link must not prevent reusing the key after clear."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            link = os.path.join(cache_dir, cache._get_filename("key"))
+            target = os.path.join(cache_dir, "missing", "target.npy")
+            try:
+                os.symlink(target, link)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest(f"File symlinks are unavailable: {error}")
+
+            await cache.clear()
+
+            self.assertEqual(os.listdir(cache_dir), [])
+            await cache.store([[1.0]], "key")
+            self.assertEqual(await cache.retrieve("key"), [[1.0]])
