@@ -80,8 +80,10 @@ from ..exception import (
     AgentOrientedException,
     ContentBlockedError,
     ContentBlockedPhase,
+    ModelGenerationError,
 )
 from ..exception._classification import _classify_error
+from ..exception._model import _IncompleteStructuredOutputError
 from ..model import (
     ChatResponse,
     ChatUsage,
@@ -127,11 +129,24 @@ from ..workspace import Offloader, WorkspaceBase
 # The name of the tool that the agent uses to compress its own context
 _COMPRESSION_TOOL_NAME = "CompressContext"
 _EXTERNAL_REQUEST_ID = "_agentscope_external_request_id"
+_ToolProgress = list[ToolResultStartEvent | ToolResultDataDeltaEvent | str]
 
 if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
 else:
     MiddlewareBase = Any
+
+
+def _should_stop_compression(error: Exception) -> bool:
+    """Protect history when a summary request cannot be replayed."""
+    if isinstance(error, ContentBlockedError):
+        return error.partial_output or error.requires_review
+    if isinstance(error, _IncompleteStructuredOutputError):
+        return True
+    return (
+        isinstance(error, ModelGenerationError)
+        and not error.can_retry_and_fallback
+    )
 
 
 class Agent:
@@ -467,9 +482,7 @@ class Agent:
             await self.compress_context(context_config=context_config)
 
         except Exception as e:  # pylint: disable=broad-exception-caught
-            if isinstance(e, ContentBlockedError) and (
-                e.partial_output or e.requires_review
-            ):
+            if _should_stop_compression(e):
                 raise
             return ToolChunk(
                 content=[TextBlock(text=f"Context compression failed: {e}")],
@@ -646,9 +659,7 @@ class Agent:
             )
 
         except Exception as error:
-            if isinstance(error, ContentBlockedError) and (
-                error.partial_output or error.requires_review
-            ):
+            if _should_stop_compression(error):
                 raise
             if context_overflow:
                 logger.warning(
@@ -688,10 +699,7 @@ class Agent:
                         structured_model=cfg.summary_schema,
                     )
                 except Exception as retry_error:
-                    if isinstance(retry_error, ContentBlockedError) and (
-                        retry_error.partial_output
-                        or retry_error.requires_review
-                    ):
+                    if _should_stop_compression(retry_error):
                         raise
                     error = retry_error
 
@@ -961,20 +969,43 @@ class Agent:
             | None,
             structured_schema: Type[BaseModel] | None,
         ) -> AsyncGenerator[AgentEvent | Msg, None]:
-            started_tool_ids: set[str] = set()
-            async with aclosing(
-                self._reply_impl(
-                    inputs=inputs,
-                    structured_schema=structured_schema,
-                    started_tool_ids=started_tool_ids,
-                ),
-            ) as stream:
-                async for item in stream:
-                    if isinstance(item, ToolResultStartEvent):
-                        started_tool_ids.add(item.tool_call_id)
-                    elif isinstance(item, ToolResultEndEvent):
-                        started_tool_ids.discard(item.tool_call_id)
+            # Keep text fragments, not a full event per token. Discard them
+            # as soon as the tool commits its final result.
+            open_tools: dict[str, _ToolProgress] = {}
+            # Cover cancellation during both execution and failure cleanup.
+            try:
+                async with aclosing(
+                    self._reply_impl(
+                        inputs=inputs,
+                        structured_schema=structured_schema,
+                        open_tools=open_tools,
+                    ),
+                ) as stream:
+                    async for item in stream:
+                        if isinstance(item, ToolResultStartEvent):
+                            open_tools[item.tool_call_id] = [item]
+                        elif isinstance(item, ToolResultEndEvent):
+                            open_tools.pop(item.tool_call_id, None)
+                        elif open_tools and isinstance(
+                            item,
+                            (
+                                ToolResultTextDeltaEvent,
+                                ToolResultDataDeltaEvent,
+                            ),
+                        ):
+                            if item.tool_call_id in open_tools:
+                                if isinstance(item, ToolResultTextDeltaEvent):
+                                    open_tools[item.tool_call_id].append(
+                                        item.delta,
+                                    )
+                                else:
+                                    open_tools[item.tool_call_id].append(item)
+                        yield item
+            except asyncio.CancelledError:
+                for item in self._interruption_events(open_tools.keys()):
                     yield item
+                if self.react_config.interruption_raise_cancelled_error:
+                    raise
 
         if not self._reply_middlewares:
             agen = core_reply(inputs, structured_schema)
@@ -1104,12 +1135,58 @@ class Agent:
             finished_reason=ReplyFinishedReason.INTERRUPTED,
         )
 
+    async def _close_failed_tool_calls(
+        self,
+        open_tools: dict[str, _ToolProgress],
+    ) -> list[AgentEvent]:
+        """Apply the normal history limit before closing a failed stream."""
+        reply = self.state.get_reply_message(self.name)
+        if reply is None:
+            return []
+        # A failure while saving a completed result already left a bounded
+        # prefix in history. Never attempt to offload that result again.
+        saved = {b.id for b in reply.get_content_blocks("tool_result")}
+        for call_id, progress in open_tools.items():
+            if call_id in saved or len(progress) <= 1:
+                continue
+            try:
+                partial = AssistantMsg(self.name, [], id=reply.id)
+                for kind, parts in groupby(progress, type):
+                    if kind is str:
+                        partial.append_event(
+                            ToolResultTextDeltaEvent(
+                                reply_id=reply.id,
+                                tool_call_id=call_id,
+                                delta="".join(parts),
+                            ),
+                        )
+                    else:
+                        for part in parts:
+                            assert not isinstance(part, str)
+                            partial.append_event(part)
+                result = partial.content[0]
+                assert isinstance(result, ToolResultBlock)
+                await self._save_tool_result(result)
+            except Exception:  # pylint: disable=broad-exception-caught
+                # The tool failure must remain the error seen by the caller.
+                logger.warning(
+                    "Failed to save partial output of tool call %s.",
+                    call_id,
+                    exc_info=True,
+                )
+        return self._close_unfinished_tool_calls(
+            self.state,
+            self.name,
+            started_tool_ids=open_tools.keys(),
+            reply_failed=True,
+        )
+
     @staticmethod
     def _close_unfinished_tool_calls(
         state: AgentState,
         name: str,
         *,
-        started_tool_ids: Collection[str],
+        started_tool_ids: Collection[str] = (),
         reply_failed: bool = False,
     ) -> list[AgentEvent]:
         """Close the whole batch before a consumer can stop at an event."""
@@ -1122,11 +1199,19 @@ class Agent:
         if reply is None:
             return []
         pending: dict[str, ToolCallBlock] = {}
+        running: set[str] = set()
         for block in reply.content:
             if isinstance(block, ToolCallBlock):
                 pending[block.id] = block
             elif isinstance(block, ToolResultBlock):
-                pending.pop(block.id, None)
+                if (
+                    reply_failed
+                    and block.id in started_tool_ids
+                    and block.state == ToolResultState.RUNNING
+                ):
+                    running.add(block.id)
+                else:
+                    pending.pop(block.id, None)
 
         events: list[AgentEvent] = []
         for call in pending.values():
@@ -1135,17 +1220,21 @@ class Agent:
                 ToolCallState.SUBMITTED,
             ):
                 continue
-            events.extend(
-                Agent._interrupted_tool_events(
-                    state.reply_id,
-                    call,
-                    interruption_message,
-                    result_started=(
-                        call.state == ToolCallState.SUBMITTED
-                        or call.id in started_tool_ids
-                    ),
+            closing = Agent._interrupted_tool_events(
+                state.reply_id,
+                call,
+                interruption_message,
+                result_started=(
+                    call.state == ToolCallState.SUBMITTED
+                    or call.id in started_tool_ids
                 ),
             )
+            for event in closing:
+                if call.id in running:
+                    reply.append_event(event)
+                events.append(event)
+            if call.id in running:
+                continue
             state.append_context(
                 name,
                 [
@@ -1186,6 +1275,24 @@ class Agent:
             state=ToolResultState.INTERRUPTED,
         )
 
+    def _interruption_events(
+        self,
+        started_tool_ids: Collection[str] = (),
+    ) -> Iterator[AgentEvent | Msg]:
+        """Close the active reply and supply the fallback message."""
+        yield from self.interrupt_reply(
+            self.state,
+            self.name,
+            started_tool_ids=started_tool_ids,
+        )
+        yield AssistantMsg(
+            id=self.state.reply_id,
+            name=self.name,
+            content=self.react_config.interruption_message,
+            usage=self._get_reply_usage(),
+            finished_reason=ReplyFinishedReason.INTERRUPTED,
+        )
+
     async def _reply_impl(  # pylint: disable=too-many-branches
         self,
         inputs: Msg
@@ -1196,11 +1303,10 @@ class Agent:
         | None = None,
         structured_schema: Type[BaseModel] | None = None,
         *,
-        started_tool_ids: set[str],
+        open_tools: dict[str, _ToolProgress],
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
         """Core reply logic."""
 
-        interrupted = False
         reply_active = is_awaiting = False
         try:
             if isinstance(
@@ -1225,10 +1331,12 @@ class Agent:
                 )
 
             if isinstance(inputs, UserInterruptEvent):
-                interrupted = (
+                if (
                     inputs.reply_id == self.state.reply_id
                     and self.state.has_awaiting_tool_calls(self.name)
-                )
+                ):
+                    for item in self._interruption_events():
+                        yield item
                 return
 
             # ===================================================================
@@ -1366,7 +1474,6 @@ class Agent:
                             yield evt
 
                         if interrupted:
-                            # Handled by the CancelledError branch below
                             raise asyncio.CancelledError()
 
                     case Acting(tool_calls=tool_calls):
@@ -1413,7 +1520,6 @@ class Agent:
                                     break_execution_for_interruption = True
 
                             if break_execution_for_interruption:
-                                # Handled by the CancelledError branch below
                                 raise asyncio.CancelledError()
 
                             if break_execution_for_hitl:
@@ -1426,22 +1532,11 @@ class Agent:
                 if not self.state.get_unfinished_tool_calls(self.name):
                     self.state.cur_iter += 1
 
-        except asyncio.CancelledError:
-            # Handle the CancelledError within the _reply_impl for the
-            # agent middlewares
-            interrupted = True
-
-            if self.react_config.interruption_raise_cancelled_error:
-                raise
-
         except Exception as exc:
             if (reply_active or is_awaiting) and not self._receive_reply_end:
                 if reply_active:
-                    for cleanup_event in self._close_unfinished_tool_calls(
-                        self.state,
-                        self.name,
-                        started_tool_ids=started_tool_ids,
-                        reply_failed=True,
+                    for cleanup_event in await self._close_failed_tool_calls(
+                        open_tools,
                     ):
                         yield cleanup_event
                 yield ReplyEndEvent(
@@ -1451,23 +1546,6 @@ class Agent:
                     error=_classify_error(exc),
                 )
             raise
-
-        finally:
-            if interrupted:
-                for event in self.interrupt_reply(
-                    self.state,
-                    self.name,
-                    started_tool_ids=started_tool_ids,
-                ):
-                    yield event
-                # The fallback message terminates the stream.
-                yield AssistantMsg(
-                    id=self.state.reply_id,
-                    name=self.name,
-                    content=self.react_config.interruption_message,
-                    usage=self._get_reply_usage(),
-                    finished_reason=ReplyFinishedReason.INTERRUPTED,
-                )
 
     def _get_repeated_tool_error(self) -> tuple[str, int] | None:
         """Detect the same tool call, i.e. the same tool name and arguments,
@@ -1932,11 +2010,15 @@ class Agent:
                 stream_error = exc
 
         elif isinstance(res, ChatResponse):
+            if not res.is_last:
+                raise RuntimeError("Missing final model response.")
             completed_response = res
             async for evt in self._convert_chat_response_to_event(
                 block_ids,
                 res,
             ):
+                if isinstance(evt, ToolCallStartEvent):
+                    started_tools[evt.tool_call_id] = evt.tool_call_name
                 yield evt
 
         # Send the ended events for the remaining active blocks
@@ -2005,7 +2087,9 @@ class Agent:
             finished_reason=completed_response.finished_reason,
         )
 
-        if completed_response.finished_reason == FinishedReason.LENGTH:
+        reason = completed_response.finished_reason
+        if reason in (FinishedReason.LENGTH, FinishedReason.INTERRUPTED):
+            interrupted = reason == FinishedReason.INTERRUPTED
             content = [
                 b
                 for b in completed_response.content
@@ -2027,17 +2111,35 @@ class Agent:
                     call.model_dump(include={"id", "name", "input"})
                     for call in calls
                 ]
-                reply.metadata.setdefault("truncated_tool_calls", []).extend(
-                    diagnostics,
+                key = (
+                    "interrupted_tool_calls"
+                    if interrupted
+                    else "truncated_tool_calls"
                 )
-                metadata["truncated_tool_calls"] = diagnostics
-                for call in calls:
+                reply.metadata.setdefault(key, []).extend(diagnostics)
+                metadata[key] = diagnostics
+                detail = (
+                    "Tool call interrupted by the user."
+                    if interrupted
+                    else "Tool call truncated at the model output limit."
+                )
+                for call, diagnostic in zip(calls, diagnostics):
                     for event in self._interrupted_tool_events(
                         self.state.reply_id,
                         call,
-                        "Tool call truncated at the model output limit.",
+                        detail,
                     ):
+                        if interrupted and isinstance(
+                            event,
+                            ToolResultEndEvent,
+                        ):
+                            event.metadata.update(
+                                interrupted_tool_call=diagnostic,
+                            )
                         yield event
+            if interrupted:
+                # The outer cancellation handler emits the reply end.
+                return
             yield AssistantMsg(
                 id=self.state.reply_id,
                 name=self.name,
@@ -2048,36 +2150,32 @@ class Agent:
             )
             return
 
-        self._save_to_context(list(completed_response.content), usage)
+        content = list(completed_response.content)
+        if filtered:
+            # Middleware can change the status after ChatResponse creation.
+            content = [b for b in content if not isinstance(b, ToolCallBlock)]
+        elif reason != FinishedReason.COMPLETED:
+            raise RuntimeError("Unrecognized model completion status.")
+
+        self._save_to_context(content, usage)
 
         # A thinking-only response is an intermediate reasoning step rather
         # than a user-visible final answer. Keep the ReAct loop running so the
         # model can produce text, data, or a tool call on the next iteration.
-        has_only_thinking_blocks = bool(completed_response.content) and all(
-            isinstance(block, ThinkingBlock)
-            for block in completed_response.content
+        has_only_thinking_blocks = bool(content) and all(
+            isinstance(block, ThinkingBlock) for block in content
         )
 
         # If no tool call is generated, return the final message directly
-        if (
-            completed_response.finished_reason != FinishedReason.INTERRUPTED
-            and not any(
-                isinstance(_, ToolCallBlock)
-                for _ in completed_response.content
-            )
-            and (
-                not has_only_thinking_blocks
-                or completed_response.finished_reason
-                == FinishedReason.CONTENT_FILTER
-            )
+        if not any(isinstance(b, ToolCallBlock) for b in content) and (
+            not has_only_thinking_blocks or filtered
         ):
             yield AssistantMsg(
                 id=self.state.reply_id,
                 name=self.name,
                 # Text only response message
-                content=list(completed_response.content),
+                content=content,
                 usage=self._get_reply_usage(),
-                # The INTERRUPTED case is excluded by the branch condition
                 finished_reason=ReplyFinishedReason.COMPLETED,
             )
 
@@ -3004,62 +3102,7 @@ class Agent:
                         metadata=chunk.metadata,
                     )
 
-                    # ========================================================
-                    # Step 5: Truncate the tool result if exceed
-                    # ========================================================
-                    (
-                        reserved_tool_result_block,
-                        offload_tool_result_block,
-                    ) = await self._split_tool_result_for_compression(
-                        tool_result_block,
-                    )
-
-                    # If offload result is not empty, attach reminder to the
-                    # reserved context
-                    if offload_tool_result_block is not None:
-                        reminder = (
-                            "\n<<<TRUNCATED>>>\n<system-reminder>The "
-                            "remaining content has been omitted for "
-                            "limited context.{offload_reminder}"
-                            "</system-reminder>"
-                        )
-
-                        offload_reminder = ""
-                        if self.offloader:
-                            path = await self.offloader.offload_tool_result(
-                                self.state.session_id,
-                                offload_tool_result_block,
-                            )
-
-                            offload_reminder = (
-                                f" You can refer to the file in '{path}' "
-                                f"for the truncated content if needed."
-                            )
-
-                        reminder = reminder.format(
-                            offload_reminder=offload_reminder,
-                        )
-
-                        # Insert the reminder to the tool result output
-                        if isinstance(reserved_tool_result_block.output, str):
-                            reserved_tool_result_block.output += reminder
-
-                        elif len(
-                            reserved_tool_result_block.output,
-                        ) > 0 and isinstance(
-                            reserved_tool_result_block.output[-1],
-                            TextBlock,
-                        ):
-                            reserved_tool_result_block.output[
-                                -1
-                            ].text += reminder
-
-                        else:
-                            reserved_tool_result_block.output += [
-                                TextBlock(text=reminder),
-                            ]
-
-                    self._save_to_context([reserved_tool_result_block])
+                    await self._save_tool_result(tool_result_block)
                     # Ends the tool call lifecycle.
                     self._update_tool_call_state(
                         tool_call.id,
@@ -3443,6 +3486,61 @@ class Agent:
         await self.state.tool_context.clean_file_cache(
             reserved_file_paths=reserved_paths,
         )
+
+    async def _save_tool_result(self, result: ToolResultBlock) -> None:
+        """Save the bounded output before the reply adds failure notices."""
+        reserved = None
+        path = None
+        try:
+            (
+                reserved,
+                remainder,
+            ) = await self._split_tool_result_for_compression(result)
+            if remainder is not None and self.offloader:
+                if remainder.state == ToolResultState.RUNNING:
+                    # The history prefix stays open until the closing events.
+                    remainder.state = ToolResultState.INTERRUPTED
+                path = await self.offloader.offload_tool_result(
+                    self.state.session_id,
+                    remainder,
+                )
+        except (Exception, asyncio.CancelledError):
+            # Close this result in the reply's error handler. If counting
+            # failed there is no known safe prefix.
+            if reserved is None:
+                reserved = result.model_copy(update={"output": []})
+            reserved.state = ToolResultState.RUNNING
+            self._append_truncation_notice(reserved, None)
+            self._save_to_context([reserved])
+            raise
+
+        if remainder is not None:
+            self._append_truncation_notice(reserved, path)
+        self._save_to_context([reserved])
+
+    @staticmethod
+    def _append_truncation_notice(
+        result: ToolResultBlock,
+        path: str | None,
+    ) -> None:
+        """Point to the omitted output only after a successful offload."""
+        location = (
+            f" You can refer to the file in '{path}' "
+            "for the truncated content if needed."
+            if path
+            else ""
+        )
+        notice = (
+            "\n<<<TRUNCATED>>>\n<system-reminder>The remaining content "
+            f"has been omitted for limited context.{location}"
+            "</system-reminder>"
+        )
+        if isinstance(result.output, str):
+            result.output += notice
+        elif result.output and isinstance(result.output[-1], TextBlock):
+            result.output[-1].text += notice
+        else:
+            result.output.append(TextBlock(text=notice))
 
     async def _split_tool_result_for_compression(
         self,
@@ -3863,6 +3961,17 @@ class Agent:
                     return result
                 except Exception as e:
                     last_exception = e
+                    if isinstance(e, ModelGenerationError):
+                        can_retry = (
+                            e.retryable
+                            and attempt < self.model_config.max_retries
+                        )
+                        if e.partial_output or (
+                            not can_retry and not e.fallback_allowed
+                        ):
+                            raise
+                        if not can_retry:
+                            break
                     if isinstance(e, ContentBlockedError):
                         # Custom models or middleware may consume a stream
                         # before returning. Honor any reported output rather
@@ -3900,7 +4009,10 @@ class Agent:
                         )
 
         if last_exception:
-            if isinstance(last_exception, ContentBlockedError):
+            if isinstance(
+                last_exception,
+                (ContentBlockedError, ModelGenerationError),
+            ):
                 raise last_exception
             raise last_exception from None
 
