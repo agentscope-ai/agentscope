@@ -888,18 +888,18 @@ class WorkspaceIsolationTest(IsolatedAsyncioTestCase):
     """Channel-created sessions get isolated workspaces, not a shared one."""
 
     async def test_legacy_session_limit(self) -> None:
-        """Only a preset-owned restriction may be lifted by a later PATCH."""
+        """Stored channel restrictions survive creation of a new session."""
         storage = _RecordingStorage()
         gateway = ChannelGateway(
             storage,
             InMemoryMessageBus(),
             _WM(isolation=IsolationPolicy.PER_USER),
         )
-        cases: list[tuple[str, dict[str, bool], str | None]] = [
-            ("explore", {}, "read_only"),
-            ("dont_ask", {}, "interactive"),
-            ("explore", {"read_only": True}, None),
-            ("dont_ask", {"interactive": False}, None),
+        cases: list[tuple[str, dict[str, bool], tuple[bool, bool]]] = [
+            ("explore", {}, (True, True)),
+            ("dont_ask", {}, (False, False)),
+            ("explore", {"read_only": True}, (True, True)),
+            ("dont_ask", {"interactive": False}, (False, False)),
         ]
         for mode, extra, expected in cases:
             with self.subTest(mode=mode, extra=extra):
@@ -919,7 +919,8 @@ class WorkspaceIsolationTest(IsolatedAsyncioTestCase):
                     SessionScope.PER_CHAT,
                 )
                 state = storage.upserts[-1]["state"]
-                self.assertEqual(state.legacy_permission_limit, expected)
+                ctx = state.permission_context
+                self.assertEqual((ctx.read_only, ctx.interactive), expected)
 
     async def test_distinct_users_get_distinct_workspaces(self) -> None:
         storage = _RecordingStorage()

@@ -830,12 +830,12 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
                 self.assertEqual(updated.model_dump(mode="json"), expected)
 
     async def test_legacy_channel_preset_switches(self) -> None:
-        """Reset only limits introduced by the previous legacy mode."""
+        """Only explicit switch changes affect channel permissions."""
         cases: list[tuple[str, dict[str, bool], tuple[bool, bool, bool]]] = [
-            ("accept_edits", {}, (False, True, True)),
+            ("accept_edits", {}, (False, False, True)),
             ("default", {}, (False, False, True)),
-            ("explore", {}, (True, False, True)),
-            ("dont_ask", {}, (False, True, False)),
+            ("explore", {}, (False, False, True)),
+            ("dont_ask", {}, (False, False, True)),
             ("default", {}, (False, False, True)),
             ("explore", {"read_only": True}, (True, False, True)),
             ("default", {}, (True, False, True)),

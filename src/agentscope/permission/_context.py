@@ -1,66 +1,36 @@
 # -*- coding: utf-8 -*-
 """The permission context module."""
-import warnings
-from typing import Any, Literal, NamedTuple, Self
+from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import BaseModel, ConfigDict, Field
 
 from ._rule import PermissionRule
 from ._types import LEGACY_MODES, PermissionMode
 
-_Switch = Literal["read_only", "allow_workspace_edits", "interactive"]
-_SWITCHES: set[_Switch] = {"read_only", "allow_workspace_edits", "interactive"}
 
-
-class LegacyPreset(NamedTuple):
-    """Settings supplied by an old mode and the limit it alone imposed."""
-
-    updates: dict[str, Any]
-    limit: Literal["read_only", "interactive"] | None
-    unsplit_mode: str | None
-
-
-def legacy_preset(
+def migrate_stored_permissions(
     data: Any,
-    mode_key: str = "permission_mode",
-    *,
-    patch: bool = False,
-) -> LegacyPreset | None:
-    """Translate an old mode before validation discards field presence."""
-    if not isinstance(data, dict):
-        return None
-    mode = data.get(mode_key)
-    # BYPASS kept its name. Only an unsplit stored pair can prove that
-    # the session inherited it from a stateful schedule.
-    if mode == "bypass" and not patch and _SWITCHES.isdisjoint(data):
-        return LegacyPreset({}, None, mode)
-    if isinstance(mode, PermissionMode):
-        mode = mode.value
-    if mode not in LEGACY_MODES:
-        return None
-    if patch:
-        # A null PATCH field leaves the existing value unchanged.
-        data = {k: v for k, v in data.items() if v is not None}
-    updates: dict[str, Any] = {mode_key: PermissionMode.ASK}
-    limit: Literal["read_only", "interactive"] | None = None
-    if mode == "explore":
-        updates["read_only"] = True
-        if data.get("read_only", False) is False:
-            limit = "read_only"
-    if mode == "dont_ask":
-        updates["interactive"] = False
-        if data.get("interactive", True) is True:
-            limit = "interactive"
-    if mode in ("accept_edits", "dont_ask"):
-        if "allow_workspace_edits" not in data:
-            updates["allow_workspace_edits"] = True
-    elif patch:
-        # Switching presets revokes an earlier edit grant.
-        updates["allow_workspace_edits"] = False
-    # Explicit switches are independent limits, even at their default values.
-    unsplit_mode = mode if _SWITCHES.isdisjoint(data) else None
-    return LegacyPreset(updates, limit, unsplit_mode)
+    key: str = "permission_mode",
+) -> Any:
+    """Keep restrictions from old records without granting new edits."""
+    if not isinstance(data, dict) or data.get(key) not in LEGACY_MODES:
+        return data
+    migrated = {**data, key: PermissionMode.ASK}
+    if data[key] == "explore":
+        migrated["read_only"] = True
+    elif data[key] == "dont_ask":
+        migrated["interactive"] = False
+    return migrated
+
+
+def unsplit_mode(data: dict, key: str) -> str | None:
+    """Identify an old shared schedule/session pair before migration."""
+    mode = data.get(key)
+    if mode in (*LEGACY_MODES, "bypass") and not (
+        {"read_only", "allow_workspace_edits", "interactive"} & data.keys()
+    ):
+        return mode
+    return None
 
 
 class AdditionalWorkingDirectory(BaseModel):
@@ -85,6 +55,8 @@ class PermissionContext(BaseModel):
     permission rules organized by behavior type (allow, deny, ask).
     """
 
+    model_config = ConfigDict(validate_assignment=True)
+
     mode: PermissionMode = PermissionMode.ASK
     """The current permission mode."""
 
@@ -96,72 +68,6 @@ class PermissionContext(BaseModel):
 
     interactive: bool = True
     """Whether unresolved approval requests can be sent to a user."""
-
-    legacy_preset_switches: SkipJsonSchema[tuple[_Switch, ...]] = Field(
-        default=(),
-        exclude_if=lambda keys: not keys,
-        repr=False,
-    )
-    """Switches supplied by a legacy preset, including its edit default."""
-
-    @model_validator(mode="after")
-    def _migrate_legacy_mode(self) -> Self:
-        """Apply legacy presets to the validated switch values."""
-        if self.mode.value in LEGACY_MODES:
-            self._switch_mode(self.mode)
-        return self
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        """An explicit assignment takes ownership even at the same value."""
-        previous = self.legacy_preset_switches
-        if name == "mode":
-            value = PermissionMode(value)
-            if previous or value.value in LEGACY_MODES:
-                self._switch_mode(value)
-                return
-        elif name in previous:
-            super().__setattr__(
-                "legacy_preset_switches",
-                tuple(key for key in previous if key != name),
-            )
-        super().__setattr__(name, value)
-
-    def _switch_mode(self, mode: PermissionMode) -> None:
-        """Replace only the switches supplied by the previous preset."""
-        previous = self.legacy_preset_switches
-        explicit = {
-            key: getattr(self, key)
-            for key in _SWITCHES & self.model_fields_set
-            if key not in previous
-        }
-        preset = legacy_preset({"mode": mode, **explicit}, "mode")
-        updates = preset.updates if preset else {"mode": mode}
-        owned: list[_Switch] = []
-        if preset:
-            options = "".join(
-                f", {key}={value}"
-                for key, value in updates.items()
-                if key != "mode"
-            )
-            warnings.warn(
-                f"Permission mode {mode.value!r} is deprecated. "
-                f"Use mode=PermissionMode.ASK{options} instead.",
-                DeprecationWarning,
-                stacklevel=4 if self.mode.value in LEGACY_MODES else 3,
-            )
-            if preset.limit:
-                owned.append(preset.limit)
-            # DEFAULT must distinguish an omitted edit grant from a denial
-            # even after a full snapshot writes the default False.
-            if "allow_workspace_edits" not in explicit:
-                owned.append("allow_workspace_edits")
-
-        for key in previous:
-            super().__setattr__(key, type(self).model_fields[key].default)
-            self.model_fields_set.discard(key)
-        for key, setting in updates.items():
-            super().__setattr__(key, setting)
-        super().__setattr__("legacy_preset_switches", tuple(owned))
 
     working_directories: dict[str, AdditionalWorkingDirectory] = Field(
         default_factory=dict,

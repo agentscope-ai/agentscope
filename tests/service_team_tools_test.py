@@ -429,7 +429,7 @@ class TestAgentCreate(_TeamToolsTestBase):
         each flag."""
         return AgentState(
             permission_context=PermissionContext(
-                mode="accept_edits",
+                allow_workspace_edits=True,
                 working_directories={
                     "/tmp/as-workspace": AdditionalWorkingDirectory(
                         path="/tmp/as-workspace",
@@ -468,6 +468,22 @@ class TestAgentCreate(_TeamToolsTestBase):
             "git status",
         )
 
+    async def test_inherited_approval_preserves_migrated_read_only(
+        self,
+    ) -> None:
+        """A leader's mode and edit grant cannot lift template read-only."""
+        state = AgentState.model_validate(
+            {"permission_context": {"mode": "explore"}},
+        )
+        template = DEFAULT_SUB_AGENT_TEMPLATE.model_copy(
+            update={"permission_context": state.permission_context},
+        )
+        worker = await self._spawn_worker_with_template(
+            self._make_leader_state(),
+            template,
+        )
+        self.assertTrue(worker.effective_permission_context.read_only)
+
     async def test_override_leader_mode_pins_template_mode(self) -> None:
         """When ``override_leader_mode=True`` the template's mode wins."""
         leader_state = self._make_leader_state()
@@ -478,7 +494,7 @@ class TestAgentCreate(_TeamToolsTestBase):
                 DEFAULT_SUB_AGENT_TEMPLATE.system_prompt_template
             ),
             permission_context=PermissionContext(
-                mode="explore",
+                read_only=True,
             ),
             override_leader_mode=True,
         )

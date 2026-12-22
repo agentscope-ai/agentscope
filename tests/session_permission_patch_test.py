@@ -324,8 +324,8 @@ class SessionPermissionPatchTest(IsolatedAsyncioTestCase):
                         agent_id="agent",
                         config=SessionConfig(workspace_id="workspace"),
                     )
-                    session.state.permission_context = PermissionContext(
-                        mode=legacy,
+                    session.state = type(session.state).model_validate(
+                        {"permission_context": {"mode": legacy}},
                     )
                     session.state.context = [
                         UserMsg(name="user", content="Keep this history"),
@@ -352,15 +352,7 @@ class SessionPermissionPatchTest(IsolatedAsyncioTestCase):
                         for key, value in updates.items()
                         if key != "name" and value is not None
                     }
-                    policy = expected["permission_context"]
-                    policy.update(policy_updates)
-                    # Explicit PATCH values supersede only their own marker.
-                    owned = policy.get("legacy_preset_switches", [])
-                    for field in policy_updates:
-                        if field in owned:
-                            owned.remove(field)
-                    if not owned:
-                        policy.pop("legacy_preset_switches", None)
+                    expected["permission_context"].update(policy_updates)
                     expected_config = session.config.model_dump()
                     if "name" in updates:
                         expected_config["name"] = updates["name"]

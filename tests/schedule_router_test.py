@@ -170,7 +170,7 @@ class ScheduleHttpEndTimeTest(TestCase):
         self.client = self.enterContext(TestClient(app))
 
     def test_default_after_legacy_schedule_reload(self) -> None:
-        """Reset migrated explore without lifting explicit restrictions."""
+        """Mode changes preserve migrated and explicit read-only limits."""
         for extra in ({}, {"read_only": True}):
             with self.subTest(extra=extra):
                 raw = _record().model_dump(mode="json")
@@ -192,9 +192,8 @@ class ScheduleHttpEndTimeTest(TestCase):
                         data.permission_mode.value,
                         data.read_only,
                         data.allow_workspace_edits,
-                        data.legacy_permission_limit,
                     ),
-                    ("ask", extra.get("read_only", False), False, None),
+                    ("ask", True, False),
                 )
 
     def test_legacy_stateful_schedule_releases_only_inherited_limits(
@@ -229,7 +228,11 @@ class ScheduleHttpEndTimeTest(TestCase):
                     )
                 response = self.client.patch(
                     f"/schedule/{record.id}",
-                    json={"permission_mode": mode},
+                    json={
+                        "permission_mode": mode,
+                        "read_only": False,
+                        "allow_workspace_edits": mode == "accept_edits",
+                    },
                 )
                 self.assertEqual(response.status_code, 200, response.text)
                 updated = ScheduleRecord.model_validate_json(
@@ -298,7 +301,7 @@ class ScheduleHttpEndTimeTest(TestCase):
                 )
 
     def test_legacy_schedule_patches(self) -> None:
-        """Legacy modes switch grants without lifting independent limits."""
+        """Legacy mode inputs leave independent switches untouched."""
         payload = _request("0 9 * * *").model_dump(exclude_unset=True)
         response = self.client.post(
             "/schedule/",
@@ -306,16 +309,17 @@ class ScheduleHttpEndTimeTest(TestCase):
         )
         self.assertEqual(response.status_code, 201, response.text)
         record = self.storage.upserted[-1]
-        self.assertTrue(record.data.read_only)
+        self.assertFalse(record.data.read_only)
         for patch, expected in (
             ({"permission_mode": "default"}, (False, False)),
-            ({"permission_mode": "accept_edits"}, (False, True)),
-            ({"permission_mode": "explore"}, (True, False)),
-            ({"name": "renamed", "permission_mode": None}, (True, False)),
+            ({"permission_mode": "accept_edits"}, (False, False)),
+            ({"permission_mode": "explore"}, (False, False)),
+            ({"name": "renamed", "permission_mode": None}, (False, False)),
+            ({"allow_workspace_edits": True}, (False, True)),
             ({"permission_mode": "dont_ask"}, (False, True)),
             ({"read_only": True}, (True, True)),
-            ({"permission_mode": "explore"}, (True, False)),
-            ({"permission_mode": "default"}, (True, False)),
+            ({"permission_mode": "explore"}, (True, True)),
+            ({"permission_mode": "default"}, (True, True)),
         ):
             self.storage.existing = ScheduleRecord.model_validate_json(
                 record.model_dump_json(),
@@ -353,9 +357,9 @@ class ScheduleHttpEndTimeTest(TestCase):
             ("bypass", {"read_only": True}, ("bypass", True, False)),
             ("auto", {"allow_workspace_edits": True}, ("auto", False, True)),
             ("default", {}, ("ask", False, False)),
-            ("explore", {"read_only": False}, ("ask", True, False)),
-            ("accept_edits", {}, ("ask", False, True)),
-            ("dont_ask", {}, ("ask", False, True)),
+            ("explore", {"read_only": False}, ("ask", False, False)),
+            ("accept_edits", {}, ("ask", False, False)),
+            ("dont_ask", {}, ("ask", False, False)),
             (
                 "accept_edits",
                 {"allow_workspace_edits": False},
@@ -390,7 +394,7 @@ class ScheduleHttpEndTimeTest(TestCase):
                 self.assertNotIn("interactive", record.data.model_dump())
 
     def test_create_preserves_omitted_permission_fields(self) -> None:
-        """Compact requests include explicit and mode-implied settings."""
+        """Legacy modes do not add switches to compact requests."""
         base = _request("0 9 * * *").model_dump(exclude_unset=True)
         cases: list[tuple[dict[str, object], dict[str, object]]] = [
             ({}, {}),
@@ -398,7 +402,7 @@ class ScheduleHttpEndTimeTest(TestCase):
             ({"read_only": False}, {"read_only": False}),
             (
                 {"permission_mode": "explore", "read_only": False},
-                {"permission_mode": "ask", "read_only": True},
+                {"permission_mode": "ask", "read_only": False},
             ),
         ]
         for fields, expected in cases:

@@ -334,91 +334,49 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
                     configs,
                 )
 
-    def test_default_after_legacy_state_reload(self) -> None:
-        """Only restrictions supplied by the stored preset can be lifted."""
-        cases = (
-            ({"mode": "explore"}, False, True),
-            ({"mode": "dont_ask"}, False, True),
+    def test_legacy_patch_and_sdk_preserve_switches(self) -> None:
+        """API and SDK mode changes must not grant edits or lift limits."""
+        for original, expected in (
+            ({"mode": "explore"}, PermissionContext(read_only=True)),
+            ({"mode": "dont_ask"}, PermissionContext(interactive=False)),
+            ({"mode": "ask"}, PermissionContext()),
             (
-                PermissionContext(mode="explore").model_dump(mode="json"),
-                False,
-                True,
+                {"mode": "ask", "allow_workspace_edits": True},
+                PermissionContext(allow_workspace_edits=True),
             ),
-            (
-                PermissionContext(mode="dont_ask").model_dump(mode="json"),
-                False,
-                True,
-            ),
-            ({"mode": "explore", "read_only": True}, True, True),
-            ({"mode": "dont_ask", "interactive": False}, False, False),
-            ({"mode": "ask", "read_only": True}, True, True),
-        )
-        for context, read_only, interactive in cases:
-            with self.subTest(context=context):
-                state = AgentState.model_validate_json(
-                    json.dumps(
-                        {
-                            "session_id": self.session_id,
-                            "permission_context": context,
-                        },
-                    ),
-                )
-                self.portal.call(
-                    self.storage.update_session_state,
-                    "alice",
-                    self.agent_id,
-                    self.session_id,
-                    state,
-                )
-                response = self._patch({"permission_mode": "default"})
-                self.assertEqual(response.status_code, 200, response.text)
-                expected = PermissionContext(
-                    read_only=read_only,
-                    interactive=interactive,
-                ).model_dump(mode="json")
-                self.assertEqual(
-                    response.json()["state"]["permission_context"],
-                    expected,
-                )
-                self.assertIsNone(
-                    self.recorded_states[-1].legacy_permission_limit,
-                )
-
-    def test_legacy_permission_patches(self) -> None:
-        """Legacy switches undo their own constraints after a reload."""
-        cases: list[tuple[str, dict[str, bool], tuple[bool, bool, bool]]] = [
-            ("accept_edits", {}, (False, True, True)),
-            ("default", {}, (False, False, True)),
-            ("dont_ask", {}, (False, True, False)),
-            ("accept_edits", {}, (False, True, True)),
-            ("explore", {}, (True, False, True)),
-            ("default", {}, (False, False, True)),
-            ("explore", {}, (True, False, True)),
-            ("explore", {"read_only": True}, (True, False, True)),
-            ("default", {}, (True, False, True)),
-            ("ask", {"read_only": False}, (False, False, True)),
-            ("dont_ask", {"interactive": False}, (False, True, False)),
-            ("default", {}, (False, False, False)),
-            ("ask", {"interactive": True}, (False, False, True)),
-            ("ask", {"read_only": True}, (True, False, True)),
-            ("default", {}, (True, False, True)),
-            ("ask", {"interactive": False}, (True, False, False)),
-            ("dont_ask", {}, (True, True, False)),
-            ("default", {}, (True, False, False)),
-        ]
-        for mode, extra, expected in cases:
-            response = self._patch({"permission_mode": mode, **extra})
-            self.assertEqual(response.status_code, 200, response.text)
-            context = response.json()["state"]["permission_context"]
-            self.assertEqual(
-                (
-                    context["mode"],
-                    context["read_only"],
-                    context["allow_workspace_edits"],
-                    context["interactive"],
+        ):
+            state = AgentState.model_validate_json(
+                json.dumps(
+                    {
+                        "session_id": self.session_id,
+                        "permission_context": original,
+                    },
                 ),
-                ("ask", *expected),
             )
+            self.portal.call(
+                self.storage.update_session_state,
+                "alice",
+                self.agent_id,
+                self.session_id,
+                state,
+            )
+            for mode in ("accept_edits", "explore", "dont_ask", "default"):
+                with self.subTest(original=original, mode=mode):
+                    response = self._patch({"permission_mode": mode})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(
+                        response.json()["state"]["permission_context"],
+                        expected.model_dump(mode="json"),
+                    )
+                    record = self.portal.call(
+                        self.storage.get_session,
+                        "alice",
+                        self.agent_id,
+                        self.session_id,
+                    )
+                    context = record.state.permission_context
+                    context.mode = PermissionMode.DEFAULT
+                    self.assertEqual(context, expected)
 
     def test_permission_mode_patch_writes_only_that_field(self) -> None:
         """``permission_mode`` is the one field that must carry state."""

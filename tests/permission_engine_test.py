@@ -230,13 +230,16 @@ class PermissionEngineCompoundBashTest(IsolatedAsyncioTestCase):
             "git status && git log > .env",
             "git status && for x in a; do git add x; done",
         ):
-            for mode, expected in (
-                (PermissionMode.ASK, PermissionBehavior.ASK),
-                ("dont_ask", PermissionBehavior.DENY),
-                (PermissionMode.BYPASS, PermissionBehavior.ALLOW),
+            for options, expected in (
+                ({"mode": PermissionMode.ASK}, PermissionBehavior.ASK),
+                (
+                    {"allow_workspace_edits": True, "interactive": False},
+                    PermissionBehavior.DENY,
+                ),
+                ({"mode": PermissionMode.BYPASS}, PermissionBehavior.ALLOW),
             ):
-                with self.subTest(mode=mode, command=command):
-                    engine = PermissionEngine(PermissionContext(mode=mode))
+                with self.subTest(options=options, command=command):
+                    engine = PermissionEngine(PermissionContext(**options))
                     engine.add_rule(
                         PermissionRule(
                             tool_name="Bash",
@@ -599,7 +602,7 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
                     )
                 except OSError as exc:
                     self.skipTest(f"symlink unavailable: {exc}")
-            context = PermissionContext(mode="accept_edits")
+            context = PermissionContext(allow_workspace_edits=True)
             with (
                 patch("os.getcwd", return_value=workspace),
                 patch.dict(
@@ -679,7 +682,7 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         """Test that dangerous paths require confirmation even in
         ACCEPT_EDITS mode."""
         context = PermissionContext(
-            mode="accept_edits",
+            allow_workspace_edits=True,
             working_directories={
                 "/home/user": AdditionalWorkingDirectory(
                     path="/home/user",
@@ -810,7 +813,7 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
         self.context = PermissionContext(
-            mode="accept_edits",
+            allow_workspace_edits=True,
             working_directories={
                 self.tmp: AdditionalWorkingDirectory(
                     path=self.tmp,
@@ -998,11 +1001,11 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
     async def test_search_arguments_follow_permission_mode(self) -> None:
         """Literal search data is safe; unresolved arguments need review."""
         bash = Bash()
-        for mode, unresolved in (
-            ("default", PermissionBehavior.ASK),
-            ("explore", PermissionBehavior.DENY),
+        for options, unresolved in (
+            ({}, PermissionBehavior.ASK),
+            ({"read_only": True}, PermissionBehavior.DENY),
         ):
-            engine = PermissionEngine(PermissionContext(mode=mode))
+            engine = PermissionEngine(PermissionContext(**options))
             for command, expected in (
                 ("rg -- --pre", PermissionBehavior.ALLOW),
                 ("rg --files", PermissionBehavior.ALLOW),
@@ -1017,7 +1020,7 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
                 ("rg --pre=cat foo", unresolved),
                 ("tree -ao listing", unresolved),
             ):
-                with self.subTest(mode=mode, command=command):
+                with self.subTest(options=options, command=command):
                     decision = await engine.check_permission(
                         bash,
                         {"command": command},
@@ -1091,7 +1094,7 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
 
     async def test_tee_allow_rule_cannot_clear_dangerous_write(self) -> None:
         """An allow rule covering ``tee`` must not clear the safety ASK."""
-        context = PermissionContext(mode="default")
+        context = PermissionContext(mode=PermissionMode.ASK)
         engine = PermissionEngine(context)
         engine.add_rule(
             PermissionRule(
@@ -1251,7 +1254,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
         Quoting is removed by the shell, so the quoted spelling runs the
         same command as the unquoted one and must stay bypass-immune.
         """
-        context = PermissionContext(mode="default")
+        context = PermissionContext(mode=PermissionMode.ASK)
         engine = PermissionEngine(context)
         engine.add_rule(
             PermissionRule(
@@ -1381,7 +1384,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
 
             accept_engine = PermissionEngine(
                 PermissionContext(
-                    mode="accept_edits",
+                    allow_workspace_edits=True,
                     working_directories=working_dirs,
                 ),
             )
@@ -1394,7 +1397,8 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
 
             dont_ask_engine = PermissionEngine(
                 PermissionContext(
-                    mode="dont_ask",
+                    allow_workspace_edits=True,
+                    interactive=False,
                     working_directories=working_dirs,
                 ),
             )
@@ -1408,7 +1412,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             )
 
             default_engine = PermissionEngine(
-                PermissionContext(mode="default"),
+                PermissionContext(mode=PermissionMode.ASK),
             )
             default_engine.add_rule(
                 PermissionRule(
@@ -1435,10 +1439,13 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
                 cwd: AdditionalWorkingDirectory(path=cwd, source="test"),
             }
             bash = Bash(cwd=cwd)
-            for mode in ("accept_edits", "dont_ask"):
+            for options in (
+                {"allow_workspace_edits": True},
+                {"allow_workspace_edits": True, "interactive": False},
+            ):
                 engine = PermissionEngine(
                     PermissionContext(
-                        mode=mode,
+                        **options,
                         working_directories=working_dirs,
                     ),
                 )
@@ -1447,7 +1454,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
                     "sed s/foo~/bar/ notes.txt",
                     "sed s/x/[/ notes.txt",
                 ):
-                    with self.subTest(mode=mode, command=command):
+                    with self.subTest(options=options, command=command):
                         decision = await engine.check_permission(
                             bash,
                             {"command": command},
@@ -1709,7 +1716,10 @@ class PermissionEngineBypassImmuneFieldTest(IsolatedAsyncioTestCase):
         """Under DONT_ASK, even a bypass-immune ASK is converted to
         DENY (issue #3 contract): no user is available to confirm,
         so the only safe action is to refuse."""
-        context = PermissionContext(mode="dont_ask")
+        context = PermissionContext(
+            allow_workspace_edits=True,
+            interactive=False,
+        )
         engine = PermissionEngine(context)
 
         decision = await engine.check_permission(
@@ -2150,15 +2160,17 @@ class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
         BYPASS keeps its documented contract (safety prompts are skipped),
         every other mode must not silently allow the invocation.
         """
-        expected = {
-            "default": PermissionBehavior.ASK,
-            "accept_edits": PermissionBehavior.ASK,
-            "explore": PermissionBehavior.ASK,
-            "dont_ask": PermissionBehavior.DENY,
-            PermissionMode.BYPASS: PermissionBehavior.ALLOW,
-        }
-        for mode, behavior in expected.items():
-            engine = PermissionEngine(PermissionContext(mode=mode))
+        for options, behavior in (
+            ({}, PermissionBehavior.ASK),
+            ({"allow_workspace_edits": True}, PermissionBehavior.ASK),
+            ({"read_only": True}, PermissionBehavior.ASK),
+            (
+                {"allow_workspace_edits": True, "interactive": False},
+                PermissionBehavior.DENY,
+            ),
+            ({"mode": PermissionMode.BYPASS}, PermissionBehavior.ALLOW),
+        ):
+            engine = PermissionEngine(PermissionContext(**options))
             decision = await engine.check_permission(
                 _ReadOnlyGuardedTool(self._safety_ask()),
                 {"path": "/secret/key"},
@@ -2167,7 +2179,7 @@ class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
                 decision.behavior,
                 behavior,
                 f"Unexpected verdict for a read-only tool's safety ASK "
-                f"in {mode}",
+                f"in {options}",
             )
 
     async def test_shared_safety_ask_omits_suggestions(self) -> None:
@@ -2177,13 +2189,13 @@ class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
             """Return a placeholder."""
             return ToolChunk(content=[])
 
-        for mode in (
-            "default",
-            "accept_edits",
-            "dont_ask",
+        for options in (
+            {},
+            {"allow_workspace_edits": True},
+            {"allow_workspace_edits": True, "interactive": False},
         ):
-            with self.subTest(mode=mode):
-                engine = PermissionEngine(PermissionContext(mode=mode))
+            with self.subTest(options=options):
+                engine = PermissionEngine(PermissionContext(**options))
                 shared = self._safety_ask()
                 rule = PermissionRule(
                     tool_name="alpha",
@@ -2211,7 +2223,7 @@ class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
     async def test_read_only_preserves_safety_ask(self) -> None:
         """Keep the tool's warning without suggesting an ineffective rule."""
         engine = PermissionEngine(
-            PermissionContext(mode="explore"),
+            PermissionContext(read_only=True),
         )
         for reason in (None, "tool-level safety check"):
             with self.subTest(reason=reason):

@@ -224,7 +224,7 @@ class PermissionEngineExploreModeTest(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self.context = PermissionContext(mode="explore")
+        self.context = PermissionContext(read_only=True)
         self.engine = PermissionEngine(self.context)
 
     async def test_explore_read_tool_allows(self) -> None:
@@ -379,7 +379,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.context = PermissionContext(
-            mode="accept_edits",
+            allow_workspace_edits=True,
             working_directories={
                 "/tmp/project": AdditionalWorkingDirectory(
                     path="/tmp/project",
@@ -424,7 +424,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
 
             # Case 1: working_dir given as real path, file via link
             context = PermissionContext(
-                mode="accept_edits",
+                allow_workspace_edits=True,
                 working_directories={
                     real_dir: AdditionalWorkingDirectory(
                         path=real_dir,
@@ -441,7 +441,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
 
             # Case 2: working_dir given as link, file via real path
             context = PermissionContext(
-                mode="accept_edits",
+                allow_workspace_edits=True,
                 working_directories={
                     link_dir: AdditionalWorkingDirectory(
                         path=link_dir,
@@ -470,7 +470,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
         """
         root = os.path.abspath(os.sep)
         context = PermissionContext(
-            mode="accept_edits",
+            allow_workspace_edits=True,
             working_directories={
                 root: AdditionalWorkingDirectory(path=root, source="test"),
             },
@@ -917,7 +917,10 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self.context = PermissionContext(mode="dont_ask")
+        self.context = PermissionContext(
+            allow_workspace_edits=True,
+            interactive=False,
+        )
         self.engine = PermissionEngine(self.context)
 
     @unittest.skipIf(
@@ -1005,7 +1008,8 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
         within a configured working directory are auto-allowed (no user is
         available to grant them interactively)."""
         context = PermissionContext(
-            mode="dont_ask",
+            allow_workspace_edits=True,
+            interactive=False,
             working_directories={
                 "/tmp/project": AdditionalWorkingDirectory(
                     path="/tmp/project",
@@ -1031,7 +1035,8 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
         """Edits outside the working directory cannot be granted without a
         user to ask, so they are refused (DONT_ASK never returns ASK)."""
         context = PermissionContext(
-            mode="dont_ask",
+            allow_workspace_edits=True,
+            interactive=False,
             working_directories={
                 "/tmp/project": AdditionalWorkingDirectory(
                     path="/tmp/project",
@@ -1054,7 +1059,8 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
         """DONT_ASK auto-allows filesystem commands whose targets are all
         inside the working directory, and denies those that escape it."""
         context = PermissionContext(
-            mode="dont_ask",
+            allow_workspace_edits=True,
+            interactive=False,
             working_directories={
                 "/tmp/project": AdditionalWorkingDirectory(
                     path="/tmp/project",

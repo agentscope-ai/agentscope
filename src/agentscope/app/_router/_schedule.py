@@ -123,7 +123,6 @@ async def create_schedule(
             stateful=body.stateful,
             permission_mode=body.permission_mode,
             read_only=body.read_only,
-            legacy_permission_limit=body.legacy_permission_limit,
             allow_workspace_edits=body.allow_workspace_edits,
             chat_model_config=body.chat_model_config,
             source=ScheduleSource.USER,
@@ -197,11 +196,6 @@ async def update_schedule(
             )
 
         updates = body.model_dump(exclude_none=True)
-        updates["legacy_permission_limit"] = body.resolve_limits(
-            updates,
-            existing.data.legacy_permission_limit,
-            read_only=existing.data.read_only,
-        )
         if "description" in updates:
             updates["authorized_description"] = updates["description"]
         updated_data = existing.data.model_copy(update=updates)

@@ -764,30 +764,13 @@ async def _apply_session_patch(
     if permission_updates:
         current = existing.state.permission_context
         limits = existing.state.schedule_session_limits
-        legacy_limit = body.resolve_limits(
-            permission_updates,
-            existing.state.legacy_permission_limit,
-            preset_switches=current.legacy_preset_switches,
-            read_only=limits.read_only if limits else current.read_only,
-            interactive=current.interactive,
-        )
         updated_ctx = current.model_copy(
             update=permission_updates,
             deep=True,
         )
-        if current.legacy_preset_switches:
-            # model_copy bypasses assignment hooks for explicit PATCH fields.
-            updated_ctx.legacy_preset_switches = tuple(
-                key
-                for key in current.legacy_preset_switches
-                if key not in permission_updates
-            )
 
         updated_state = existing.state.model_copy(
-            update={
-                "permission_context": updated_ctx,
-                "legacy_permission_limit": legacy_limit,
-            },
+            update={"permission_context": updated_ctx},
         )
 
         if isinstance(existing.origin, ScheduleOrigin):

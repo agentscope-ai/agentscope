@@ -12,10 +12,20 @@ strategies depending on the tool type:
 - For other tools: rule_content uses generic matching logic
 """
 
+import warnings
 from enum import Enum
-from typing import Self
 
 LEGACY_MODES = ("default", "explore", "accept_edits", "dont_ask")
+
+
+class _LegacyMode:
+    """Resolve deprecated SDK names without adding enum members."""
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def __get__(self, obj: object, owner: type) -> "PermissionMode":
+        return PermissionMode(self.value)
 
 
 class PermissionMode(Enum):
@@ -30,18 +40,23 @@ class PermissionMode(Enum):
     AUTO = "auto"
     BYPASS = "bypass"
 
+    DEFAULT = _LegacyMode("default")
+    EXPLORE = _LegacyMode("explore")
+    ACCEPT_EDITS = _LegacyMode("accept_edits")
+    DONT_ASK = _LegacyMode("dont_ask")
+
     @classmethod
-    def _missing_(cls, value: object) -> Self | None:
-        """Keep old preset values intact until context validation."""
+    def _missing_(cls, value: object) -> "PermissionMode | None":
+        """Only the four former modes fall back to ASK."""
         if not isinstance(value, str) or value not in LEGACY_MODES:
             return None
-        name = value.upper()
-        if not hasattr(cls, name):
-            preset = object.__new__(cls)
-            preset._name_ = name
-            preset._value_ = value
-            setattr(cls, name, preset)
-        return getattr(cls, name)
+        warnings.warn(
+            f"Permission mode {value!r} is deprecated. Using "
+            "PermissionMode.ASK. Set read_only, allow_workspace_edits "
+            "and interactive explicitly.",
+            DeprecationWarning,
+        )
+        return cls.ASK
 
     def restricted_by(self, other: "PermissionMode") -> "PermissionMode":
         """Choose the more restrictive of two approval modes."""
@@ -49,12 +64,6 @@ class PermissionMode(Enum):
             if mode in (self, other):
                 return mode
         return PermissionMode.BYPASS
-
-
-# Keep deprecated SDK constants out of iteration and generated schemas.
-# Aliasing them to ASK would discard the preset's restrictions.
-for _value in LEGACY_MODES:
-    PermissionMode(_value)
 
 
 class PermissionBehavior(Enum):

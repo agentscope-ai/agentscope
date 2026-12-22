@@ -7,13 +7,16 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator
 
 from ._base import _RecordBase
 from ._session import ChatModelConfig
 from ._permission import AccessSettings
 from ....permission import PermissionMode, PermissionRule
-from ....permission._context import legacy_preset
+from ....permission._context import (
+    migrate_stored_permissions,
+    unsplit_mode,
+)
 from ....state import AgentState
 from ....state._state import ScheduleSessionLimits
 from ....permission._evidence import (
@@ -104,35 +107,11 @@ class ScheduleData(AccessSettings):
         "review is used by default; unresolved approvals are denied.",
     )
 
-    legacy_permission_limit: str | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-    )
-    """Read-only restriction owned by the legacy explore preset."""
-
     legacy_stateful_mode: str | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )
     """Remember the original shared session preset across schedule edits."""
-
-    @model_validator(mode="before")
-    @classmethod
-    def _track_legacy_mode(cls, data: Any) -> Any:
-        """Remember the preset copied into pre-upgrade shared sessions."""
-        preset = legacy_preset(data)
-        if preset and "legacy_permission_limit" not in data:
-            return {
-                **data,
-                **preset.updates,
-                "legacy_permission_limit": (
-                    "read_only" if preset.limit == "read_only" else None
-                ),
-                "legacy_stateful_mode": (
-                    preset.unsplit_mode if data.get("stateful") else None
-                ),
-            }
-        return data
 
     deny_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
     """Hard prohibitions inherited from the creating session."""
@@ -181,6 +160,16 @@ class ScheduleRecord(_RecordBase):
     )
 
     data: ScheduleData = Field(description="Schedule configuration.")
+
+    @field_validator("data", mode="before")
+    @classmethod
+    def _migrate_permissions(cls, data: Any) -> Any:
+        """Preserve restrictions and identify inherited shared sessions."""
+        if isinstance(data, dict) and data.get("stateful"):
+            original = unsplit_mode(data, "permission_mode")
+            if original:
+                data = {**data, "legacy_stateful_mode": original}
+        return migrate_stored_permissions(data)
 
     def trigger_id(self) -> str:
         """Identify the activation window, cadence and session selection."""

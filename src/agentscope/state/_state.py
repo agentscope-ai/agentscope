@@ -34,7 +34,7 @@ from ..permission import (
     PermissionRule,
     PermissionMode,
 )
-from ..permission._context import legacy_preset
+from ..permission._context import migrate_stored_permissions, unsplit_mode
 from ..permission._evidence import (
     AuthorizationEvidence,
     has_unreviewable_input,
@@ -507,18 +507,22 @@ class AgentState(BaseModel):
     # =================================================================
     @model_validator(mode="before")
     @classmethod
-    def _track_legacy_permission_limit(cls, data: Any) -> Any:
-        """Track preset limits before normalizing the permission mode."""
-        if not isinstance(data, dict) or "legacy_permission_limit" in data:
+    def _migrate_permissions(cls, data: Any) -> Any:
+        """Keep old session limits and identify shared schedule settings."""
+        if not isinstance(data, dict):
             return data
-        preset = legacy_preset(data.get("permission_context"), "mode")
-        if preset:
-            return {
-                **data,
-                "legacy_permission_limit": preset.limit,
-                "legacy_permission_mode": preset.unsplit_mode,
-            }
-        return data
+        context = data.get("permission_context")
+        if not isinstance(context, dict):
+            return data
+        migrated = migrate_stored_permissions(context, "mode")
+        original = unsplit_mode(context, "mode")
+        if migrated is context and original is None:
+            return data
+        return {
+            **data,
+            "permission_context": migrated,
+            "legacy_permission_mode": original,
+        }
 
     @model_validator(mode="before")
     @classmethod
@@ -575,12 +579,6 @@ class AgentState(BaseModel):
     )
     """Local permission settings. Use effective_permission_context to check
     a tool or pass permissions to another agent."""
-
-    legacy_permission_limit: str | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-    )
-    """Local restriction owned by a legacy permission preset."""
 
     legacy_permission_mode: str | None = Field(
         default=None,

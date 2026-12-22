@@ -11,20 +11,13 @@
   ``credentials`` on write for the uniqueness index.
 """
 from enum import Enum
-from typing import Any, Self
+from typing import Any
 
-from pydantic import (
-    BaseModel,
-    Field,
-    ModelWrapValidatorHandler,
-    field_validator,
-    model_validator,
-)
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import BaseModel, Field, field_validator
 
 from ._base import _RecordBase
-from ._permission import PermissionPatch, PermissionSettings
-from ....permission._context import legacy_preset
+from ._permission import PermissionSettings
+from ....permission._context import migrate_stored_permissions
 
 
 class SessionScope(str, Enum):
@@ -131,46 +124,6 @@ class SessionSettings(PermissionSettings):
     """Optional fallback model configuration, used when the primary
     model fails."""
 
-    legacy_permission_limit: SkipJsonSchema[str | None] = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-    )
-    """Restriction owned by the preset, also used by derived sessions."""
-
-    _legacy_patch: PermissionPatch | None = None
-
-    @model_validator(mode="wrap")
-    @classmethod
-    def _remember_preset(
-        cls,
-        data: Any,
-        handler: ModelWrapValidatorHandler[Self],
-    ) -> Self:
-        """Keep the original preset before normalization loses its source."""
-        settings = handler(data)
-        if preset := legacy_preset(data):
-            settings.legacy_permission_limit = preset.limit
-            # pylint: disable-next=protected-access
-            settings._legacy_patch = PermissionPatch.model_validate(data)
-        return settings
-
-    def resolve_limits(
-        self,
-        updates: dict,
-        previous: str | None = None,
-        current: "SessionSettings | None" = None,
-    ) -> str | None:
-        """Apply legacy switches without clearing independent limits."""
-        if self._legacy_patch is None:
-            return None if previous in updates else previous
-        updates.update(self._legacy_patch.model_dump(exclude_unset=True))
-        return self._legacy_patch.resolve_limits(
-            updates,
-            previous,
-            read_only=current.read_only if current else False,
-            interactive=current.interactive if current else True,
-        )
-
 
 class ChannelRecord(_RecordBase):
     """Persistent record for a channel instance — the single source of
@@ -217,3 +170,9 @@ class ChannelRecord(_RecordBase):
 
     routing: RoutingConfig
     session: SessionSettings
+
+    @field_validator("session", mode="before")
+    @classmethod
+    def _migrate_permissions(cls, data: Any) -> Any:
+        """Keep old restrictions on stored channel sessions."""
+        return migrate_stored_permissions(data)

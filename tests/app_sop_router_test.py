@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from redis_test_support import fake_backends
 
 from agentscope.app import create_app
+from agentscope.app.storage import SOPRecord, SOPRunRecord
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.sop import SOPRunState
 
@@ -202,8 +203,27 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
         self.assertIn("AgentVerifier", named)
         self.assertEqual(named - defs, set())
 
+    def test_stored_sop_restrictions(self) -> None:
+        """Both a definition and a running copy retain old restrictions."""
+        data = self._data()
+        for mode, expected in (
+            ("explore", (True, True)),
+            ("dont_ask", (False, False)),
+        ):
+            data["session_settings"]["modeller"]["permission_mode"] = mode
+            sop = SOPRecord.model_validate({"user_id": "alice", "data": data})
+            run = SOPRunRecord.model_validate(
+                {"user_id": "alice", "sop_id": sop.id, "definition": data},
+            )
+            for saved in (sop.data, run.definition):
+                settings = saved.session_settings["modeller"]
+                self.assertEqual(
+                    (settings.read_only, settings.interactive),
+                    expected,
+                )
+
     def test_legacy_session_limit(self) -> None:
-        """Reset inherited presets after storing and replacing a procedure."""
+        """New procedure requests only apply explicit switches."""
         data = self._data()
         sop_id = None
         cases: list[tuple[str, dict[str, bool], tuple[bool, bool]]] = [

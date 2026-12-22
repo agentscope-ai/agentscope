@@ -384,9 +384,6 @@ class SOPService:
                     ),
                     state=AgentState(
                         permission_context=settings.to_permission_context(),
-                        legacy_permission_limit=(
-                            settings.legacy_permission_limit
-                        ),
                     ),
                     origin=SOPOrigin(sop_run_id=run.id, session_key=key),
                 )

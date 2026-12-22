@@ -393,7 +393,6 @@ class ChannelGateway:
         )
         initial_state = AgentState(
             permission_context=record.session.to_permission_context(),
-            legacy_permission_limit=record.session.legacy_permission_limit,
         )
         await self._storage.upsert_session(
             user_id=record.user_id,
