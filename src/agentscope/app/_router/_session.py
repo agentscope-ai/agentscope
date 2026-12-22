@@ -63,7 +63,6 @@ from ..storage import (
     SessionConfig,
     SessionNaming,
     ScheduleOrigin,
-    ScheduleRecord,
     SessionRecord,
     StorageBase,
     TeamRecord,
@@ -338,24 +337,24 @@ async def list_sessions(
         limit=limit,
         offset=offset,
     )
+    schedule_ids = {
+        item.session.origin.schedule_id
+        for item in sessions
+        if isinstance(item.session.origin, ScheduleOrigin)
+    }
+    schedules = (
+        await storage.get_schedules(user_id, list(schedule_ids))
+        if schedule_ids
+        else {}
+    )
     views: list[SessionView] = []
-    schedules: dict[str, ScheduleRecord | None] = {}
     for item in sessions:
         session = item.session
-        if isinstance(session.origin, ScheduleOrigin):
-            schedule_id = session.origin.schedule_id
-            if schedule_id not in schedules:
-                schedules[schedule_id] = await storage.get_schedule(
-                    user_id,
-                    schedule_id,
-                )
-            if schedule := schedules[schedule_id]:
-                # The list projection can share its policy with stored state.
-                state = session.state.model_copy()
-                policy = state.permission_context
-                state.permission_context = policy.model_copy(deep=True)
-                schedule.apply_to_session(state)
-                session = session.model_copy(update={"state": state})
+        schedule = (
+            schedules.get(session.origin.schedule_id)
+            if isinstance(session.origin, ScheduleOrigin)
+            else None
+        )
         team_detail = None
         if session.team_id:
             team_record = await storage.get_team(user_id, session.team_id)
@@ -377,7 +376,7 @@ async def list_sessions(
         )
         views.append(
             SessionView(
-                session=ListedSession.from_record(session),
+                session=ListedSession.from_record(session, schedule),
                 is_running=is_running,
                 status=session_status,
                 team=team_detail,
@@ -725,8 +724,7 @@ async def update_session(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Session '{session_id}' not found.",
             )
-        saved = await _apply_session_patch(existing, body, access, storage)
-        return ListedSession.from_record(saved)
+        return await _apply_session_patch(existing, body, access, storage)
     raise RuntimeError("Session lock suppressed a session update error")
 
 
@@ -735,7 +733,7 @@ async def _apply_session_patch(
     body: UpdateSessionRequest,
     access: ResourceAccessService,
     storage: StorageBase,
-) -> SessionRecord:
+) -> ListedSession:
     """Merge a patch into the latest record while holding its session lock."""
     user_id = existing.user_id
     await _validate_session_config(body, user_id, access, storage)
@@ -758,6 +756,11 @@ async def _apply_session_patch(
         for source, target in permission_fields.items()
         if getattr(body, source) is not None
     }
+    schedule = (
+        await storage.get_schedule(user_id, existing.origin.schedule_id)
+        if isinstance(existing.origin, ScheduleOrigin)
+        else None
+    )
     if permission_updates:
         current = existing.state.permission_context
         limits = existing.state.schedule_session_limits
@@ -780,10 +783,6 @@ async def _apply_session_patch(
         )
 
         if isinstance(existing.origin, ScheduleOrigin):
-            schedule = await storage.get_schedule(
-                user_id,
-                existing.origin.schedule_id,
-            )
             limits = (
                 schedule.session_limits(existing.state)
                 if schedule is not None
@@ -833,12 +832,16 @@ async def _apply_session_patch(
             detail=exc.errors(),
         ) from exc
 
-    return await storage.upsert_session(
+    saved = await storage.upsert_session(
         user_id=user_id,
         agent_id=existing.agent_id,
         config=updated_config,
         state=updated_state,
         session_id=existing.id,
+    )
+    return ListedSession.from_record(
+        saved,
+        schedule if updated_state is None else None,
     )
 
 

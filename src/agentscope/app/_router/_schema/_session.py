@@ -11,6 +11,7 @@ from ...storage import (
     PipelineVoiceConfig,
     ChatModelConfig,
     RealtimeModelConfig,
+    ScheduleRecord,
     SessionConfig,
     SessionKnowledgeConfig,
     SessionOrigin,
@@ -203,13 +204,25 @@ class ListedSession(_RecordBase):
     state: SessionListState
 
     @classmethod
-    def from_record(cls, record: SessionRecord) -> "ListedSession":
+    def from_record(
+        cls,
+        record: SessionRecord,
+        schedule: ScheduleRecord | None = None,
+    ) -> "ListedSession":
         """Expose only effective permissions and tasks from runtime state."""
+        state = record.state
+        if schedule is not None:
+            # Only the policy needs a deep copy, never the message history.
+            state = state.model_copy()
+            state.permission_context = state.permission_context.model_copy(
+                deep=True,
+            )
+            schedule.apply_to_session(state)
         return cls(
             **record.model_dump(exclude={"state"}),
             state=SessionListState(
-                permission_context=record.state.effective_permission_context,
-                tasks_context=record.state.tasks_context,
+                permission_context=state.effective_permission_context,
+                tasks_context=state.tasks_context,
             ),
         )
 

@@ -197,7 +197,7 @@ class SessionPermissionPatchTest(IsolatedAsyncioTestCase):
         schedule.data.allow_workspace_edits = True
         storage = AsyncMock()
         storage.list_sessions_page.return_value = (items, len(items))
-        storage.get_schedule.return_value = schedule
+        storage.get_schedules.return_value = {schedule.id: schedule}
 
         page = await list_sessions(
             schedule.agent_id,
@@ -218,6 +218,26 @@ class SessionPermissionPatchTest(IsolatedAsyncioTestCase):
             [view.session.state.permission_context for view in page.sessions],
             [expected, expected.model_copy(update={"read_only": True})],
         )
+        storage.get_schedules.assert_awaited_once_with(
+            schedule.user_id,
+            [schedule.id],
+        )
+        storage.get_schedule.assert_not_awaited()
+
+        storage.get_session.return_value = session
+        storage.get_schedule.return_value = schedule
+        storage.upsert_session.return_value = session
+        renamed = await update_session(
+            session.id,
+            UpdateSessionRequest(name="renamed"),
+            session.agent_id,
+            session.user_id,
+            storage,
+            AsyncMock(),
+            InMemoryMessageBus(),
+        )
+        self.assertEqual(renamed.state.permission_context, expected)
+        self.assertIsNone(storage.upsert_session.call_args.kwargs["state"])
         storage.get_schedule.assert_awaited_once_with(
             schedule.user_id,
             schedule.id,
