@@ -339,6 +339,16 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
         cases = (
             ({"mode": "explore"}, False, True),
             ({"mode": "dont_ask"}, False, True),
+            (
+                PermissionContext(mode="explore").model_dump(mode="json"),
+                False,
+                True,
+            ),
+            (
+                PermissionContext(mode="dont_ask").model_dump(mode="json"),
+                False,
+                True,
+            ),
             ({"mode": "explore", "read_only": True}, True, True),
             ({"mode": "dont_ask", "interactive": False}, False, False),
             ({"mode": "ask", "read_only": True}, True, True),

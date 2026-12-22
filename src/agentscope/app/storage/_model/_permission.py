@@ -79,10 +79,15 @@ class PermissionPatch(BaseModel):
         *,
         read_only: bool,
         interactive: bool = False,
+        preset_switches: tuple[str, ...] = (),
     ) -> str | None:
         """Undo only restrictions introduced by a previous legacy preset."""
         if self._preset is None:
             return None if previous in updates else previous
+        # SDK-created snapshots keep preset ownership on the context.
+        for key in preset_switches:
+            if key in ("read_only", "interactive"):
+                previous = key
         if previous == "read_only":
             updates.setdefault("read_only", False)
         elif previous == "interactive":

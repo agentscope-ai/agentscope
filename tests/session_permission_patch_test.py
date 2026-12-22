@@ -352,7 +352,15 @@ class SessionPermissionPatchTest(IsolatedAsyncioTestCase):
                         for key, value in updates.items()
                         if key != "name" and value is not None
                     }
-                    expected["permission_context"].update(policy_updates)
+                    policy = expected["permission_context"]
+                    policy.update(policy_updates)
+                    # Explicit PATCH values supersede only their own marker.
+                    owned = policy.get("legacy_preset_switches", [])
+                    for field in policy_updates:
+                        if field in owned:
+                            owned.remove(field)
+                    if not owned:
+                        policy.pop("legacy_preset_switches", None)
                     expected_config = session.config.model_dump()
                     if "name" in updates:
                         expected_config["name"] = updates["name"]

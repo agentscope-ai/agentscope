@@ -15,7 +15,12 @@ from utils import MockModel
 from agentscope.agent import Agent
 from agentscope.app.storage._model._channel import SessionSettings
 from agentscope.app.storage._model._permission import PermissionSettings
-from agentscope.app.storage import ScheduleData, ScheduleRecord
+from agentscope.app.storage import (
+    ScheduleData,
+    ScheduleRecord,
+    SessionConfig,
+    SessionRecord,
+)
 from agentscope.classifier import ChoiceAnswer, ClassifierResponse
 from agentscope.message import (
     AssistantMsg,
@@ -1012,7 +1017,16 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                     "deny_rules": {},
                     "ask_rules": {},
                 }
-                self.assertEqual(context.model_dump(mode="json"), expected)
+                explicit = PermissionContext.model_validate(expected)
+                switches = ["allow_workspace_edits"]
+                if read_only:
+                    switches.insert(0, "read_only")
+                if not interactive:
+                    switches.insert(0, "interactive")
+                self.assertEqual(
+                    context.model_dump(mode="json"),
+                    {**expected, "legacy_preset_switches": switches},
+                )
                 legacy = getattr(PermissionMode, mode.upper())
                 self.assertIs(PermissionMode(mode), legacy)
                 self.assertEqual(legacy.value, mode)
@@ -1022,7 +1036,7 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                     PermissionSettings(
                         permission_mode=legacy,
                     ).to_permission_context(),
-                    context,
+                    explicit,
                 )
                 self.assertEqual(
                     PermissionContext.model_validate_json(
@@ -1031,31 +1045,47 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                     context,
                 )
                 settings = PermissionSettings(permission_mode=mode)
-                self.assertEqual(settings.to_permission_context(), context)
+                self.assertEqual(settings.to_permission_context(), explicit)
                 channel = SessionSettings(
                     chat_model_config={},
                     permission_mode=mode,
                 )
-                self.assertEqual(channel.to_permission_context(), context)
+                self.assertEqual(channel.to_permission_context(), explicit)
 
     def test_legacy_mode_assignment(self) -> None:
         """Each mode replaces only the previous preset's switches."""
         context = PermissionContext()
         with self.assertWarnsRegex(DeprecationWarning, "read_only=True"):
             context.mode = PermissionMode.EXPLORE
-        self.assertEqual(context, PermissionContext(read_only=True))
+        self.assertEqual(
+            context,
+            PermissionContext(
+                read_only=True,
+                legacy_preset_switches=("read_only", "allow_workspace_edits"),
+            ),
+        )
         with self.assertWarnsRegex(DeprecationWarning, "interactive=False"):
             context.mode = PermissionMode("dont_ask")
         self.assertEqual(
             context,
-            PermissionContext(allow_workspace_edits=True, interactive=False),
+            PermissionContext(
+                allow_workspace_edits=True,
+                interactive=False,
+                legacy_preset_switches=(
+                    "interactive",
+                    "allow_workspace_edits",
+                ),
+            ),
         )
         context.mode = PermissionMode.ASK
         self.assertEqual(context, PermissionContext())
         context.mode = PermissionMode.ACCEPT_EDITS
         self.assertEqual(
             context,
-            PermissionContext(allow_workspace_edits=True),
+            PermissionContext(
+                allow_workspace_edits=True,
+                legacy_preset_switches=("allow_workspace_edits",),
+            ),
         )
 
     def test_legacy_switch_preserves_explicit_settings(self) -> None:
@@ -1074,8 +1104,29 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
         context.mode = PermissionMode.ACCEPT_EDITS
         self.assertFalse(context.allow_workspace_edits)
 
+    @staticmethod
+    def _restored_contexts(
+        context: PermissionContext,
+    ) -> dict[str, PermissionContext]:
+        """Exercise both the SDK snapshot and the session storage format."""
+        state = AgentState(permission_context=context)
+        record = SessionRecord(
+            id=state.session_id,
+            user_id="user",
+            agent_id="agent",
+            config=SessionConfig(workspace_id="workspace"),
+            state=state,
+        )
+        restored = AgentState.model_validate_json(state.model_dump_json())
+        session = SessionRecord.model_validate_json(record.model_dump_json())
+        return {
+            "memory": context,
+            "state": restored.permission_context,
+            "session": session.state.permission_context,
+        }
+
     async def test_legacy_default_restores_write_approval(self) -> None:
-        """Returning to DEFAULT must revoke preset grants and limits."""
+        """A restored preset must behave like a live one when replaced."""
         root = Path.cwd()
         directories = {
             str(root): AdditionalWorkingDirectory(
@@ -1085,28 +1136,57 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
         }
         tool = Write()
         inputs = {"file_path": str(root / "draft.txt"), "content": "draft"}
-        for mode, before in (
-            (PermissionMode.EXPLORE, PermissionBehavior.DENY),
-            (PermissionMode.ACCEPT_EDITS, PermissionBehavior.ALLOW),
-            (PermissionMode.DONT_ASK, PermissionBehavior.ALLOW),
+        default = PermissionMode.DEFAULT
+        edits = PermissionMode.ACCEPT_EDITS
+        for mode, before, target, after in (
+            (PermissionMode.EXPLORE, "deny", default, "ask"),
+            (edits, "allow", default, "ask"),
+            (PermissionMode.DONT_ASK, "allow", default, "ask"),
+            (default, "ask", edits, "allow"),
         ):
             for assign in (False, True):
-                with self.subTest(mode=mode, assign=assign):
-                    context = PermissionContext(
-                        mode=PermissionMode.ASK if assign else mode,
-                        working_directories=directories,
-                    )
-                    if assign:
-                        context.mode = mode
-                    engine = PermissionEngine(context)
-                    decision = await engine.check_permission(tool, inputs)
-                    self.assertEqual(decision.behavior, before)
-                    context.mode = PermissionMode.DEFAULT
-                    decision = await engine.check_permission(tool, inputs)
-                    self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                original = PermissionContext(
+                    mode=PermissionMode.ASK if assign else mode,
+                    working_directories=directories,
+                )
+                if assign:
+                    original.mode = mode
+                for path, ctx in self._restored_contexts(original).items():
+                    with self.subTest(mode=mode, assign=assign, path=path):
+                        engine = PermissionEngine(ctx)
+                        decision = await engine.check_permission(tool, inputs)
+                        self.assertEqual(decision.behavior.value, before)
+                        ctx.mode = target
+                        decision = await engine.check_permission(tool, inputs)
+                        self.assertEqual(decision.behavior.value, after)
+                        self.assertEqual(
+                            ctx,
+                            PermissionContext(
+                                mode=target,
+                                working_directories=directories,
+                            ),
+                        )
+
+    def test_explicit_switches_survive_restored_presets(self) -> None:
+        """Keep explicit grants, denials and same-value assignments."""
+        for edits in (False, True):
+            context = PermissionContext(
+                mode=PermissionMode.ACCEPT_EDITS,
+                allow_workspace_edits=edits,
+                read_only=True,
+            )
+            context.mode = PermissionMode.DONT_ASK
+            context.interactive = False
+            for path, ctx in self._restored_contexts(context).items():
+                with self.subTest(edits=edits, path=path):
+                    ctx.mode = PermissionMode.DEFAULT
                     self.assertEqual(
-                        context,
-                        PermissionContext(working_directories=directories),
+                        ctx,
+                        PermissionContext(
+                            read_only=True,
+                            allow_workspace_edits=edits,
+                            interactive=False,
+                        ),
                     )
 
     def test_permission_mode_compatibility_boundary(self) -> None:
@@ -1126,13 +1206,24 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                 PermissionContext(mode="explroe")
         with self.assertWarnsRegex(DeprecationWarning, "read_only=True"):
             context = PermissionContext(mode=PermissionMode.EXPLORE)
-        self.assertEqual(context, PermissionContext(read_only=True))
+        self.assertEqual(
+            context,
+            PermissionContext(
+                read_only=True,
+                legacy_preset_switches=("read_only", "allow_workspace_edits"),
+            ),
+        )
 
     def test_legacy_mode_respects_disabled_edits(self) -> None:
         """A legacy grant applies only when the edit flag is omitted."""
         for mode in ("accept_edits", "dont_ask"):
             with self.subTest(mode=mode):
-                expected = PermissionContext(interactive=mode != "dont_ask")
+                expected = PermissionContext(
+                    interactive=mode != "dont_ask",
+                    legacy_preset_switches=(
+                        ("interactive",) if mode == "dont_ask" else ()
+                    ),
+                )
                 context = PermissionContext(allow_workspace_edits=False)
                 with self.assertWarns(DeprecationWarning):
                     context.mode = PermissionMode(mode)
@@ -1146,7 +1237,10 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                     permission_mode=mode,
                     allow_workspace_edits=False,
                 )
-                self.assertEqual(channel.to_permission_context(), expected)
+                self.assertEqual(
+                    channel.to_permission_context(),
+                    PermissionContext(interactive=mode != "dont_ask"),
+                )
 
     def test_schedule_defaults_and_migration(self) -> None:
         """Schedules remain unattended even with a canonical new mode."""

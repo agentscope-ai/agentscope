@@ -95,6 +95,8 @@ def _merge_leader_permissions(
     if not template.override_leader_mode:
         merged.mode = leader_context.mode
         merged.allow_workspace_edits = leader_context.allow_workspace_edits
+        if "allow_workspace_edits" in leader_context.legacy_preset_switches:
+            merged.legacy_preset_switches = ("allow_workspace_edits",)
 
     if template.extend_leader_working_directories:
         for path, wd in leader_context.working_directories.items():

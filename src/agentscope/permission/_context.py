@@ -1,21 +1,23 @@
 # -*- coding: utf-8 -*-
 """The permission context module."""
 import warnings
-from typing import Any, NamedTuple, Self
+from typing import Any, Literal, NamedTuple, Self
 
 from pydantic import BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from ._rule import PermissionRule
 from ._types import LEGACY_MODES, PermissionMode
 
-_SWITCHES = {"read_only", "allow_workspace_edits", "interactive"}
+_Switch = Literal["read_only", "allow_workspace_edits", "interactive"]
+_SWITCHES: set[_Switch] = {"read_only", "allow_workspace_edits", "interactive"}
 
 
 class LegacyPreset(NamedTuple):
     """Settings supplied by an old mode and the limit it alone imposed."""
 
     updates: dict[str, Any]
-    limit: str | None
+    limit: Literal["read_only", "interactive"] | None
     unsplit_mode: str | None
 
 
@@ -41,7 +43,7 @@ def legacy_preset(
         # A null PATCH field leaves the existing value unchanged.
         data = {k: v for k, v in data.items() if v is not None}
     updates: dict[str, Any] = {mode_key: PermissionMode.ASK}
-    limit = None
+    limit: Literal["read_only", "interactive"] | None = None
     if mode == "explore":
         updates["read_only"] = True
         if data.get("read_only", False) is False:
@@ -95,42 +97,46 @@ class PermissionContext(BaseModel):
     interactive: bool = True
     """Whether unresolved approval requests can be sent to a user."""
 
+    legacy_preset_switches: SkipJsonSchema[tuple[_Switch, ...]] = Field(
+        default=(),
+        exclude_if=lambda keys: not keys,
+        repr=False,
+    )
+    """Switches supplied by a legacy preset, including its edit default."""
+
     @model_validator(mode="after")
     def _migrate_legacy_mode(self) -> Self:
         """Apply legacy presets to the validated switch values."""
         if self.mode.value in LEGACY_MODES:
-            self._switch_mode(self.mode, {})
+            self._switch_mode(self.mode)
         return self
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Undo only changes still owned by the previous SDK preset."""
-        previous = self.__dict__.get("_preset_originals")
+        """An explicit assignment takes ownership even at the same value."""
+        previous = self.legacy_preset_switches
         if name == "mode":
             value = PermissionMode(value)
             if previous or value.value in LEGACY_MODES:
-                self._switch_mode(value, previous or {})
+                self._switch_mode(value)
                 return
-        elif previous and name in previous:
-            # Even assigning the same value makes the switch explicit.
-            self.__dict__["_preset_originals"] = {
-                k: v for k, v in previous.items() if k != name
-            }
+        elif name in previous:
+            super().__setattr__(
+                "legacy_preset_switches",
+                tuple(key for key in previous if key != name),
+            )
         super().__setattr__(name, value)
 
-    def _switch_mode(
-        self,
-        mode: PermissionMode,
-        previous: dict[str, bool | None],
-    ) -> None:
-        """Restore explicit settings before applying the next preset."""
+    def _switch_mode(self, mode: PermissionMode) -> None:
+        """Replace only the switches supplied by the previous preset."""
+        previous = self.legacy_preset_switches
         explicit = {
             key: getattr(self, key)
             for key in _SWITCHES & self.model_fields_set
             if key not in previous
         }
-        explicit.update({k: v for k, v in previous.items() if v is not None})
         preset = legacy_preset({"mode": mode, **explicit}, "mode")
         updates = preset.updates if preset else {"mode": mode}
+        owned: list[_Switch] = []
         if preset:
             options = "".join(
                 f", {key}={value}"
@@ -143,21 +149,19 @@ class PermissionContext(BaseModel):
                 DeprecationWarning,
                 stacklevel=4 if self.mode.value in LEGACY_MODES else 3,
             )
-        # This SDK-only cache must not affect policy equality or dumps.
-        # None distinguishes an omitted switch from an explicit False.
-        originals = {k: explicit.get(k) for k in updates if k in _SWITCHES}
-        if originals:
-            self.__dict__["_preset_originals"] = originals
-        else:
-            self.__dict__.pop("_preset_originals", None)
-        for key, original in previous.items():
-            if original is None:
-                super().__setattr__(key, type(self).model_fields[key].default)
-                self.model_fields_set.discard(key)
-            else:
-                super().__setattr__(key, original)
+            if preset.limit:
+                owned.append(preset.limit)
+            # DEFAULT must distinguish an omitted edit grant from a denial
+            # even after a full snapshot writes the default False.
+            if "allow_workspace_edits" not in explicit:
+                owned.append("allow_workspace_edits")
+
+        for key in previous:
+            super().__setattr__(key, type(self).model_fields[key].default)
+            self.model_fields_set.discard(key)
         for key, setting in updates.items():
             super().__setattr__(key, setting)
+        super().__setattr__("legacy_preset_switches", tuple(owned))
 
     working_directories: dict[str, AdditionalWorkingDirectory] = Field(
         default_factory=dict,
