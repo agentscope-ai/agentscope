@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Approval settings shared by requests and stored records."""
-from typing import Self
+from typing import Any, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -45,7 +45,7 @@ class PermissionSettings(AccessSettings):
 
 
 class PermissionPatch(_PermissionInput):
-    """Update only the explicitly supplied permission fields."""
+    """Apply partial updates and the legacy DEFAULT edit reset."""
 
     permission_mode: PermissionMode | None = None
     read_only: bool | None = Field(
@@ -56,3 +56,15 @@ class PermissionPatch(_PermissionInput):
         default=None,
         description="Grant edits within authorized working directories.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reset_legacy_edits(cls, data: Any) -> Any:
+        """Revoke edits before legacy DEFAULT is mapped to ASK."""
+        if (
+            isinstance(data, dict)
+            and data.get("permission_mode") == "default"
+            and data.get("allow_workspace_edits") is None
+        ):
+            return {**data, "allow_workspace_edits": False}
+        return data

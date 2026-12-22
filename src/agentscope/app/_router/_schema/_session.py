@@ -126,7 +126,8 @@ class CreateSessionResponse(BaseModel):
 class UpdateSessionRequest(PermissionPatch):
     """Request body for updating an existing session.
 
-    Omit any field to keep its current value.
+    Omitted fields keep their values, except that legacy ``default`` disables
+    workspace edits unless the request explicitly sets the edit switch.
     """
 
     pipeline_voice_config: PipelineVoiceConfig | None = Field(

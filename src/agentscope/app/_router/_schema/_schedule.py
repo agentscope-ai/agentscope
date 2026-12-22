@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """Request / response schemas for the schedule router."""
 from datetime import datetime
-from typing import Any
 
-from pydantic import AwareDatetime, BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field
 
 from ...storage import (
     ScheduleSource,
@@ -115,18 +114,6 @@ class UpdateScheduleRequest(PermissionPatch):
         default=None,
         description="Change whether executions share session context.",
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reset_legacy_edits(cls, data: Any) -> Any:
-        """Revoke edits before legacy DEFAULT is mapped to ASK."""
-        if (
-            isinstance(data, dict)
-            and data.get("permission_mode") == "default"
-            and data.get("allow_workspace_edits") is None
-        ):
-            return {**data, "allow_workspace_edits": False}
-        return data
 
 
 class ListedScheduleData(AccessSettings):

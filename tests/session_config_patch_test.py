@@ -22,10 +22,14 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from redis_test_support import fake_backends
+from schedule_router_test import _record
 
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app import create_app
 from agentscope.app._bus_ops import session_execution
+from agentscope.app._service._session_permissions import (
+    refresh_session_permissions,
+)
 from agentscope.app.message_bus import MessageBusKeys
 from agentscope.app.storage import (
     AgentData,
@@ -33,6 +37,9 @@ from agentscope.app.storage import (
     ASRModelConfig,
     RealtimeModelConfig,
     RedisStorage,
+    ScheduleOrigin,
+    ScheduleRecord,
+    SessionConfig,
     VoiceProfileData,
     VoiceProfileRecord,
 )
@@ -334,7 +341,7 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
                     configs,
                 )
 
-    def test_legacy_patch_and_sdk_preserve_switches(self) -> None:
+    def test_legacy_patch_and_sdk_preserve_restrictions(self) -> None:
         """API and SDK mode changes must not grant edits or lift limits."""
         for original, expected in (
             ({"mode": "explore"}, PermissionContext(read_only=True)),
@@ -364,6 +371,8 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
                 with self.subTest(original=original, mode=mode):
                     if mode == "explore":
                         expected.read_only = True
+                    if mode == "default":
+                        expected.allow_workspace_edits = False
                     response = self._patch({"permission_mode": mode})
                     self.assertEqual(response.status_code, 200, response.text)
                     self.assertEqual(
@@ -379,6 +388,68 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
                     context = record.state.permission_context
                     context.mode = PermissionMode.DEFAULT
                     self.assertEqual(context, expected)
+
+    def test_default_revokes_edits_on_restored_schedule_session(self) -> None:
+        """A session downgrade survives refresh without changing the job."""
+        call = self.portal.call
+        raw = _record().model_dump(mode="json")
+        raw.update(user_id="alice", agent_id=self.agent_id)
+        raw["data"].pop("read_only")
+        raw["data"].pop("allow_workspace_edits")
+        raw["data"].update(permission_mode="accept_edits", stateful=True)
+        schedule = ScheduleRecord.model_validate(raw)
+        call(self.storage.upsert_schedule, "alice", schedule)
+        state = AgentState.model_validate(
+            {"permission_context": {"mode": "accept_edits"}},
+        )
+        schedule.apply_to_session(state)
+        self.assertTrue(state.permission_context.allow_workspace_edits)
+        session = call(
+            self.storage.upsert_session,
+            "alice",
+            self.agent_id,
+            SessionConfig(workspace_id="workspace"),
+            state,
+            state.session_id,
+            ScheduleOrigin(schedule_id=schedule.id),
+        )
+        self.session_id = session.id
+        cases: list[tuple[dict[str, Any], bool]] = [
+            ({"permission_mode": "ask"}, True),
+            ({"permission_mode": "default"}, False),
+            (
+                {"permission_mode": "default", "allow_workspace_edits": True},
+                True,
+            ),
+            (
+                {"permission_mode": "default", "allow_workspace_edits": None},
+                False,
+            ),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                response = self._patch(body)
+                self.assertEqual(response.status_code, 200, response.text)
+                saved = call(
+                    self.storage.get_session,
+                    "alice",
+                    self.agent_id,
+                    session.id,
+                )
+                call(refresh_session_permissions, self.storage, "alice", saved)
+                limits = saved.state.schedule_session_limits
+                self.assertEqual(
+                    (
+                        response.json()["state"]["permission_context"][
+                            "allow_workspace_edits"
+                        ],
+                        limits.allow_workspace_edits,
+                        saved.state.permission_context.allow_workspace_edits,
+                    ),
+                    (expected, expected, expected),
+                )
+        job = call(self.storage.get_schedule, "alice", schedule.id)
+        self.assertTrue(job.data.allow_workspace_edits)
 
     def test_permission_mode_patch_writes_only_that_field(self) -> None:
         """``permission_mode`` is the one field that must carry state."""
