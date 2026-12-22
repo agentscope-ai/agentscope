@@ -13,23 +13,25 @@ import type {
 import { AssistantMsg, UserMsg } from '@agentscope-ai/agentscope/message';
 import type { Msg, ContentBlock } from '@agentscope-ai/agentscope/message';
 import type { ToolCallBlock, ToolResultBlock } from '@agentscope-ai/agentscope/message';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState, useCallback, useRef, useEffect, useMemo, useLayoutEffect } from 'react';
 import { toast } from 'sonner';
 
 import { chatApi, sessionApi, takeFreshlyCreated } from '@/api';
 import type { ChatQueueItem } from '@/api/chat';
 import { ApiError } from '@/api/client';
-import { useAudioManager } from '@/context/AudioContext';
+import { useAudioManager, useReplayController } from '@/context/AudioContext';
 import {
 	getQueueMessages,
 	type ChatInputStartedValue,
 	type ChatInputTerminalValue,
 	useChatQueue,
 } from '@/hooks/useChatQueue';
+import { sessionSearchKey } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n';
 import { ASK_USER_TOOL_NAME, formatAskUserOutput, parseAskUserResult } from '@/lib/ask-user';
 import type { ClientExternalToolResult } from '@/lib/client-external-tools';
-import { appendMessageEvent, audioDeltaUrl } from '@/lib/message-events';
+import { appendMessageEvent, audioDeltaUrl, STEERING_HINT_SOURCE } from '@/lib/message-events';
 import { getPendingHitlCalls } from '@/lib/pendingToolCalls';
 import type { VoicePlayback, VoiceSubmissionObserver } from '@/lib/pipelineVoiceSession';
 
@@ -165,6 +167,7 @@ export function useMessages(
 	sessionId: string | null,
 	options?: {
 		sessionName?: string | null;
+		onSendAccepted?: () => void;
 		/** Route playback, including deferred ownership or a pending block end. */
 		onVoiceEvent?: (event: AgentEvent) => VoicePlayback;
 		onStreamClosed?: () => void;
@@ -200,7 +203,9 @@ export function useMessages(
 	},
 ) {
 	const { t } = useTranslation();
+	const queryClient = useQueryClient();
 	const sessionName = options?.sessionName || sessionId;
+	const onSendAccepted = options?.onSendAccepted;
 	// A new identity for each visit also rejects late responses after A -> B -> A.
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
 	const pendingChatPosts = useRef(
@@ -229,6 +234,7 @@ export function useMessages(
 	// is still `false` for one frame — long enough to paint the empty
 	// state over a session that does have messages.
 	const [loadedKey, setLoadedKey] = useState<string | null>(null);
+	const [hasEarlierMessages, setHasEarlierMessages] = useState(false);
 	const [phase, setPhase] = useState<ReplyPhase>('idle');
 	const [streamConnected, setStreamConnected] = useState(false);
 	const [startingInputId, setStartingInputId] = useState<string | null>(null);
@@ -240,6 +246,7 @@ export function useMessages(
 	const [subagentHitl, setSubagentHitl] = useState<SubagentHitlEntry[]>([]);
 	const msgsRef = useRef<Msg[]>([]);
 	const currentReplyRef = useRef<Msg | null>(null);
+	const mutedReplyRef = useRef<string | null>(null);
 	const startingQueueRef = useRef<string | null>(null);
 	const replyQueueRef = useRef<string | null>(null);
 	const ttsConfigurationWarningsRef = useRef(new Set<string>());
@@ -257,6 +264,7 @@ export function useMessages(
 	}, []);
 
 	const audioManager = useAudioManager();
+	const stopReplay = useReplayController()?.stop;
 
 	const optionsRef = useRef(options);
 	useEffect(() => {
@@ -343,8 +351,16 @@ export function useMessages(
 					optionsRef.current?.onTeamUpdated?.();
 				} else if (custom.name === 'state_updated' && custom.value) {
 					optionsRef.current?.onStateUpdated?.(custom.value as Record<string, unknown>);
-				} else if (custom.name === 'session_updated') {
-					optionsRef.current?.onSessionUpdated?.();
+				} else if (custom.name === 'session_updated' || custom.name === 'messages_saved') {
+					if (custom.name === 'session_updated') optionsRef.current?.onSessionUpdated?.();
+					const filters = {
+						queryKey: sessionSearchKey(agentId),
+						type: 'active' as const,
+					};
+					// An initial search in flight may have read the previous snapshot.
+					void queryClient
+						.cancelQueries(filters)
+						.then(() => queryClient.invalidateQueries(filters));
 				} else if (custom.name === 'subagent_require_user_confirm') {
 					// A team member is asking for confirmation; show (or
 					// refresh) its card on this leader view. Dedup by
@@ -524,14 +540,28 @@ export function useMessages(
 			// manager so it can show progress and offer replay on completion.
 			// Voice sessions own playback, but still need this stream state.
 			if (audioManager) {
-				if (event.type === EventType.DATA_BLOCK_START) {
+				if (
+					event.type === EventType.HINT_BLOCK &&
+					event.source === STEERING_HINT_SOURCE &&
+					event.reply_id === currentReplyRef.current?.id
+				) {
+					// Steering starts new speech under the same reply ID. A replayed
+					// hint can precede the next block's saved playback position.
+					stopReplay?.();
+					audioManager.stopAllPlayback(true);
+				} else if (event.type === EventType.DATA_BLOCK_START) {
 					const e = event as DataBlockStartEvent;
 					if (e.media_type.startsWith('audio/')) {
 						const autoplay =
 							typeof voicePlayback === 'object' && 'autoplay' in voicePlayback
 								? voicePlayback.autoplay
 								: !voicePlayback;
-						audioManager.start(e.block_id, e.media_type, autoplay, e.reply_id);
+						audioManager.start(
+							e.block_id,
+							e.media_type,
+							e.reply_id === mutedReplyRef.current ? false : autoplay,
+							e.reply_id,
+						);
 					}
 				} else if (event.type === EventType.DATA_BLOCK_DELTA) {
 					const e = event as DataBlockDeltaEvent;
@@ -561,9 +591,11 @@ export function useMessages(
 		[
 			scheduleUpdate,
 			audioManager,
+			stopReplay,
 			clearInterruptTimer,
 			startItem,
 			applyQueueSnapshot,
+			queryClient,
 			retireItem,
 			removeUnstartedInput,
 			t,
@@ -575,10 +607,12 @@ export function useMessages(
 	// ── Lifecycle: fetch history + open SSE stream ──────────────────
 	useEffect(() => {
 		setLoadedKey(null);
+		setHasEarlierMessages(false);
 		setStreamConnected(false);
 		setStartingInputId(null);
 		msgsRef.current = [];
 		currentReplyRef.current = null;
+		mutedReplyRef.current = null;
 		startingQueueRef.current = null;
 		replyQueueRef.current = null;
 		setMsgs([]);
@@ -597,6 +631,7 @@ export function useMessages(
 		let retryDelay = 1000;
 		let oldestVisible: string | null | undefined;
 		let savedHistory: Msg[] = [];
+		let savedHasEarlier = false;
 		let savedCursor: string | null = null;
 		let waitingForCheckpoint: string | null | undefined;
 
@@ -630,6 +665,7 @@ export function useMessages(
 					const { is_running } = latest;
 					const pages = [latest.messages];
 					let page = latest;
+					let hasEarlier = latest.has_more;
 					while (
 						oldestVisible !== undefined &&
 						page.has_more &&
@@ -647,6 +683,7 @@ export function useMessages(
 								const visible = new Set(msgsRef.current);
 								if (prefix.every((msg) => visible.has(msg))) {
 									pages.push(prefix);
+									hasEarlier = savedHasEarlier;
 									break;
 								}
 							}
@@ -662,6 +699,7 @@ export function useMessages(
 						);
 						if (controller.signal.aborted) return;
 						const floor = page.messages.findIndex((msg) => msg.id === oldestVisible);
+						hasEarlier = page.has_more || floor > 0;
 						pages.push(floor < 0 ? page.messages : page.messages.slice(floor));
 					}
 					const messages = pages.reverse().flat();
@@ -680,6 +718,8 @@ export function useMessages(
 					waitingForCheckpoint = undefined;
 					restoreHistory = () => {
 						savedHistory = messages;
+						savedHasEarlier = hasEarlier;
+						setHasEarlierMessages(hasEarlier);
 						savedCursor = eventCursor;
 						const tail = messages.at(-1);
 						if (reconnecting) {
@@ -907,6 +947,7 @@ export function useMessages(
 					return;
 				if (queueId) confirmQueue(queueId);
 				observer?.accepted(queueId);
+				if (activeSessionRef.current === session) onSendAccepted?.();
 			} catch (e) {
 				if (activeSessionRef.current !== session) {
 					if (!observer) {
@@ -952,6 +993,7 @@ export function useMessages(
 			addOptimistic,
 			acceptOptimistic,
 			rollbackOptimistic,
+			onSendAccepted,
 			sessionName,
 			t,
 		],
@@ -1179,6 +1221,10 @@ export function useMessages(
 	 */
 	const interrupt = useCallback(async () => {
 		if (!agentId || !sessionId) return;
+		// Silence queued audio now and any new blocks racing the server's reply end.
+		mutedReplyRef.current = currentReplyRef.current?.id ?? null;
+		stopReplay?.();
+		audioManager?.stopAllPlayback();
 		// Only escalate to ``interrupting`` if a reply is actually in
 		// flight; if we're already idle (SSE completed just before the
 		// click) leave the phase alone.
@@ -1195,7 +1241,7 @@ export function useMessages(
 			setPhase((prev) => (prev === 'interrupting' ? 'idle' : prev));
 			setError(e as Error);
 		}
-	}, [agentId, sessionId, clearInterruptTimer]);
+	}, [agentId, sessionId, audioManager, stopReplay, clearInterruptTimer]);
 
 	/**
 	 * Confirm or deny a tool call that a *team member* is awaiting,
@@ -1271,6 +1317,7 @@ export function useMessages(
 
 	return {
 		msgs: ownsConversation ? msgs : [],
+		hasEarlierMessages: ownsConversation && hasEarlierMessages,
 		loading,
 		streamConnected: ownsConversation && streamConnected,
 		queuedItems: ownsConversation ? queuedItems : [],

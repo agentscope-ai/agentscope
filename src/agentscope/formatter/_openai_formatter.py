@@ -331,20 +331,21 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        pending_media: list[dict] = []
+
+        def append_non_tool_message(message: dict) -> None:
+            """Flush tool media before the next visible non-tool message."""
+            messages.extend(pending_media)
+            pending_media.clear()
+            messages.append(message)
+
         i = 0
         while i < len(msgs):
             msg = msgs[i]
             content_blocks = []
             tool_calls = []
 
-            # Hold the promoted media until this turn's tool messages are out.
-            pending_media: list[dict] = []
-
             for block in msg.get_content_blocks():
-                if pending_media and not isinstance(block, ToolResultBlock):
-                    messages.extend(pending_media)
-                    pending_media = []
-
                 if isinstance(block, TextBlock):
                     content_blocks.append({"type": "text", "text": block.text})
 
@@ -364,12 +365,12 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                         }
                         if tool_calls:
                             msg_openai["tool_calls"] = tool_calls
-                        messages.append(msg_openai)
+                        append_non_tool_message(msg_openai)
                         content_blocks = []
                         tool_calls = []
 
                     if isinstance(block.hint, str):
-                        messages.append(
+                        append_non_tool_message(
                             {
                                 "role": "user",
                                 "content": [
@@ -393,7 +394,7 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                                 if formatted_sub is not None:
                                     hint_parts.append(formatted_sub)
                         if hint_parts:
-                            messages.append(
+                            append_non_tool_message(
                                 {"role": "user", "content": hint_parts},
                             )
 
@@ -418,7 +419,7 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                         }
                         if tool_calls:
                             msg_openai_flush["tool_calls"] = tool_calls
-                        messages.append(msg_openai_flush)
+                        append_non_tool_message(msg_openai_flush)
                         content_blocks = []
                         tool_calls = []
 
@@ -461,8 +462,6 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                             )
 
                 elif isinstance(block, ThinkingBlock):
-                    # OpenAI API does not accept reasoning/thinking content
-                    # in conversation history — skip thinking blocks silently.
                     pass
 
                 else:
@@ -470,8 +469,6 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                         "Unsupported block type %s in the message, skipped.",
                         type(block),
                     )
-
-            messages.extend(pending_media)
 
             msg_openai = {
                 "role": msg.role,
@@ -484,10 +481,12 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
 
             # When both content and tool_calls are None, skipped
             if msg_openai["content"] or msg_openai.get("tool_calls"):
-                messages.append(msg_openai)
+                append_non_tool_message(msg_openai)
 
             # Move to next message
             i += 1
+
+        messages.extend(pending_media)
 
         return messages
 
@@ -538,12 +537,11 @@ class OpenAIMultiAgentFormatter(_OpenAIFormatterBase):
             start_index = 1
 
         is_first_agent_message = True
+        tool_msgs: list[Msg] = []
         async for typ, group in self._group_messages(msgs[start_index:]):
             match typ:
                 case "tool_sequence":
-                    formatted_msgs.extend(
-                        await self._format_tool_sequence(group),
-                    )
+                    tool_msgs.extend(group)
                 case "agent_message":
                     (
                         formatted_group,
@@ -554,10 +552,17 @@ class OpenAIMultiAgentFormatter(_OpenAIFormatterBase):
                         self._format_agent_message,
                         prompt_requires_text=True,
                     )
+                    if formatted_group and tool_msgs:
+                        formatted_msgs.extend(
+                            await self._format_tool_sequence(tool_msgs),
+                        )
+                        tool_msgs.clear()
                     formatted_msgs.extend(formatted_group)
                     if has_history:
                         is_first_agent_message = False
 
+        if tool_msgs:
+            formatted_msgs.extend(await self._format_tool_sequence(tool_msgs))
         return formatted_msgs
 
     async def _format_tool_sequence(

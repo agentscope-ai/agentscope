@@ -6,6 +6,7 @@ from typing import Literal, List, overload, Sequence, Self, TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from .._utils._audio import _finalize_streaming_wav
 from .._utils._common import _generate_id, _generate_timestamp
 from ._block import (
     TextBlock,
@@ -46,6 +47,20 @@ def _assert_system_content_blocks(
     for block in content:
         if block.type not in ["text"]:
             raise ValueError("System message can only contain text blocks.")
+
+
+def _join_text_blocks(
+    content: Sequence[ContentBlock],
+    separator: str = "\n",
+) -> str:
+    """Separate independent text blocks and join continuations verbatim."""
+    parts = []
+    for block in content:
+        if isinstance(block, TextBlock):
+            if parts and not block.continues_text:
+                parts.append(separator)
+            parts.append(block.text)
+    return "".join(parts)
 
 
 def _to_blocks(content: str | list) -> list:
@@ -109,8 +124,8 @@ class Msg(BaseModel):
     finished_at: str | None = Field(default=None)
     """The finished time of the message"""
     finished_reason: ReplyFinishedReason | None = Field(default=None)
-    """Terminal reason of this reply (error / interrupted /
-    exceed_max_iters). ``None`` until a ``REPLY_END`` event is applied."""
+    """Terminal reason of this reply, including output-length truncation.
+    ``None`` until the reply ends."""
     structured_output: dict | None = Field(default=None)
     """The structured output of the reply. Populated only when a structured
     output is requested via ``reply(..., structured_schema=...)`` and
@@ -163,8 +178,7 @@ class Msg(BaseModel):
         Use ``has_content_blocks("text")`` to distinguish missing text
         blocks from text blocks containing empty strings.
         """
-        gathered = [b.text for b in self.content if b.type == "text"]
-        return separator.join(gathered)
+        return _join_text_blocks(self.content, separator)
 
     @overload
     def get_content_blocks(
@@ -296,6 +310,14 @@ class Msg(BaseModel):
                 self.error = event.error
 
             case EventType.MODEL_CALL_END:
+                if event.finished_reason == "content_filter":
+                    # A streamed call remains pending until tool dispatch.
+                    self.content = [
+                        b
+                        for b in self.content
+                        if not isinstance(b, ToolCallBlock)
+                        or b.state != ToolCallState.PENDING
+                    ]
                 self.append_usage(
                     Usage(
                         input_tokens=event.input_tokens,
@@ -312,6 +334,7 @@ class Msg(BaseModel):
                     TextBlock(
                         id=event.block_id,
                         text="",
+                        continues_text=event.continues_text,
                         created_at=event.created_at,
                     ),
                 )
@@ -371,6 +394,14 @@ class Msg(BaseModel):
                         existing + incoming,
                     ).decode("ascii")
                 elif event.type == EventType.DATA_BLOCK_END:
+                    if (
+                        isinstance(block.source, Base64Source)
+                        and block.source.media_type == "audio/wav"
+                    ):
+                        data = base64.b64decode(block.source.data)
+                        block.source.data = base64.b64encode(
+                            _finalize_streaming_wav(data),
+                        ).decode("ascii")
                     block.finished_at = event.created_at
 
             case EventType.THINKING_BLOCK_START:
@@ -456,16 +487,31 @@ class Msg(BaseModel):
                 elif event.type == EventType.TOOL_RESULT_TEXT_DELTA:
                     assert isinstance(block, ToolResultBlock)
                     if isinstance(block.output, str):
-                        block.output = [TextBlock(text=block.output)]
+                        block.output = [
+                            TextBlock(
+                                text=block.output,
+                                created_at=block.created_at,
+                            ),
+                        ]
                     # Append the text
                     if not block.output or block.output[-1].type != "text":
-                        block.output.append(TextBlock(text=event.delta))
+                        block.output.append(
+                            TextBlock(
+                                text=event.delta,
+                                created_at=event.created_at,
+                            ),
+                        )
                     else:
                         block.output[-1].text += event.delta
                 elif event.type == EventType.TOOL_RESULT_DATA_DELTA:
                     assert isinstance(block, ToolResultBlock)
                     if isinstance(block.output, str):
-                        block.output = [TextBlock(text=block.output)]
+                        block.output = [
+                            TextBlock(
+                                text=block.output,
+                                created_at=block.created_at,
+                            ),
+                        ]
                     src = (
                         Base64Source(
                             data=event.data,
@@ -509,10 +555,25 @@ class Msg(BaseModel):
                                 id=event.block_id,
                                 source=src,
                                 name=event.name,
+                                created_at=event.created_at,
                             ),
                         )
                 else:
                     assert isinstance(block, ToolResultBlock)
+                    if (
+                        event.state == ToolResultState.INTERRUPTED
+                        and event.metadata.get("content_filter") is True
+                    ):
+                        # This result withdraws a streamed, unexecuted call.
+                        self.content = [
+                            b
+                            for b in self.content
+                            if not (
+                                isinstance(b, (ToolCallBlock, ToolResultBlock))
+                                and b.id == event.tool_call_id
+                            )
+                        ]
+                        return self
                     block.state = event.state
                     block.metadata = event.metadata
                     block.finished_at = event.created_at
@@ -560,8 +621,8 @@ class Msg(BaseModel):
                         b.state = ToolCallState.SUBMITTED
 
             case EventType.EXTERNAL_EXECUTION_RESULT:
-                # Skip results whose tool_call already has a tool_result
-                # (e.g. late arrival after an interrupt).
+                # Skip late receipts and let TOOL_RESULT_END finish any
+                # streamed result after the agent validates the receipt.
                 existing_ids = {
                     b.id
                     for b in self.content
@@ -570,6 +631,12 @@ class Msg(BaseModel):
                 for result in event.execution_results:
                     if result.id in existing_ids:
                         continue
+                    call_block = self._find_block("tool_call", result.id)
+                    if call_block is not None:
+                        assert isinstance(call_block, ToolCallBlock)
+                        if call_block.state != ToolCallState.SUBMITTED:
+                            continue
+                        call_block.state = ToolCallState.FINISHED
                     if result.finished_at is None:
                         result.finished_at = event.created_at
                     self.content.append(result)

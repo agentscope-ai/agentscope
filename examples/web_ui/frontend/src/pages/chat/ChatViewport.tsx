@@ -94,6 +94,7 @@ const REALTIME_EXCLUDED_ENUM_VALUES: Record<string, unknown[]> = {
 };
 
 interface ChatViewportProps {
+	onBackToLatest: () => void;
 	/**
 	 * The agent that owns the session being viewed. May be the
 	 * user-facing leader agent or — when drilled into a team member
@@ -208,7 +209,12 @@ function closePanelInLayout(layout: PanelKey[][], key: PanelKey): PanelKey[][] {
  *   session is selected yet.
  * @returns The right-side main JSX of the chat page.
  */
-export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatViewportProps) {
+export function ChatViewport({
+	agentId,
+	sessionId,
+	onSessionsChanged,
+	onBackToLatest,
+}: ChatViewportProps) {
 	const { t } = useTranslation();
 	const { sessions, refetch: refetchSessions, update: updateSession } = useSessions(agentId);
 	const view = sessions.find((v) => v.session.id === sessionId) ?? null;
@@ -245,7 +251,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	// Persisted so leaving and returning to /chat keeps the same panels.
 	const [panelLayout, setPanelLayout] = useState<PanelKey[][]>(loadPanelLayout);
 	const viewportRef = useRef<HTMLElement>(null);
-	const [panelsInSheet, setPanelsInSheet] = useState(false);
+	const [panelsInSheet, setPanelsInSheet] = useState<boolean | null>(null);
 	// Dismissing the narrow-screen overlay must preserve the desktop layout.
 	const [sheetOpen, setSheetOpen] = useState(true);
 	const [selectedSheetPanel, setSelectedSheetPanel] = useState<PanelKey | null>(null);
@@ -353,6 +359,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	const {
 		msgs,
 		loading: messagesLoading,
+		hasEarlierMessages,
 		streamConnected,
 		phase,
 		activeReplyId,
@@ -373,6 +380,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		subagentHitl,
 		interrupt,
 	} = useMessages(agentId, sessionId, {
+		onSendAccepted: onBackToLatest,
 		sessionName: view?.session.config.name,
 		onTeamUpdated: handleTeamUpdated,
 		onStateUpdated: handleStateUpdated,
@@ -383,18 +391,30 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		sendRealtimeUserConfirm: realtimeVoice.userConfirm,
 		sendRealtimeExternalExecutionResult: realtimeVoice.externalExecutionResult,
 	});
+	const isPanelOpen = useCallback(
+		(key: PanelKey) => panelLayout.some((column) => column.includes(key)),
+		[panelLayout],
+	);
+	const mcpVisible =
+		panelsInSheet !== null &&
+		(panelsInSheet ? sheetOpen && activeSheetPanel === 'mcp' : isPanelOpen('mcp'));
 	const {
 		mcps,
 		loading: mcpsLoading,
+		refreshing: mcpsRefreshing,
+		mcpError,
+		refetch: refetchMcps,
 		addMcps,
 		addMcpsFromLibrary,
 		removeMcp,
+		setMcpEnabled,
+		setMcpToolEnabled,
 		skills,
 		skillsLoading,
 		uploadSkill,
 		addSkillsFromLibrary,
 		removeSkill,
-	} = useWorkspace(agentId, sessionId);
+	} = useWorkspace(agentId, sessionId, mcpVisible);
 	const { knowledgeBases, loading: knowledgeBasesLoading } = useKnowledgeBases();
 	const { schema: kbMiddlewareSchema } = useKnowledgeBaseMiddlewareSchema();
 
@@ -412,10 +432,6 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		setPanelLayout((layout) => closePanelInLayout(layout, key));
 	}, []);
 
-	const isPanelOpen = useCallback(
-		(key: PanelKey) => panelLayout.some((column) => column.includes(key)),
-		[panelLayout],
-	);
 	const backgroundOpen = isPanelOpen('background');
 	const {
 		data: backgroundData,
@@ -568,9 +584,14 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 					<McpPanel
 						mcps={mcps}
 						loading={mcpsLoading}
+						refreshing={mcpsRefreshing}
+						error={mcpError}
+						onRetry={refetchMcps}
 						onAdd={addMcps}
 						onAddFromLibrary={addMcpsFromLibrary}
 						onRemove={removeMcp}
+						onSetEnabled={setMcpEnabled}
+						onSetToolEnabled={setMcpToolEnabled}
 					/>
 				),
 			},
@@ -656,9 +677,14 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 			tasksContext,
 			mcps,
 			mcpsLoading,
+			mcpsRefreshing,
+			mcpError,
+			refetchMcps,
 			addMcps,
 			addMcpsFromLibrary,
 			removeMcp,
+			setMcpEnabled,
+			setMcpToolEnabled,
 			skills,
 			skillsLoading,
 			uploadSkill,
@@ -1276,6 +1302,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 								<ChatContent
 									className={'max-w-[var(--chat-content-w)] w-full'}
 									msgs={msgs}
+									hasEarlierMessages={hasEarlierMessages}
 									loading={messagesLoading}
 									agentId={agentId}
 									sessionId={sessionId}
@@ -1290,6 +1317,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 									queueReorderDisabled={queueReorderDisabled}
 									disabled={selectedModel === null || voiceBusy}
 									onSend={send}
+									onBackToLatest={onBackToLatest}
 									onUserConfirm={onUserConfirm}
 									onClientExternalToolResult={onClientExternalToolResult}
 									onExternalExecutionResult={onExternalExecutionResult}

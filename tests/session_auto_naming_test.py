@@ -18,8 +18,8 @@ import tempfile
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from utils import AnyString
 
@@ -29,13 +29,11 @@ from agentscope.app._service import ChatService
 from agentscope.app.message_bus import (
     InMemoryMessageBus,
     MessageBusKeys,
-    RedisMessageBus,
 )
 from agentscope.app.storage import (
     AgentData,
     AgentRecord,
     ChatModelConfig,
-    RedisStorage,
     SessionConfig,
     SessionNaming,
     SessionRecord,
@@ -54,41 +52,10 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
         # pylint does not recognise the unittest-native helper.
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-        class _Storage(RedisStorage):
-            def __init__(self) -> None:
-                """Initialize the storage with no active test client."""
-                super().__init__()
-                self._client = None
-
-            async def __aenter__(self) -> Any:
-                """Attach the shared fake Redis client."""
-                self._client = redis
-                return self
-
-            async def aclose(self) -> None:
-                """Detach the client without closing the shared fake Redis."""
-                self._client = None
-
-        class _Bus(RedisMessageBus):
-            def __init__(self) -> None:
-                """Initialize the bus with no active test client."""
-                super().__init__()
-                self._client = None
-
-            async def __aenter__(self) -> Any:
-                """Attach the shared fake Redis client."""
-                self._client = redis
-                return self
-
-            async def aclose(self) -> None:
-                """Detach the client without closing the shared fake Redis."""
-                self._client = None
-
+        storage, bus = fake_backends(self)
         app = create_app(
-            storage=_Storage(),
-            message_bus=_Bus(),
+            storage=storage,
+            message_bus=bus,
             workspace_manager=LocalWorkspaceManager(workdir),
             enable_index_worker=False,
         )

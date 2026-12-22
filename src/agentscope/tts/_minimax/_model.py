@@ -33,7 +33,11 @@ async def _iter_payloads(
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Decode SSE events or JSON lines without suppressing malformed data."""
     data: list[str] = []
+    first_line = True
     async for line in response.aiter_lines():
+        if first_line:
+            line = line.removeprefix("\ufeff")
+            first_line = False
         if line.startswith("data:"):
             data.append(line[5:].lstrip(" "))
             continue

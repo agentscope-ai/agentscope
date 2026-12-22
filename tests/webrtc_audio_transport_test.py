@@ -671,6 +671,35 @@ class WebRTCAudioTransportTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_resampling_keeps_queued_items_separate(self) -> None:
+        """Two 10 ms chunks fill one frame and leave the next item silent."""
+        chunk = np.full(240, 12_345, dtype="<i2").tobytes()
+        await self.transport.send_audio(chunk, "item-1")
+        await self.transport.send_audio(chunk, "item-1")
+        await self.transport.send_audio(bytes(2 * len(chunk)), "item-2")
+
+        frames = []
+        for _ in range(2):
+            frame = await self.transport.output_track.recv()
+            nonzero = np.count_nonzero(frame.to_ndarray())
+            item_id = self.transport.playout().item_id
+            frames.append((item_id, frame.pts, nonzero))
+        self.assertEqual(frames, [("item-1", 0, 960), ("item-2", 960, 0)])
+
+    async def test_resampling_does_not_replay_a_drained_item(self) -> None:
+        """A new item must not bring back the tail of a drained item."""
+        pcm = np.full(480, 12_345, dtype="<i2").tobytes()
+        await self.transport.send_audio(pcm, "item-1")
+        await self.transport.output_track.recv()
+
+        await self.transport.send_audio(bytes(len(pcm)), "item-2")
+        frame = await self.transport.output_track.recv()
+        nonzero = np.count_nonzero(frame.to_ndarray())
+        self.assertEqual(
+            (self.transport.playout().item_id, nonzero),
+            ("item-2", 0),
+        )
+
     async def test_audio_duration_discards_completed_item_counts(self) -> None:
         """Only the current sequential output item keeps byte counts."""
         pcm = np.full((2_400,), 2_000, dtype="<i2").tobytes()

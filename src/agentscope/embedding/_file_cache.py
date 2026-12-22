@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from typing import Any, List
+from uuid import uuid4
 
 from ._cache_base import EmbeddingCacheBase
 from .._logging import logger
@@ -85,6 +86,7 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         filename = self._get_filename(identifier)
         path_file = os.path.join(self.cache_dir, filename)
 
+        mode = None
         if os.path.exists(path_file):
             if not os.path.isfile(path_file):
                 raise RuntimeError(
@@ -93,10 +95,30 @@ class FileEmbeddingCache(EmbeddingCacheBase):
 
             if not overwrite:
                 return
+            if os.name == "posix":
+                mode = os.stat(path_file).st_mode & 0o777
 
         import numpy as np
 
-        np.save(path_file, embeddings)
+        # Let umask govern new entries and keep replacements private
+        # until the original permissions are restored.
+        temp_path = os.path.join(self.cache_dir, ".embedding-" + uuid4().hex)
+        fd = os.open(
+            temp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o666 if mode is None else 0o600,
+        )
+        try:
+            with os.fdopen(fd, "wb") as temp_file:
+                np.save(temp_file, embeddings)
+                if mode is not None:
+                    os.fchmod(fd, mode)
+            os.replace(temp_path, path_file)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                os.remove(temp_path)
+
         await self._maintain_cache_dir(path_file)
 
     async def retrieve(
@@ -139,10 +161,12 @@ class FileEmbeddingCache(EmbeddingCacheBase):
             raise FileNotFoundError(f"File {path_file} does not exist.")
 
     async def clear(self) -> None:
-        """Clear the cache directory by removing all files."""
+        """Remove top-level .npy files and symlinks from the cache."""
         for filename in os.listdir(self.cache_dir):
             if filename.endswith(".npy"):
-                os.remove(os.path.join(self.cache_dir, filename))
+                path_file = os.path.join(self.cache_dir, filename)
+                if os.path.islink(path_file) or os.path.isfile(path_file):
+                    os.remove(path_file)
 
     def _get_cache_size(self) -> float:
         """Get the current size of the cache directory in MB."""

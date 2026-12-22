@@ -82,6 +82,7 @@ def _make_stream_chunk(
     response_id: str = "kimi-1",
     usage: dict | None = None,
     has_choices: bool = True,
+    finish_reason: str | None = None,
 ) -> MagicMock:
     """Build a single mock streaming chunk."""
     chunk = MagicMock()
@@ -104,6 +105,8 @@ def _make_stream_chunk(
         delta.reasoning_content = delta_reasoning
         delta.tool_calls = tool_calls
         choice = MagicMock()
+        choice.finish_reason = finish_reason
+        choice.index = 0
         choice.delta = delta
         chunk.choices = [choice]
     else:
@@ -393,7 +396,7 @@ class TestMoonshotStream(IsolatedAsyncioTestCase):
         (is_last=True) with full content."""
         chunks = [
             _make_stream_chunk(delta_text="Hi"),
-            _make_stream_chunk(delta_text=" there"),
+            _make_stream_chunk(delta_text=" there", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 2},
@@ -440,7 +443,7 @@ class TestMoonshotStream(IsolatedAsyncioTestCase):
     ) -> None:
         """Read cached tokens from a streaming usage chunk."""
         chunks = [
-            _make_stream_chunk(delta_text="Hi"),
+            _make_stream_chunk(delta_text="Hi", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={
@@ -476,7 +479,7 @@ class TestMoonshotStream(IsolatedAsyncioTestCase):
         chunks = [
             _make_stream_chunk(delta_reasoning="Let me"),
             _make_stream_chunk(delta_reasoning=" think"),
-            _make_stream_chunk(delta_text="Result"),
+            _make_stream_chunk(delta_text="Result", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 5},
@@ -553,6 +556,7 @@ class TestMoonshotStream(IsolatedAsyncioTestCase):
                 tool_calls=[
                     _make_tool_call_delta(0, None, None, '"test"}'),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -863,7 +867,10 @@ class MoonshotK3Test(IsolatedAsyncioTestCase):
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    text="data: [DONE]\n\n",
+                    text=(
+                        'data: {"choices":[{"index":0,"delta":{},'
+                        '"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                    ),
                 )
             return httpx.Response(
                 200,
@@ -1177,6 +1184,13 @@ class MoonshotK3Test(IsolatedAsyncioTestCase):
                             "type": "object",
                             "required": [],
                             "properties": {
+                                "max_continuations": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "default": 0,
+                                    "title": "Max Continuations",
+                                    "description": AnyString(),
+                                },
                                 "max_tokens": {
                                     "anyOf": [
                                         {

@@ -74,9 +74,10 @@ class _LeaseSandbox:
         self,
         command: str,
         opts: object = None,
+        handlers: object = None,
     ) -> SimpleNamespace:
         """One sandbox command. Fails once the lease has lapsed."""
-        del command, opts
+        del command, opts, handlers
         self.call_count += 1
         if self._dead():
             self.reclaimed = True
