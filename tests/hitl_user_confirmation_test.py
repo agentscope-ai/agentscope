@@ -2171,17 +2171,21 @@ class AgentUserConfirmationTest(IsolatedAsyncioTestCase):
                         reply_id=self.agent.state.reply_id,
                         confirm_results=[
                             ConfirmResult(
-                                request_id=self.agent.state.confirmation_request(
-                                    self.agent.name,
-                                    self.tool_call_id_1,
+                                request_id=(
+                                    self.agent.state.confirmation_request(
+                                        self.agent.name,
+                                        self.tool_call_id_1,
+                                    )
                                 ),
                                 confirmed=False,
                                 tool_call=tool_call_a,
                             ),
                             ConfirmResult(
-                                request_id=self.agent.state.confirmation_request(
-                                    self.agent.name,
-                                    self.tool_call_id_2,
+                                request_id=(
+                                    self.agent.state.confirmation_request(
+                                        self.agent.name,
+                                        self.tool_call_id_2,
+                                    )
                                 ),
                                 confirmed=second_confirmed,
                                 tool_call=tool_call_b,
