@@ -55,7 +55,7 @@ from ..permission._evidence import contains_authorization_media
 from ..permission._engine import ApprovalRecheck
 from ..permission._review import ReviewInstructions
 from ..permission.reviewer import ChatPermissionReviewer
-from ._utils import _ToolCallBatch, Acting, Exit, Reasoning
+from ._utils import _apply_reply_end, _ToolCallBatch, Acting, Exit, Reasoning
 from ._utils import _resolve_timezone, _stream_through_middleware
 from .._logging import logger
 from .._utils._common import (
@@ -1082,12 +1082,12 @@ class Agent:
                                 else:
                                     open_tools[item.tool_call_id].append(item)
                         elif isinstance(item, Msg):
-                            self._apply_released_reply_end(item)
+                            _apply_reply_end(item, self._released_reply_end)
                         yield item
             except asyncio.CancelledError:
                 for item in self._interruption_events(open_tools.keys()):
                     if isinstance(item, Msg):
-                        self._apply_released_reply_end(item)
+                        _apply_reply_end(item, self._released_reply_end)
                     yield item
                 if self.react_config.interruption_raise_cancelled_error:
                     raise
@@ -1144,17 +1144,6 @@ class Agent:
                 if isinstance(item, ReplyEndEvent):
                     self._released_reply_end = item
                 yield item
-
-    def _apply_released_reply_end(self, msg: Msg) -> None:
-        """Align the final message with the ``ReplyEndEvent`` that escaped
-        the middleware chain, which a middleware may have rewritten."""
-        end_event = self._released_reply_end
-        if end_event is None:
-            # Parked on HITL: the reply is not finished
-            return
-        # The event stores a bare string (EventBase sets ``use_enum_values``)
-        msg.finished_reason = ReplyFinishedReason(end_event.finished_reason)
-        msg.error = end_event.error
 
     async def _close_failed_tool_calls(
         self,
