@@ -4,7 +4,9 @@ import asyncio
 import inspect
 import json
 from abc import abstractmethod
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 from typing import Type, Any, AsyncGenerator
@@ -47,6 +49,62 @@ from ..tool import ToolChoice
 
 _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
+
+
+class _StructuredOutputInput:
+    """Source messages and the corresponding native structured request."""
+
+    def __init__(
+        self,
+        messages: list[Msg],
+        structured_model: Type[BaseModel] | dict,
+    ) -> None:
+        self.messages = messages
+        self.structured_model = deepcopy(structured_model)
+        func_name = "generate_structured_output"
+        if isinstance(self.structured_model, dict):
+            input_schema = self.structured_model
+        else:
+            input_schema = self.structured_model.model_json_schema()
+
+        instruction = (
+            "<system-reminder>Now you **MUST** call the tool named "
+            f"'{func_name}' to generate the structured output required "
+            "by the user. DON'T do anything else.</system-reminder>"
+        )
+
+        copied_messages = deepcopy(messages)
+        if copied_messages[-1].role == "user":
+            copied_messages[-1].content = copied_messages[
+                -1
+            ].get_content_blocks() + [TextBlock(text=instruction)]
+        else:
+            copied_messages.append(
+                UserMsg(name="user", content=[TextBlock(text=instruction)]),
+            )
+
+        self.api_messages = copied_messages
+        self.tools: list[dict[str, Any]] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": func_name,
+                    "description": "Call this function to generate "
+                    "structured output required by "
+                    "the user.",
+                    "parameters": input_schema,
+                },
+            },
+        ]
+
+
+_PrepareInput = Callable[
+    [list[Msg], Type[BaseModel] | dict],
+    Awaitable[_StructuredOutputInput],
+]
+_structured_input_preparer: ContextVar[
+    tuple["ChatModelBase", _PrepareInput] | None
+] = ContextVar("structured_input_preparer", default=None)
 
 
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
@@ -945,45 +1003,41 @@ class ChatModelBase:
             **kwargs (`Any`):
                 Additional keyword arguments forwarded to ``_call_api``.
         """
-        func_name = "generate_structured_output"
-        if isinstance(structured_model, dict):
-            input_schema = structured_model
+        preparer = _structured_input_preparer.get()
+        token = None
+        if preparer is not None and preparer[0] is self:
+            request = await preparer[1](messages, structured_model)
+            # Isolate nested provider calls, including streamed responses.
+            token = _structured_input_preparer.set(None)
         else:
-            input_schema = structured_model.model_json_schema()
+            request = _StructuredOutputInput(messages, structured_model)
 
-        instruction = (
-            "<system-reminder>Now you **MUST** call the tool named "
-            f"'{func_name}' to generate the structured output required "
-            "by the user. DON'T do anything else.</system-reminder>"
-        )
-
-        copied_messages = deepcopy(messages)
-        # Insert instruction to ensure llm is correctly guided
-        if copied_messages[-1].role == "user":
-            # Insert a user message to the last
-            copied_messages[-1].content = copied_messages[
-                -1
-            ].get_content_blocks() + [TextBlock(text=instruction)]
-        else:
-            copied_messages.append(
-                UserMsg(name="user", content=[TextBlock(text=instruction)]),
+        try:
+            return await self._send_structured_output(
+                model_name,
+                request,
+                tool_choice,
+                **kwargs,
             )
+        finally:
+            if token is not None:
+                _structured_input_preparer.reset(token)
 
+    async def _send_structured_output(
+        self,
+        model_name: str,
+        request: _StructuredOutputInput,
+        tool_choice: ToolChoice | None,
+        /,
+        **kwargs: Any,
+    ) -> StructuredResponse:
+        """Send the prepared input and validate the provider response."""
+        structured_model = request.structured_model
+        function = request.tools[0]["function"]
         res = await self._call_api(
             model_name=model_name,
-            messages=copied_messages,
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": func_name,
-                        "description": "Call this function to generate "
-                        "structured output required by "
-                        "the user.",
-                        "parameters": input_schema,
-                    },
-                },
-            ],
+            messages=request.api_messages,
+            tools=request.tools,
             tool_choice=tool_choice,
             **kwargs,
         )
@@ -1038,10 +1092,10 @@ class ChatModelBase:
         structured_output: dict[str, Any] | None = None
         try:
             for _ in completed_response.content:
-                if isinstance(_, ToolCallBlock) and _.name == func_name:
+                if isinstance(_, ToolCallBlock) and _.name == function["name"]:
                     structured_output = _json_loads_with_repair(
                         _.input,
-                        input_schema,
+                        function["parameters"],
                     )
                     break
 

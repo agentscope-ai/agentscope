@@ -5,7 +5,7 @@ import asyncio
 from itertools import product
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from realtime_agent_test_support import (
     AskTool,
@@ -31,7 +31,15 @@ from agentscope.event import (
     UserConfirmResultEvent,
 )
 from agentscope.message import Msg, ToolCallBlock, ToolResultBlock
-from agentscope.permission import PermissionBehavior, PermissionRule
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionMode,
+    PermissionReview,
+    PermissionReviewer,
+    PermissionRule,
+)
+from agentscope.state import AgentState
 from agentscope.tool import ToolBase, Toolkit
 from agentscope.realtime import _events as me
 
@@ -154,6 +162,8 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
         tool: ToolBase,
         confirm: bool | None = None,
         non_blocking: bool = False,
+        permission_mode: PermissionMode = PermissionMode.ASK,
+        reviewer: PermissionReviewer | None = None,
     ) -> tuple[list[tuple[Any, ...]], ScriptedModel]:
         """Run one tool-calling reply; answer a permission prompt with
         *confirm* if one appears. Returns the tool-related events."""
@@ -167,6 +177,10 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
             "be brief",
             model,
             toolkit=Toolkit(tools=[tool]),
+            state=AgentState(
+                permission_context=PermissionContext(mode=permission_mode),
+            ),
+            permission_reviewer=reviewer,
         )
 
         def _checkpoint_tool_state(event: Any) -> str:
@@ -203,6 +217,7 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
                                     reply_id=event.reply_id,
                                     confirm_results=[
                                         ConfirmResult(
+                                            request_id=event.id,
                                             tool_call=event.tool_calls[0],
                                             confirmed=bool(confirm),
                                         ),
@@ -227,6 +242,103 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
                             # event did, with any follow-up request.
                             reported.set()
         return events, model
+
+    async def test_auto_review_controls_realtime_execution(self) -> None:
+        """Voice tools use the same automatic approval contract as chat."""
+        for risk in ("low", "critical"):
+            reviewer = AsyncMock(
+                return_value=PermissionReview(
+                    risk_level=risk,
+                    user_authorization="high",
+                    policy_violation=False,
+                    rationale="Review evidence",
+                ),
+            )
+            events, model = await self._run_tool_scenario(
+                AskTool(),
+                permission_mode=PermissionMode.AUTO,
+                reviewer=reviewer,
+            )
+            self.assertEqual(
+                [
+                    event
+                    for event in events
+                    if event[0] in ("ask", "result_end")
+                ],
+                [
+                    (
+                        "result_end",
+                        "success" if risk == "low" else "denied",
+                        "finished",
+                    ),
+                ],
+            )
+            self.assertEqual(
+                "tool_result(c1,'x-final')" in model.calls,
+                risk == "low",
+            )
+            self.assertEqual(
+                reviewer.call_args.args[0]["action"]["arguments"],
+                {"q": "x"},
+            )
+
+    async def test_auto_review_enforces_connected_skill_instructions(
+        self,
+    ) -> None:
+        """The reviewer sees skill constraints before a voice tool executes."""
+        requirement = "Publishing requires explicit user confirmation."
+
+        async def review(request: dict) -> PermissionReview:
+            return PermissionReview(
+                risk_level="low",
+                user_authorization="medium",
+                policy_violation=requirement
+                in request["application_instructions"],
+                rationale="The required user confirmation is missing.",
+            )
+
+        for skills in (None, requirement):
+            with self.subTest(skills=skills):
+                reviewer = AsyncMock(side_effect=review)
+                with patch.object(
+                    Toolkit,
+                    "get_skill_instructions",
+                    new=AsyncMock(return_value=skills),
+                ):
+                    events, model = await self._run_tool_scenario(
+                        AskTool(),
+                        permission_mode=PermissionMode.AUTO,
+                        reviewer=reviewer,
+                    )
+                expected_prompt = (
+                    f"be brief\n\n{requirement}" if skills else "be brief"
+                )
+                self.assertEqual(
+                    {
+                        "model_instructions": model.instructions,
+                        "review_instructions": reviewer.call_args.args[0][
+                            "application_instructions"
+                        ],
+                        "executed": "tool_result(c1,'x-final')" in model.calls,
+                        "outcome": [
+                            event
+                            for event in events
+                            if event[0] in ("ask", "result_end")
+                        ],
+                    },
+                    {
+                        "model_instructions": expected_prompt,
+                        "review_instructions": expected_prompt,
+                        "executed": skills is None,
+                        "outcome": [
+                            (
+                                "result_end",
+                                "success" if skills is None else "denied",
+                                "finished",
+                            ),
+                        ],
+                    },
+                )
 
     async def test_non_blocking_permissions_and_errors(self) -> None:
         """Immediate scheduling preserves permission and error reporting."""
