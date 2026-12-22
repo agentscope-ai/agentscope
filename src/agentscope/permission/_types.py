@@ -14,6 +14,7 @@ strategies depending on the tool type:
 
 import warnings
 from enum import Enum
+from functools import cache
 
 LEGACY_MODES = ("default", "explore", "accept_edits", "dont_ask")
 
@@ -47,7 +48,7 @@ class PermissionMode(Enum):
 
     @classmethod
     def _missing_(cls, value: object) -> "PermissionMode | None":
-        """Only the four former modes fall back to ASK."""
+        """Keep EXPLORE distinguishable until its read-only limit is set."""
         if not isinstance(value, str) or value not in LEGACY_MODES:
             return None
         warnings.warn(
@@ -56,14 +57,33 @@ class PermissionMode(Enum):
             "and interactive explicitly.",
             DeprecationWarning,
         )
-        return cls.ASK
+        return cls._explore() if value == "explore" else cls.ASK
+
+    @classmethod
+    @cache
+    def _explore(cls) -> "PermissionMode":
+        """Keep one input-only value outside enum iteration and schemas."""
+        # Enum constructs pseudo-members outside __init__.
+        # pylint: disable=attribute-defined-outside-init
+        mode = object.__new__(cls)
+        mode._name_ = "EXPLORE"
+        mode._value_ = "explore"
+        return mode
 
     def restricted_by(self, other: "PermissionMode") -> "PermissionMode":
         """Choose the more restrictive of two approval modes."""
-        for mode in (PermissionMode.ASK, PermissionMode.AUTO):
-            if mode in (self, other):
-                return mode
-        return PermissionMode.BYPASS
+        # Drop the less restrictive input first so EXPLORE survives
+        # until a context can apply its read-only limit.
+        for mode in (
+            PermissionMode.BYPASS,
+            PermissionMode.AUTO,
+            PermissionMode.ASK,
+        ):
+            if self is mode:
+                return other
+            if other is mode:
+                return self
+        return self
 
 
 class PermissionBehavior(Enum):

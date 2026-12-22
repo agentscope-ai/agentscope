@@ -223,11 +223,11 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
                 )
 
     def test_legacy_session_limit(self) -> None:
-        """New procedure requests only apply explicit switches."""
+        """New procedure requests keep the EXPLORE read-only limit."""
         data = self._data()
         sop_id = None
         cases: list[tuple[str, dict[str, bool], tuple[bool, bool]]] = [
-            ("explore", {}, (False, True)),
+            ("explore", {}, (True, True)),
             ("explore", {"read_only": True}, (True, True)),
             ("dont_ask", {}, (False, True)),
             ("dont_ask", {"interactive": False}, (False, False)),

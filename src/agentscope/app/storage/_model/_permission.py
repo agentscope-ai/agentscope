@@ -1,11 +1,27 @@
 # -*- coding: utf-8 -*-
 """Approval settings shared by requests and stored records."""
-from pydantic import BaseModel, Field
+from typing import Self
+
+from pydantic import BaseModel, Field, model_validator
 
 from ....permission import PermissionContext, PermissionMode
 
 
-class AccessSettings(BaseModel):
+class _PermissionInput(BaseModel):
+    """Normalize legacy EXPLORE in both create and patch requests."""
+
+    permission_mode: PermissionMode | None
+    read_only: bool | None
+
+    @model_validator(mode="after")
+    def _apply_explore(self) -> Self:
+        if self.permission_mode and self.permission_mode.value == "explore":
+            self.permission_mode = PermissionMode.ASK
+            self.read_only = True
+        return self
+
+
+class AccessSettings(_PermissionInput):
     """Store approval mode separately from grants and restrictions."""
 
     permission_mode: PermissionMode = PermissionMode.ASK
@@ -28,7 +44,7 @@ class PermissionSettings(AccessSettings):
         )
 
 
-class PermissionPatch(BaseModel):
+class PermissionPatch(_PermissionInput):
     """Update only the explicitly supplied permission fields."""
 
     permission_mode: PermissionMode | None = None

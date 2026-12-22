@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """The permission context module."""
-from typing import Any
+from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ._rule import PermissionRule
 from ._types import LEGACY_MODES, PermissionMode
@@ -82,6 +82,14 @@ class PermissionContext(BaseModel):
 
     ask_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
     """Rules that require approval by the selected mode, keyed by tool name."""
+
+    @model_validator(mode="after")
+    def _apply_explore(self) -> Self:
+        """Keep the legacy restriction on construction and assignment."""
+        if self.mode.value == "explore":
+            self.mode = PermissionMode.ASK
+            self.read_only = True
+        return self
 
     def restricted_by(self, other: "PermissionContext") -> "PermissionContext":
         """Intersect grants and keep restrictions from both policy sources."""

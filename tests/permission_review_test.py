@@ -996,7 +996,7 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
     def test_deprecated_modes_only_change_approval(self) -> None:
         """SDK construction and assignment preserve independent switches."""
         for mode, interactive in product(
-            ("default", "explore", "accept_edits", "dont_ask"),
+            ("default", "accept_edits", "dont_ask"),
             (False, True),
         ):
             with self.subTest(mode=mode, interactive=interactive):
@@ -1030,6 +1030,46 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                         settings.to_permission_context(),
                         expected,
                     )
+
+    async def test_explore_keeps_writes_blocked(self) -> None:
+        """Legacy EXPLORE restricts even an existing workspace grant."""
+        root = Path.cwd()
+        inputs = {"file_path": str(root / "draft.txt"), "content": "x"}
+        legacy = PermissionMode.EXPLORE
+        self.assertIs(legacy, PermissionMode("explore"))
+        for other in (*PermissionMode, legacy):
+            self.assertIs(legacy.restricted_by(other), legacy)
+            self.assertIs(other.restricted_by(legacy), legacy)
+        for mode in ("explore", legacy):
+            with self.subTest(mode=mode):
+                expected = PermissionContext(
+                    read_only=True,
+                    allow_workspace_edits=True,
+                )
+                self.assertEqual(
+                    PermissionContext(mode=mode, allow_workspace_edits=True),
+                    expected,
+                )
+                settings = PermissionSettings(
+                    permission_mode=mode,
+                    allow_workspace_edits=True,
+                )
+                self.assertEqual(settings.to_permission_context(), expected)
+                context = PermissionContext(allow_workspace_edits=True)
+                context.mode = mode
+                self.assertEqual(context, expected)
+                context.mode = PermissionMode.AUTO
+                self.assertTrue(context.read_only)
+                context.working_directories[
+                    str(root)
+                ] = AdditionalWorkingDirectory(path=str(root), source="test")
+                decision = await PermissionEngine(context).check_permission(
+                    Write(),
+                    inputs,
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+                context.read_only = False
+                self.assertFalse(context.read_only)
 
     def test_legacy_warning_once(self) -> None:
         """All SDK spellings share the same deprecation warning."""
@@ -1135,7 +1175,7 @@ class LegacyPermissionModeTest(IsolatedAsyncioTestCase):
                 ),
                 (
                     mode if mode in ("auto", "ask", "bypass") else "ask",
-                    False,
+                    mode == "explore",
                     False,
                     False,
                 ),

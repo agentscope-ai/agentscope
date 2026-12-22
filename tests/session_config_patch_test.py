@@ -362,6 +362,8 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
             )
             for mode in ("accept_edits", "explore", "dont_ask", "default"):
                 with self.subTest(original=original, mode=mode):
+                    if mode == "explore":
+                        expected.read_only = True
                     response = self._patch({"permission_mode": mode})
                     self.assertEqual(response.status_code, 200, response.text)
                     self.assertEqual(

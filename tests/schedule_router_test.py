@@ -301,7 +301,7 @@ class ScheduleHttpEndTimeTest(TestCase):
                 )
 
     def test_legacy_schedule_patches(self) -> None:
-        """Legacy mode inputs leave independent switches untouched."""
+        """Only EXPLORE adds a restriction when changing modes."""
         payload = _request("0 9 * * *").model_dump(exclude_unset=True)
         response = self.client.post(
             "/schedule/",
@@ -309,12 +309,14 @@ class ScheduleHttpEndTimeTest(TestCase):
         )
         self.assertEqual(response.status_code, 201, response.text)
         record = self.storage.upserted[-1]
-        self.assertFalse(record.data.read_only)
+        self.assertTrue(record.data.read_only)
         for patch, expected in (
-            ({"permission_mode": "default"}, (False, False)),
+            ({"permission_mode": "default"}, (True, False)),
+            ({"read_only": False}, (False, False)),
             ({"permission_mode": "accept_edits"}, (False, False)),
-            ({"permission_mode": "explore"}, (False, False)),
-            ({"name": "renamed", "permission_mode": None}, (False, False)),
+            ({"permission_mode": "explore"}, (True, False)),
+            ({"name": "renamed", "permission_mode": None}, (True, False)),
+            ({"read_only": False}, (False, False)),
             ({"allow_workspace_edits": True}, (False, True)),
             ({"permission_mode": "dont_ask"}, (False, True)),
             ({"read_only": True}, (True, True)),
@@ -357,7 +359,7 @@ class ScheduleHttpEndTimeTest(TestCase):
             ("bypass", {"read_only": True}, ("bypass", True, False)),
             ("auto", {"allow_workspace_edits": True}, ("auto", False, True)),
             ("default", {}, ("ask", False, False)),
-            ("explore", {"read_only": False}, ("ask", False, False)),
+            ("explore", {"read_only": False}, ("ask", True, False)),
             ("accept_edits", {}, ("ask", False, False)),
             ("dont_ask", {}, ("ask", False, False)),
             (
@@ -394,15 +396,15 @@ class ScheduleHttpEndTimeTest(TestCase):
                 self.assertNotIn("interactive", record.data.model_dump())
 
     def test_create_preserves_omitted_permission_fields(self) -> None:
-        """Legacy modes do not add switches to compact requests."""
+        """Only EXPLORE adds read_only to compact requests."""
         base = _request("0 9 * * *").model_dump(exclude_unset=True)
         cases: list[tuple[dict[str, object], dict[str, object]]] = [
             ({}, {}),
             ({"permission_mode": "auto"}, {"permission_mode": "auto"}),
             ({"read_only": False}, {"read_only": False}),
             (
-                {"permission_mode": "explore", "read_only": False},
-                {"permission_mode": "ask", "read_only": False},
+                {"permission_mode": "explore"},
+                {"permission_mode": "ask", "read_only": True},
             ),
         ]
         for fields, expected in cases:
