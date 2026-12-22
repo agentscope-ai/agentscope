@@ -3,17 +3,60 @@
 import asyncio
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
-from typing import AsyncGenerator, AsyncIterator
+from dataclasses import replace
+from typing import AsyncGenerator, AsyncIterator, Callable, TYPE_CHECKING
 
 from ..exception import AgentOrientedException
 from ..message import TextBlock, ToolResultState
+from ..permission import PermissionBehavior, PermissionDecision
 from ..tool import ToolChunk, ToolResponse
+
+if TYPE_CHECKING:
+    from ..state import AgentState
 
 
 _dispatch_ready: ContextVar[asyncio.Future | None] = ContextVar(
     "tool_dispatch_ready",
     default=None,
 )
+
+
+def input_failure(
+    state: "AgentState",
+    decision: PermissionDecision,
+    error: Exception | None = None,
+) -> PermissionDecision:
+    """Fall back to human approval for pending or unreadable inputs."""
+    reason = (
+        f"Dispatch input check failed: {type(error).__name__}"
+        if error is not None
+        else "Authorization or queued input changed before tool dispatch"
+    )
+    return replace(
+        decision,
+        behavior=PermissionBehavior.ASK
+        if state.effective_permission_context.interactive
+        else PermissionBehavior.DENY,
+        message=reason,
+        decision_reason=reason,
+        review=None,
+    )
+
+
+def check_dispatch_inputs(
+    state: "AgentState",
+    decision: PermissionDecision,
+    checks: list[Callable[[], bool]],
+) -> PermissionDecision:
+    """Sample live SDK inputs after the last asynchronous policy read."""
+    if decision.behavior != PermissionBehavior.ALLOW:
+        return decision
+    try:
+        if any(check() for check in checks):
+            return input_failure(state, decision)
+    except Exception as exc:
+        return input_failure(state, decision, exc)
+    return decision
 
 
 async def wait_for_tool_dispatch(task: asyncio.Task) -> None:

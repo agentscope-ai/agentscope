@@ -93,10 +93,13 @@ class InboxApprovalGuardTest(IsolatedAsyncioTestCase):
         """Inputs block dispatch until the result start signals commitment."""
         for source, stage, interactive, backend in product(
             ("sdk", "steering", "inbox"),
-            ("instructions", "start"),
+            ("instructions", "policy", "start"),
             (True, False),
             ("memory", "redis"),
         ):
+            # Only the SDK queue can change while the bus locks are held.
+            if stage == "policy" and source != "sdk":
+                continue
             with self.subTest(
                 source=source,
                 stage=stage,
@@ -168,6 +171,15 @@ class InboxApprovalGuardTest(IsolatedAsyncioTestCase):
                                 session_id=sid,
                                 hint=HintBlock(hint="Stop.", source="channel"),
                             )
+
+                    if stage == "policy":
+
+                        async def check_policy(_trigger: str | None) -> bool:
+                            if not await queue.read(sid, rid):
+                                await revoke()
+                            return True
+
+                        agent.state._permission_guard = check_policy
 
                     loads = 0
 

@@ -11,7 +11,6 @@ from asyncio import Queue
 from collections.abc import Collection
 from copy import deepcopy
 from contextlib import AsyncExitStack, aclosing
-from dataclasses import replace
 from fnmatch import fnmatch
 from datetime import datetime
 from itertools import groupby
@@ -32,7 +31,11 @@ import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
-from ._tool_dispatch import dispatch_stream
+from ._tool_dispatch import (
+    check_dispatch_inputs,
+    dispatch_stream,
+    input_failure,
+)
 from ._tool_replay import (
     close_unfinished_tool_calls,
     interrupted_tool_events,
@@ -2920,12 +2923,12 @@ class Agent:
             rechecks=rechecks,
         )
 
-    async def _check_dispatch_inputs(
+    async def _guard_inputs(
         self,
         decision: PermissionDecision,
         guards: AsyncExitStack,
-    ) -> PermissionDecision:
-        """Keep each input view stable until the caller commits dispatch."""
+    ) -> tuple[PermissionDecision, list[Callable[[], bool]]]:
+        """Keep the input guards active across the final policy lookup."""
         try:
             async with asyncio.timeout(self._engine.review_timeout):
                 checks = [
@@ -2934,22 +2937,9 @@ class Agent:
                     )
                     for mw in self._dispatch_guards
                 ]
-                if not any(check() for check in checks):
-                    return decision
-            reason = (
-                "Authorization or queued input changed before tool dispatch"
-            )
-        except Exception as error:
-            reason = f"Dispatch input check failed: {type(error).__name__}"
-        return replace(
-            decision,
-            behavior=PermissionBehavior.ASK
-            if self.state.effective_permission_context.interactive
-            else PermissionBehavior.DENY,
-            message=reason,
-            decision_reason=reason,
-            review=None,
-        )
+        except Exception as exc:
+            return input_failure(self.state, decision, exc), []
+        return decision, checks
 
     async def _execute_tool_call(
         self,
@@ -3110,15 +3100,16 @@ class Agent:
                         if current.behavior != PermissionBehavior.ALLOW:
                             break
                         current = await recheck(current)
-                    bound = None
+                    bound = checks = None
                     async with AsyncExitStack() as guards:
                         if (
-                            current.behavior == PermissionBehavior.ALLOW
+                            self._dispatch_guards
+                            and current.behavior == PermissionBehavior.ALLOW
                             and not confirmed
                             and self.state.effective_permission_context.mode
                             == PermissionMode.AUTO
                         ):
-                            current = await self._check_dispatch_inputs(
+                            current, checks = await self._guard_inputs(
                                 current,
                                 guards,
                             )
@@ -3131,6 +3122,12 @@ class Agent:
                             confirmed,
                             approved,
                         )
+                        if checks:
+                            current = check_dispatch_inputs(
+                                self.state,
+                                current,
+                                checks,
+                            )
                         if retry:
                             if current.behavior != PermissionBehavior.ALLOW:
                                 raise PermissionError("Tool retry not allowed")
