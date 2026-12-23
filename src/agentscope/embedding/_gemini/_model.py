@@ -24,6 +24,7 @@ from .._embedding_response import EmbeddingResponse
 from .._embedding_usage import EmbeddingUsage
 from .._embedding_base import EmbeddingModelBase
 from ..._logging import logger
+from ..._utils._common import _normalize_media_type
 from ...credential import CredentialBase
 from ...message import DataBlock, TextBlock
 from ...types import JSONSerializableObject
@@ -227,7 +228,9 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         """Split inputs into batches respecting Gemini multimodal limits.
 
         Greedy: keep adding items until any constraint would be
-        violated, then start a new batch.
+        violated, then start a new batch. Media types are classified
+        case-insensitively and without their parameters, so ``Image/PNG``
+        and ``application/pdf;name=doc.pdf`` count toward their limits.
 
         Args:
             inputs (`list[str | DataBlock]`):
@@ -248,11 +251,12 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         for item in inputs:
             is_img = is_vid = is_aud = is_pdf = False
             if isinstance(item, DataBlock):
-                mt = item.source.media_type
-                is_img = mt.startswith("image/")
-                is_vid = mt.startswith("video/")
-                is_aud = mt.startswith("audio/")
-                is_pdf = mt == "application/pdf"
+                media_type = _normalize_media_type(item.source.media_type)
+                mime = media_type.partition(";")[0].strip()
+                is_img = mime.startswith("image/")
+                is_vid = mime.startswith("video/")
+                is_aud = mime.startswith("audio/")
+                is_pdf = mime == "application/pdf"
 
             would_exceed = (
                 n_elem + 1 > limits.max_elements
@@ -503,6 +507,9 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         """Convert a :class:`~agentscope.message.DataBlock` to a Gemini
         ``Part`` object.
 
+        The MIME type's type and subtype are lowercased while parameter
+        values are preserved, without mutating ``block``.
+
         Args:
             block (`DataBlock`):
                 A data block with ``Base64Source`` or ``URLSource``.
@@ -523,7 +530,7 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
 
             return types.Part.from_bytes(
                 data=base64.b64decode(source.data),
-                mime_type=source.media_type,
+                mime_type=_normalize_media_type(source.media_type),
             )
 
         if isinstance(source, URLSource):
