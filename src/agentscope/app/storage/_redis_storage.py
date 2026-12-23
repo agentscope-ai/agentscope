@@ -1274,6 +1274,28 @@ class RedisStorage(StorageBase):
             return None
         return ScheduleRecord.model_validate_json(raw)
 
+    async def get_schedules(
+        self,
+        user_id: str,
+        schedule_ids: list[str],
+    ) -> dict[str, ScheduleRecord]:
+        """Batch owner-scoped keys without scanning the schedule index."""
+        keys = (
+            self._key(
+                self.key_config.schedule,
+                user_id=user_id,
+                schedule_id=schedule_id,
+            )
+            for schedule_id in schedule_ids
+        )
+        records = {}
+        while batch := list(islice(keys, 256)):
+            for raw in await self._client.mget(batch):
+                if raw:
+                    record = ScheduleRecord.model_validate_json(raw)
+                    records[record.id] = record
+        return records
+
     async def list_schedules(self, user_id: str) -> list[ScheduleRecord]:
         """Return all cron task records belonging to the given user."""
         index_key = self._key(
@@ -1281,18 +1303,11 @@ class RedisStorage(StorageBase):
             user_id=user_id,
         )
         ids = await self._client.smembers(index_key)
-        records = []
-        for schedule_id in ids:
-            raw = await self._client.get(
-                self._key(
-                    self.key_config.schedule,
-                    user_id=user_id,
-                    schedule_id=schedule_id,
-                ),
-            )
-            if raw:
-                records.append(ScheduleRecord.model_validate_json(raw))
-        return records
+        records = await self.get_schedules(
+            user_id,
+            [_index_member(item) for item in ids],
+        )
+        return list(records.values())
 
     async def delete_schedule(self, user_id: str, schedule_id: str) -> bool:
         """Delete a cron task record, cascade-delete its execution sessions,

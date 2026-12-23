@@ -42,7 +42,7 @@ class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
         self.enterContext(
             patch.object(
                 MCPClient,
-                "_discover_tools",
+                "list_all_raw_tools",
                 AsyncMock(return_value=[Tool(name="read", inputSchema={})]),
             ),
         )
@@ -539,7 +539,7 @@ class SandboxToolToggleTest(_SandboxGatewayTestCase):
         """An empty discovery belongs only to the original registration."""
         route = "/workspace/mcp/files"
         management = {**self.scope, "include_disabled": "true"}
-        with patch.object(MCPClient, "_discover_tools", return_value=[]):
+        with patch.object(MCPClient, "list_all_raw_tools", return_value=[]):
             response = await self.host.get(
                 "/workspace/mcp",
                 params=management,
@@ -694,7 +694,7 @@ class SandboxToolToggleTest(_SandboxGatewayTestCase):
         self.enterContext(
             patch.object(
                 MCPClient,
-                "_discover_tools",
+                "list_all_raw_tools",
                 AsyncMock(return_value=[Tool(name=name, inputSchema={})]),
             ),
         )
@@ -813,7 +813,13 @@ class SandboxCatalogRegistrationTest(_SandboxGatewayTestCase):
             annotations=ToolAnnotations(readOnlyHint=False),
         )
         discover = AsyncMock(return_value=[old])
-        self.enterContext(patch.object(MCPClient, "_discover_tools", discover))
+        self.enterContext(
+            patch.object(
+                MCPClient,
+                "list_all_raw_tools",
+                discover,
+            ),
+        )
         (proxy,) = await self.workspace.list_mcps(**self.scope)
         (listed,) = await gateway.list_mcps(**self.scope)
 
@@ -960,7 +966,13 @@ class SandboxCatalogConsistencyTest(_SandboxGatewayTestCase):
                 Tool(name="write", inputSchema={}),
             ],
         )
-        self.enterContext(patch.object(MCPClient, "_discover_tools", discover))
+        self.enterContext(
+            patch.object(
+                MCPClient,
+                "list_all_raw_tools",
+                discover,
+            ),
+        )
         (proxy,) = await ws.list_mcps(**self.scope)
         agent_tools = await proxy.list_tools()
         self.assertEqual(
@@ -1060,6 +1072,7 @@ class SandboxCatalogConsistencyTest(_SandboxGatewayTestCase):
         (proxy,) = await ws.list_mcps(**self.scope)
         await ws.set_mcp_tool_enabled("files", "write", True, **self.scope)
         legacy = Mock(spec=["list_raw_tools"])
+        legacy._runtime_headers_generation = 0
         legacy.list_raw_tools = AsyncMock(
             return_value=[Tool(name="read", inputSchema={})],
         )

@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """The MCP client test module in agentscope."""
-import asyncio
-from multiprocessing import Process
 from unittest.async_case import IsolatedAsyncioTestCase
 
+from http_server_test_support import serve_http
 from mcp.server import MCPServer
 from mcp.types import EmbeddedResource, ResourceLink, TextResourceContents
 
@@ -42,31 +41,19 @@ async def tool_2() -> list:
     ]
 
 
-def setup_server() -> None:
-    """Set up the streamable HTTP MCP server."""
-    server = MCPServer("StreamableHTTP")
-    server.tool(description="A test tool function.")(tool_1)
-    server.tool(
-        description="A test tool function with embedded resource.",
-    )(tool_2)
-    server.run(transport="streamable-http", port=8002)
-
-
 class StreamableHttpMCPClientTest(IsolatedAsyncioTestCase):
     """Test class for streamable HTTP MCP client."""
 
-    async def asyncTearDown(self) -> None:
-        """Tear down the test environment."""
-        while self.process.is_alive():
-            self.process.terminate()
-            await asyncio.sleep(5)
-
     async def asyncSetUp(self) -> None:
         """Set up the test environment."""
-        self.port = 8002
-        self.process = Process(target=setup_server)
-        self.process.start()
-        await asyncio.sleep(10)
+        server = MCPServer("StreamableHTTP")
+        server.tool(description="A test tool function.")(tool_1)
+        server.tool(
+            description="A test tool function with embedded resource.",
+        )(tool_2)
+        self.url = await self.enterAsyncContext(
+            serve_http(server.streamable_http_app(host="127.0.0.1")),
+        )
 
     async def test_streamable_http_stateless_client(self) -> None:
         """Test the MCP server connection functionality."""
@@ -77,7 +64,7 @@ class StreamableHttpMCPClientTest(IsolatedAsyncioTestCase):
             is_stateful=False,
             mcp_config=HttpMCPConfig(
                 type="http_mcp",
-                url=f"http://127.0.0.1:{self.port}/mcp",
+                url=f"{self.url}/mcp",
             ),
         )
 
@@ -100,7 +87,7 @@ class StreamableHttpMCPClientTest(IsolatedAsyncioTestCase):
             is_stateful=True,
             mcp_config=HttpMCPConfig(
                 type="http_mcp",
-                url=f"http://127.0.0.1:{self.port}/mcp",
+                url=f"{self.url}/mcp",
             ),
         )
 
@@ -133,7 +120,7 @@ class StreamableHttpMCPClientTest(IsolatedAsyncioTestCase):
             is_stateful=False,
             mcp_config=HttpMCPConfig(
                 type="http_mcp",
-                url=f"http://127.0.0.1:{self.port}/mcp",
+                url=f"{self.url}/mcp",
             ),
         )
 
