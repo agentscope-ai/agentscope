@@ -23,7 +23,7 @@ from agentscope.event import (
 )
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultBlock
 from agentscope.model import ChatResponse
-from agentscope.realtime import OpenAILiveModel
+from agentscope.realtime import DelegationCreatedEvent, OpenAILiveModel
 from agentscope.state import AgentState
 from agentscope.tool import AskUser, FunctionTool, Toolkit
 
@@ -165,6 +165,7 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
         self,
         external: bool,
         call_ids: list[str],
+        event: DelegationCreatedEvent | None = None,
     ) -> tuple[RealtimeAgent, Agent, list[str]]:
         """Create one parked delegation and record actual tool executions."""
         executed: list[str] = []
@@ -196,7 +197,7 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
 
         live = _create_live_agent(model, Toolkit(tools=[tool]))
         self.addAsyncCleanup(live.close)
-        live._start_client_delegation("task")
+        live._start_client_delegation("task", event)
         await asyncio.gather(*list(live._tasks))
         backend = live._delegations["task"].agent
         assert backend is not None
@@ -243,6 +244,33 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
                 )
                 for tc in calls
             ],
+        )
+
+    async def test_correction_retires_old_approval(self) -> None:
+        """A changed task cannot execute using a stale confirmation."""
+        event = DelegationCreatedEvent(
+            delegation_id="task",
+            target="client",
+            event_id="first",
+            summary="Write one",
+        )
+        live, backend, executed = await self._start(False, ["one"], event)
+        stale = self._input(backend, False, ["one"])
+        await live._on_model_event(
+            event.model_copy(
+                update={"event_id": "second", "summary": "Cancel the write"},
+            ),
+        )
+        await live.send(stale)
+        async with asyncio.timeout(3):
+            while live._tasks:
+                await asyncio.wait(live._tasks)
+        self.assertEqual(executed, [])
+        self.assertEqual(live._delegations, {})
+        self.assertFalse(backend.state.has_awaiting_tool_calls("Friday"))
+        live.model.send_delegation_result.assert_awaited_once_with(
+            "task",
+            "Done.",
         )
 
     async def test_duplicates_during_execution_and_result_send(self) -> None:

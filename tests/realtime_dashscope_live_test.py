@@ -1,0 +1,581 @@
+# -*- coding: utf-8 -*-
+"""Replay Qwen-Audio-Live frames without opening a provider connection."""
+# pylint: disable=protected-access
+import asyncio
+import json
+from typing import AsyncIterator
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from agentscope.agent import RealtimeAgent
+from agentscope.credential import DashScopeCredential
+from agentscope.message import AssistantMsg, Msg
+from agentscope.realtime import (
+    DashScopeLiveModel,
+    DelegationCreatedEvent,
+    ModelDisconnectedError,
+    SessionClosedEvent,
+    SessionEndedEvent,
+    SessionStartedEvent,
+    SessionUsageEvent,
+    TimelineAudioDeltaEvent,
+    TimelineTranscriptDeltaEvent,
+)
+from agentscope.state import AgentState
+
+_NAME = "qwen-audio-3.1-live"
+_FRONTEND = "qwen-audio-4.0-realtime-preview"
+_HOST = "workspace.cn-beijing.maas.aliyuncs.com"
+_CRED = DashScopeCredential(
+    base_url=f"https://{_HOST}/compatible-mode/v1",
+    api_key="fake-key",
+)
+_READY = {
+    "type": "session.updated",
+    "session": {
+        "id": "live",
+        "model": _FRONTEND,
+        "delegation": {"type": "client"},
+    },
+}
+_CLOSED = {
+    "type": "session.closed",
+    "reason": "close_requested",
+    "session": {"id": "live", "status": "active"},
+    "usage": {"seconds": 12.5},
+}
+
+
+class _Socket:
+    """A controllable server with explicit startup and close ACKs."""
+
+    def __init__(self) -> None:
+        self.frames: asyncio.Queue[dict | None] = asyncio.Queue()
+        self.sent: list[dict] = []
+        self.started = asyncio.Event()
+        self.closed = False
+        self.ack_close = True
+
+    async def send(self, data: str) -> None:
+        """Record each command and selectively acknowledge close."""
+        frame = json.loads(data)
+        self.sent.append(frame)
+        if frame["type"] == "session.update":
+            self.started.set()
+        if frame["type"] == "session.close" and self.ack_close:
+            self.frames.put_nowait(_CLOSED)
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        while (frame := await self.frames.get()) is not None:
+            yield json.dumps(frame)
+
+    async def close(self) -> None:
+        """Record transport cleanup."""
+        self.closed = True
+
+
+class DashScopeLiveTest(IsolatedAsyncioTestCase):
+    """Verify the WebSocket lifecycle and both directions of the protocol."""
+
+    def setUp(self) -> None:
+        self.ws = _Socket()
+        self.connect = self.enterContext(
+            patch("websockets.connect", AsyncMock(return_value=self.ws)),
+        )
+        self.model = DashScopeLiveModel(_NAME, _CRED)
+        self.addAsyncCleanup(self.model.close)
+
+    def test_card_and_workspace(self) -> None:
+        """The card selects session chat without exposing frontend tools."""
+        card = self.model.card
+        self.assertEqual(
+            (
+                card.name,
+                card.model_type,
+                card.interaction_mode,
+                card.delegation_backend,
+                card.input_sample_rate,
+                card.output_sample_rate,
+                card.supports_tools,
+                self.model.supports_text_input,
+                self.model.input_transcription_enabled,
+            ),
+            (
+                _NAME,
+                "dashscope_live",
+                "full_duplex",
+                "session_chat",
+                16000,
+                24000,
+                False,
+                True,
+                True,
+            ),
+        )
+        for host in (
+            "https://dashscope.aliyuncs.com",
+            f"http://{_HOST}",
+            f"https://{_HOST}.example.com",
+            f"https://user@{_HOST}",
+        ):
+            with self.subTest(host=host), self.assertRaisesRegex(
+                ValueError,
+                "Beijing workspace",
+            ):
+                DashScopeLiveModel(
+                    _NAME,
+                    DashScopeCredential(base_url=host, api_key="x"),
+                )
+
+    async def test_wire_commands_and_usage(self) -> None:
+        """Send audio, text and task updates on one gated socket."""
+        model = self.model
+        startup = asyncio.create_task(model.connect("Hello", [{"name": "x"}]))
+        await asyncio.wait_for(self.ws.started.wait(), 2)
+        self.connect.assert_awaited_once_with(
+            f"wss://{_HOST}/api-ws/v1/live?model={_NAME}",
+            additional_headers={"Authorization": "Bearer fake-key"},
+            close_timeout=2.0,
+        )
+        with self.assertRaises(ModelDisconnectedError):
+            await model.push_audio(bytes(2))
+        self.ws.frames.put_nowait(_READY)
+        await startup
+        with self.assertRaises(ValueError):
+            await model.push_audio(bytes(1))
+        await model.push_audio(bytes(2))
+        await model.push_text("Hello")
+        await model.interrupt_speech()
+        await model.send_delegation_progress("D", "Checking")
+        await model.request_delegation_input("D", "Which store?")
+        await model.send_delegation_result("D", "Seven")
+        for seconds in (5, 10):
+            self.ws.frames.put_nowait(
+                {
+                    "type": "session.usage.updated",
+                    "usage": {"seconds": seconds},
+                },
+            )
+        await model.close()
+        await model.close()
+        self.assertTrue(self.ws.closed)
+        self.assertEqual(
+            (model.usage_seconds, model.usage_finalized),
+            (12.5, True),
+        )
+        self.assertEqual(
+            [event async for event in model.events()],
+            [
+                SessionStartedEvent(session_id="live"),
+                SessionUsageEvent(seconds=5),
+                SessionUsageEvent(seconds=10),
+                SessionClosedEvent(
+                    session_id="live",
+                    reason="close_requested",
+                    usage_seconds=12.5,
+                ),
+            ],
+        )
+        ids = [frame.pop("event_id") for frame in self.ws.sent]
+        self.assertEqual(len(set(ids)), len(ids))
+        self.assertTrue(all(0 < len(value) <= 128 for value in ids))
+        instructions = self.ws.sent[0]["session"].pop("instructions")
+        self.assertTrue(instructions.startswith("Hello"))
+        self.assertIn("Delegate", instructions)
+        self.assertEqual(
+            self.ws.sent,
+            [
+                {
+                    "type": "session.update",
+                    "session": {
+                        "model": _FRONTEND,
+                        "modalities": ["text", "audio"],
+                        "voice": "yunshu",
+                        "turn_detection": {"type": "duplex"},
+                        "delegation": {"type": "client"},
+                    },
+                },
+                {"type": "session.input_audio.append", "audio": "AAA="},
+                {
+                    "type": "session.item.create",
+                    "item": {
+                        "role": "user",
+                        "type": "message",
+                        "content": [{"type": "input_text", "text": "Hello"}],
+                    },
+                },
+                {
+                    "type": "session.thinking.append",
+                    "delegation_id": "D",
+                    "content": "Checking",
+                },
+                {
+                    "type": "session.instruction.append",
+                    "delegation_id": "D",
+                    "content": "Which store?",
+                },
+                {
+                    "type": "session.commentary.append",
+                    "delegation_id": "D",
+                    "content": "Seven",
+                },
+                {"type": "session.close"},
+            ],
+        )
+
+    async def test_timeline_and_remote_end(self) -> None:
+        """Preserve overlapping streams and end on the application frame."""
+        self.ws.frames.put_nowait(_READY)
+        await self.model.connect("")
+        timing = {"start_ms": 14, "end_ms": 20}
+        for kind, delta in (
+            ("output_transcript", "Hello"),
+            ("input_transcript", "Wait"),
+            ("output_audio", "AQI="),
+        ):
+            self.ws.frames.put_nowait(
+                {"type": f"session.{kind}.delta", "delta": delta, **timing},
+            )
+        self.ws.frames.put_nowait({"type": "session.event"})
+        self.ws.frames.put_nowait({"type": "response.event"})
+        self.ws.frames.put_nowait(_READY)
+        self.ws.frames.put_nowait(_CLOSED)
+        self.assertEqual(
+            [item async for item in self.model.events()],
+            [
+                SessionStartedEvent(session_id="live"),
+                TimelineTranscriptDeltaEvent(
+                    role="assistant",
+                    delta="Hello",
+                    **timing,
+                ),
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta="Wait",
+                    **timing,
+                ),
+                TimelineAudioDeltaEvent(
+                    pcm=bytes([1, 2]),
+                    sample_rate=24000,
+                    **timing,
+                ),
+                SessionClosedEvent(
+                    session_id="live",
+                    reason="close_requested",
+                    usage_seconds=12.5,
+                ),
+            ],
+        )
+        with self.assertRaises(ModelDisconnectedError):
+            await self.model.push_text("late")
+
+    async def test_startup_rejection_and_reconnect(self) -> None:
+        """Clean up rejected sessions without leaking errors or events."""
+        for frame in (
+            {"type": "error", "error": {"message": "bad fake-key"}},
+            {"type": "session.updated", "session": {"id": "s", "model": "x"}},
+            _CLOSED,
+            None,
+        ):
+            ws = _Socket()
+            self.connect.return_value = ws
+            ws.frames.put_nowait(frame)
+            with self.assertRaises(ModelDisconnectedError) as exc:
+                await self.model.connect("")
+            self.assertNotIn("fake-key", str(exc.exception))
+            self.assertTrue(ws.closed)
+        self.connect.return_value = self.ws
+        self.ws.frames.put_nowait(_READY)
+        await self.model.connect("")
+        self.assertEqual(
+            await anext(self.model.events()),
+            SessionStartedEvent(session_id="live"),
+        )
+
+    async def test_cancel_startup_and_close_timeout(self) -> None:
+        """Release both pending startup and unacknowledged shutdown."""
+        startup = asyncio.create_task(self.model.connect(""))
+        await asyncio.wait_for(self.ws.started.wait(), 2)
+        startup.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await startup
+        self.assertTrue(self.ws.closed)
+        ws = _Socket()
+        ws.frames.put_nowait(_READY)
+        ws.ack_close = False
+        self.connect.return_value = ws
+        self.model.parameters.close_timeout_s = 0.01
+        await self.model.connect("")
+        await self.model.close()
+        self.assertTrue(ws.closed)
+        self.assertFalse(self.model.usage_finalized)
+        self.assertEqual(
+            [event async for event in self.model.events()],
+            [
+                SessionStartedEvent(session_id="live"),
+                SessionEndedEvent(reason="closed"),
+            ],
+        )
+
+    async def test_setup_timeout(self) -> None:
+        """The readiness deadline releases the socket without an ACK."""
+        self.model.parameters.startup_timeout_s = 0.03
+        with self.assertRaises(TimeoutError):
+            await self.model.connect("")
+        self.assertTrue(self.ws.closed)
+        self.assertIsNone(self.model._reader)
+
+    async def test_stale_writes_cannot_cross_sessions(self) -> None:
+        """An old task blocked on the write lock stays on its socket."""
+        self.ws.frames.put_nowait(_READY)
+        await self.model.connect("")
+        async with self.model._write_lock:
+            result = asyncio.create_task(
+                self.model.send_delegation_result("D", "old"),
+            )
+            await asyncio.sleep(0)
+            self.ws.frames.put_nowait(_CLOSED)
+            await asyncio.wait_for(self.model._reader, 2)
+            new_socket = _Socket()
+            self.connect.return_value = new_socket
+            new_socket.frames.put_nowait(_READY)
+            startup = asyncio.create_task(self.model.connect(""))
+            await asyncio.sleep(0)
+        with self.assertRaises(ModelDisconnectedError):
+            await result
+        await startup
+        self.assertEqual(
+            [frame["type"] for frame in new_socket.sent],
+            ["session.update"],
+        )
+        self.assertEqual(self.model.usage_seconds, 0)
+
+    async def test_cancel_handshake(self) -> None:
+        """Close an in-flight handshake before the socket exists."""
+        started = asyncio.Event()
+
+        async def opening(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        self.connect.side_effect = opening
+        startup = asyncio.create_task(self.model.connect(""))
+        await asyncio.wait_for(started.wait(), 2)
+        await self.model.close()
+        with self.assertRaises(ModelDisconnectedError):
+            await startup
+        self.assertIsNone(self.model._reader)
+
+    def test_delegation_frame(self) -> None:
+        """Read the Live task ID at the top level, without a nested target."""
+        self.assertIsNone(
+            self.model._parse({"type": "session.delegation.created"}),
+        )
+        self.model._parse(_READY)
+        frame = {
+            "type": "session.delegation.created",
+            "event_id": "E",
+            "delegation_id": "D",
+            "offset_ms": 15,
+            "arguments": '{"summary":"inventory"}',
+            "context": {"truncated": True},
+            "supplements": [{"summary": "umbrella"}],
+        }
+        self.assertEqual(
+            self.model._parse(frame),
+            DelegationCreatedEvent(
+                delegation_id="D",
+                target="client",
+                event_id="E",
+                offset_ms=15,
+                summary="inventory",
+                context={"truncated": True},
+                supplements=[{"summary": "umbrella"}],
+            ),
+        )
+        for key in ("event_id", "delegation_id"):
+            self.assertIsNone(self.model._parse({**frame, key: ""}))
+
+
+class _Backend:
+    """Pause the first reply to allow a correction during execution."""
+
+    name = "Friday"
+
+    def __init__(self, state: AgentState) -> None:
+        self.state = state
+        self.inputs: list[Msg] = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def reply_stream(
+        self,
+        inputs: Msg,
+        yield_final_msg: bool,
+    ) -> AsyncIterator[Msg]:
+        """Record generated inputs and report one result per update."""
+        self.inputs.append(inputs)
+        self.state.context.append(inputs)
+        self.started.set()
+        await self.release.wait()
+        if yield_final_msg:
+            yield AssistantMsg(
+                name="Friday",
+                content=f"Done {len(self.inputs)}",
+            )
+
+
+class LiveSupplementTest(IsolatedAsyncioTestCase):
+    """Exercise delivery identity, corrections and clarification."""
+
+    def setUp(self) -> None:
+        self.model = DashScopeLiveModel(_NAME, _CRED)
+        self.result = AsyncMock()
+        self.ask = AsyncMock(return_value=True)
+        self.model.send_delegation_result = self.result
+        self.model.request_delegation_input = self.ask
+        self.model.send_delegation_progress = AsyncMock()
+        self.backends: list[_Backend] = []
+
+        def factory(state: AgentState) -> _Backend:
+            backend = _Backend(state)
+            self.backends.append(backend)
+            return backend
+
+        self.agent = RealtimeAgent(
+            "Friday",
+            "Help",
+            self.model,
+            delegation_agent_factory=factory,  # type: ignore[arg-type]
+        )
+        self.addAsyncCleanup(self.agent.close)
+
+    async def _deliver(
+        self,
+        event_id: str,
+        task: str = "D",
+        summary: str = "",
+        **extra: object,
+    ) -> None:
+        await self.agent._on_model_event(
+            DelegationCreatedEvent(
+                target="client",
+                event_id=event_id,
+                delegation_id=task,
+                summary=summary,
+                **extra,
+            ),
+        )
+
+    async def _settle(self) -> None:
+        while self.agent._tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*list(self.agent._tasks)),
+                timeout=2,
+            )
+
+    async def test_supplements_and_fifo(self) -> None:
+        """Updates to running and queued tasks do not create new backends."""
+        await self._deliver("1", summary="inventory")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 2)
+        await self._deliver("1", summary="ignored")
+        await self._deliver("2", "B", "forecast")
+        await self._deliver("3", "B", "tomorrow")
+        await self._deliver("4", supplements=[{"summary": "Hangzhou"}])
+        backend.release.set()
+        async with asyncio.timeout(2):
+            while len(self.backends) < 2:
+                await asyncio.sleep(0)
+        self.backends[1].release.set()
+        await self._settle()
+        await self._deliver("1", summary="ignored")
+        await self._deliver("5", summary="late")
+        self.assertEqual(len(self.backends), 2)
+        self.assertEqual(
+            [
+                [m.get_text_content().split("updates\n")[-1] for m in b.inputs]
+                for b in self.backends
+            ],
+            [
+                ["Task: inventory", "Update: Hangzhou"],
+                ["Task: forecast\nTask: tomorrow"],
+            ],
+        )
+        self.assertEqual(
+            [c.args for c in self.result.await_args_list],
+            [("D", "Done 2"), ("B", "Done 1")],
+        )
+        self.assertEqual(self.agent.state.context, [])
+
+    async def test_clarification(self) -> None:
+        """A missing task waits for a useful supplement."""
+        await self._deliver("1")
+        await self._settle()
+        self.ask.assert_awaited_once()
+        self.assertEqual(self.backends, [])
+        await self._deliver("2", summary="check stock")
+        self.backends[0].release.set()
+        await self._settle()
+        self.result.assert_awaited_once_with("D", "Done 1")
+
+    async def test_snapshot_and_transcript_budget(self) -> None:
+        """Keep the newest task terms and deduplicate repeated snapshots."""
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="old " + "x" * 31996,
+                start_ms=1,
+                end_ms=2,
+            ),
+        )
+        snapshot = {
+            "truncated": True,
+            "messages": [
+                {"role": "user", "item_id": "i", "content": "umbrella"},
+            ],
+        }
+        await self._deliver("1", summary="inventory", context=snapshot)
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 2)
+        await self._deliver("2", summary="inventory", context=snapshot)
+        backend.release.set()
+        await self._settle()
+        self.assertEqual(len(backend.inputs), 1)
+        prompt = backend.inputs[0]
+        self.assertEqual(
+            prompt.metadata,
+            {"authorization_source": "generated"},
+        )
+        text = prompt.get_text_content()
+        self.assertNotIn("old ", text)
+        self.assertTrue(text.endswith("user: umbrella\nTask: inventory"))
+        self.assertEqual(text.count("umbrella"), 1)
+
+    async def test_clarification_timeout_releases_queue(self) -> None:
+        """An empty task can expire without ever owning an agent."""
+        with patch(
+            "agentscope.agent._realtime._agent._DELEGATION_INPUT_TIMEOUT_SECS",
+            0,
+        ):
+            await self._deliver("1")
+            await self._deliver("2", "B", "forecast")
+            async with asyncio.timeout(2):
+                while not self.backends:
+                    await asyncio.sleep(0)
+        self.backends[0].release.set()
+        await self._settle()
+        self.assertEqual(
+            [c.args[0] for c in self.result.await_args_list],
+            ["D", "B"],
+        )
+
+    async def test_uncertain_delivery(self) -> None:
+        """Lost delivery does not repeat the task or send an extra failure."""
+        self.result.side_effect = ModelDisconnectedError("lost")
+        await self._deliver("1", summary="check stock")
+        self.backends[0].release.set()
+        await self._settle()
+        await self._deliver("2", summary="check stock")
+        self.result.assert_awaited_once_with("D", "Done 1")
+        self.assertEqual(len(self.backends), 1)

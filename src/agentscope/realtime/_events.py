@@ -118,12 +118,16 @@ class TimelineAudioDeltaEvent(ModelEvent):
 
 
 class DelegationCreatedEvent(ModelEvent):
-    """GPT-Live started an independent backend task."""
+    """A Live frontend requested or supplemented a backend task."""
 
     delegation_id: str
     target: Literal["responses", "client"]
     response_id: str | None = None
     offset_ms: int = 0
+    event_id: str | None = None
+    summary: str = ""
+    context: dict[str, Any] = Field(default_factory=dict)
+    supplements: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DelegatedResponseEvent(ModelEvent):

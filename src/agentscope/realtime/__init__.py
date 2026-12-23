@@ -10,6 +10,7 @@ from ._dashscope import (
     DashScopeAudioRealtimeModel,
     DashScopeRealtimeModel,
 )
+from ._dashscope_live import DashScopeLiveModel
 from ._events import (
     AudioDeltaEvent,
     DelegatedResponseEvent,
@@ -54,6 +55,7 @@ __all__ = [
     "InteractionMode",
     "DashScopeRealtimeModel",
     "DashScopeAudioRealtimeModel",
+    "DashScopeLiveModel",
     "GeminiRealtimeModel",
     "OpenAIRealtimeModel",
     "OpenAILiveModel",
