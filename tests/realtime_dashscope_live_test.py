@@ -1394,11 +1394,141 @@ class LiveTranscriptOwnershipTest(_LiveAgentCase):
         await self._deliver("4", "B", title, offset_ms=33)
         self.assertEqual(self.backends, [backend])
         await self._deliver("5", "B", "Only check status")
+        self.assertEqual(self.backends, [backend])
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Only check status",
+                start_ms=34,
+                end_ms=40,
+            ),
+        )
+        await self._deliver("6", "B", "Only check status", offset_ms=41)
         await self._release_backends(2)
         prompt = self.backends[1].inputs[0].get_text_content()
         self.assertEqual(
             prompt.split("updates\n")[-1],
             "Task: Only check status",
+        )
+
+    async def test_ambiguous_rewrites_cannot_resume_queue(self) -> None:
+        """Generated rewrites cannot replace a missing user answer."""
+        await self._deliver("1", "A", "Order tools", offset_ms=10)
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Do not buy a hat",
+                start_ms=11,
+                end_ms=20,
+            ),
+        )
+        await self._deliver("2", "B", "buy a hat", offset_ms=21)
+        task = self.agent._delegations["B"]
+        await self._deliver("3", "B", "Buy a hat", offset_ms=22)
+        self.assertTrue(task.needs_input)
+        await self._release_backends(1)
+        timeout = task.timeout_task
+        await self._deliver("4", "B", "Purchase a hat")
+        await self._deliver("5", "B", supplements=[{"summary": "Size XL"}])
+        self.assertTrue(task.needs_input)
+        self.assertIs(task.timeout_task, timeout)
+        self.ask.assert_awaited_once()
+        self.agent._connected = True
+        self.model.push_text = AsyncMock()
+        await self.agent.send("Only check stock")
+        await self._deliver("6", "B", "Buy a hat")
+        await asyncio.wait_for(self.backends[1].started.wait(), 2)
+        await self._deliver("7", "B", "Buy a hat")
+        await self._release_backends(2)
+        self.assertEqual(len(self.backends[1].inputs), 1)
+        prompt = self.backends[1].inputs[0].get_text_content()
+        self.assertEqual(
+            prompt.split("## Live transcript\n")[-1],
+            "User: Only check stock",
+        )
+
+    async def test_ambiguous_snapshot_requires_new_answer(self) -> None:
+        """A late copy of the original turn is not a clarification."""
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Do not buy a hat",
+                start_ms=1,
+                end_ms=10,
+            ),
+        )
+        await self._deliver("1", summary="buy a hat", offset_ms=11)
+        await self._settle()
+        original = {"role": "user", "content": "Do NOT buy a hat"}
+        await self._deliver("2", context={"messages": [original]})
+        self.assertEqual(self.backends, [])
+        answer = {
+            "role": "user",
+            "item_id": "new",
+            "content": "Only check stock",
+            "audio_start_ms": 12,
+            "audio_end_ms": 19,
+        }
+        await self._deliver(
+            "3",
+            summary="Purchase a hat",
+            context={"messages": [original, answer]},
+            offset_ms=20,
+        )
+        await self._release_backends(1)
+        prompt = self.backends[0].inputs[0].get_text_content()
+        self.assertEqual(
+            prompt.split("updates\n")[-1],
+            "user: Only check stock",
+        )
+
+    async def test_short_answer_is_not_a_replayed_turn(self) -> None:
+        """The answer 'No' is distinct from both disputed strings."""
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Do not buy a hat",
+                start_ms=1,
+                end_ms=10,
+            ),
+        )
+        await self._deliver("1", summary="buy a hat", offset_ms=11)
+        await self._settle()
+        quote = {"role": "user", "item_id": "u1", "content": "Buy a hat"}
+        await self._deliver("2", context={"messages": [quote]})
+        self.assertEqual(self.backends, [])
+        answer = {"role": "user", "item_id": "u2", "content": "No"}
+        await self._deliver(
+            "3",
+            summary="Purchase a hat",
+            context={"messages": [answer]},
+        )
+        self.assertEqual(len(self.backends), 1)
+        await self._release_backends(1)
+        prompt = self.backends[0].inputs[0].get_text_content()
+        self.assertEqual(prompt.split("updates\n")[-1], "user: No")
+
+    async def test_whole_turn_ignores_case_and_padding(self) -> None:
+        """The queued task owns the full turn despite case differences."""
+        await self._deliver("1", "A", "Order tools", offset_ms=10)
+        await asyncio.wait_for(self.backends[0].started.wait(), 2)
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="  check weather  ",
+                start_ms=11,
+                end_ms=20,
+            ),
+        )
+        await self._deliver("2", "B", " Check weather ", offset_ms=21)
+        await self._deliver("3", "A", "Order tools", offset_ms=22)
+        await self._release_backends(2)
+        self.assertEqual(
+            [
+                [m.get_text_content().split("updates\n")[-1] for m in b.inputs]
+                for b in self.backends
+            ],
+            [["Task: Order tools"], ["Task: Check weather"]],
         )
 
     async def test_revisions_keep_all_claimed_fragments(self) -> None:
@@ -1993,6 +2123,38 @@ class LiveClarificationTest(_LiveAgentCase):
         )
         self.result.assert_awaited_once_with("D", "Done 3")
         self.assertEqual(self.agent.state.context, [])
+
+    async def test_answer_can_include_the_original_title(self) -> None:
+        """A complete spoken answer can repeat the original request."""
+        await self._deliver("1", summary="Order tools", offset_ms=10)
+        backend = self.backends[0]
+        backend.question = "Which store?"
+        await self._release_backends(1)
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Order tools from West",
+                start_ms=11,
+                end_ms=20,
+            ),
+        )
+        for event_id in ("2", "3"):
+            await self._deliver(
+                event_id,
+                summary="Order tools",
+                supplements=[{"summary": "West"}],
+                offset_ms=21,
+            )
+        await self._settle()
+        self.ask.assert_awaited_once_with("D", "Which store?")
+        self.assertEqual(
+            [
+                msg.get_text_content().split("updates\n")[-1]
+                for msg in backend.inputs
+            ],
+            ["Task: Order tools", "User: Order tools from West\nUpdate: West"],
+        )
+        self.result.assert_awaited_once_with("D", "Done 2")
 
     async def test_replayed_supplement_does_not_answer_question(self) -> None:
         """New delivery IDs do not supply missing store information."""

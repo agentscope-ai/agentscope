@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from ...realtime._events import DelegationCreatedEvent
 
@@ -47,6 +47,12 @@ class DelegationContext:
     cursor: int
     history_start: int
     offset_ms: int | None = None
+    waiting_for: Literal[
+        "task",
+        "clarification",
+        "restatement",
+    ] | None = "task"
+    _disputed: tuple[str, str] | None = None
     _batch: tuple[str, ...] = ()
     pending: bool = False
     overflow: bool = False
@@ -63,7 +69,6 @@ class DelegationContext:
         limit: int,
         history: dict[str, tuple[int, int | None]],
         *,
-        require_input: bool,
         fragments: dict[int, tuple[int, int] | None],
         claimed: set[int],
         transcript: str,
@@ -72,6 +77,9 @@ class DelegationContext:
         """Return whether the agent needs to act on this delivery."""
         title = _text(event.summary)
         speech = transcript.removeprefix("User: ").strip()
+        require_input = self.waiting_for is not None
+        spoken = speech.casefold()
+        matches_title = bool(title) and spoken == title.casefold()
         users: set[str] = set()
         audio: set[tuple[int, int]] = set()
         lines: list[_Line] = []
@@ -126,7 +134,7 @@ class DelegationContext:
                 restored = (
                     not require_input
                     and not event.supplements
-                    and (not speech or speech == title)
+                    and (not speech or matches_title)
                     and title_id != self._last_term
                     and (
                         users != self._users
@@ -138,17 +146,23 @@ class DelegationContext:
                 if title_id != self._title or restored:
                     lines.append(_Line("Task", title))
 
-        # A shorter quote can omit a negation. Do not dispatch it or
-        # consume any part of the original utterance for another task.
-        if (
-            require_input
+        # A partial quote can omit a negation. Keep the original turn
+        # across deliveries, even after the shared cursor advances.
+        if self._disputed:
+            # A generated rewrite can still describe the rejected action.
+            # Keep only user evidence or an exact echo of the new turn.
+            lines = [line for line in lines if line.label == "user"]
+            if not lines and matches_title:
+                lines.append(_Line("Task", title))
+            incomplete = incomplete or not lines
+        elif (
+            self.waiting_for == "task"
             and not accepted
             and title
-            and len(title) < len(speech)
-            and title.casefold() in speech.casefold()
+            and not matches_title
+            and title.casefold() in spoken
         ):
-            self._title = title_id
-            self._batch = batch
+            self._disputed = (speech, title)
             self.offset_ms = event.offset_ms
             return False
         incomplete = incomplete or not users
@@ -162,7 +176,7 @@ class DelegationContext:
         elif (
             speech
             and incomplete
-            and all(speech != line.text for line in lines)
+            and all(spoken != line.text.casefold() for line in lines)
         ):
             lines.insert(
                 0,
@@ -182,7 +196,13 @@ class DelegationContext:
 
         if event.offset_ms is not None:
             self.offset_ms = max(self.offset_ms or 0, event.offset_ms)
-        if title and speech == title and (not users or title_id in users):
+        if matches_title and (
+            not users
+            or any(
+                line.label == "user" and line.text.casefold() == spoken
+                for line in lines
+            )
+        ):
             claimed.update(fragments)
         elif audio:
             for position, times in fragments.items():
@@ -201,7 +221,11 @@ class DelegationContext:
                     history[identity] = (first, end)
         self._batch = batch
         self._title = title_id or self._title
-        self._last_term = _digest(terms[-1].text)
+        # A replay must not restore the title discarded on clarification.
+        self._last_term = (
+            title_id if self._disputed else _digest(terms[-1].text)
+        )
+        self._disputed = None
         self._users = users
         self._summaries = summaries
         if speech and incomplete:
@@ -281,6 +305,15 @@ class DelegationContext:
                     and end <= self.offset_ms
                 ):
                     continue
+            if (
+                self._disputed
+                and (end is None or self.offset_ms is None)
+                and any(
+                    text.casefold() == original.casefold()
+                    for original in self._disputed
+                )
+            ):
+                continue
             accepted[key] = (digest, end)
             latest = (len(lines), item.get("audio_start_ms"), end)
             lines.append(_Line("user", text))

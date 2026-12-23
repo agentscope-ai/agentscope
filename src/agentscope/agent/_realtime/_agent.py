@@ -159,7 +159,6 @@ class _ClientDelegation:
     agent: "Agent | None" = None
     prompt_ids: set[str] = field(default_factory=set)
     details: DelegationContext | None = None
-    needs_input: bool = False
     sending: bool = False
     baseline_ids: set[str] = field(default_factory=set)
     synced_ids: set[str] = field(default_factory=set)
@@ -167,6 +166,13 @@ class _ClientDelegation:
     visible: bool = False
     timeout_task: asyncio.Task[None] | None = None
     expiring: bool = False
+
+    @property
+    def needs_input(self) -> bool:
+        """Only structured Live tasks can pause for user input."""
+        return (
+            self.details is not None and self.details.waiting_for is not None
+        )
 
 
 class RealtimeAgent:
@@ -1677,14 +1683,10 @@ class RealtimeAgent:
         if task.details is None or task.expiring or task.sending:
             logger.info("Ignoring a late Live delegation update.")
             return
-        if not self._merge_task_input(
-            task.details,
-            event,
-            require_input=task.needs_input,
-        ):
+        waiting = task.needs_input
+        if not self._merge_task_input(task.details, event):
             return
-        if task.needs_input:
-            task.needs_input = False
+        if waiting:
             if self._active_delegation_id == task.delegation_id:
                 self._cancel_delegation_timeout(task)
                 if task.agent is None:
@@ -1698,10 +1700,9 @@ class RealtimeAgent:
         self,
         details: DelegationContext,
         event: me.DelegationCreatedEvent,
-        *,
-        require_input: bool,
     ) -> bool:
         """Revisions can predate a later task's delivery."""
+        require_input = details.waiting_for is not None
         since = self._claimed_transcript if require_input else details.cursor
         transcript, cursor, fragments = self._delegation_transcript(
             since=since,
@@ -1711,12 +1712,13 @@ class RealtimeAgent:
             event,
             _HISTORY_MAX_TEXT_CHARS,
             self._historical_user_items,
-            require_input=require_input,
             fragments=fragments,
             claimed=self._claimed_fragments,
             transcript=transcript,
             cursor=cursor,
         )
+        if changed:
+            details.waiting_for = None
         if require_input or changed:
             self._claimed_transcript = max(self._claimed_transcript, cursor)
         return changed
@@ -1752,18 +1754,13 @@ class RealtimeAgent:
             self._schedule_delegation_failure(delegation_id)
             return
         details = None
-        needs_input = False
         content = ""
         if event and event.event_id:
             details = DelegationContext(
                 cursor=self._claimed_transcript,
                 history_start=len(self._historical_user_items),
             )
-            needs_input = not self._merge_task_input(
-                details,
-                event,
-                require_input=True,
-            )
+            self._merge_task_input(details, event)
         else:
             transcript, _, _ = self._delegation_transcript(
                 until=event.offset_ms if event else None,
@@ -1779,7 +1776,6 @@ class RealtimeAgent:
             prompt=prompt,
             generation=self._connection_generation,
             details=details,
-            needs_input=needs_input,
         )
         self._delegations[delegation_id] = delegation
         if self._active_delegation_id is None:
@@ -1792,10 +1788,9 @@ class RealtimeAgent:
         delegation: _ClientDelegation,
     ) -> None:
         """Create a backend from the latest state and start its task."""
-        if delegation.needs_input or (
-            delegation.details and delegation.details.overflow
-        ):
-            delegation.needs_input = True
+        if delegation.details and delegation.details.overflow:
+            delegation.details.waiting_for = "restatement"
+        if delegation.needs_input:
             self._active_delegation_id = delegation.delegation_id
             task = asyncio.create_task(self._ask_for_details(delegation))
             self._tasks.add(task)
@@ -2277,7 +2272,7 @@ class RealtimeAgent:
                     result_override or (final.get_text_content() or "").strip()
                 )
                 if delegation.details and (question := clarification(content)):
-                    delegation.needs_input = True
+                    delegation.details.waiting_for = "clarification"
                     delegation.details.history_start = len(
                         self._historical_user_items,
                     )
@@ -2409,7 +2404,7 @@ class RealtimeAgent:
         if task.details.overflow:
             if inputs is task.prompt:
                 task.agent = None
-            task.needs_input = True
+            task.details.waiting_for = "restatement"
             await self._ask_for_details(task)
             return False
         text, structured = task.details.consume()
