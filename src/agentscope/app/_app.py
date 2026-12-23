@@ -128,6 +128,7 @@ def create_app(
     mcp_hubs: list[MCPHubBase] | None = None,
     skill_hubs: list[SkillHubBase] | None = None,
     *,
+    enable_chunker_updates: bool = False,
     enable_channel_worker: bool = True,
     enable_scheduler: bool = True,
     extra_credentials: list[Type[CredentialBase]] | None = None,
@@ -206,13 +207,27 @@ def create_app(
             ones for overlapping types, with a warning); pass a
             **dict** ``media_type → parser`` for explicit routing
             (one parser bound to multiple types, type aliases, ...).
+            Use lowercase keys. The worker lowercases the upload's
+            Content-Type before lookup but keeps dict keys unchanged.
             Defaults to ``[TextParser()]`` when
             ``knowledge_base_manager`` is set.
+
+            To accept only XLSM workbooks, including uploads labeled
+            ``application/vnd.ms-excel.sheet.macroEnabled.12``, use:
+
+            .. code-block:: python
+
+                from agentscope.rag import ExcelParser
+
+                xlsm = "application/vnd.ms-excel.sheet.macroenabled.12"
+                knowledge_parsers = {xlsm: ExcelParser()}
+
         knowledge_chunkers (`list[Type[ChunkerBase]] | None`, optional):
             The chunker classes users can choose from when creating a
-            knowledge base.  The chunker type and parameters are pinned
-            on the knowledge base record and reconstructed by the index
-            worker. Defaults to the built-in chunkers when
+            knowledge base. The selected type and parameters are stored
+            on the knowledge base record, may be updated with a full
+            reindex, and are reconstructed by the index worker. Defaults
+            to the built-in chunkers when
             ``knowledge_base_manager`` is set.
         blob_store (`BlobStoreBase | None`, optional):
             Backend storing uploaded document bytes between the
@@ -221,6 +236,12 @@ def create_app(
             :class:`~agentscope.app.rag.blob_store.LocalBlobStore`
             rooted at ``./blobs``.  Its lifecycle (``__aenter__`` /
             ``__aexit__``) is managed by the app lifespan.
+        enable_chunker_updates (`bool`, defaults to ``False``):
+            Allow changing an existing knowledge base's chunker. Enable
+            after its indexing workers, read and write traffic, and chat
+            retrieval have moved to upgraded instances. Once a chunker has
+            changed, all instances must continue to support reindexing,
+            even if further edits are disabled.
         enable_index_worker (`bool`, defaults to ``True``):
             When ``True`` (embedded deployment) the API process starts
             an :class:`~agentscope.app._service.IndexWorker` and an
@@ -294,6 +315,10 @@ def create_app(
             availability depends on the caller (per-tenant integrations,
             user-specific credentials).  The returned tools are added to
             the workspace-derived tools in the toolkit's ``"basic"`` group.
+            For a bound method whose instance cannot be weakly referenced,
+            return the same :class:`~agentscope.tool.FunctionTool` instance
+            when resuming a pending approval. Rewrapping the method will
+            prompt the user again.
         custom_subagent_templates (`list[SubAgentTemplate] | None`, optional):
             Reusable blueprints for sub-agent creation within teams.
             Each template defines a sub-agent *type* (e.g. ``"researcher"``,
@@ -436,6 +461,7 @@ def create_app(
         app.state.knowledge_parsers = knowledge_parsers
         app.state.knowledge_chunkers = knowledge_chunkers
         app.state.blob_store = blob_store
+    app.state.enable_chunker_updates = enable_chunker_updates
     app.state.enable_index_worker = (
         enable_index_worker and knowledge_base_manager is not None
     )

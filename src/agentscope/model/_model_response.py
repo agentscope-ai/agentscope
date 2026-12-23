@@ -43,8 +43,8 @@ class ChatResponse(DictMixin):
     tool use blocks, or thinking blocks."""
 
     is_last: bool
-    """Whether this response is the last response, if `Ture`, the content will
-    be the complete response, otherwise the content is a partial response"""
+    """Whether this is the final response object. Check `finished_reason`
+    on this object before using tool calls or structured output."""
 
     id: str = field(default_factory=_generate_id)
     """The unique identifier."""
