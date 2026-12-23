@@ -602,7 +602,7 @@ class TestOpenAIChatModel(IsolatedAsyncioTestCase):
 
             http_response = httpx.Response(
                 400,
-                request=httpx.Request("POST", "https://example.invalid"),
+                request=httpx.Request("POST", "https://example.test"),
             )
             bad_request = openai.BadRequestError(
                 message=(
@@ -667,7 +667,7 @@ class TestOpenAIChatModel(IsolatedAsyncioTestCase):
             # Skip response_format; go straight to tool-call fallback.
             model._structured_output_fallback = True
 
-            http_request = httpx.Request("POST", "https://example.invalid")
+            http_request = httpx.Request("POST", "https://example.test")
 
             class _LazyApiErrorStream:
                 """Mirrors openai SDK behaviour where SSE error events
@@ -765,7 +765,7 @@ class TestOpenAIChatModel(IsolatedAsyncioTestCase):
 
             http_response = httpx.Response(
                 400,
-                request=httpx.Request("POST", "https://example.invalid"),
+                request=httpx.Request("POST", "https://example.test"),
             )
             sync_400 = openai.BadRequestError(
                 message=(
