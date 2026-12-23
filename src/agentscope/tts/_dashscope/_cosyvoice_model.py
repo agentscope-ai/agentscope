@@ -5,7 +5,6 @@ import base64
 import io
 import os
 from typing import Any, AsyncGenerator, Literal, TYPE_CHECKING
-from urllib.parse import urlsplit
 import wave
 
 from pydantic import BaseModel, Field
@@ -13,7 +12,7 @@ from pydantic import BaseModel, Field
 from .._tts_base import TTSModelBase
 from .._tts_model_card import TTSModelCard
 from .._tts_response import TTSResponse
-from ...credential._dashscope_endpoints import _dashscope_url
+from ...credential._dashscope_endpoints import _dashscope_websocket_url
 from ._cosyvoice_utils import (
     _BITS_PER_SAMPLE,
     _CHANNELS,
@@ -190,25 +189,10 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
             callback_cls = _make_cosyvoice_callback_class()
             callback_instance = callback_cls()
 
-        url = self.credential.websocket_url
-        if url is None:
-            base_url = self.credential.base_url.rstrip("/")
-            parsed = urlsplit(base_url)
-            default_url = DashScopeCredential.model_fields["base_url"].default
-            official = parsed.hostname in {
-                "dashscope.aliyuncs.com",
-                "dashscope-intl.aliyuncs.com",
-                "dashscope-us.aliyuncs.com",
-            } or (parsed.hostname or "").endswith(".maas.aliyuncs.com")
-            standard_path = parsed.path.rstrip("/").endswith(
-                ("/compatible-mode/v1", "/api/v1"),
-            )
-            if base_url != default_url and (official or standard_path):
-                url = _dashscope_url(
-                    base_url,
-                    "/api-ws/v1/inference",
-                    websocket=True,
-                )
+        url = _dashscope_websocket_url(
+            self.credential,
+            "/api-ws/v1/inference",
+        )
         # Omitting url preserves SDK environment/global overrides for legacy
         # defaults and gateways whose WebSocket route cannot be inferred.
         endpoint = {"url": url} if url is not None else {}
