@@ -1465,9 +1465,9 @@ class ChatService:
                         )
                     return
 
-                # Unversioned inbox wakes can outlive their original session.
+                # One run can drain the results of several tool completions.
                 # Never treat an explicit continuation as an empty wake.
-                if wakeup and session_generation is None:
+                if wakeup:
                     if not await self._message_bus.queue_read(
                         MessageBusKeys.inbox(session_id),
                         max_count=1,

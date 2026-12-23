@@ -8,13 +8,11 @@ and bypass-immune safety checks.
 """
 import asyncio
 import functools
-import ntpath
 import os
 import shutil
 import sys
 import tempfile
 import unittest
-from pathlib import PureWindowsPath
 from typing import Any, Callable, List
 from dataclasses import replace
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -765,13 +763,13 @@ class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
             dangerous_directories=["private", "archive "],
         )
         with (
-            patch("agentscope.tool._base.os") as host,
-            patch("agentscope.tool._base.Path", PureWindowsPath),
+            patch.object(backend, "isabs", return_value=True),
+            patch.object(
+                backend,
+                "realpaths",
+                side_effect=lambda paths: paths,
+            ),
         ):
-            host.name = "nt"
-            host.path.expanduser.side_effect = lambda path: path
-            host.path.realpath.side_effect = lambda path: path
-            host.path.basename.side_effect = ntpath.basename
             for os_name, path, protected in (
                 ("nt", r"C:\work\report.txt.", True),
                 ("nt", r"C:\work\private.\notes.txt", True),
@@ -780,8 +778,9 @@ class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
                 ("nt", r"C:\work\archive\notes.txt", False),
                 ("nt", r"\\?\C:\work\report.txt.", False),
                 ("nt", r"\\?\C:\work\report.txt:metadata", True),
-                ("posix", r"C:\work\report.txt:metadata", False),
-                ("posix", r"C:\work\report.txt", True),
+                ("posix", "/work/report.txt:metadata", False),
+                ("posix", "/work/report.txt", True),
+                ("posix", r"/work/notes\report.txt", False),
             ):
                 with self.subTest(backend=os_name, path=path):
                     backend.os_name = os_name
