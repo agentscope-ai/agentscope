@@ -680,6 +680,22 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             await release.wait()
             return await original(*args, **kwargs)
 
+        weather: list[dict] = [{"role": "user", "content": "Weather"}]
+        if offset == 55:
+            # The other task's history contains both turns. Its summary
+            # paraphrases the last one and cannot delimit the transcript.
+            weather = [
+                {
+                    "role": "user",
+                    "content": text,
+                    "audio_start_ms": start,
+                    "audio_end_ms": end,
+                }
+                for text, start, end in [
+                    ("Cancel", 20, 30),
+                    ("Weather", 30, 50),
+                ]
+            ]
         first = DelegationCreatedEvent(
             target="client",
             delegation_id="task",
@@ -706,11 +722,9 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
                     target="client",
                     event_id="other",
                     delegation_id="weather",
-                    summary="Weather",
+                    summary="Get forecast" if offset == 55 else "Weather",
                     offset_ms=51,
-                    context={
-                        "messages": [{"role": "user", "content": "Weather"}],
-                    },
+                    context={"messages": weather},
                 ),
             )
             await live._on_model_event(
@@ -736,6 +750,59 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
                 if msg.role == "user"
             ],
             ["Task: Run action", "User: Cancel"],
+        )
+
+    async def test_old_snapshot_cannot_hide_spoken_cancellation(self) -> None:
+        """A later task can arrive before the parked task's revision."""
+        item = {"role": "user", "item_id": "old", "content": "Write one"}
+        event = DelegationCreatedEvent(
+            target="client",
+            delegation_id="task",
+            event_id="first",
+            summary="Write one",
+            context={"messages": [item]},
+            offset_ms=10,
+        )
+        live, backend, executed = await self._start(False, ["one"], event)
+        stale = self._input(backend, False, ["one"])
+        backend.model.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ("Cancelled", "Sunny")
+            ],
+        )
+        for start, text in [(20, "Cancel the write"), (40, "Weather")]:
+            await live._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=text,
+                    start_ms=start,
+                    end_ms=start + 10,
+                ),
+            )
+        weather = {"role": "user", "item_id": "u2", "content": "Weather"}
+        await live._on_model_event(
+            DelegationCreatedEvent(
+                target="client",
+                delegation_id="weather",
+                event_id="other",
+                summary="Weather",
+                context={"messages": [weather]},
+                offset_ms=51,
+            ),
+        )
+        await live._on_model_event(
+            event.model_copy(update={"event_id": "next", "offset_ms": 31}),
+        )
+        await live.send(stale)
+        async with asyncio.timeout(3):
+            while live._tasks:
+                await asyncio.wait(live._tasks)
+        self.assertEqual(executed, [])
+        result = live.model.send_delegation_result
+        self.assertEqual(
+            [c.args for c in result.await_args_list],
+            [("task", "Cancelled"), ("weather", "Sunny")],
         )
 
     async def test_other_task_cannot_consume_cancellation(self) -> None:

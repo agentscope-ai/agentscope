@@ -47,7 +47,9 @@ class DelegationContext:
     cursor: int
     history_start: int
     offset_ms: int | None = None
-    speech_span: tuple[int, int] | None = None
+    _speech_span: tuple[int, int] | None = None
+    _audio: set[tuple[int, int]] = field(default_factory=set)
+    _batch: tuple[str, ...] = ()
     pending: bool = False
     overflow: bool = False
     _lines: list[_Line] = field(default_factory=list)
@@ -57,22 +59,20 @@ class DelegationContext:
     _last_term: str = ""
     _users: set[str] = field(default_factory=set)
 
-    @staticmethod
-    def needs_transcript(event: DelegationCreatedEvent) -> bool:
-        """Whether the snapshot lacks a complete user turn."""
-        messages = event.context.get("messages")
-        if not isinstance(messages, list) or not any(
-            isinstance(m, dict) and m.get("role") == "user" for m in messages
-        ):
+    def owns_speech(
+        self,
+        position: int,
+        size: int,
+        start: int,
+        end: int,
+    ) -> bool:
+        """Prefer the snapshot's audio interval over a text match."""
+        if any(lo <= start < end <= hi for lo, hi in self._audio):
             return True
-        return any(
-            isinstance(ctx, dict)
-            and (ctx.get("incomplete") or ctx.get("truncated"))
-            for ctx in [
-                event.context,
-                *(s.get("context") for s in event.supplements),
-            ]
-        )
+        if self._speech_span is None:
+            return False
+        lo, hi = self._speech_span
+        return lo <= position and position + size <= hi
 
     def append(
         self,
@@ -83,11 +83,9 @@ class DelegationContext:
         require_input: bool,
         transcript: str,
         cursor: int,
-        incomplete: bool,
     ) -> bool:
-        """Accept a delivery before deduplicating its rendered text."""
+        """Return whether the agent needs to act on this delivery."""
         title = _text(event.summary)
-        title_id = _digest(title)
         speech = transcript.removeprefix("User: ").strip()
         users: set[str] = set()
         lines: list[_Line] = []
@@ -97,8 +95,19 @@ class DelegationContext:
             (_text(s.get("summary")), s.get("context") or {})
             for s in event.supplements
         )
+        batch = tuple(_digest(text) for text, _ in entries)
+        title_id = batch[0]
+        # A replay can arrive before or after the backend asks a question.
+        # Omitting the base title alone cannot supply the missing answer.
+        replay = batch == self._batch or (
+            require_input and batch[1:] == self._batch[1:]
+        )
+        incomplete = False
+        accepted: dict[str, tuple[str, int | None]] = {}
         for pos, (text, context) in enumerate(entries):
             ctx = context if isinstance(context, dict) else {}
+            if ctx.get("incomplete") or ctx.get("truncated"):
+                incomplete = True
             summary = _text(ctx.get("summary"))
             summaries.append(_digest(summary))
             if summary and (
@@ -110,22 +119,19 @@ class DelegationContext:
                 )
             messages = ctx.get("messages")
             if isinstance(messages, list):
-                snapshot = self._snapshot(
-                    messages,
-                    history,
-                    users,
-                    require_input,
-                    event.offset_ms,
+                lines.extend(
+                    self._snapshot(
+                        messages,
+                        history,
+                        users,
+                        accepted,
+                        require_input,
+                        event.offset_ms,
+                        trim_history=require_input and bool(text),
+                    ),
                 )
-                if require_input and title and title_id != self._title:
-                    # A full task summary takes priority over its history.
-                    snapshot = [
-                        line._replace(background=True) for line in snapshot
-                    ]
-                lines.extend(snapshot)
             if pos:
-                # The service sends a batch, not a cumulative event log.
-                if text:
+                if text and not replay:
                     lines.append(_Line("Update", text))
             elif title:
                 # A standalone revision can restore a previous title.
@@ -144,8 +150,8 @@ class DelegationContext:
                 )
                 if title_id != self._title or restored:
                     lines.append(_Line("Task", title))
-                    self._title = title_id
 
+        incomplete = incomplete or not users
         terms = [line for line in lines if not line.background]
         if not terms:
             if not speech or (require_input and not incomplete):
@@ -167,10 +173,28 @@ class DelegationContext:
         # of the batch will be displayed, or on whether it fits the budget.
         self.pending = True
         self.cursor = cursor
+        awaiting_restatement = self.overflow
+        self._extend(lines, limit)
+        if self.overflow:
+            # Keep short follow-ups, but do not commit their identities
+            # before the user can restate the request.
+            return not awaiting_restatement
+
         if event.offset_ms is not None:
             self.offset_ms = max(self.offset_ms or 0, event.offset_ms)
         if not incomplete and title_id in users and transcript.endswith(title):
-            self.speech_span = (cursor - len(title), cursor)
+            self._speech_span = (cursor - len(title), cursor)
+        for key, (digest, end) in accepted.items():
+            identities = [key]
+            if key != digest:
+                self._messages[key] = digest
+                identities.append(f"text:{digest}")
+            for identity in identities:
+                first, last = history.get(identity, (len(history), None))
+                if last is None or (end is not None and end > last):
+                    history[identity] = (first, end)
+        self._batch = batch
+        self._title = title_id or self._title
         self._last_term = _digest(terms[-1].text)
         self._users = users
         self._summaries = summaries
@@ -179,7 +203,6 @@ class DelegationContext:
                 _digest(speech),
                 (len(history), event.offset_ms),
             )
-        self._extend(lines, limit)
         return True
 
     def _snapshot(
@@ -187,11 +210,15 @@ class DelegationContext:
         messages: list,
         history: dict[str, tuple[int, int | None]],
         users: set[str],
+        accepted: dict[str, tuple[str, int | None]],
         require_input: bool,
         until: int | None,
+        *,
+        trim_history: bool,
     ) -> list[_Line]:
         """Match late snapshots to speech even if item IDs appear later."""
-        lines = []
+        lines: list[_Line] = []
+        latest = None
         for item in messages:
             if not isinstance(item, dict):
                 continue
@@ -208,22 +235,26 @@ class DelegationContext:
                 end = None
             if end is not None and until is not None and end > until:
                 continue
+            # Only the most recent user turn can claim a speech interval.
+            latest = None
             digest = _digest(text)
             users.add(digest)
-            key = item.get("item_id")
-            if not isinstance(key, str):
-                key = ""
+            item_id = _text(item.get("item_id"))
+            key = f"item:{item_id}" if item_id else digest
             prior = self._messages.get(key)
-            if key:
-                if prior == digest:
-                    continue
-                self._messages[key] = digest
-
-            seen, last = history.setdefault(digest, (len(history), end))
+            if key in accepted:
+                prior = accepted[key][0]
+            if item_id and prior == digest:
+                continue
+            # Match by ID first. Text bridges snapshots where either
+            # source lacks an ID, never two distinct identified turns.
+            fallback = digest if item_id else f"text:{digest}"
+            seen, last = history.get(
+                key,
+                history.get(fallback, (len(history), None)),
+            )
             newer = end is not None and last is not None and end > last
-            if newer or (end is not None and last is None):
-                history[digest] = (seen, end)
-            if not key and digest in self._users and not newer:
+            if not item_id and digest in self._users and not newer:
                 continue
             if require_input and not prior:
                 if seen < self.history_start and not newer:
@@ -234,13 +265,23 @@ class DelegationContext:
                     and end <= self.offset_ms
                 ):
                     continue
+            accepted[key] = (digest, end)
+            latest = (len(lines), item.get("audio_start_ms"), end)
             lines.append(_Line("user", text))
+
+        # Earlier turns can belong to other tasks in the same snapshot.
+        if latest:
+            index, start, end = latest
+            if isinstance(start, int) and end is not None and start < end:
+                self._audio.add((start, end))
+            if trim_history:
+                lines[:index] = [
+                    line._replace(background=True) for line in lines[:index]
+                ]
         return lines
 
     def _extend(self, lines: list[_Line], limit: int) -> None:
         """Fit context around intact task terms. Never cut a correction."""
-        if self.overflow:
-            return
         # Drop overlap only within undelivered text. A shorter batch can
         # reverse the last instruction, even when its first entry matches.
         for i in reversed(range(len(self._lines))):

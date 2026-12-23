@@ -1697,15 +1697,8 @@ class RealtimeAgent:
         *,
         require_input: bool,
     ) -> bool:
-        """Use a task's own speech window for incomplete revisions."""
-        # Complete snapshots and new requests can only use unclaimed
-        # speech. An incomplete revision may arrive after a later task.
-        incomplete = details.needs_transcript(event)
-        since = (
-            details.cursor
-            if incomplete and not require_input
-            else self._claimed_transcript
-        )
+        """Revisions can predate a later task's delivery."""
+        since = self._claimed_transcript if require_input else details.cursor
         transcript, cursor = self._delegation_transcript(
             since=since,
             until=event.offset_ms,
@@ -1717,7 +1710,6 @@ class RealtimeAgent:
             require_input=require_input,
             transcript=transcript,
             cursor=cursor,
-            incomplete=incomplete,
         )
         if require_input or changed:
             self._claimed_transcript = max(self._claimed_transcript, cursor)
@@ -2451,9 +2443,9 @@ class RealtimeAgent:
         claimed = []
         if since is not None and since < self._claimed_transcript:
             claimed = [
-                task.details.speech_span
+                task.details
                 for task in self._delegations.values()
-                if task.details and task.details.speech_span
+                if task.details and task.details.cursor > since
             ]
         lines: list[str] = []
         previous = ""
@@ -2464,8 +2456,8 @@ class RealtimeAgent:
                 position + len(delta) <= since
                 or role == "assistant"
                 or any(
-                    lo <= position and position + len(delta) <= hi
-                    for lo, hi in claimed
+                    owner.owns_speech(position, len(delta), start, end)
+                    for owner in claimed
                 )
             ):
                 position += len(delta)

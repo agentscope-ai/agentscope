@@ -1148,6 +1148,44 @@ class LiveSupplementTest(_LiveAgentCase):
             [("D", "Done 1"), ("B", "Done 1")],
         )
 
+    async def test_rejected_history_cannot_be_revised_into_a_task(
+        self,
+    ) -> None:
+        """An old item cannot become a fresh reply by changing its text."""
+        item = {
+            "role": "user",
+            "content": "Lookup 42",
+            "item_id": "u1",
+            "audio_start_ms": 1,
+            "audio_end_ms": 9,
+        }
+        await self._deliver("1", offset_ms=10, context={"messages": [item]})
+        await self._release_backends(1)
+        await self._deliver("2", "B", offset_ms=20)
+        await self._settle()
+        for offset, text in [(23, "Lookup 42"), (30, "Lookup 42 please")]:
+            await self._deliver(
+                str(offset),
+                "B",
+                offset_ms=offset,
+                context={"messages": [{**item, "content": text}]},
+            )
+        self.assertTrue(self.agent._delegations["B"].needs_input)
+        self.assertEqual(len(self.backends), 1)
+        self.result.assert_awaited_once_with("D", "Done 1")
+
+    async def test_distinct_items_can_repeat_the_same_request(self) -> None:
+        """Use stable IDs even if the snapshot omits audio times."""
+        for index, task in enumerate(("A", "B"), 1):
+            item = {"role": "user", "content": "Lookup 42", "item_id": task}
+            await self._deliver(task, task, context={"messages": [item]})
+            self.assertEqual(len(self.backends), index)
+            await self._release_backends(index)
+        self.assertEqual(
+            [c.args for c in self.result.await_args_list],
+            [("A", "Done 1"), ("B", "Done 1")],
+        )
+
     async def test_anonymous_history_and_local_sequence(self) -> None:
         """A local sequence is neither necessary nor globally unique."""
         item = {"role": "user", "content": "Lookup 42"}
@@ -1323,6 +1361,65 @@ class LiveEvidenceTest(_LiveAgentCase):
                 for msg in backend.inputs
             ],
             ["Task: Order umbrellas", "Task: Cancel order"],
+        )
+
+    async def test_overflow_does_not_consume_a_short_correction(self) -> None:
+        """A restatement must be accepted even after an early delivery."""
+        await self._deliver("1", summary="Order umbrellas")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 2)
+        await self._deliver("2", summary="x" * 32001)
+        await self._deliver("3", summary="Cancel")
+        await self._release_backends(1)
+        self.ask.assert_awaited_once()
+        await self._deliver("4", summary="Cancel")
+        await self._settle()
+        self.assertEqual(
+            [
+                msg.get_text_content().split("updates\n")[-1]
+                for msg in backend.inputs
+            ],
+            ["Task: Order umbrellas", "Task: Cancel"],
+        )
+        self.result.assert_awaited_once_with("D", "Done 2")
+
+    async def test_overflow_schedules_one_question(self) -> None:
+        """Two frames in one loop turn should start only one question."""
+        item = {"role": "user", "item_id": "answer", "content": "Cancel"}
+        await self._deliver("1", summary="x" * 32001)
+        await self._deliver("2", context={"messages": [item]})
+        await self._settle()
+        self.ask.assert_awaited_once()
+        self.assertEqual(self.backends, [])
+        await self._deliver("3", context={"messages": [item]})
+        self.assertEqual(len(self.backends), 1)
+        await self._release_backends(1)
+        self.result.assert_awaited_once_with("D", "Done 1")
+
+    async def test_latest_user_turn_cannot_be_cut_to_fit(self) -> None:
+        """A task title cannot override a cancellation in the latest turn."""
+        item = {
+            "role": "user",
+            "item_id": "u2",
+            "audio_start_ms": 11,
+            "audio_end_ms": 19,
+            "content": "Cancel the write " + "x" * 33000,
+        }
+        await self._deliver(
+            "1",
+            summary="Write one",
+            context={"messages": [item]},
+            offset_ms=20,
+        )
+        self.assertEqual(self.backends, [])
+        await self._settle()
+        self.ask.assert_awaited_once()
+        await self._deliver("2", summary="Cancel the write")
+        await self._release_backends(1)
+        prompt = self.backends[0].inputs[0].get_text_content()
+        self.assertEqual(
+            prompt.split("updates\n")[-1],
+            "Task: Cancel the write",
         )
 
     async def test_oversized_initial_request(self) -> None:
@@ -1662,6 +1759,42 @@ class LiveClarificationTest(_LiveAgentCase):
         )
         self.result.assert_awaited_once_with("D", "Done 3")
         self.assertEqual(self.agent.state.context, [])
+
+    async def test_replayed_supplement_does_not_answer_question(self) -> None:
+        """New delivery IDs do not supply missing store information."""
+        item = {
+            "role": "user",
+            "item_id": "u1",
+            "content": "Order umbrellas",
+            "audio_start_ms": 1,
+            "audio_end_ms": 8,
+        }
+        fields: dict = {
+            "summary": "Order umbrellas",
+            "context": {"messages": [item]},
+            "supplements": [{"summary": "Order umbrellas"}],
+        }
+        await self._deliver("1", offset_ms=10, **fields)
+        backend = self.backends[0]
+        backend.question = "Which store?"
+        await asyncio.wait_for(backend.started.wait(), 2)
+        await self._deliver("2", offset_ms=15, **fields)
+        await self._release_backends(1)
+        self.ask.assert_awaited_once_with("D", "Which store?")
+        timeout = self.agent._delegations["D"].timeout_task
+        await self._deliver("3", offset_ms=20, **fields)
+        await self._settle()
+        self.result.assert_not_awaited()
+        self.assertIs(self.agent._delegations["D"].timeout_task, timeout)
+        await self._deliver("4", supplements=[{"summary": "West"}])
+        await self._settle()
+        self.assertEqual(
+            [
+                msg.get_text_content().split("updates\n")[-1]
+                for msg in backend.inputs
+            ],
+            ["Update: Order umbrellas", "Update: West"],
+        )
 
     async def test_question_accepts_revision_and_rejects_history(self) -> None:
         """Use speech time for history and accept an edited message."""
