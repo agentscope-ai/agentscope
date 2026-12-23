@@ -367,6 +367,11 @@ class SessionConfig(BaseModel):
 class SessionRecord(_RecordBase):
     """The session record."""
 
+    generation: str = "legacy"
+    """A fresh UUID on creation, stable across reads and updates.
+    Records stored before generations existed must not mint one on read.
+    """
+
     user_id: str
     """The user id."""
 

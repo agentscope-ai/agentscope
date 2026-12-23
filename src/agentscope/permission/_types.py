@@ -12,77 +12,104 @@ strategies depending on the tool type:
 - For other tools: rule_content uses generic matching logic
 """
 
+import warnings
 from enum import Enum
+from functools import cache
+
+LEGACY_MODES = ("default", "explore", "accept_edits", "dont_ask")
+
+
+class _LegacyMode:
+    """Resolve deprecated SDK names without adding enum members."""
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def __get__(self, obj: object, owner: type) -> "PermissionMode":
+        return PermissionMode(self.value)
 
 
 class PermissionMode(Enum):
-    """The mode of permission.
+    """Choose how to resolve tool calls that still need approval.
 
-    Permission modes control how the system handles tool execution requests.
-    Different modes are suitable for different scenarios:
+    The engine checks tool permissions and matching rules first. Every mode
+    respects explicit denials and the read-only restriction.
 
-    +---------------+--------------------------------------------------+--------------------------------+
-    | Mode          | Behavior                                         | Use Case                       |
-    +===============+==================================================+================================+
-    | DEFAULT       | Every operation asks for permission unless:      | Default mode, most secure      |
-    |               | - an allow rule matches, OR                      |                                |
-    |               | - the tool's ``check_permissions`` explicitly    |                                |
-    |               |   returns ALLOW for the invocation (currently   |                                |
-    |               |   only ``Bash`` auto-allows recognized          |                                |
-    |               |   read-only commands such as ``ls``/``git       |                                |
-    |               |   status``). Read/Glob/Grep return PASSTHROUGH  |                                |
-    |               |   and fall through to the default ASK unless    |                                |
-    |               |   an allow rule matches.                        |                                |
-    +---------------+--------------------------------------------------+--------------------------------+
-    | ACCEPT_EDITS  | - Auto-allow file writes in working directories | User present, rapid iteration  |
-    |               | - Auto-allow file reads in working directories  | development                    |
-    |               | - Auto-allow filesystem commands (mkdir, rm,     |                                |
-    |               |   mv, cp, ...) **only when all target paths**   |                                |
-    |               |   **resolve inside a working directory**         |                                |
-    |               | - Other operations follow normal rules           |                                |
-    +---------------+--------------------------------------------------+--------------------------------+
-    | EXPLORE       | Read-only mode:                                  | Exploring codebase, planning   |
-    |               | - Allow: read-only tools (``Read``/``Grep``/    | implementation                 |
-    |               |   ``Glob``) and read-only bash commands         |                                |
-    |               |   (e.g. ``ls``, ``git status``)                  |                                |
-    |               | - Deny: any modification tool / command         |                                |
-    |               | - User-configured DENY or ASK rules take         |                                |
-    |               |   precedence over the read-only auto-allow      |                                |
-    +---------------+--------------------------------------------------+--------------------------------+
-    | BYPASS        | Skip all permission checks except explicit       | Sandboxed environments         |
-    |               | user-configured deny / ask rules and tool       | (container, VM), unattended    |
-    |               | DENY. **Safety ASKs from tools are NOT**         | runs where you fully trust     |
-    |               | **enforced** — including ``rm -rf /``, writes   | the agent                      |
-    |               | to ``~/.bashrc``, command-injection patterns,    |                                |
-    |               | etc. Use deny rules to protect specific paths.   |                                |
-    |               | For unattended runs that still need safety,      |                                |
-    |               | prefer DONT_ASK.                                 |                                |
-    +---------------+--------------------------------------------------+--------------------------------+
-    | DONT_ASK      | Convert every ASK (including safety ASKs and     | Scheduled tasks, background    |
-    |               | ASK-rule hits) to DENY. Safe-by-default for     | execution when user is away    |
-    |               | unattended execution.                            |                                |
-    +---------------+--------------------------------------------------+--------------------------------+
+    ``ASK`` (default)
+        Ask the user to approve the call.
+    ``AUTO``
+        An independent reviewer approves or denies the call. If review is
+        unavailable or fails, the engine asks the user. A denial is final.
+    ``BYPASS``
+        Skip tool safety prompts and approve pending calls unless an
+        explicit ``ASK`` rule requires user approval.
 
-    Attributes:
-        DEFAULT: Default mode - explicit permission per action. The
-            only auto-allow path is the tool's own ``check_permissions``
-            returning ALLOW (currently just ``Bash`` for recognized
-            read-only commands like ``ls``/``git status``).
-        ACCEPT_EDITS: Accept edits mode - automatically allows file
-            edits within working directories (including filesystem
-            bash commands whose every target is in a working dir).
-        EXPLORE: Explore mode - read-only; modifications are denied.
-        BYPASS: Bypass mode - skips safety checks; relies on user
-            deny / ask rules as the only guardrail.
-        DONT_ASK: Don't ask mode - converts all ASK decisions to DENY
-            (for unattended execution).
-    """  # noqa: E501
+    With ``interactive=False``, the engine denies any call that still needs
+    user approval. Automatic review remains available.
 
-    DEFAULT = "default"
-    ACCEPT_EDITS = "accept_edits"
-    EXPLORE = "explore"
+    Legacy SDK inputs emit a ``DeprecationWarning`` and resolve to ``ASK`` in
+    a ``PermissionContext``. Use explicit settings in new code.
+
+    - Assigning ``DEFAULT`` to ``ctx.mode`` clears ``allow_workspace_edits``.
+      Assigning ``ASK`` preserves it. At construction, an explicit edit
+      grant is honored even with ``DEFAULT``.
+    - ``EXPLORE`` sets ``read_only=True``. Changing the approval mode later
+      leaves this restriction in place.
+    - Replace ``ACCEPT_EDITS`` with ``ASK`` and ``allow_workspace_edits=True``.
+    - Replace ``DONT_ASK`` with ``ASK`` and ``interactive=False``. Grant
+      workspace edits separately if the task needs them.
+    """
+
+    ASK = "ask"
+    AUTO = "auto"
     BYPASS = "bypass"
-    DONT_ASK = "dont_ask"
+
+    DEFAULT = _LegacyMode("default")
+    EXPLORE = _LegacyMode("explore")
+    ACCEPT_EDITS = _LegacyMode("accept_edits")
+    DONT_ASK = _LegacyMode("dont_ask")
+
+    @classmethod
+    def _missing_(cls, value: object) -> "PermissionMode | None":
+        """Keep legacy restrictions distinguishable until validation."""
+        if not isinstance(value, str) or value not in LEGACY_MODES:
+            return None
+        warnings.warn(
+            f"Permission mode {value!r} is deprecated. Using "
+            "PermissionMode.ASK. Set read_only, allow_workspace_edits "
+            "and interactive explicitly.",
+            DeprecationWarning,
+        )
+        if value in ("default", "explore"):
+            return cls._legacy_input(value)
+        return cls.ASK
+
+    @classmethod
+    @cache
+    def _legacy_input(cls, value: str) -> "PermissionMode":
+        """Keep input-only values outside enum iteration and schemas."""
+        # Enum constructs pseudo-members outside __init__.
+        # pylint: disable=attribute-defined-outside-init
+        mode = object.__new__(cls)
+        mode._name_ = value.upper()
+        mode._value_ = value
+        return mode
+
+    def restricted_by(self, other: "PermissionMode") -> "PermissionMode":
+        """Choose the more restrictive of two approval modes."""
+        # Drop the less restrictive input first so EXPLORE survives
+        # until a context can apply its read-only limit.
+        for mode in (
+            PermissionMode.BYPASS,
+            PermissionMode.AUTO,
+            PermissionMode.ASK,
+        ):
+            if self is mode:
+                return other
+            if other is mode:
+                return self
+        # Of the two legacy inputs, EXPLORE enforces read-only access.
+        return self if self.value == "explore" else other
 
 
 class PermissionBehavior(Enum):
