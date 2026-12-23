@@ -2,6 +2,7 @@
 """The read tool in agentscope."""
 import base64
 import fnmatch
+import glob
 import os
 import re
 from typing import Any, List
@@ -178,12 +179,7 @@ Usage:
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permissions for file reading.
-
-        Read is a read-only tool. In EXPLORE mode the engine already handles
-        the ALLOW via _check_explore_mode, so here we just return PASSTHROUGH
-        to let the engine continue with rule matching.
-        """
+        """Let the engine apply permission rules to this read-only tool."""
         return PermissionDecision(
             behavior=PermissionBehavior.PASSTHROUGH,
             message="File reading is read-only.",
@@ -245,7 +241,13 @@ Usage:
         parent = self._backend.dirname(file_path)
         # Glob patterns are POSIX-style strings (matched by fnmatch),
         # not real filesystem paths — do NOT use backend.join_path here.
-        pattern = (parent.rstrip("/\\") + "/**") if parent else "**"
+        # ``parent`` is a literal path, so its fnmatch metacharacters must be
+        # escaped, otherwise the suggested rule matches sibling directories.
+        stem = glob.escape(parent).rstrip("/\\")
+        # A file at the filesystem root (or given by a bare relative name)
+        # has no directory component left. ``**`` would match every path in
+        # the repository, so suggest the file itself instead.
+        pattern = f"{stem}/**" if stem else glob.escape(file_path)
 
         return [
             PermissionRule(

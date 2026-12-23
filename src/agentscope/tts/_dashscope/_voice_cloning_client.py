@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from ._endpoints import _dashscope_url, _qwen_http_url
+from ...credential._dashscope_endpoints import _dashscope_url, _qwen_http_url
 from ...credential import DashScopeCredential
 from .._voice_cloning_client_base import VoiceCloningClientBase
 from .._voice_utils import (
