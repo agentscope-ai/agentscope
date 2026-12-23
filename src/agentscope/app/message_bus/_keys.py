@@ -13,6 +13,7 @@ Add new business keys here as needed. As legacy keys are migrated off
 ``MessageBus``, they should move into this class as well.
 """
 
+import json
 from typing import Final
 
 
@@ -128,6 +129,9 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
 
     _SESSION_EVENTS = "agentscope:session:events:{sid}"
 
+    SESSION_BARRIER_FIELD: Final = "_session_subscription_barrier"
+    """Reserved field for live subscription markers on the session channel."""
+
     SESSION_REPLAY_MAX_LEN = 1000
     """Replay log length cap; older events are trimmed on append."""
 
@@ -140,7 +144,10 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
 
     @classmethod
     def session_events(cls, session_id: str) -> str:
-        """Replay log + live pub/sub channel key for a session."""
+        """Replay log + live channel key for a session.
+
+        Raw subscribers should skip frames carrying SESSION_BARRIER_FIELD.
+        """
         return cls._SESSION_EVENTS.format(sid=session_id)
 
     @classmethod
@@ -166,6 +173,65 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     def session_lock(cls, session_id: str) -> str:
         """Per-session distributed-lock key."""
         return cls._SESSION_LOCK.format(sid=session_id)
+
+    @classmethod
+    def session_execution_lock(cls, session_id: str) -> str:
+        """Lease held only by a chat or realtime execution."""
+        return f"agentscope:session:executing:{session_id}"
+
+    @classmethod
+    def session_interrupts(cls, session_id: str) -> str:
+        """Pending stop requests keyed by the parked reply ID."""
+        return f"agentscope:session:interrupts:{session_id}"
+
+    @classmethod
+    def session_config_lock(cls, session_id: str) -> str:
+        """Serialize partial updates to the same session configuration."""
+        return f"agentscope:session:config:lock:{session_id}"
+
+    # ------------------------------------------------------------------
+    # Knowledge-base mutation lock
+    # ------------------------------------------------------------------
+
+    _KNOWLEDGE_BASE_MUTATION_LOCK = (
+        "agentscope:knowledge_base:mutation_lock:{uid}:{kbid}"
+    )
+
+    @classmethod
+    def knowledge_base_mutation_lock(
+        cls,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> str:
+        """Per-knowledge-base lock for configuration and documents."""
+        return cls._KNOWLEDGE_BASE_MUTATION_LOCK.format(
+            uid=user_id,
+            kbid=knowledge_base_id,
+        )
+
+    @classmethod
+    def knowledge_document_write_lock(
+        cls,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+    ) -> str:
+        """Serialize replacements of one document across workers."""
+        scope = json.dumps(
+            [user_id, kb_id, document_id],
+            separators=(",", ":"),
+        )
+        return f"agentscope:knowledge_document:write_lock:{scope}"
+
+    @classmethod
+    def knowledge_vector_write_guard(cls, doc_lock: str) -> str:
+        """Track issued writes independently of the document lease."""
+        return f"{doc_lock}:inflight"
+
+    @classmethod
+    def knowledge_vector_writes(cls, user_id: str, kb_id: str) -> str:
+        """Map active processing leases to documents entering vector writes."""
+        return f"{cls.knowledge_base_mutation_lock(user_id, kb_id)}:writes"
 
     # ------------------------------------------------------------------
     # SOP run lock
@@ -298,14 +364,36 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
         return f"agentscope:chat:payloads:{session_id}"
 
     @classmethod
+    def chat_input_cancellations(cls, session_id: str) -> str:
+        """Return cancellation receipts retained through safe collection."""
+        return f"agentscope:chat:cancellations:{session_id}"
+
+    @classmethod
+    def chat_submissions(cls, session_id: str) -> str:
+        """Return submission leases and retained execution receipts."""
+        return f"agentscope:chat:submissions:{session_id}"
+
+    CHAT_SUBMISSION_LEASE_SECS: Final = 600
+    CHAT_RECEIPT_RETENTION_SECS: Final = 3600
+    CHAT_RECEIPT_COLLECTION_TIMEOUT_SECS: Final = 1.0
+    CHAT_RECEIPT_QUERY_TIMEOUT_SECS: Final = 0.2
+    CHAT_RECEIPT_SESSION_MAX_LEN: Final = 1024
+    CHAT_RECEIPT_USER_MAX_LEN: Final = 8192
+
+    @classmethod
     def chat_input_claim(cls, session_id: str) -> str:
         """Return the session-local durable claim registry."""
         return f"agentscope:chat:claim:{session_id}"
 
     @classmethod
     def chat_input_user_sessions(cls, user_id: str) -> str:
-        """Return one user's lightweight pending-session index."""
+        """Return sessions requiring a live queue or receipt quota check."""
         return f"agentscope:chat:user_sessions:{user_id}"
+
+    @classmethod
+    def chat_idle_receipt_counts(cls, user_id: str) -> str:
+        """Return retained receipt slot counts for one user's idle queues."""
+        return f"agentscope:chat:idle_receipt_counts:{user_id}"
 
     @classmethod
     def chat_inputs(cls, session_id: str) -> str:
@@ -351,7 +439,7 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
 
     @classmethod
     def chat_input_pending_registry(cls) -> str:
-        """Return the registry key for sessions with pending input.
+        """Return the index for pending inputs and retained receipts.
 
         Returns:
             `str`:
@@ -524,6 +612,11 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     # ------------------------------------------------------------------
 
     _SCHEDULE_LIFECYCLE = "agentscope:schedule:lifecycle"
+
+    @classmethod
+    def schedule_lock(cls, schedule_id: str) -> str:
+        """Serialize changes to the same schedule across API processes."""
+        return f"agentscope:schedule:lock:{schedule_id}"
 
     @classmethod
     def schedule_lifecycle(cls) -> str:

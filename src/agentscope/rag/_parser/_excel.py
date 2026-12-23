@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-"""Excel (.xlsx / .xls) file parser.
+"""Excel (.xlsx / .xlsm / .xls) file parser.
 
 Reads an Excel workbook sheet-by-sheet and emits :class:`Section`
 objects.  Each sheet's tabular content is rendered as a single text
@@ -22,6 +22,14 @@ from ...message import Base64Source, DataBlock, TextBlock
 from .._document import Section
 from ._base import ParserBase
 from ._utils import _format_markdown_table_cell, _guess_image_media_type
+
+EXCEL_MEDIA_TYPES = {
+    ".xlsx": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ),
+    ".xls": "application/vnd.ms-excel",
+    ".xlsm": "application/vnd.ms-excel.sheet.macroenabled.12",
+}
 
 
 def _get_excel_column_name(col_index: int) -> str:
@@ -84,20 +92,47 @@ def _extract_table_data(df: Any) -> list[list[str]]:
     return rows
 
 
-def _restore_native_excel_errors(
+def _restore_xls_values(df: Any, sheet: Any) -> None:
+    """Recover ambiguous pandas values using the original BIFF cell types."""
+    from xlrd import XL_CELL_BOOLEAN, XL_CELL_ERROR, XL_CELL_NUMBER
+    from xlrd.biffh import error_text_from_code
+    import pandas as pd
+
+    # xlrd supports random access. Only look up cells that pandas could
+    # have converted to missing values or conflated with a boolean.
+    candidates = (df.isna() | df.isin([0, 1])).to_numpy()
+    parsed = df.to_numpy(dtype=object, copy=False)
+    for row, mask in enumerate(candidates[: sheet.nrows]):
+        for col in mask[: sheet.row_len(row)].nonzero()[0]:
+            cell = sheet.cell(row, col)
+            value = parsed[row, col]
+            is_bool = pd.api.types.is_bool(value)
+            if cell.ctype == XL_CELL_ERROR and pd.isna(value):
+                text = error_text_from_code.get(cell.value)
+                if text is not None:
+                    df.iat[row, col] = text
+            elif cell.ctype == XL_CELL_BOOLEAN and not is_bool:
+                df.iat[row, col] = bool(cell.value)
+            elif cell.ctype == XL_CELL_NUMBER and is_bool:
+                df.iat[row, col] = int(cell.value)
+
+
+def _restore_native_excel_values(
     df: Any,
     excel_file: Any,
     sheet_name: str,
 ) -> None:
-    """Restore native Excel error text that pandas converted to NaN.
+    """Restore native Excel errors and boolean/numeric cell identities.
 
-    The openpyxl reader maps cells of Excel type ``e`` (``#DIV/0!``,
+    The openpyxl and xlrd readers map native error cells (``#DIV/0!``,
     ``#N/A``, and the other stored error values) to NaN before
     ``dtype=object`` and ``keep_default_na=False`` can preserve them.
-    Those values are copied back from the workbook pandas already
-    opened, and only into cells that are still missing.  Blanks, text,
-    and numbers are left as pandas read them.  Formulas are not
-    evaluated, and ``.xls`` workbooks are left unchanged.
+    Error values are copied back only into missing cells. Older pandas
+    versions also intern equal object values, conflating True/1 and
+    False/0 even with dtype=object. Restore boolean and numeric values
+    from the workbook pandas already opened, retaining its integer
+    normalization. Blanks, text and dates stay as pandas read them.
+    Formulas are not evaluated.
 
     Args:
         df (`pandas.DataFrame`):
@@ -109,16 +144,21 @@ def _restore_native_excel_errors(
     """
     import pandas as pd
 
-    if df.empty or not df.isna().any().any():
+    if df.empty:
         return
 
-    # ``sheetnames`` is openpyxl-only.  xlrd books (``.xls``) are skipped
-    # rather than guessing which NaNs are errors.
     book = getattr(excel_file, "book", None)
     if book is None:
         return
+    if getattr(excel_file, "engine", None) == "xlrd":
+        _restore_xls_values(df, book.sheet_by_name(sheet_name))
+        return
     sheetnames = getattr(book, "sheetnames", None)
     if sheetnames is None or sheet_name not in sheetnames:
+        return
+
+    # A boolean may already appear as 0 or 1 when a number came first.
+    if not df.isna().any(axis=None) and not df.isin([0, 1]).any(axis=None):
         return
 
     worksheet = book[sheet_name]
@@ -126,16 +166,18 @@ def _restore_native_excel_errors(
         return
 
     # Local import: openpyxl is an optional RAG dependency.
-    from openpyxl.cell.cell import TYPE_ERROR
+    from openpyxl.cell.cell import TYPE_BOOL, TYPE_ERROR, TYPE_NUMERIC
 
-    n_rows, n_cols = df.shape
+    parsed_values = df.to_numpy(dtype=object, copy=False)
+    n_rows, n_cols = parsed_values.shape
     for row in worksheet.iter_rows():
         for cell in row:
-            # Empty padding cells use data type "n", not TYPE_ERROR.
-            if getattr(cell, "data_type", None) != TYPE_ERROR:
-                continue
+            data_type = getattr(cell, "data_type", None)
             value = getattr(cell, "value", None)
-            if not isinstance(value, str) or not value:
+            if data_type in (TYPE_BOOL, TYPE_NUMERIC):
+                if value not in (0, 1):
+                    continue
+            elif data_type != TYPE_ERROR or not isinstance(value, str):
                 continue
             row_idx = getattr(cell, "row", 0) - 1
             col_idx = getattr(cell, "column", 0) - 1
@@ -146,8 +188,33 @@ def _restore_native_excel_errors(
                 or col_idx >= n_cols
             ):
                 continue
-            if pd.isna(df.iat[row_idx, col_idx]):
-                df.iat[row_idx, col_idx] = value
+            parsed = parsed_values[row_idx, col_idx]
+            if data_type == TYPE_ERROR:
+                if pd.isna(parsed):
+                    df.iat[row_idx, col_idx] = value
+            elif pd.api.types.is_bool(parsed) != (data_type == TYPE_BOOL):
+                df.iat[row_idx, col_idx] = (
+                    value if data_type == TYPE_BOOL else int(value)
+                )
+
+
+def _read_sheet_images(worksheet: Any) -> list[Any]:
+    """Load drawings for one sheet of pandas' read-only workbook."""
+    from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
+    from openpyxl.packaging.relationship import get_dependents, get_rels_path
+    from openpyxl.reader.drawings import find_images
+
+    archive = worksheet.parent._archive
+    path = get_rels_path(worksheet._worksheet_path)
+    if path not in archive.namelist():
+        return []
+
+    relationships = get_dependents(archive, path)
+    images = []
+    for rel in relationships.find(SpreadsheetDrawing._rel_type):
+        _, drawing_images = find_images(archive, rel.target)
+        images.extend(drawing_images)
+    return images
 
 
 def _extract_images_from_worksheet(
@@ -171,10 +238,12 @@ def _extract_images_from_worksheet(
     """
     images: list[tuple[int, DataBlock]] = []
 
-    if not (hasattr(worksheet, "_images") and worksheet._images):
-        return images
-
-    for img in worksheet._images:
+    sheet_images = (
+        _read_sheet_images(worksheet)
+        if worksheet.parent.read_only
+        else worksheet._images
+    )
+    for img in sheet_images:
         try:
             row_index = 0
             if hasattr(img, "anchor") and hasattr(img.anchor, "_from"):
@@ -202,17 +271,63 @@ def _extract_images_from_worksheet(
     return images
 
 
+def _sheet_is_visible(excel_file: Any, sheet_name: str) -> bool:
+    """Return whether a worksheet is visible in the workbook.
+
+    Both Excel engines that pandas may use are supported: openpyxl
+    exposes ``sheet_state`` (``"visible"``, ``"hidden"`` or
+    ``"veryHidden"``) on ``.xlsx`` worksheets, and xlrd exposes a
+    numeric ``visibility`` (``0`` means visible) on ``.xls`` sheets.
+
+    Args:
+        excel_file (`pandas.ExcelFile`):
+            The open Excel file whose ``book`` holds the worksheets.
+        sheet_name (`str`):
+            Name of the worksheet to inspect.
+
+    Returns:
+        `bool`:
+            ``True`` when the worksheet is visible, or when its
+            visibility cannot be determined so that content is never
+            dropped by accident.
+    """
+    book = getattr(excel_file, "book", None)
+    if book is None:
+        return True
+
+    try:
+        if hasattr(book, "sheetnames"):
+            # openpyxl workbook.
+            state = getattr(book[sheet_name], "sheet_state", "visible")
+            return state == "visible"
+        if hasattr(book, "sheet_by_name"):
+            # xlrd book.
+            return book.sheet_by_name(sheet_name).visibility == 0
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(
+            "Failed to read the visibility of sheet '%s': %s",
+            sheet_name,
+            e,
+        )
+    return True
+
+
 class ExcelParser(ParserBase):
-    """Parser for Excel ``.xlsx`` / ``.xls`` files.
+    """Parser for Excel ``.xlsx``, ``.xlsm`` and ``.xls`` files.
 
     Each sheet is scanned for tabular data and (optionally) images.
     Tables are rendered as Markdown pipe-tables or JSON arrays; images
     are emitted as standalone :class:`DataBlock` sections, including on
     sheets without cell values. Header-only tables are preserved.
+    Workbook macros are not executed.
 
     When ``separate_sheet=True`` each sheet becomes a batch of
     sections that never intermix with other sheets, making it possible
     for a downstream chunker to keep sheets apart.
+
+    When ``visible_sheets_only=True`` hidden and very hidden
+    worksheets are skipped, so only the sheets a reader sees in the
+    workbook are indexed.
 
     .. note:: The table content can be extracted in Markdown or JSON format.
 
@@ -232,15 +347,12 @@ class ExcelParser(ParserBase):
             {"A2": "Alice", "B2": "25", "C2": "New York"}
     """
 
-    supported_media_types: list[str] = [
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.ms-excel",
-    ]
+    supported_media_types: list[str] = list(EXCEL_MEDIA_TYPES.values())
 
     @classmethod
     def supported_extensions(cls) -> list[str]:
-        """Return ``[".xlsx", ".xls"]``."""
-        return [".xls", ".xlsx"]
+        """Return the supported Excel file extensions."""
+        return sorted(EXCEL_MEDIA_TYPES)
 
     def __init__(
         self,
@@ -249,6 +361,7 @@ class ExcelParser(ParserBase):
         include_image: bool = False,
         separate_sheet: bool = False,
         table_format: Literal["markdown", "json"] = "markdown",
+        visible_sheets_only: bool = False,
     ) -> None:
         """Initialize the Excel parser.
 
@@ -267,6 +380,9 @@ class ExcelParser(ParserBase):
             table_format (`Literal["markdown", "json"]``, defaults to
                 ``"markdown"``):
                 How to render tables.
+            visible_sheets_only (`bool`, defaults to ``False``):
+                If ``True``, skip hidden and very hidden worksheets
+                instead of indexing every worksheet.
 
         Raises:
             `ValueError`: If ``table_format`` is not ``"markdown"``
@@ -282,6 +398,7 @@ class ExcelParser(ParserBase):
         self.include_image = include_image
         self.separate_sheet = separate_sheet
         self.table_format = table_format
+        self.visible_sheets_only = visible_sheets_only
 
     async def parse(
         self,
@@ -300,7 +417,9 @@ class ExcelParser(ParserBase):
 
         Returns:
             `list[Section]`:
-                Sections in sheet order.  When ``separate_sheet=True``,
+                Sections in sheet order; hidden worksheets are
+                skipped when ``visible_sheets_only=True``.  When
+                ``separate_sheet=True``,
                 text sections carry ``{"sheet": "<name>"}`` metadata
                 and image sections add
                 ``{"media_type": "image/..."}``.  When
@@ -335,7 +454,14 @@ class ExcelParser(ParserBase):
 
         workbook = None
         try:
-            if self.include_image:
+            if (
+                self.include_image
+                and self.visible_sheets_only
+                and excel_file.engine == "openpyxl"
+            ):
+                # A second, eager load would read hidden drawings too.
+                workbook = excel_file.book
+            elif self.include_image:
                 try:
                     from openpyxl import load_workbook
 
@@ -353,6 +479,11 @@ class ExcelParser(ParserBase):
             sections: list[Section] = []
 
             for sheet_name in excel_file.sheet_names:
+                if self.visible_sheets_only and not _sheet_is_visible(
+                    excel_file,
+                    sheet_name,
+                ):
+                    continue
                 sheet_sections = self._parse_sheet(
                     excel_file,
                     sheet_name,
@@ -366,7 +497,7 @@ class ExcelParser(ParserBase):
 
             return sections
         finally:
-            if workbook is not None:
+            if workbook is not None and workbook is not excel_file.book:
                 workbook.close()
             excel_file.close()
 
@@ -382,11 +513,14 @@ class ExcelParser(ParserBase):
         workbook: Any = None,
     ) -> list[Section]:
         """Parse a single sheet and return its sections."""
+        import pandas as pd
+
         sheet_sections: list[Section] = []
 
         try:
             # Keep cell text as-is instead of letting pandas infer types or NAs
-            df = excel_file.parse(
+            df = pd.read_excel(
+                excel_file,
                 sheet_name=sheet_name,
                 header=None,
                 dtype=object,
@@ -400,14 +534,13 @@ class ExcelParser(ParserBase):
         # Keep the first row as cell data: pandas column labels would rename
         # duplicate headers and replace blank headers with "Unnamed: ...".
         if not df.empty:
-            # Pandas turns native Excel error cells into NaN.  Copy the
-            # stored error text back before those NaNs are rendered as
-            # blanks.  Other missing cells stay empty.
+            # Restore errors and distinct boolean/numeric cell values
+            # before rendering. Other missing cells stay empty.
             try:
-                _restore_native_excel_errors(df, excel_file, sheet_name)
+                _restore_native_excel_values(df, excel_file, sheet_name)
             except Exception as e:
                 logger.warning(
-                    "Failed to restore native Excel errors in sheet '%s': "
+                    "Failed to restore native Excel values in sheet '%s': "
                     "%s",
                     sheet_name,
                     e,

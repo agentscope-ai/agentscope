@@ -34,6 +34,7 @@ from agentscope.app._router._schema._voice_profile import (
 from agentscope.app._service._tts_model import (
     _validate_voice_binding,
     _config_error_detail,
+    build_reply_tts_model,
     get_tts_model,
     validate_tts_model_config,
 )
@@ -72,7 +73,7 @@ class _DemoVoiceCloningClient(VoiceCloningClientBase):
 
         name: str
 
-    async def create_voice(
+    async def create_voice(  # pylint: disable=unused-argument
         self,
         audio: bytes | None = None,
         *,
@@ -506,6 +507,49 @@ class TestVoiceProfileTenantIsolation(IsolatedAsyncioTestCase):
             "profile-b",
         )
 
+    async def test_saved_voice_rechecks_profile_and_credential(self) -> None:
+        """Saved voices require current profile and credential access."""
+        config = _custom_config()
+        for denied in ("profile", "revoked", "shared"):
+            with self.subTest(denied=denied):
+                storage = AsyncMock()
+                access = AsyncMock()
+                storage.get_voice_profile.return_value = (
+                    None
+                    if denied == "profile"
+                    else _profile(credential_id="new")
+                )
+                credential = access.resolve_credential
+                if denied == "revoked":
+                    credential.side_effect = HTTPException(403)
+                elif denied == "shared":
+                    credential.return_value = CredentialRecord(
+                        id="credential-a",
+                        user_id="other",
+                        data={"type": "openai_credential", "api_key": "test"},
+                    )
+                self.assertEqual(
+                    await build_reply_tts_model(
+                        "user-a",
+                        config,
+                        access,
+                        storage,
+                        use_snapshot=True,
+                    ),
+                    (config, None),
+                )
+                storage.get_voice_profile.assert_awaited_once_with(
+                    "user-a",
+                    "profile-a",
+                )
+                if denied == "profile":
+                    credential.assert_not_awaited()
+                else:
+                    credential.assert_awaited_once_with(
+                        "user-a",
+                        "credential-a",
+                    )
+
     async def test_shared_credential_is_rejected_for_custom_voice(
         self,
     ) -> None:
@@ -657,7 +701,9 @@ class TestMiniMaxSharedPresets(IsolatedAsyncioTestCase):
             "male-qn-qingse",
             "English_Graceful_Lady",
         ]
-        for card in MiniMaxTTSModel.list_models():
+        cards = MiniMaxTTSModel.list_models()
+        self.assertTrue(cards)
+        for card in cards:
             for user in ("owner", "viewer"):
                 for voice in voices:
                     with self.subTest(model=card.name, user=user, voice=voice):
@@ -701,7 +747,9 @@ class TestMiniMaxSharedPresets(IsolatedAsyncioTestCase):
                 "api_key": "test",
             },
         )
-        for card in MiniMaxTTSModel.list_models():
+        cards = MiniMaxTTSModel.list_models()
+        self.assertTrue(cards)
+        for card in cards:
             with self.subTest(model=card.name):
                 config = TTSModelConfig(
                     type="minimax_credential",
@@ -1322,7 +1370,7 @@ class TestOpenAIVoiceRequestConfig(IsolatedAsyncioTestCase):
                         },
                     )
                     with (
-                        patch.dict("os.environ", environment, clear=True),
+                        patch("os.environ", environment),
                         patch(
                             "agentscope.tts._voice_utils.httpx.AsyncClient",
                         ) as client,

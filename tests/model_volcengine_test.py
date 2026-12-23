@@ -67,7 +67,9 @@ def _mock_completion(
         msg.tool_calls = tc_mocks
 
     choice = MagicMock()
+    choice.index = 0
     choice.message = msg
+    choice.finish_reason = "tool_calls" if tool_calls else "stop"
 
     resp = MagicMock()
     resp.id = response_id
@@ -85,6 +87,7 @@ def _make_stream_chunk(
     response_id: str = "volcengine-1",
     usage: dict | None = None,
     has_choices: bool = True,
+    finish_reason: str | None = None,
 ) -> MagicMock:
     """Build a single mock streaming chunk."""
     chunk = MagicMock()
@@ -107,6 +110,8 @@ def _make_stream_chunk(
         delta.reasoning_content = delta_reasoning
         delta.tool_calls = tool_calls
         choice = MagicMock()
+        choice.finish_reason = finish_reason
+        choice.index = 0
         choice.delta = delta
         chunk.choices = [choice]
     else:
@@ -314,7 +319,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
         chunks = [
             _make_stream_chunk(delta_text="Hello"),
             _make_stream_chunk(delta_text=" world"),
-            _make_stream_chunk(delta_text="!"),
+            _make_stream_chunk(delta_text="!", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 3},
@@ -375,7 +380,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
             _make_stream_chunk(delta_reasoning="Think"),
             _make_stream_chunk(delta_reasoning="ing..."),
             _make_stream_chunk(delta_text="Answer"),
-            _make_stream_chunk(delta_text=" here."),
+            _make_stream_chunk(delta_text=" here.", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 8},
@@ -464,6 +469,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
                 tool_calls=[
                     _make_tool_call_delta(0, None, None, 'ty":"BJ"}'),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -532,6 +538,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
                         '{"q":"weather"}',
                     ),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -607,7 +614,7 @@ class TestVolcengineStream(IsolatedAsyncioTestCase):
     ) -> None:
         """Usage information is captured and present in final response."""
         chunks = [
-            _make_stream_chunk(delta_text="Hi"),
+            _make_stream_chunk(delta_text="Hi", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={
@@ -667,10 +674,42 @@ class TestVolcengineModelParameters(unittest.TestCase):
         )
         self.assertEqual(model.parameters.reasoning_effort, "high")
 
+        params = VolcengineChatModel.Parameters(reasoning_effort="max")
+        self.assertEqual(params.reasoning_effort, "max")
         with self.assertRaises(ValueError):
             VolcengineChatModel.Parameters.model_validate(
-                {"reasoning_effort": "max"},
+                {"reasoning_effort": "invalid"},
             )
+
+    def test_december_cards(self) -> None:
+        """Check effective effort levels, media, and Ark token limits."""
+        turbo = (
+            "doubao-seed-evolving",
+            "doubao-seed-2-2-turbo-261215",
+            "coze-2-2-turbo-261215",
+        )
+        flash = (
+            "deepseek-v4-1-flash-261214",
+            "deepseek-v4-1-flash-economy-261214",
+        )
+        actual = {}
+        for card in VolcengineChatModel.list_models():
+            if card.name in turbo + flash:
+                fields = card.parameter_schema["properties"]
+                actual[card.name] = (
+                    card.context_size,
+                    card.output_size,
+                    "audio/wav" in card.input_types,
+                    fields["reasoning_effort"]["anyOf"][0]["enum"],
+                )
+        levels = ["low", "high", "max"]
+        self.assertEqual(
+            actual,
+            {
+                **{key: (1024000, 256000, True, levels) for key in turbo},
+                **{key: (1024000, 384000, False, levels) for key in flash},
+            },
+        )
 
     def test_verified_model_card(self) -> None:
         """The versioned model ID is discoverable with Ark capabilities."""
