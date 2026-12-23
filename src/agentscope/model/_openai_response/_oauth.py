@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Request and tool constraints specific to ChatGPT plan usage."""
+from collections.abc import Callable
 from contextlib import aclosing
 import os
 from typing import Any, AsyncGenerator
@@ -37,9 +38,15 @@ def client_for(
     return client
 
 
+class TemporaryFailure(ModelGenerationError):
+    """Only the model may retry this pre-stream failure."""
+
+
 def failure(
     reason: str,
     request_id: str | None = None,
+    *,
+    temporary: bool = False,
 ) -> ModelGenerationError:
     """Block billing fallback and avoid echoing upstream response bodies."""
     message = f"ChatGPT request failed ({reason})."
@@ -47,7 +54,8 @@ def failure(
         message += " Check https://chatgpt.com/settings/usage."
     elif reason in {"oauth_session_PermissionError", "http_401"}:
         message += " Sign in again and authorize ChatGPT plan usage."
-    return ModelGenerationError(
+    error = TemporaryFailure if temporary else ModelGenerationError
+    return error(
         message,
         provider="openai",
         reason=reason,
@@ -56,26 +64,45 @@ def failure(
     )
 
 
-class TemporaryFailure(RuntimeError):
-    """A sanitized pre-stream failure for the model's retry budget."""
+def _blocked(error: ContentBlockedError) -> ContentBlockedError:
+    """Keep policy metadata while discarding the upstream message."""
+    blocked = ContentBlockedError(
+        "ChatGPT blocked the response.",
+        phase=error.phase,
+        provider=error.provider,
+        original_code=error.original_code,
+        request_id=error.request_id,
+        partial_output=error.partial_output,
+        requires_review=error.requires_review,
+    )
+    blocked.allow_agent_recovery = False
+    return blocked
 
 
-async def create(client: openai.AsyncOpenAI, body: dict) -> Any:
+async def create(
+    client: openai.AsyncOpenAI,
+    body: dict,
+    normalize: Callable[[Exception], Exception],
+) -> Any:
     """Let the shared model retry only unambiguous transient errors."""
     try:
         return await client.responses.create(**body)
     except openai.APIStatusError as exc:
+        normalized = normalize(exc)
+        if isinstance(normalized, ContentBlockedError):
+            raise _blocked(normalized) from None
         reason = exc.code or f"http_{exc.status_code}"
-        if exc.status_code == 503:
-            raise TemporaryFailure(reason) from None
-        raise failure(reason, exc.request_id) from None
+        raise failure(
+            reason,
+            exc.request_id,
+            temporary=exc.status_code == 503,
+        ) from None
     except openai.APIConnectionError as exc:
-        if isinstance(
+        temporary = isinstance(
             exc.__cause__,
             (httpx.ConnectError, httpx.ConnectTimeout),
-        ):
-            raise TemporaryFailure("connection_failed") from None
-        raise failure("connection_failed") from None
+        )
+        raise failure("connection_failed", temporary=temporary) from None
     except Exception as exc:
         raise failure(f"oauth_session_{type(exc).__name__}") from None
     finally:
@@ -93,8 +120,8 @@ async def guarded(
             async for chunk in stream:
                 emitted |= bool(chunk.content)
                 yield chunk
-    except ContentBlockedError:
-        raise
+    except ContentBlockedError as exc:
+        raise _blocked(exc) from None
     except ModelGenerationError as exc:
         error = failure(exc.reason or "failed", exc.request_id)
         error.partial_output = emitted or exc.partial_output
@@ -217,13 +244,15 @@ class ToolPolicy:
         if complete:
             self._confirm(item.id, item.arguments or "{}")
 
-    def finish(self, output: list) -> None:
-        """Require a complete, unique final snapshot of all requested calls."""
+    def finish(self, output: list, *, complete: bool) -> None:
+        """Check identities on every snapshot, allowing truncated arguments."""
         calls = [item for item in output if item.type == "function_call"]
         for item in calls:
-            self._check_item(item, complete=True)
+            self._check_item(item, complete=complete)
         if len({item.call_id for item in calls}) != len(calls):
             raise failure("duplicate_tool_call")
+        if not complete:
+            return
         if (
             len(calls) != len(self._calls)
             or self._arguments.keys() != self._calls.keys()

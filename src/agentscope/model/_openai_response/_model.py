@@ -355,8 +355,6 @@ class OpenAIResponseModel(ChatModelBase):
         import openai
 
         if isinstance(credential, OpenAIOAuthCredential):
-            # Subscription calls cannot cross a billing boundary on failure.
-            self.allow_agent_recovery = False
             self.client = _oauth.client_for(credential, self.client_kwargs)
         else:
             self.client = openai.AsyncClient(
@@ -445,7 +443,12 @@ class OpenAIResponseModel(ChatModelBase):
         oauth = isinstance(self.credential, OpenAIOAuthCredential)
         if oauth:
             _oauth.check_inputs(messages)
-        formatted_messages = await self.formatter.format(messages)
+        try:
+            formatted_messages = await self.formatter.format(messages)
+        except Exception:
+            if oauth:
+                raise _oauth.failure("invalid_input") from None
+            raise
 
         api_kwargs: dict[str, Any] = {
             "model": model_name,
@@ -480,16 +483,20 @@ class OpenAIResponseModel(ChatModelBase):
         )
 
         if oauth:
-            _oauth.prepare(api_kwargs, generate_kwargs)
             try:
+                _oauth.prepare(api_kwargs, generate_kwargs)
                 self._validate_tool_choice(tool_choice, tools)
                 functions, _ = self._format_tools(tools, None)
-            except (ValueError, KeyError) as exc:
-                raise _oauth.failure("invalid_tool_choice") from exc
-            policy = _oauth.ToolPolicy(functions or [], tool_choice)
+                policy = _oauth.ToolPolicy(functions or [], tool_choice)
+            except (ValueError, KeyError, TypeError):
+                raise _oauth.failure("invalid_tool_choice") from None
             policy.apply(api_kwargs)
             started = datetime.now()
-            response = await _oauth.create(self.client, api_kwargs)
+            response = await _oauth.create(
+                self.client,
+                api_kwargs,
+                self._normalize_exception,
+            )
             chunks = _oauth.guarded(
                 self._parse_stream_response(started, response, policy),
             )
@@ -568,8 +575,11 @@ class OpenAIResponseModel(ChatModelBase):
                     request=stream.response.request,
                     body=error.model_dump() if error else None,
                 )
-            if policy and reason == FinishedReason.COMPLETED:
-                policy.finish(event.response.output or [])
+            if policy:
+                policy.finish(
+                    event.response.output or [],
+                    complete=reason == FinishedReason.COMPLETED,
+                )
             return reason
 
         def append_pending_calls(

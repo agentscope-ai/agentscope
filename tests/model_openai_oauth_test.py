@@ -3,6 +3,7 @@
 """Exercise ChatGPT plan inference through the actual SDK and mock HTTP."""
 import json
 import os
+from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
@@ -10,9 +11,14 @@ import httpx
 
 from agentscope.agent import Agent, ModelConfig
 from agentscope.credential import OpenAICredential, OpenAIOAuthCredential
-from agentscope.exception import ContentBlockedError, ModelGenerationError
+from agentscope.exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from agentscope.message import Base64Source, DataBlock, SystemMsg, UserMsg
-from agentscope.model import OpenAIResponseModel
+from agentscope.middleware import MiddlewareBase
+from agentscope.model import ChatResponse, FinishedReason, OpenAIResponseModel
 from agentscope.tool import FunctionTool, ToolChoice, Toolkit
 
 
@@ -31,6 +37,19 @@ def _completed(*tools: dict) -> dict:
         "response": {
             "id": "resp_1",
             "status": "completed",
+            "output": list(tools),
+            "error": None,
+        },
+    }
+
+
+def _incomplete(reason: str, *tools: dict) -> dict:
+    return {
+        "type": "response.incomplete",
+        "response": {
+            "id": "resp_1",
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
             "output": list(tools),
             "error": None,
         },
@@ -59,7 +78,7 @@ _TOOL: dict = {
 _LIMIT = "subscription_sharing_usage_limit_exceeded"
 
 
-class OAuthModelTest(IsolatedAsyncioTestCase):
+class _OAuthTestCase(IsolatedAsyncioTestCase):
     """Intercept only transport, preserving SDK serialization and parsing."""
 
     def setUp(self) -> None:
@@ -101,6 +120,10 @@ class OAuthModelTest(IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(model.client.close)
         return model
+
+
+class OAuthModelTest(_OAuthTestCase):
+    """Check request formatting, account discovery and tool streams."""
 
     async def test_request(self) -> None:
         """Check body, origin and authorization for both output modes."""
@@ -309,6 +332,56 @@ class OAuthModelTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_incomplete_tool_policy(self) -> None:
+        """Reject unauthorized calls before any terminal delta is visible."""
+        for streaming in (True, False):
+            model = self.model(streaming)
+            for reason in ("max_output_tokens", "content_filter"):
+                for mode, item in (
+                    ("none", _CALL),
+                    ("auto", {**_CALL, "namespace": "other"}),
+                    ("auto", {**_CALL, "name": "unknown"}),
+                    ("auto", {**_CALL, "call_id": ""}),
+                ):
+                    self.queue.append(_events(_incomplete(reason, item)))
+                    with self.subTest(
+                        streaming=streaming,
+                        reason=reason,
+                        item=item,
+                    ), self.assertRaisesRegex(
+                        ModelGenerationError,
+                        "unexpected_tool_call",
+                    ):
+                        result = await model(
+                            [],
+                            tools=[_TOOL],
+                            tool_choice=ToolChoice(mode=mode),
+                        )
+                        if streaming:
+                            await anext(result)
+
+    async def test_truncated_tool_identity(self) -> None:
+        """Keep valid partial arguments but reject changed call IDs."""
+        model = self.model()
+        partial = {**_CALL, "arguments": "{", "status": "incomplete"}
+        self.queue.append(_events(_incomplete("max_output_tokens", partial)))
+        result = await model([], tools=[_TOOL])
+        self.assertEqual(
+            (
+                result.finished_reason,
+                [(b.id, b.name, b.input) for b in result.content],
+            ),
+            (FinishedReason.LENGTH, [("call_1", "lookup", "{")]),
+        )
+        self.queue.append(
+            _events(
+                {"type": "response.output_item.added", "item": partial},
+                _incomplete("max_output_tokens", {**partial, "call_id": "x"}),
+            ),
+        )
+        with self.assertRaisesRegex(ModelGenerationError, "inconsistent_tool"):
+            await model([], tools=[_TOOL])
+
     async def test_conflicting_arguments(self) -> None:
         """Conflicting deltas and snapshots invalidate the entire batch."""
         executed = []
@@ -378,6 +451,122 @@ class OAuthModelTest(IsolatedAsyncioTestCase):
             "inconsistent_tool_arguments",
         ):
             await self.model()([], tools=[_TOOL])
+
+
+class OAuthRecoveryTest(_OAuthTestCase):
+    """Check authentication, model retries and agent recovery."""
+
+    async def test_routed_billing_boundary(self) -> None:
+        """A middleware-selected model owns its recovery permissions."""
+        primary = OpenAIResponseModel(OpenAICredential(api_key="x"), "key")
+        fallback = OpenAIResponseModel(OpenAICredential(api_key="x"), "paid")
+        self.addAsyncCleanup(primary.client.close)
+        self.addAsyncCleanup(fallback.client.close)
+        paid = AsyncMock(return_value=ChatResponse(content=[], is_last=True))
+        self.enterContext(patch.object(fallback, "_call_api", paid))
+        model = self.model()
+        model.max_retries = 1
+        model.raise_on_refusal = True
+
+        class Route(MiddlewareBase):
+            """Route the primary only, leaving any fallback observable."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> Any:
+                if input_kwargs["current_model"] is primary:
+                    return await next_handler(current_model=model)
+                return await next_handler()
+
+        agent = Agent(
+            name="test",
+            system_prompt="",
+            model=primary,
+            middlewares=[Route()],
+            model_config=ModelConfig(max_retries=0, fallback_model=fallback),
+        )
+        for streaming in (True, False):
+            model.stream = streaming
+            self.queue.extend(httpx.Response(503, json={}) for _ in range(2))
+            with self.subTest(streaming=streaming):
+                with self.assertRaises(ModelGenerationError) as caught:
+                    await agent._call_model(messages=[], tools=[])
+                error = caught.exception
+                self.assertEqual(
+                    (error.reason, error.retryable, error.fallback_allowed),
+                    ("http_503", False, False),
+                )
+        self.queue.append(
+            _events({"type": "response.refusal.delta", "delta": "no"}),
+        )
+        with self.assertRaises(ContentBlockedError) as blocked:
+            await agent._call_model(messages=[], tools=[])
+        self.assertFalse(blocked.exception.requires_review)
+        with patch.object(
+            type(model.formatter),
+            "format",
+            side_effect=ValueError("bad input"),
+        ), self.assertRaises(ModelGenerationError):
+            await agent._call_model(messages=[], tools=[])
+        self.assertEqual((len(self.requests), paid.await_count), (5, 0))
+
+    async def test_content_filter_normalization(self) -> None:
+        """Preserve policy metadata without forwarding provider messages."""
+        code = "misalignment_policy_violation"
+        error = {"code": code, "message": "private detail"}
+        model = self.model()
+        model.raise_on_content_filter = True
+        self.queue.extend(
+            [
+                httpx.Response(
+                    400,
+                    json={"error": error},
+                    headers={"x-request-id": "req_1"},
+                ),
+                _events(
+                    {
+                        "type": "response.failed",
+                        "response": {
+                            "id": "req_1",
+                            "status": "failed",
+                            "error": error,
+                        },
+                    },
+                ),
+            ],
+        )
+        for source in ("http", "sse"):
+            with self.subTest(source=source):
+                with self.assertRaises(ContentBlockedError) as caught:
+                    await model([])
+                exc = caught.exception
+                self.assertEqual(
+                    (
+                        exc.phase,
+                        exc.provider,
+                        exc.original_code,
+                        exc.request_id,
+                        exc.requires_review,
+                        exc.partial_output,
+                    ),
+                    (
+                        ContentBlockedPhase.UNKNOWN,
+                        "openai",
+                        code,
+                        "req_1",
+                        True,
+                        False,
+                    ),
+                )
+                self.assertNotIn("private detail", str(exc))
+        model.raise_on_content_filter = False
+        self.queue.append(httpx.Response(400, json={"error": error}))
+        with self.assertRaises(ModelGenerationError) as disabled:
+            await model([])
+        self.assertFalse(disabled.exception.fallback_allowed)
 
     async def test_refusal_never_replays(self) -> None:
         """A refusal must not retry or switch to a paid model."""
@@ -532,10 +721,18 @@ class OAuthModelTest(IsolatedAsyncioTestCase):
             model_config=ModelConfig(max_retries=2, fallback_model=fallback),
         )
         self.queue.extend(httpx.Response(503, json={}) for _ in range(2))
-        with self.assertRaisesRegex(RuntimeError, "http_503"):
+        with self.assertRaisesRegex(ModelGenerationError, "http_503"):
             await agent._call_model(messages=[], tools=[])
         self.assertEqual(len(self.requests), 2)
         fallback.client.responses.create.assert_not_awaited()
+        self.queue.extend(httpx.Response(503, json={}) for _ in range(2))
+        with self.assertRaises(ModelGenerationError) as caught:
+            await model.generate_structured_output(
+                [UserMsg("user", "answer")],
+                {"type": "object"},
+            )
+        self.assertFalse(caught.exception.fallback_allowed)
+        self.assertEqual(len(self.requests), 4)
 
     async def test_retry_and_incomplete_stream(self) -> None:
         """Retry a temporary 503, but never replay a stream."""

@@ -162,7 +162,7 @@ else:
 def _should_stop_compression(error: Exception) -> bool:
     """Protect history when a summary request cannot be replayed."""
     if isinstance(error, ContentBlockedError):
-        return error.partial_output or error.requires_review
+        return not error.can_recover
     if isinstance(error, _IncompleteStructuredOutputError):
         return True
     return (
@@ -4298,8 +4298,6 @@ class Agent:
                         return self._observe_model_stream(result, model)
                     return result
                 except Exception as e:
-                    if not getattr(model, "allow_agent_recovery", True):
-                        raise
                     last_exception = e
                     if isinstance(e, ModelGenerationError):
                         can_retry = (
@@ -4316,7 +4314,7 @@ class Agent:
                         # Custom models or middleware may consume a stream
                         # before returning. Honor any reported output rather
                         # than replaying a partially delivered response.
-                        if e.partial_output or e.requires_review:
+                        if not e.can_recover:
                             raise
                         if e.phase != ContentBlockedPhase.OUTPUT:
                             message = (
