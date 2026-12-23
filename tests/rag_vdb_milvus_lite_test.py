@@ -759,6 +759,56 @@ class MilvusReadLoadsCollectionTest(IsolatedAsyncioTestCase):
                 )
                 get_client.assert_not_called()
 
+    async def test_nonfinite_filter_is_rejected_before_connecting(
+        self,
+    ) -> None:
+        """Non-finite float filters fail before creating or loading."""
+        bad_scopes = [
+            {"confidence": float("nan")},
+            {"confidence": float("inf")},
+            {"confidence": float("-inf")},
+            {"confidence": {"max": float("inf")}},
+            {"confidence": [0.5, float("nan")]},
+        ]
+
+        async def _assert_rejected(scope: dict) -> None:
+            calls = {
+                "search": lambda: self.store.search(
+                    "kb_1",
+                    [1.0, 0.0],
+                    metadata_filter=scope,
+                ),
+                "list_documents": lambda: self.store.list_documents(
+                    "kb_1",
+                    metadata_filter=scope,
+                ),
+                "list_chunks": lambda: self.store.list_chunks(
+                    "kb_1",
+                    "doc-1",
+                    metadata_filter=scope,
+                ),
+                "delete": lambda: self.store.delete(
+                    "kb_1",
+                    "doc-1",
+                    metadata_filter=scope,
+                ),
+            }
+            for name, call_store in calls.items():
+                with self.subTest(method=name, scope=scope), patch.object(
+                    self.store,
+                    "get_client",
+                    side_effect=AssertionError("must not connect to Milvus"),
+                ) as get_client:
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "finite.*'confidence'",
+                    ):
+                        await call_store()
+                    get_client.assert_not_called()
+
+        for scope in bad_scopes:
+            await _assert_rejected(scope)
+
     async def test_search_loads_collection_first(self) -> None:
         """search() loads the collection before issuing the search."""
         self.client.search.return_value = [[]]

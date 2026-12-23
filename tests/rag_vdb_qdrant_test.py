@@ -763,7 +763,13 @@ class QdrantStoreTest(IsolatedAsyncioTestCase):
     async def test_nonfinite_metadata_filter(self) -> None:
         """Reject non-finite floats instead of widening a query."""
         await self.store.create_collection("kb-1", dimensions=3)
-        for value in [float("nan"), float("inf"), float("-inf")]:
+        for value in [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            {"max": float("inf")},
+            [0.5, float("nan")],
+        ]:
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, "finite"):
                     await self.store.search(
