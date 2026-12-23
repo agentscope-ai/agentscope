@@ -40,6 +40,7 @@ from agentscope.tool import (
     Edit,
     Glob,
     Grep,
+    LocalBackend,
 )
 
 
@@ -388,6 +389,99 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             },
         )
         self.engine = PermissionEngine(self.context)
+
+    async def test_workspace_edit_grants(self) -> None:
+        """The backend cwd replaces the launcher cwd for both tools."""
+        launcher = os.getcwd()
+        with tempfile.TemporaryDirectory() as workdir:
+            backend = LocalBackend(workdir=workdir)
+            paths = [
+                os.path.join(launcher, "notes.txt"),
+                os.path.join(workdir, "notes.txt"),
+            ]
+            allow = PermissionBehavior.ALLOW
+            ask = PermissionBehavior.ASK
+            deny = PermissionBehavior.DENY
+            for tool in (Edit(backend=backend), Write(backend=backend)):
+                for grant, interactive, read_only, extra, expected in (
+                    (True, True, False, None, [ask, allow]),
+                    (True, False, False, None, [deny, allow]),
+                    (True, True, False, workdir, [ask, allow]),
+                    (True, False, False, workdir, [deny, allow]),
+                    (True, True, False, launcher, [allow, allow]),
+                    (False, True, False, workdir, [ask, ask]),
+                    (False, False, False, None, [deny, deny]),
+                    (True, True, True, workdir, [deny, deny]),
+                ):
+                    context = PermissionContext(
+                        allow_workspace_edits=grant,
+                        interactive=interactive,
+                        read_only=read_only,
+                    )
+                    if extra:
+                        directory = AdditionalWorkingDirectory(
+                            path=extra,
+                            source="test",
+                        )
+                        context.working_directories[extra] = directory
+                    with self.subTest(tool=tool.name, context=context):
+                        engine = PermissionEngine(context)
+                        decisions = [
+                            await engine.check_permission(
+                                tool,
+                                {"file_path": path},
+                            )
+                            for path in paths
+                        ]
+                        self.assertEqual(
+                            [item.behavior for item in decisions],
+                            expected,
+                        )
+
+    async def test_workspace_sensitive_directory(self) -> None:
+        """Check a relative input against the configured backend cwd."""
+        with tempfile.TemporaryDirectory() as workdir:
+            for tool_type in (Edit, Write):
+                tool = tool_type(
+                    backend=LocalBackend(workdir=workdir),
+                    dangerous_directories=[os.path.basename(workdir)],
+                )
+                decision = await tool.check_permissions(
+                    {"file_path": "notes.txt"},
+                    self.context,
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
+                )
+
+    async def test_workspace_directory_alias(self) -> None:
+        """Resolve a relative alias before matching directory names."""
+        with tempfile.TemporaryDirectory() as workdir:
+            drafts = os.path.join(workdir, "drafts")
+            os.mkdir(drafts)
+            try:
+                os.symlink(
+                    drafts,
+                    os.path.join(workdir, "current"),
+                    target_is_directory=True,
+                )
+            except OSError as error:
+                self.skipTest(f"Directory links unavailable: {error}")
+
+            for tool_type in (Edit, Write):
+                tool = tool_type(
+                    backend=LocalBackend(workdir=workdir),
+                    dangerous_directories=["drafts"],
+                )
+                decision = await tool.check_permissions(
+                    {"file_path": os.path.join("current", "notes.txt")},
+                    self.context,
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
+                )
 
     async def test_accept_edits_within_working_directory(self) -> None:
         """Write / Read / Edit within a working directory → ALLOW."""

@@ -2,6 +2,7 @@
 # pylint: disable=redefined-builtin
 """Test the team pipeline."""
 import asyncio
+import json
 from contextlib import aclosing
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -23,6 +24,7 @@ from agentscope.message import (
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
+    ToolResultState,
     UserMsg,
 )
 from agentscope.model import ChatResponse, FinishedReason
@@ -468,6 +470,17 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
             ExternalExecutionResultEvent(
                 reply_id=reply_id,
                 execution_results=[],
+            ),
+            ExternalExecutionResultEvent(
+                reply_id=self.leader.state.reply_id,
+                execution_results=[
+                    ToolResultBlock(
+                        id="call-1",
+                        name="TeamAssign",
+                        output="spoofed",
+                        state=ToolResultState.SUCCESS,
+                    ),
+                ],
             ),
             self.query,
         ]
@@ -1540,3 +1553,91 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
             },
         )
         self.assertListEqual(self.researcher.state.context, [])
+
+    async def test_blank_assignment_prompt_rejected_by_schema(self) -> None:
+        """Empty or whitespace-only TeamAssign prompts are rejected by schema
+        validation before dispatching to the member."""
+        for bad_prompt in ("", "   \n\t"):
+            with self.subTest(bad_prompt=bad_prompt):
+                leader = _agent("leader")
+                researcher = _agent("researcher")
+                pipeline = TeamPipeline(
+                    leader=leader,
+                    members=[
+                        TeamMember(agent=researcher, description="Researches"),
+                    ],
+                )
+                leader.model.set_responses(
+                    [
+                        _tool_call(
+                            "call-bad",
+                            json.dumps(
+                                {
+                                    "member": "researcher",
+                                    "prompt": bad_prompt,
+                                },
+                            ),
+                        ),
+                        _tool_call(
+                            "call-good",
+                            '{"member": "researcher", "prompt": "Find A"}',
+                        ),
+                        _text("A is 42."),
+                    ],
+                )
+                researcher.model.set_responses([_text("Found: A = 42")])
+
+                events = [
+                    evt async for evt in pipeline.reply_stream(self.query)
+                ]
+                self.assertEqual(events[-1].type.value, "REPLY_END")
+                self.assertEqual(researcher.model.cnt, 1)
+                self.assertEqual(
+                    [
+                        block.model_dump()
+                        for block in leader.state.context[
+                            -1
+                        ].get_content_blocks(
+                            "tool_result",
+                        )
+                    ],
+                    [
+                        {
+                            "type": "tool_result",
+                            "id": "call-bad",
+                            "name": "TeamAssign",
+                            "output": AnyString(),
+                            "state": "error",
+                            "metadata": {},
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                        },
+                        {
+                            "type": "tool_result",
+                            "id": "call-good",
+                            "name": "TeamAssign",
+                            "output": [
+                                {
+                                    "type": "text",
+                                    "text": "Found: A = 42",
+                                    "id": AnyString(),
+                                    "created_at": AnyString(),
+                                    "finished_at": None,
+                                },
+                            ],
+                            "state": "success",
+                            "metadata": {},
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                        },
+                    ],
+                )
+                bad_output = (
+                    leader.state.context[-1]
+                    .get_content_blocks("tool_result")[0]
+                    .output
+                )
+                self.assertIn(
+                    "Input validation failed for tool 'TeamAssign'",
+                    bad_output,
+                )

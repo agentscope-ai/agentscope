@@ -56,7 +56,13 @@ from ..permission._engine import ApprovalRecheck
 from ..permission._review import ReviewInstructions
 from ..permission.reviewer import ChatPermissionReviewer
 from ._utils import _apply_reply_end, _ToolCallBatch, Acting, Exit, Reasoning
-from ._utils import _resolve_timezone, _stream_through_middleware
+from ._utils import (
+    _ModelAttempts,
+    _model_retry_action,
+    _recover_model_stream,
+    _resolve_timezone,
+    _stream_through_middleware,
+)
 from .._logging import logger
 from .._utils._common import (
     _generate_id,
@@ -99,7 +105,6 @@ from ..exception._tool import ExternalToolUnavailableError
 from ..exception import (
     AgentOrientedException,
     ContentBlockedError,
-    ContentBlockedPhase,
     ModelGenerationError,
 )
 from ..exception._classification import _classify_error
@@ -4200,6 +4205,9 @@ class Agent:
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Perform model inference with retry logic and middleware support.
 
+        Request setup and recoverable generation failures before the first
+        stream chunk share the same retry budget for each model.
+
         Args:
             messages (`list[Msg]`):
                 The input messages to the model.
@@ -4214,6 +4222,22 @@ class Agent:
                 non-streaming models, or an async generator yielding
                 `ChatResponse` chunks for streaming models.
         """
+        attempts = self._model_attempts(messages, tools, tool_choice)
+        result = await anext(attempts)
+        if inspect.isasyncgen(result) and (
+            self.model_config.max_retries or self.model_config.fallback_model
+        ):
+            return _recover_model_stream(result, attempts)
+        await attempts.aclose()
+        return result
+
+    async def _model_attempts(
+        self,
+        messages: list[Msg],
+        tools: list[dict],
+        tool_choice: ToolChoice | None,
+    ) -> _ModelAttempts:
+        """Keep the current attempt open for a first-chunk failure."""
 
         def continuation_options(model: ChatModelBase) -> dict[str, bool]:
             # Structured replies use the agent's tool-based retry budget.
@@ -4299,56 +4323,22 @@ class Agent:
                         result = await execute_chain()
 
                     if inspect.isasyncgen(result):
-                        return self._observe_model_stream(result, model)
-                    return result
+                        result = self._observe_model_stream(result, model)
+                    yield result
+                    return
                 except Exception as e:
                     last_exception = e
-                    if isinstance(e, ModelGenerationError):
-                        can_retry = (
-                            e.retryable
-                            and attempt < self.model_config.max_retries
-                        )
-                        if e.partial_output or (
-                            not can_retry and not e.fallback_allowed
-                        ):
-                            raise
-                        if not can_retry:
-                            break
-                    if isinstance(e, ContentBlockedError):
-                        # Custom models or middleware may consume a stream
-                        # before returning. Honor any reported output rather
-                        # than replaying a partially delivered response.
-                        if e.partial_output or e.requires_review:
-                            raise
-                        if e.phase != ContentBlockedPhase.OUTPUT:
-                            message = (
-                                f"Model {model.model} blocked content for "
-                                f"agent {self.name}; skipping retries with "
-                                f"the same payload."
-                            )
-                            logger.warning(message)
-                            break
-                    # Only log a "Retrying" message when there's actually a
-                    # next attempt left for this model. When ``max_retries=0``
-                    # or the last retry has been used, the outer loop either
-                    # falls over to the fallback or raises.
-                    if attempt < self.model_config.max_retries:
-                        logger.warning(
-                            "Model %s call failed for agent %s. "
-                            "Retrying (%d/%d)...",
-                            model.model,
-                            self.name,
-                            attempt + 1,
-                            self.model_config.max_retries,
-                        )
-                    else:
-                        logger.warning(
-                            "Model %s exhausted all %d attempt(s) "
-                            "for agent %s.",
-                            model.model,
-                            self.model_config.max_retries + 1,
-                            self.name,
-                        )
+                    action = _model_retry_action(
+                        e,
+                        attempt=attempt,
+                        max_retries=self.model_config.max_retries,
+                        model_name=model.model,
+                        agent_name=self.name,
+                    )
+                    if action == "raise":
+                        raise
+                    if action == "fallback":
+                        break
 
         if last_exception:
             if isinstance(
@@ -4370,9 +4360,8 @@ class Agent:
         """Observe a returned model stream without replaying model calls.
 
         Yield chunks unchanged. Log and re-raise content-block errors that
-        occur during consumption. At this point
-        the agent's model-selection loop has returned, so this wrapper does
-        not retry or switch fallback models, even before the first chunk.
+        occur during consumption, even before the first chunk. The outer
+        retry loop handles eligible first-chunk generation failures.
         Always close the delegated stream when iteration exits, including
         on error or explicit closure of this wrapper.
         """
