@@ -4298,6 +4298,8 @@ class Agent:
                         return self._observe_model_stream(result, model)
                     return result
                 except Exception as e:
+                    if not getattr(model, "allow_agent_recovery", True):
+                        raise
                     last_exception = e
                     if isinstance(e, ModelGenerationError):
                         can_retry = (

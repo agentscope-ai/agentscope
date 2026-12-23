@@ -291,6 +291,20 @@ class _StreamAccumulator:
         self.finished_reason: FinishedReason = FinishedReason.COMPLETED
         """The finished reason to report in ``build``."""
 
+    @classmethod
+    async def collect(
+        cls,
+        chunks: AsyncIterator[ChatResponse],
+    ) -> ChatResponse:
+        """Return the explicit final response or combine raw deltas."""
+        result = cls()
+        async for chunk in chunks:
+            if chunk.is_last:
+                return chunk
+            result.append_chat_response(chunk)
+            result.id = chunk.id
+        return result.build()
+
     def append_chat_response(self, chat_response: ChatResponse) -> Self:
         """Collect one delta chunk in constant time per block.
 
