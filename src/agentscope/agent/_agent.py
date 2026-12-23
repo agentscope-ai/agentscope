@@ -56,7 +56,12 @@ from ..permission._engine import ApprovalRecheck
 from ..permission._review import ReviewInstructions
 from ..permission.reviewer import ChatPermissionReviewer
 from ._utils import _ToolCallBatch, Acting, Exit, Reasoning
-from ._utils import _resolve_timezone, _stream_through_middleware
+from ._utils import (
+    _ModelAttempts,
+    _recover_model_stream,
+    _resolve_timezone,
+    _stream_through_middleware,
+)
 from .._logging import logger
 from .._utils._common import (
     _generate_id,
@@ -4194,22 +4199,25 @@ class Agent:
         tools: list[dict],
         tool_choice: ToolChoice | None = None,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-        """Perform model inference with retry logic and middleware support.
-
-        Args:
-            messages (`list[Msg]`):
-                The input messages to the model.
-            tools (`list[dict]`):
-                The function schemas of the tools.
-            tool_choice (`ToolChoice | None`, optional):
-                The tool choice strategy for the model call.
-
-        Returns:
-            `ChatResponse | AsyncGenerator[ChatResponse, None]`:
-                The model response, which can be a `ChatResponse` for
-                non-streaming models, or an async generator yielding
-                `ChatResponse` chunks for streaming models.
+        """Apply middleware and share one retry budget across stream setup
+        and the first response chunk.
         """
+        attempts = self._model_attempts(messages, tools, tool_choice)
+        result = await anext(attempts)
+        if inspect.isasyncgen(result) and (
+            self.model_config.max_retries or self.model_config.fallback_model
+        ):
+            return _recover_model_stream(result, attempts)
+        await attempts.aclose()
+        return result
+
+    async def _model_attempts(
+        self,
+        messages: list[Msg],
+        tools: list[dict],
+        tool_choice: ToolChoice | None,
+    ) -> _ModelAttempts:
+        """Keep the current attempt open for a first-chunk failure."""
 
         def continuation_options(model: ChatModelBase) -> dict[str, bool]:
             # Structured replies use the agent's tool-based retry budget.
@@ -4295,8 +4303,9 @@ class Agent:
                         result = await execute_chain()
 
                     if inspect.isasyncgen(result):
-                        return self._observe_model_stream(result, model)
-                    return result
+                        result = self._observe_model_stream(result, model)
+                    yield result
+                    return
                 except Exception as e:
                     last_exception = e
                     if isinstance(e, ModelGenerationError):
@@ -4363,15 +4372,7 @@ class Agent:
         stream: AsyncGenerator[ChatResponse, None],
         model: ChatModelBase,
     ) -> AsyncGenerator[ChatResponse, None]:
-        """Observe a returned model stream without replaying model calls.
-
-        Yield chunks unchanged. Log and re-raise content-block errors that
-        occur during consumption. At this point
-        the agent's model-selection loop has returned, so this wrapper does
-        not retry or switch fallback models, even before the first chunk.
-        Always close the delegated stream when iteration exits, including
-        on error or explicit closure of this wrapper.
-        """
+        """Close the stream and report content blocks without replay."""
         try:
             async for chunk in stream:
                 yield chunk

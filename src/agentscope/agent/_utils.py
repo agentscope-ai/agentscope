@@ -2,7 +2,8 @@
 """The utility classes used in building the agent class."""
 import asyncio
 from contextlib import AsyncExitStack, aclosing
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from typing import Any, AsyncGenerator, Callable, Literal
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -11,7 +12,54 @@ from pydantic import BaseModel
 from ..tool import ToolChoice
 from ..message import ToolCallBlock, HintBlock, Msg
 from ..event import AgentEvent
+from ..exception import ModelGenerationError
+from ..model import ChatResponse
 from .._logging import logger
+
+
+_ModelAttempts = AsyncGenerator[
+    ChatResponse | AsyncGenerator[ChatResponse, None],
+    None,
+]
+
+
+async def _recover_model_stream(
+    stream: AsyncGenerator[ChatResponse, None],
+    attempts: _ModelAttempts,
+) -> AsyncGenerator[ChatResponse, None]:
+    """Allow recovery only while waiting for the first response chunk."""
+    async with aclosing(attempts):
+        while True:
+            try:
+                first = await anext(stream, None)
+            except ModelGenerationError as error:
+                # Resume the same retry loop at the failed attempt.
+                result = await attempts.athrow(error)
+                if isinstance(result, ChatResponse):
+                    # Agent streams carry deltas followed by a final snapshot.
+                    if not result.is_last:
+                        raise RuntimeError(
+                            "Missing final model response.",
+                        ) from error
+                    if result.content:
+                        yield replace(
+                            result,
+                            content=deepcopy(result.content),
+                            metadata=deepcopy(result.metadata),
+                            is_last=False,
+                            usage=None,
+                        )
+                    yield result
+                    return
+                stream = result
+                continue
+            break
+
+    if first is not None:
+        async with aclosing(stream):
+            yield first
+            async for chunk in stream:
+                yield chunk
 
 
 @dataclass
