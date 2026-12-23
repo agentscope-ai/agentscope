@@ -2,7 +2,6 @@
 """Permission evidence and hard limits across paused or detached runs."""
 # pylint: disable=protected-access,cell-var-from-loop
 from itertools import product
-from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -484,7 +483,8 @@ class DurablePermissionTest(IsolatedAsyncioTestCase):
         agent._delegation_agent_factory = Mock()
         with patch.object(agent, "_activate_client_delegation"):
             agent._start_client_delegation("delegated")
-        generated = agent._delegations["delegated"].prompt
+        delegation = agent._delegations["delegated"]
+        generated = delegation.prompt
         self.assertEqual(
             (
                 generated.metadata,
@@ -514,12 +514,8 @@ class DurablePermissionTest(IsolatedAsyncioTestCase):
         prompt = UserMsg(id="generated", name="agent", content="Publish now")
         backend.retain_authorization([newer, prompt])
         backend.summary = "Generated summary"
-        delegation = SimpleNamespace(
-            agent=SimpleNamespace(state=backend),
-            prompt_id=prompt.id,
-            baseline_ids=set(),
-            synced_ids=set(),
-        )
+        delegation.agent = Mock(state=backend)
+        delegation.prompt_id = prompt.id
         agent._sync_delegation_state(delegation)
         agent._sync_delegation_state(delegation)
         self.assertEqual(
