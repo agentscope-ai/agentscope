@@ -122,7 +122,7 @@ def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
             parsed = json.loads(block.input)
             if isinstance(parsed, dict):
                 continue
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             pass
 
         try:
