@@ -12,6 +12,7 @@ from utils import AnyString, MockModel
 from agentscope._utils._common import _json_loads_with_repair
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.exception import ToolJSONDecodeError
+from agentscope.formatter._formatter_base import _parse_tool_call_dict
 from agentscope.message import TextBlock, ToolCallBlock, UserMsg
 from agentscope.model import ChatResponse
 from agentscope.permission import (
@@ -307,6 +308,13 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             with self.subTest(json_str=json_str, schema=None):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(json_str)
+
+    def test_formatter_falls_back_for_excessively_nested_arguments(
+        self,
+    ) -> None:
+        """Keep the formatter fallback when JSON exceeds decoder capacity."""
+        raw = '{"value":' * 50_000 + "0" + "}" * 50_000
+        self.assertDictEqual(_parse_tool_call_dict(raw), {})
 
     def test_reject_excessively_nested_arguments(self) -> None:
         """Report decoder recursion failures as bounded tool errors."""
