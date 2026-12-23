@@ -23,7 +23,12 @@ from agentscope.event import (
 )
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultBlock
 from agentscope.model import ChatResponse
-from agentscope.realtime import DelegationCreatedEvent, OpenAILiveModel
+from agentscope.realtime import (
+    DelegationCreatedEvent,
+    OpenAILiveModel,
+    SessionStartedEvent,
+    TimelineTranscriptDeltaEvent,
+)
 from agentscope.state import AgentState
 from agentscope.tool import AskUser, FunctionTool, Toolkit
 
@@ -106,6 +111,30 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             current.get("schedule_authorization"),
             live.state.schedule_authorization,
         )
+
+    async def test_reconnect_keeps_delegation_evidence(self) -> None:
+        """A GPT Live follow-up can refer to an order before reconnect."""
+        live = _create_live_agent(MockModel(), Toolkit())
+        self.addAsyncCleanup(live.close)
+        for session, delta in (("one", "order 42"), ("two", "check it")):
+            await live._on_model_event(
+                SessionStartedEvent(session_id=session),
+            )
+            await live._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=delta,
+                    start_ms=0,
+                    end_ms=20,
+                ),
+            )
+        with patch.object(live, "_schedule_client_delegation"):
+            await live._on_model_event(
+                DelegationCreatedEvent(target="client", delegation_id="task"),
+            )
+        prompt = live._delegations["task"].prompt.get_text_content()
+        self.assertIn("order 42", prompt)
+        self.assertIn("check it", prompt)
 
     async def test_live_transcript_invalidates_delegated_review(self) -> None:
         """New voice input must invalidate the backend reviewer result."""
@@ -271,6 +300,76 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
         live.model.send_delegation_result.assert_awaited_once_with(
             "task",
             "Done.",
+        )
+
+    async def test_correction_during_confirmation(self) -> None:
+        """Recheck an approval after routing but before applying it."""
+        event = DelegationCreatedEvent(
+            delegation_id="task",
+            target="client",
+            event_id="first",
+            summary="Write one",
+        )
+        live, backend, executed = await self._start(False, ["one"], event)
+        await live.send(self._input(backend, False, ["one"]))
+        await asyncio.sleep(0)
+        self.assertTrue(backend.state.has_awaiting_tool_calls("Friday"))
+        await live._on_model_event(
+            event.model_copy(
+                update={"event_id": "second", "summary": "Cancel the write"},
+            ),
+        )
+        async with asyncio.timeout(3):
+            while live._tasks:
+                await asyncio.wait(live._tasks)
+        self.assertEqual(executed, [])
+        self.assertEqual(live._delegations, {})
+        self.assertFalse(backend.state.has_awaiting_tool_calls("Friday"))
+        live.model.send_delegation_result.assert_awaited_once_with(
+            "task",
+            "Done.",
+        )
+
+    async def test_correction_during_final_dispatch_check(self) -> None:
+        """A suspended permission lookup cannot outlive the task terms."""
+        event = DelegationCreatedEvent(
+            target="client",
+            event_id="first",
+            delegation_id="task",
+            summary="Write one",
+        )
+        live, backend, executed = await self._start(False, ["one"], event)
+        backend.model.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ("Old result", "Cancelled")
+            ],
+        )
+        checking = asyncio.Event()
+        release = asyncio.Event()
+
+        async def guard(_trigger: str | None) -> bool:
+            checking.set()
+            await release.wait()
+            return True
+
+        live.state._permission_guard = guard
+        await live.send(self._input(backend, False, ["one"]))
+        await asyncio.wait_for(checking.wait(), 2)
+        await live._on_model_event(
+            event.model_copy(
+                update={"event_id": "second", "summary": "Cancel the write"},
+            ),
+        )
+        release.set()
+        async with asyncio.timeout(3):
+            while live._tasks:
+                await asyncio.wait(live._tasks)
+        self.assertEqual(executed, [])
+        self.assertEqual(live._delegations, {})
+        live.model.send_delegation_result.assert_awaited_once_with(
+            "task",
+            "Cancelled",
         )
 
     async def test_duplicates_during_execution_and_result_send(self) -> None:

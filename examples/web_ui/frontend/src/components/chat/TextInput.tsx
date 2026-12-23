@@ -83,6 +83,7 @@ interface TextInputProps {
 	onInterrupt?: () => void;
 	/** Current browser realtime voice connection state. */
 	voiceState?: RealtimeConnectionState;
+	onVoiceText?: (text: string) => void;
 	/** Starts or stops the browser realtime voice connection. */
 	onVoiceToggle?: () => void;
 	/** Prevents voice start when no realtime model is configured. */
@@ -162,6 +163,7 @@ export const TextInput = forwardRef<TextInputRef, TextInputProps>(
 			queuedCount = 0,
 			onInterrupt,
 			voiceState = 'idle',
+			onVoiceText,
 			onVoiceToggle,
 			voiceDisabled = false,
 			voiceDisabledReason,
@@ -387,6 +389,16 @@ export const TextInput = forwardRef<TextInputRef, TextInputProps>(
 		};
 
 		const handleSend = async () => {
+			if (onVoiceText) {
+				if (!value.trim() || files.length || submitting) return;
+				try {
+					onVoiceText(value.trim());
+					setValue('');
+				} catch {
+					toast.error(t('realtime.textFailed'));
+				}
+				return;
+			}
 			if (
 				!hasContent ||
 				disabled ||
@@ -657,7 +669,7 @@ export const TextInput = forwardRef<TextInputRef, TextInputProps>(
 								onFocus={() => setIsFocused(true)}
 								onBlur={() => setIsFocused(false)}
 								placeholder={defaultPlaceholder}
-								disabled={disabled}
+								disabled={disabled && !onVoiceText}
 								readOnly={asrRealtime && speechInputBusy}
 								rows={1}
 								className="block w-full resize-none rounded-md border-0 bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
@@ -703,26 +715,38 @@ export const TextInput = forwardRef<TextInputRef, TextInputProps>(
 							className="flex shrink-0 items-center gap-2"
 							style={{ height: `${COLLAPSED_HEIGHT_PX}px` }}
 						>
-							{/* Attachment button */}
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<Button
-										type="button"
-										variant="ghost"
-										size="icon-lg"
-										onClick={() => fileInputRef.current?.click()}
-										disabled={attachDisabled}
-										className="shrink-0 rounded-full"
-									>
-										<Paperclip className="size-4" />
-									</Button>
-								</TooltipTrigger>
-								<TooltipContent>
-									{attachDisabled && allowedInputTypes?.length === 0
-										? t('textInput.attachNotSupported')
-										: t('textInput.attach')}
-								</TooltipContent>
-							</Tooltip>
+							{onVoiceText ? (
+								<Button
+									type="button"
+									aria-label={t('textInput.send')}
+									size="icon-lg"
+									className="shrink-0 rounded-full"
+									disabled={!value.trim() || files.length > 0 || submitting}
+									onClick={handleSend}
+								>
+									<ArrowUp className="size-4" />
+								</Button>
+							) : (
+								<Tooltip>
+									<TooltipTrigger asChild>
+										<Button
+											type="button"
+											variant="ghost"
+											size="icon-lg"
+											onClick={() => fileInputRef.current?.click()}
+											disabled={attachDisabled}
+											className="shrink-0 rounded-full"
+										>
+											<Paperclip className="size-4" />
+										</Button>
+									</TooltipTrigger>
+									<TooltipContent>
+										{attachDisabled && allowedInputTypes?.length === 0
+											? t('textInput.attachNotSupported')
+											: t('textInput.attach')}
+									</TooltipContent>
+								</Tooltip>
+							)}
 
 							{/* Speech-to-text recording */}
 							<Tooltip>

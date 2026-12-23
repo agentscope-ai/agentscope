@@ -798,6 +798,10 @@ export function ChatViewport({
 	}, [realtimeGroups, selectedRealtimeModel]);
 	const realtimeUsesSessionChat =
 		selectedRealtimeModelCard?.delegation_backend === 'session_chat';
+	const liveTextEnabled =
+		realtimeVoice.state === 'active' &&
+		selectedRealtimeModelCard?.interaction_mode === 'full_duplex' &&
+		selectedRealtimeModelCard.input_types.includes('text/plain');
 
 	const selectedASRModelCard = useMemo(
 		() => findASRModelCard(asrGroups, selectedASRModel),
@@ -1338,6 +1342,9 @@ export function ChatViewport({
 									queueReorderDisabled={queueReorderDisabled}
 									disabled={selectedModel === null || voiceBusy}
 									onSend={send}
+									onVoiceText={
+										liveTextEnabled ? realtimeVoice.sendText : undefined
+									}
 									onBackToLatest={onBackToLatest}
 									onUserConfirm={onUserConfirm}
 									onClientExternalToolResult={onClientExternalToolResult}

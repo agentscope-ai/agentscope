@@ -712,6 +712,7 @@
 		"backendFollows": "Task backend follows Chat model · {{model}}",
 		"backendMissing": "Select a Chat model before starting Live",
 		"pendingChatInteraction": "Complete the pending Chat confirmation or external execution before starting Live.",
+		"textFailed": "Message not sent. Check your voice connection and try again.",
 		"start": "Start voice conversation",
 		"stop": "End voice conversation"
 	},

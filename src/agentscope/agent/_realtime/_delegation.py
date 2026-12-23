@@ -16,18 +16,23 @@ class DelegationContext:
     def append(self, event: DelegationCreatedEvent, limit: int) -> bool:
         """Merge snapshots in arrival order, retaining later corrections."""
         lines: list[str] = []
-        batch: set[str] = set()
+        has_request = False
 
-        def add(label: str, value: object, key: str = "") -> None:
+        def add(label: str, value: object, key: str = "summary") -> None:
+            nonlocal has_request
             if not isinstance(value, str) or not value.strip():
                 return
             text = value.strip()[-limit:]
-            identity = (label, key or text)
+            identity = (label, key)
             if self.seen.get(identity) == text:
                 return
+            # Compare revisions of the same field, not all past values.
+            if identity not in self.seen and len(self.seen) >= 128:
+                self.seen.pop(next(iter(self.seen)))
             self.seen[identity] = text
-            if text not in batch:
-                batch.add(text)
+            if label in ("Task", "Update", "user"):
+                has_request = True
+            if not lines or lines[-1].partition(": ")[2] != text:
                 lines.append(f"{label}: {text}")
 
         def snapshot(context: dict) -> None:
@@ -37,7 +42,7 @@ class DelegationContext:
             messages = context.get("messages")
             if not isinstance(messages, list):
                 return
-            for item in messages:
+            for index, item in enumerate(messages):
                 if isinstance(item, dict):
                     role = item.get("role")
                     if role not in ("user", "assistant"):
@@ -45,7 +50,7 @@ class DelegationContext:
                     add(
                         role,
                         item.get("content"),
-                        str(item.get("item_id") or ""),
+                        str(item.get("item_id") or item.get("seq", index)),
                     )
 
         snapshot(event.context)
@@ -53,7 +58,7 @@ class DelegationContext:
         for supplement in event.supplements:
             snapshot(supplement.get("context") or {})
             add("Update", supplement.get("summary"))
-        if not lines:
+        if not has_request:
             return False
         self.pending = "\n".join([self.pending, *lines]).strip()[-limit:]
         return True

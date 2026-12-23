@@ -397,9 +397,15 @@ class AgentState(BaseModel):
         if decision.behavior != PermissionBehavior.ALLOW:
             return decision
         if self._delegation_parent is not None:
-            return await self._delegation_parent().check_dispatch_policy(
+            decision = await self._delegation_parent().check_dispatch_policy(
                 decision,
             )
+            if self.delegation_changed:
+                return PermissionDecision(
+                    behavior=PermissionBehavior.DENY,
+                    message="The delegated request changed before dispatch.",
+                )
+            return decision
         if self._permission_guard and not await self._permission_guard(None):
             return PermissionDecision(
                 behavior=PermissionBehavior.DENY,
@@ -410,6 +416,14 @@ class AgentState(BaseModel):
     _delegation_parent: Callable[[], "AgentState"] | None = PrivateAttr(
         default=None,
     )
+    _delegation_changed: Callable[[], bool] | None = PrivateAttr(default=None)
+
+    @property
+    def delegation_changed(self) -> bool:
+        """Whether a newer request supersedes the pending approval."""
+        return (
+            self._delegation_changed is not None and self._delegation_changed()
+        )
 
     def model_post_init(self, context: Any) -> None:
         """Stamp migrated and new states for compact checkpoint writes."""

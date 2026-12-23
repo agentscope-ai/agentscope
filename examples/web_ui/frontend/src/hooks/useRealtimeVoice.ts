@@ -74,5 +74,11 @@ export function useRealtimeVoice(agentId: string | null, sessionId: string | nul
 		transport.externalExecutionResult(event);
 	}, []);
 
-	return { state, toggle, userConfirm, externalExecutionResult };
+	const sendText = useCallback((text: string) => {
+		const transport = transportRef.current;
+		if (!transport) throw new Error('Realtime voice mode is not active.');
+		transport.sendText(text);
+	}, []);
+
+	return { state, toggle, sendText, userConfirm, externalExecutionResult };
 }

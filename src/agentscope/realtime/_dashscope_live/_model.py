@@ -18,6 +18,11 @@ from ...credential import DashScopeCredential
 from ...message import ToolResultBlock
 
 _FRONTEND = "qwen-audio-4.0-realtime-preview"
+_RECEIPTS = {
+    "session.thinking.append": "session.thinking.appended",
+    "session.instruction.append": "session.instructions.appended",
+    "session.commentary.append": "session.commentary.appended",
+}
 _INSTRUCTIONS = (
     "Talk naturally and briefly. Clarify missing details. Delegate tasks "
     "requiring tools or complex reasoning to the application. Report only "
@@ -58,7 +63,7 @@ def _delegation(frame: dict) -> me.DelegationCreatedEvent | None:
         target="client",
         event_id=frame["event_id"],
         delegation_id=frame["delegation_id"],
-        offset_ms=frame.get("offset_ms", 0),
+        offset_ms=round(frame.get("offset_ms", 0)),
         summary=summary,
         context=frame.get("context") or {},
         supplements=frame.get("supplements") or [],
@@ -84,6 +89,7 @@ class DashScopeLiveModel(RealtimeModelBase):
         ] = "yunshu"
         startup_timeout_s: float = Field(default=20.0, gt=0)
         close_timeout_s: float = Field(default=2.0, gt=0)
+        ack_timeout_s: float = Field(default=3.0, gt=0)
 
     type = "dashscope_live"
     interaction_mode = InteractionMode.FULL_DUPLEX
@@ -108,6 +114,11 @@ class DashScopeLiveModel(RealtimeModelBase):
         self._failure: Exception | None = None
         self._close_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+        self._receipts: dict[
+            str,
+            tuple[str, asyncio.Future[Exception | None]],
+        ] = {}
+        self._require_receipt_id: set[str] = set()
         self._closing = False
         self._session_id = ""
         self.usage_seconds = 0.0
@@ -145,6 +156,7 @@ class DashScopeLiveModel(RealtimeModelBase):
         self._ready = asyncio.Event()
         self._failure = None
         self._session_id = ""
+        self._require_receipt_id.clear()
         self.usage_seconds = 0.0
         self.usage_finalized = False
         self.context_usage_ratio = None
@@ -197,6 +209,34 @@ class DashScopeLiveModel(RealtimeModelBase):
             yield event
 
     async def _send(self, kind: str, **payload: Any) -> None:
+        """Wait for command receipts outside the audio write lock."""
+        event_id = uuid.uuid4().hex
+        expected = _RECEIPTS.get(kind)
+        if expected is None:
+            await self._write(kind, event_id, payload)
+            return
+        future = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(self.parameters.ack_timeout_s):
+                await self._write(kind, event_id, payload, future)
+                error = await future
+                if error is not None:
+                    raise error
+        finally:
+            if event_id in self._receipts and (
+                not future.done() or future.cancelled()
+            ):
+                # An anonymous reply might now belong to an older command.
+                self._require_receipt_id.add(expected)
+            self._receipts.pop(event_id, None)
+
+    async def _write(
+        self,
+        kind: str,
+        event_id: str,
+        payload: dict,
+        receipt: asyncio.Future[Exception | None] | None = None,
+    ) -> None:
         """Serialize commands and reject stale or premature writes."""
         from websockets.exceptions import ConnectionClosed
 
@@ -208,7 +248,9 @@ class DashScopeLiveModel(RealtimeModelBase):
                 not self._session_id and kind != "session.update"
             ):
                 raise ModelDisconnectedError("Live session is not active.")
-            frame = {"type": kind, "event_id": uuid.uuid4().hex, **payload}
+            frame = {"type": kind, "event_id": event_id, **payload}
+            if receipt is not None:
+                self._receipts[event_id] = (_RECEIPTS[kind], receipt)
             try:
                 await ws.send(json.dumps(frame, ensure_ascii=False))
             except ConnectionClosed as exc:
@@ -312,7 +354,12 @@ class DashScopeLiveModel(RealtimeModelBase):
                 async for raw in ws:
                     try:
                         event = self._parse(json.loads(raw))
-                    except (ValueError, TypeError, AttributeError):
+                    except (
+                        ValueError,
+                        TypeError,
+                        AttributeError,
+                        OverflowError,
+                    ):
                         logger.warning("Ignoring malformed Live frame.")
                         continue
                     if event is not None:
@@ -321,6 +368,12 @@ class DashScopeLiveModel(RealtimeModelBase):
                         break
             finally:
                 self._ws = None
+                for _, future in self._receipts.values():
+                    if not future.done():
+                        future.set_result(
+                            ModelDisconnectedError("Live socket closed."),
+                        )
+                self._receipts.clear()
                 await ws.close()
         except Exception as exc:
             if not self._ready.is_set():
@@ -338,9 +391,29 @@ class DashScopeLiveModel(RealtimeModelBase):
             self._queue.put_nowait(me.SessionEndedEvent(reason="closed"))
         self._queue.put_nowait(None)
 
+    def _acknowledge(self, kind: str, event_id: str | None) -> None:
+        """Accept an untagged receipt only for an unambiguous command."""
+        if event_id is None:
+            if kind in self._require_receipt_id:
+                return
+            matching = [
+                key
+                for key, (expected, future) in self._receipts.items()
+                if expected == kind and not future.done()
+            ]
+            if len(matching) != 1:
+                return
+            event_id = matching[0]
+        receipt = self._receipts.get(event_id)
+        if receipt and receipt[0] == kind and not receipt[1].done():
+            receipt[1].set_result(None)
+
     def _parse(self, frame: dict) -> me.ModelEvent | None:
         """Normalize Live events without fabricating turn boundaries."""
-        kind = frame.get("type")
+        kind = frame.get("type", "")
+        if kind in _RECEIPTS.values():
+            self._acknowledge(kind, frame.get("client_event_id"))
+            return None
         if kind == "error":
             error = frame.get("error") or {}
             message = (error.get("message") or "Live request failed").replace(
@@ -349,6 +422,10 @@ class DashScopeLiveModel(RealtimeModelBase):
             )
             if not self._session_id:
                 raise ModelDisconnectedError(message)
+            receipt = self._receipts.get(error.get("event_id", ""))
+            if receipt and not receipt[1].done():
+                receipt[1].set_result(RuntimeError(message))
+                return None
             return me.ModelErrorEvent(
                 code=error.get("code") or "",
                 message=message,
@@ -385,15 +462,22 @@ class DashScopeLiveModel(RealtimeModelBase):
                 seconds=self.usage_seconds,
                 context_usage_ratio=self.context_usage_ratio,
             )
+        return self._timeline(frame)
+
+    def _timeline(self, frame: dict) -> me.ModelEvent | None:
+        """Round fractional milliseconds at the public event boundary."""
+        kind = frame.get("type")
         delta = frame.get("delta")
         if not delta:
             return None
         if kind == "session.output_audio.delta":
+            start = frame.get("start_ms")
+            end = frame.get("end_ms")
             return me.TimelineAudioDeltaEvent(
                 pcm=base64.b64decode(delta, validate=True),
                 sample_rate=self.output_sample_rate,
-                start_ms=frame.get("start_ms"),
-                end_ms=frame.get("end_ms"),
+                start_ms=round(start) if start is not None else None,
+                end_ms=round(end) if end is not None else None,
             )
         if kind in (
             "session.input_transcript.delta",
@@ -402,8 +486,8 @@ class DashScopeLiveModel(RealtimeModelBase):
             return me.TimelineTranscriptDeltaEvent(
                 role="user" if ".input_" in kind else "assistant",
                 delta=delta,
-                start_ms=frame.get("start_ms", 0),
-                end_ms=frame.get("end_ms", 0),
+                start_ms=round(frame.get("start_ms", 0)),
+                end_ms=round(frame.get("end_ms", 0)),
             )
         return None
 
