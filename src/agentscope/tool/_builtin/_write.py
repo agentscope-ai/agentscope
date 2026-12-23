@@ -103,58 +103,12 @@ Usage:
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permissions for file writing.
-
-        This method implements Write-specific permission checks:
-        1. Dangerous path check (safety check, bypass-immune)
-        2. workspace edit grants check for files in working directories
-
-        Args:
-            tool_input (`dict[str, Any]`):
-                The tool input containing "file_path" key
-            context (`PermissionContext`):
-                The permission context with mode and rules
-
-        Returns:
-            `PermissionDecision`:
-                ASK for dangerous paths, ALLOW for safe operations in
-                workspace edit grants, PASSTHROUGH otherwise
-        """
-
-        file_path = tool_input.get("file_path")
-        if not file_path:
-            return PermissionDecision(
-                behavior=PermissionBehavior.PASSTHROUGH,
-                message="No file path provided",
-            )
-
-        # 1. Check for dangerous paths (safety check, bypass-immune)
-        if self._is_dangerous_path(file_path):
-            return PermissionDecision(
-                behavior=PermissionBehavior.ASK,
-                message=f"Permission required: Write operation on "
-                f"sensitive file {file_path}",
-                decision_reason="Safety check: dangerous file or directory",
-                bypass_immune=True,
-            )
-
-        # 2. Auto-allow edits within a working directory. This applies to
-        # the explicit workspace edit grant, independently of the reviewer.
-        if context.allow_workspace_edits:
-            if self._path_in_allowed_working_path(file_path, context):
-                return PermissionDecision(
-                    behavior=PermissionBehavior.ALLOW,
-                    message=f"Permission granted for writing {file_path} "
-                    f"(in working directory)",
-                    decision_reason="File is in working directory and not "
-                    "a dangerous path",
-                )
-
-        # 3. Return PASSTHROUGH to let PermissionEngine check allow rules
-        # This ensures allow rules can grant Write permissions
-        return PermissionDecision(
-            behavior=PermissionBehavior.PASSTHROUGH,
-            message="",
+        """Check writing permissions in the backend workspace."""
+        return await self._check_file_permissions(
+            tool_input.get("file_path"),
+            context,
+            self._backend,
+            action="writing",
         )
 
     async def match_rule(

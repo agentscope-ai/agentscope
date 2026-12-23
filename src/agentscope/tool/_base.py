@@ -11,7 +11,7 @@ import uuid
 from abc import abstractmethod, ABC
 from contextvars import ContextVar
 from copy import deepcopy
-from pathlib import Path
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
 from typing import (
     Awaitable,
     AsyncGenerator,
@@ -38,6 +38,7 @@ from ._utils import _remove_title_field
 
 if TYPE_CHECKING:
     from ..message import ToolResultBlock
+    from ._builtin._backend import BackendBase
 
 
 # A legacy __call__ may delegate to super() after its middleware has run.
@@ -668,6 +669,71 @@ class ToolBase(ABC):
             ),
         ]
 
+    async def _check_file_permissions(
+        self,
+        file_path: str | None,
+        context: PermissionContext,
+        backend: "BackendBase",
+        action: str,
+    ) -> PermissionDecision:
+        """Check Edit and Write against the filesystem used for I/O."""
+        if not file_path:
+            return PermissionDecision(
+                behavior=PermissionBehavior.PASSTHROUGH,
+                message="No file path provided",
+            )
+
+        try:
+            path = await backend.expanduser(file_path)
+            roots: list[str] = []
+            if context.allow_workspace_edits or not backend.isabs(path):
+                cwd = await backend.getcwd()
+                if not backend.isabs(cwd):
+                    raise ValueError("Invalid backend working directory")
+                # Preserve path components until backend symlink resolution.
+                if not backend.isabs(path):
+                    path = backend.join_path(cwd, path)
+                if context.allow_workspace_edits:
+                    roots.append(cwd)
+            if roots:
+                for directory in tuple(context.working_directories):
+                    root = await backend.expanduser(directory)
+                    if backend.isabs(root) and root not in roots:
+                        roots.append(root)
+            target, *resolved_roots = await backend.realpaths([path, *roots])
+        except (OSError, RuntimeError, ValueError):
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=f"Could not verify {self.name} path {file_path}",
+                decision_reason="Workspace path resolution failed",
+                bypass_immune=True,
+            )
+
+        path_type = (
+            PureWindowsPath if backend.os_name == "nt" else PurePosixPath
+        )
+        if self._is_sensitive_target(path_type(target), path):
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=f"Permission required: {self.name} operation on "
+                f"sensitive file {file_path}",
+                decision_reason="Safety check: dangerous file or directory",
+                bypass_immune=True,
+            )
+
+        if any(backend.is_within(target, root) for root in resolved_roots):
+            return PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message=f"Permission granted for {action} {file_path} "
+                "(in working directory)",
+                decision_reason="File is in working directory and not "
+                "a dangerous path",
+            )
+        return PermissionDecision(
+            behavior=PermissionBehavior.PASSTHROUGH,
+            message="",
+        )
+
     def _path_in_allowed_working_path(
         self,
         file_path: str,
@@ -676,15 +742,14 @@ class ToolBase(ABC):
     ) -> bool:
         """Check if a file path is within any allowed working directory.
 
-        A "working directory" is the process's current directory plus any
-        entries in :attr:`PermissionContext.working_directories`. Paths
+        A "working directory" is ``base_dir`` (defaulting to the process's
+        current directory) plus any entries in
+        :attr:`PermissionContext.working_directories`. Paths
         are compared via :func:`os.path.realpath` so that aliases like
         macOS's ``/tmp`` → ``/private/tmp`` and symlinked working
         directories compare equal on both sides.
 
-        Used by tools that conditionally auto-allow file operations in
-        explicit workspace edit grants (e.g. Write, Edit, and the
-        filesystem-command branch of Bash).
+        Used by Bash for filesystem commands with workspace edit grants.
 
         Args:
             file_path (`str`):
@@ -692,9 +757,9 @@ class ToolBase(ABC):
             context (`PermissionContext`):
                 The permission context containing the working directories.
             base_dir (`str | None`, optional):
-                Directory a relative ``file_path`` is resolved against.
-                Defaults to the process's current directory, which is
-                what in-process tools such as Write and Edit use.
+                Directory used as the tool's working directory and as the
+                base for resolving a relative ``file_path``. Defaults to the
+                process's current directory when omitted.
 
         Returns:
             `bool`:
@@ -776,13 +841,23 @@ class ToolBase(ABC):
             expanded_path = os.path.join(base_dir, expanded_path)
         abs_path = os.path.realpath(expanded_path)
 
-        # Split path into segments
-        path_parts = Path(abs_path).parts
-        filename = os.path.basename(abs_path)
+        return self._is_sensitive_target(PurePath(abs_path), expanded_path)
+
+    def _is_sensitive_target(
+        self,
+        path: PurePath,
+        expanded_path: str,
+    ) -> bool:
+        """Match an already resolved path using its filesystem's syntax."""
+        path_parts = path.parts
+        filename = path.name
         dangerous_files = self.dangerous_files
         dangerous_directories = self.dangerous_directories
         backend = getattr(self, "_backend", None)
-        if os.name == "nt" and getattr(backend, "os_name", "nt") == "nt":
+        if (
+            isinstance(path, PureWindowsPath)
+            and getattr(backend, "os_name", "nt") == "nt"
+        ):
             # Missing names may retain aliases after realpath(). Preserve
             # the anchor and distinguish directory segments from the leaf.
             literal = expanded_path.startswith("\\\\?\\")

@@ -15,9 +15,61 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from pytest import MonkeyPatch
 
-from agentscope.tool import LocalBackend
+from agentscope.permission import PermissionBehavior, PermissionContext
+from agentscope.tool import Edit, LocalBackend, Write
 from agentscope.workspace._k8s._k8s_backend import K8sBackend
 from agentscope.workspace._overwrite import WriteUnconfirmedError
+
+
+class TestK8sFilePermissions(unittest.IsolatedAsyncioTestCase):
+    """Check file permissions using the Pod's filesystem view."""
+
+    async def test_resolve_workspace_and_file_together(self) -> None:
+        """Resolve both paths in the Pod without a separate pwd call."""
+        pod = K8sBackend(None, "ns", "pod", "container", "/work")
+        context = PermissionContext(allow_workspace_edits=True)
+        for tool_type in (Edit, Write):
+            tool = tool_type(backend=pod, dangerous_directories=["drafts"])
+            for target, expected in (
+                ("/data/notes.txt", (PermissionBehavior.ALLOW, False)),
+                ("/shared/notes.txt", (PermissionBehavior.PASSTHROUGH, False)),
+                ("/data/drafts/notes.txt", (PermissionBehavior.ASK, True)),
+            ):
+                with (
+                    self.subTest(tool=tool.name, target=target),
+                    patch.object(pod, "exec_shell") as execute,
+                    patch.object(
+                        pod,
+                        "realpaths",
+                        return_value=[target, "/data"],
+                    ) as resolve,
+                ):
+                    decision = await tool.check_permissions(
+                        {"file_path": "/work/notes.txt"},
+                        context,
+                    )
+                    execute.assert_not_awaited()
+                    resolve.assert_awaited_once_with(
+                        ["/work/notes.txt", "/work"],
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        expected,
+                    )
+
+    async def test_unavailable_resolution_requires_review(self) -> None:
+        """An unavailable Pod cannot supply an automatic edit grant."""
+        pod = K8sBackend(None, "ns", "pod", "container", "/work")
+        with patch.object(pod, "realpaths", side_effect=RuntimeError):
+            for tool in (Edit(backend=pod), Write(backend=pod)):
+                decision = await tool.check_permissions(
+                    {"file_path": "/work/notes.txt"},
+                    PermissionContext(allow_workspace_edits=True),
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
+                )
 
 
 class TestK8sOverwrite(unittest.IsolatedAsyncioTestCase):
