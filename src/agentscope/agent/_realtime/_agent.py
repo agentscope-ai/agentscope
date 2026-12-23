@@ -329,7 +329,7 @@ class RealtimeAgent:
         self._delegations: dict[str, _ClientDelegation] = {}
         self._delegation_events: set[str] = set()
         self._completed_delegations: set[str] = set()
-        self._historical_user_items: dict[str, int] = {}
+        self._historical_user_items: dict[str, tuple[int, int | None]] = {}
         self._delegation_queue: deque[str] = deque()
         self._active_delegation_id: str | None = None
         self._delegated_tool_calls: dict[str, str] = {}
@@ -1677,7 +1677,6 @@ class RealtimeAgent:
             task.details,
             event,
             require_input=task.needs_input,
-            backend=task.agent,
         ):
             return
         if task.needs_input:
@@ -1697,16 +1696,16 @@ class RealtimeAgent:
         event: me.DelegationCreatedEvent,
         *,
         require_input: bool,
-        backend: Agent | None = None,
     ) -> bool:
-        """Claim only unassigned speech, except for tool corrections."""
-        since = self._claimed_transcript
-        # A different task must not hide a cancellation during approval
-        # or while a tool is being dispatched.
-        if backend is not None and not require_input:
-            reply = backend.state.get_reply_message(self.name)
-            if reply and reply.get_content_blocks("tool_call"):
-                since = details.cursor
+        """Use a task's own speech window for incomplete revisions."""
+        # Complete snapshots and new requests can only use unclaimed
+        # speech. An incomplete revision may arrive after a later task.
+        incomplete = details.needs_transcript(event)
+        since = (
+            details.cursor
+            if incomplete and not require_input
+            else self._claimed_transcript
+        )
         transcript, cursor = self._delegation_transcript(
             since=since,
             until=event.offset_ms,
@@ -1717,9 +1716,10 @@ class RealtimeAgent:
             self._historical_user_items,
             require_input=require_input,
             transcript=transcript,
+            cursor=cursor,
+            incomplete=incomplete,
         )
         if require_input or changed:
-            details.cursor = cursor
             self._claimed_transcript = max(self._claimed_transcript, cursor)
         return changed
 
@@ -1794,7 +1794,10 @@ class RealtimeAgent:
         delegation: _ClientDelegation,
     ) -> None:
         """Create a backend from the latest state and start its task."""
-        if delegation.needs_input:
+        if delegation.needs_input or (
+            delegation.details and delegation.details.overflow
+        ):
+            delegation.needs_input = True
             self._active_delegation_id = delegation.delegation_id
             task = asyncio.create_task(self._ask_for_details(delegation))
             self._tasks.add(task)
@@ -1897,6 +1900,13 @@ class RealtimeAgent:
         """Wait for a supplement without running an underspecified task."""
         if not task.needs_input or self._closing:
             return
+        if task.details and task.details.overflow:
+            task.details.overflow = False
+            task.details.pending = False
+            task.details.history_start = len(self._historical_user_items)
+            question = (
+                "Ask the user to restate the request and changes briefly."
+            )
         backend = task.agent
         try:
             sent = await self.model.request_delegation_input(
@@ -2143,15 +2153,9 @@ class RealtimeAgent:
                     raise RuntimeError(
                         "The delegation backend is unavailable.",
                     )
-                if isinstance(inputs, Msg) and delegation.details:
-                    if (
-                        inputs is delegation.prompt
-                        and not await self._start_progress(
-                            delegation.delegation_id,
-                        )
-                    ):
+                if isinstance(inputs, Msg):
+                    if not await self._prepare_task_input(delegation, inputs):
                         return
-                    self._append_task_details(delegation, inputs)
                 async for item in delegation.agent.reply_stream(
                     inputs,
                     yield_final_msg=True,
@@ -2392,14 +2396,24 @@ class RealtimeAgent:
                 checkpoint=True,
             )
 
-    def _append_task_details(
+    async def _prepare_task_input(
         self,
         task: _ClientDelegation,
         inputs: Msg,
-    ) -> None:
-        """Consume corrections as generated evidence at a reply boundary."""
+    ) -> bool:
+        """Consume corrections only after the initial progress write."""
         if task.details is None:
-            return
+            return True
+        if inputs is task.prompt and not await self._start_progress(
+            task.delegation_id,
+        ):
+            return False
+        if task.details.overflow:
+            if inputs is task.prompt:
+                task.agent = None
+            task.needs_input = True
+            await self._ask_for_details(task)
+            return False
         text, structured = task.details.consume()
         if inputs is task.prompt:
             inputs.content = [
@@ -2421,6 +2435,7 @@ class RealtimeAgent:
             inputs.content.append(
                 TextBlock(text=f"\n\n## Delegated task and updates\n{text}"),
             )
+        return True
 
     def _delegation_transcript(
         self,
@@ -2431,12 +2446,27 @@ class RealtimeAgent:
         """Read a timeline prefix without consuming later user speech."""
         if since == self._transcript_end:
             return "", since
+        # Skip only speech positively identified by a different task.
+        # Its offset alone is not enough to claim the whole prefix.
+        claimed = []
+        if since is not None and since < self._claimed_transcript:
+            claimed = [
+                task.details.speech_span
+                for task in self._delegations.values()
+                if task.details and task.details.speech_span
+            ]
         lines: list[str] = []
         previous = ""
         position = self._transcript_end - self._live_transcript_chars
+        cursor = since or 0
         for role, delta, start, end in self._live_transcript:
             if since is not None and (
-                position + len(delta) <= since or role == "assistant"
+                position + len(delta) <= since
+                or role == "assistant"
+                or any(
+                    lo <= position and position + len(delta) <= hi
+                    for lo, hi in claimed
+                )
             ):
                 position += len(delta)
                 previous = ""
@@ -2454,6 +2484,7 @@ class RealtimeAgent:
                 previous = ""
                 continue
             position += len(delta)
+            cursor = position
             label = "Voice assistant" if role == "assistant" else "User"
             if role == previous and role != "text":
                 lines[-1] = f"{lines[-1]}{delta}"
@@ -2462,7 +2493,7 @@ class RealtimeAgent:
             else:
                 continue
             previous = role
-        return "\n".join(lines)[-_HISTORY_MAX_TEXT_CHARS:], position
+        return "\n".join(lines)[-_HISTORY_MAX_TEXT_CHARS:], cursor
 
     @staticmethod
     def _build_delegation_prompt(

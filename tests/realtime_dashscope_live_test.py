@@ -1181,6 +1181,192 @@ class LiveSupplementTest(_LiveAgentCase):
             ["user: Lookup 42\nuser: Lookup 51", "user: Lookup 63"],
         )
 
+    async def test_snapshot_identity_across_sources(self) -> None:
+        """Late IDs and transcript snapshots cannot restart earlier work."""
+        text = "Lookup 42"
+        item = {
+            "role": "user",
+            "content": text,
+            "audio_start_ms": 1,
+            "audio_end_ms": 9,
+        }
+        await self._deliver("1", offset_ms=10, context={"messages": [item]})
+        self.backends[0].release.set()
+        await self._settle()
+        await self._deliver("2", "B", offset_ms=20)
+        await self._settle()
+        await self._deliver(
+            "3",
+            "B",
+            offset_ms=30,
+            context={"messages": [{**item, "item_id": "late"}]},
+        )
+        self.assertTrue(self.agent._delegations["B"].needs_input)
+        later = {**item, "audio_start_ms": 31, "audio_end_ms": 39}
+        await self._deliver(
+            "4",
+            "B",
+            offset_ms=40,
+            context={"messages": [later]},
+        )
+        self.backends[1].release.set()
+        await self._settle()
+        self.assertEqual(
+            [
+                b.inputs[0].get_text_content().split("updates\n")[-1]
+                for b in self.backends
+            ],
+            ["user: Lookup 42", "user: Lookup 42"],
+        )
+
+    async def test_transcript_then_snapshot_is_one_request(self) -> None:
+        """A completed speech-only request stays historical in a snapshot."""
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Lookup 42",
+                start_ms=1,
+                end_ms=9,
+            ),
+        )
+        await self._deliver("1", offset_ms=10)
+        self.backends[0].release.set()
+        await self._settle()
+        await self._deliver("2", "B", offset_ms=20)
+        await self._settle()
+        item = {
+            "role": "user",
+            "content": "Lookup 42",
+            "item_id": "late",
+            "audio_start_ms": 1,
+            "audio_end_ms": 9,
+        }
+        await self._deliver(
+            "3",
+            "B",
+            offset_ms=30,
+            context={"messages": [item]},
+        )
+        self.assertEqual(len(self.backends), 1)
+        self.assertTrue(self.agent._delegations["B"].needs_input)
+
+
+class LiveEvidenceTest(_LiveAgentCase):
+    """Verify task ownership, timing and complete prompt delivery."""
+
+    async def test_repeated_context_cannot_restore_cancelled_title(
+        self,
+    ) -> None:
+        """A replay of the same cancellation must not reapply the title."""
+        await self._deliver("1", summary="Write one")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 2)
+        for event_id in ("2", "3"):
+            await self._deliver(
+                event_id,
+                summary="Write one",
+                context={"summary": "Cancel the write"},
+            )
+        await self._release_backends(1)
+        self.assertEqual(
+            [
+                m.get_text_content().split("updates\n")[-1]
+                for m in backend.inputs
+            ],
+            ["Task: Write one", "Context: Cancel the write"],
+        )
+
+    async def test_overflow_while_sending_progress(self) -> None:
+        """An in-flight progress write cannot bypass the budget check."""
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def progress(_task: str, _text: str) -> None:
+            started.set()
+            await release.wait()
+
+        self.model.send_delegation_progress = AsyncMock(side_effect=progress)
+        await self._deliver("1", summary="Order umbrellas")
+        await asyncio.wait_for(started.wait(), 2)
+        await self._deliver("2", supplements=[{"summary": "x" * 32000}])
+        release.set()
+        await self._settle()
+        self.assertEqual(self.backends[0].inputs, [])
+        self.ask.assert_awaited_once()
+        await self._deliver("3", summary="Blue please")
+        await self._release_backends(2)
+        prompt = self.backends[1].inputs[0].get_text_content()
+        self.assertEqual(
+            prompt.split("updates\n")[-1],
+            "Task: Order umbrellas\nTask: Blue please",
+        )
+
+    async def test_oversized_correction_requires_restatement(self) -> None:
+        """A cancellation buried in a long update cannot be cut out."""
+        await self._deliver("1", summary="Order umbrellas")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 2)
+        padding = "x" * 18000
+        await self._deliver(
+            "2",
+            supplements=[{"summary": padding + "Cancel order" + padding}],
+        )
+        backend.release.set()
+        await self._settle()
+        self.ask.assert_awaited_once()
+        self.result.assert_not_awaited()
+        self.assertEqual(len(backend.inputs), 1)
+        await self._deliver("3", summary="Cancel order")
+        await self._settle()
+        self.assertEqual(
+            [
+                msg.get_text_content().split("updates\n")[-1]
+                for msg in backend.inputs
+            ],
+            ["Task: Order umbrellas", "Task: Cancel order"],
+        )
+
+    async def test_oversized_initial_request(self) -> None:
+        """Start only after the user supplies complete, shorter terms."""
+        await self._deliver("1", summary="Write one" + "x" * 32000)
+        self.assertEqual(self.backends, [])
+        await self._settle()
+        self.ask.assert_awaited_once()
+        await self._deliver("2", summary="Only check status")
+        await self._release_backends(1)
+        prompt = self.backends[0].inputs[0].get_text_content()
+        self.assertEqual(
+            prompt.split("updates\n")[-1],
+            "Task: Only check status",
+        )
+
+    async def test_queued_speech_then_long_title(self) -> None:
+        """Never dispatch a later title alone after losing the request."""
+        await self._deliver("block", "A", "Block")
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Order umbrellas",
+                start_ms=1,
+                end_ms=10,
+            ),
+        )
+        await self._deliver("1", offset_ms=10)
+        await self._deliver("2", summary="Only change color " + "x" * 32000)
+        self.backends[0].release.set()
+        async with asyncio.timeout(2):
+            while not self.ask.await_count and len(self.backends) == 1:
+                await asyncio.sleep(0)
+        self.ask.assert_awaited_once()
+        await self._deliver("3", summary="Blue please")
+        await self._release_backends(2)
+        self.assertEqual(
+            self.backends[1]
+            .inputs[0]
+            .get_text_content()
+            .split("updates\n")[-1],
+            "User: Order umbrellas\nTask: Blue please",
+        )
+
     async def test_complete_snapshot_excludes_other_task_speech(self) -> None:
         """An unchanged snapshot does not import another task's request."""
         item = {"role": "user", "item_id": "u0", "content": "Order tools"}
@@ -1234,10 +1420,16 @@ class LiveSupplementTest(_LiveAgentCase):
             ),
         )
         await self._deliver("3", "B", supplements=[{"summary": "Two please"}])
-        await self._deliver("4", "C", "y" * 32000)
+        cancel_size = len("Task: \nContext: Cancel now")
+        await self._deliver("4", "C", "y" * (32000 - cancel_size))
         await self._deliver("5", "C", context={"summary": "Cancel now"})
         await self._deliver("6", "D2", "Book tickets")
-        await self._deliver("7", "D2", supplements=[{"summary": "z" * 32000}])
+        ticket_size = len("Task: Book tickets\nUpdate: ")
+        await self._deliver(
+            "7",
+            "D2",
+            supplements=[{"summary": "z" * (32000 - ticket_size)}],
+        )
         long_item = {"role": "user", "content": "x" * 32000}
         await self._deliver(
             "8",
@@ -1313,7 +1505,13 @@ class LiveSupplementTest(_LiveAgentCase):
     async def test_recent_user_correction_outranks_old_title(self) -> None:
         """Preserve a late cancellation even if the title fills the budget."""
         await self._deliver("1", summary="First")
-        await self._deliver("2", "B", summary="x" * 32000)
+        size = 32000 - len("Task: \nuser: Cancel")
+        await self._deliver(
+            "2",
+            "B",
+            summary="x" * size,
+            context={"summary": "Old background"},
+        )
         item = {"role": "user", "item_id": "u2", "content": "Cancel"}
         await self._deliver("3", "B", context={"messages": [item]})
         self.backends[0].release.set()
@@ -1464,6 +1662,64 @@ class LiveClarificationTest(_LiveAgentCase):
         )
         self.result.assert_awaited_once_with("D", "Done 3")
         self.assertEqual(self.agent.state.context, [])
+
+    async def test_question_accepts_revision_and_rejects_history(self) -> None:
+        """Use speech time for history and accept an edited message."""
+        item = {
+            "role": "user",
+            "item_id": "u1",
+            "content": "Check weather",
+            "audio_start_ms": 1,
+            "audio_end_ms": 5,
+        }
+        await self._deliver(
+            "1",
+            summary="Weather",
+            offset_ms=10,
+            context={"messages": [item]},
+        )
+        backend = self.backends[0]
+        backend.question = "Which city?"
+        backend.release.set()
+        await self._settle()
+        old = {**item, "item_id": "old", "content": "Unrelated"}
+        await self._deliver(
+            "2",
+            summary="Weather",
+            offset_ms=30,
+            context={"messages": [old]},
+        )
+        await self._settle()
+        self.assertEqual(len(backend.inputs), 1)
+        revision = {
+            **item,
+            "content": "Check weather in Shanghai",
+            "audio_start_ms": 31,
+            "audio_end_ms": 35,
+        }
+        await self._deliver(
+            "3",
+            summary="Weather",
+            offset_ms=36,
+            context={"messages": [revision]},
+        )
+        await self._deliver(
+            "4",
+            summary="Weather",
+            offset_ms=37,
+            context={"messages": [revision]},
+        )
+        await self._settle()
+        self.assertEqual(
+            [
+                m.get_text_content().split("updates\n")[-1]
+                for m in backend.inputs
+            ],
+            [
+                "user: Check weather\nTask: Weather",
+                "user: Check weather in Shanghai",
+            ],
+        )
 
     async def test_shared_snapshot_can_answer_open_question(self) -> None:
         """A queued snapshot cannot consume an explicit answer for D."""

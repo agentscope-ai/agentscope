@@ -373,8 +373,36 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
         item = {"role": "user", "item_id": "u", "content": write}
         question = {"role": "assistant", "content": "Go ahead?"}
         stop = {"role": "user", "content": cancel}
-        suffix = "x" * 32000
+        suffix = "x" * (32000 - len("Task: Cancel the write"))
         cases: list[tuple[dict, dict, dict]] = [
+            (
+                {
+                    "summary": write,
+                    "supplements": [{"summary": cancel}, {"summary": write}],
+                },
+                {},
+                {"summary": write, "supplements": [{"summary": cancel}]},
+            ),
+            (
+                {"summary": write, "supplements": [{"summary": cancel}]},
+                {
+                    "summary": write,
+                    "context": {"messages": [item]},
+                    "supplements": [{"summary": cancel}],
+                },
+                {"supplements": [{"summary": cancel}]},
+            ),
+            (
+                {"summary": cancel},
+                {"supplements": [{"summary": write}]},
+                {
+                    "summary": cancel,
+                    "context": {
+                        "summary": "Assistant asked for confirmation",
+                        "messages": [question],
+                    },
+                },
+            ),
             (
                 {"summary": write + suffix},
                 {},
@@ -577,6 +605,138 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
                     "task",
                     "Done.",
                 )
+
+    async def test_oversized_correction_retires_approval(self) -> None:
+        """Irrecoverably long terms must still invalidate a pending grant."""
+        event = DelegationCreatedEvent(
+            target="client",
+            delegation_id="task",
+            event_id="first",
+            summary="Write one",
+        )
+        live, backend, executed = await self._start(False, ["one"], event)
+        stale = self._input(backend, False, ["one"])
+        live.model.request_delegation_input = AsyncMock(return_value=True)
+        padding = "x" * 16000
+        await live._on_model_event(
+            event.model_copy(
+                update={
+                    "event_id": "stop",
+                    "summary": padding + "Cancel" + padding,
+                },
+            ),
+        )
+        await live.send(stale)
+        async with asyncio.timeout(3):
+            while live._tasks:
+                await asyncio.wait(live._tasks)
+        self.assertEqual(executed, [])
+        self.assertTrue(live._delegations["task"].needs_input)
+        self.assertFalse(backend.state.has_awaiting_tool_calls("Friday"))
+        live.model.request_delegation_input.assert_awaited_once()
+        live.model.send_delegation_result.assert_not_awaited()
+
+    async def test_cancellation_during_model_generation(self) -> None:
+        """A later task cannot claim a correction before tool selection."""
+        for read_only, offset in [(False, 31), (True, 31), (False, 55)]:
+            with self.subTest(read_only=read_only, offset=offset):
+                await self._cancel_during_generation(read_only, offset)
+
+    async def _cancel_during_generation(
+        self,
+        read_only: bool,
+        offset: int,
+    ) -> None:
+        executed = []
+
+        def action() -> str:
+            """Record whether dispatch happened."""
+            executed.append("one")
+            return "Done"
+
+        model = MockModel(context_size=10000)
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(id="one", name="action", input="{}"),
+                    ],
+                    is_last=True,
+                ),
+                *[
+                    ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                    for text in ("Cancelled", "Sunny", "Done")
+                ],
+            ],
+        )
+        tool = FunctionTool(action, is_read_only=read_only)
+        live = _create_live_agent(model, Toolkit(tools=[tool]))
+        self.addAsyncCleanup(live.close)
+        arrived, release = asyncio.Event(), asyncio.Event()
+        original = model._call_api
+
+        async def paused(*args: object, **kwargs: object) -> object:
+            arrived.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        first = DelegationCreatedEvent(
+            target="client",
+            delegation_id="task",
+            event_id="first",
+            summary="Run action",
+            offset_ms=10,
+        )
+        with patch.object(model, "_call_api", side_effect=paused):
+            await live._on_model_event(first)
+            await asyncio.wait_for(arrived.wait(), 3)
+            backend = live._delegations["task"].agent
+            assert backend is not None
+            for start, text in [(20, "Cancel"), (30, "Wea"), (40, "ther")]:
+                await live._on_model_event(
+                    TimelineTranscriptDeltaEvent(
+                        role="user",
+                        delta=text,
+                        start_ms=start,
+                        end_ms=start + 10,
+                    ),
+                )
+            await live._on_model_event(
+                DelegationCreatedEvent(
+                    target="client",
+                    event_id="other",
+                    delegation_id="weather",
+                    summary="Weather",
+                    offset_ms=51,
+                    context={
+                        "messages": [{"role": "user", "content": "Weather"}],
+                    },
+                ),
+            )
+            await live._on_model_event(
+                first.model_copy(
+                    update={
+                        "event_id": "correction",
+                        "offset_ms": offset,
+                        "context": {"incomplete": True},
+                    },
+                ),
+            )
+            release.set()
+            async with asyncio.timeout(3):
+                while live._tasks:
+                    await asyncio.wait(live._tasks)
+        self.assertEqual(executed, [])
+        self.assertFalse(backend.state.has_awaiting_tool_calls("Friday"))
+        self.assertEqual(live._delegations, {})
+        self.assertEqual(
+            [
+                msg.get_text_content().split("updates\n")[-1]
+                for msg in backend.state.context
+                if msg.role == "user"
+            ],
+            ["Task: Run action", "User: Cancel"],
+        )
 
     async def test_other_task_cannot_consume_cancellation(self) -> None:
         """Overlapping snapshots and transcripts must retire old grants."""
