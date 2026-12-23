@@ -7,6 +7,7 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import call, patch
 
+import anyio
 import mcp.types
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
@@ -74,7 +75,10 @@ class MCPClientListChangedTest(IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         _FakeClient.instances = []
 
-    async def _connect(self) -> tuple[MCPClient, _FakeClient]:
+    async def _connect(
+        self,
+        client_type: type[MCPClient] = MCPClient,
+    ) -> tuple[MCPClient, _FakeClient]:
         """Connect a stateful client against the fake SDK client."""
         with patch(
             "agentscope.mcp._mcp_client.stdio_client",
@@ -83,7 +87,7 @@ class MCPClientListChangedTest(IsolatedAsyncioTestCase):
             "agentscope.mcp._mcp_client.SDKClient",
             _FakeClient,
         ):
-            client = MCPClient(
+            client = client_type(
                 name="list_changed",
                 is_stateful=True,
                 mcp_config=StdioMCPConfig(command="unused"),
@@ -94,6 +98,37 @@ class MCPClientListChangedTest(IsolatedAsyncioTestCase):
         fake = _FakeClient.instances[0]
         self.assertIsNotNone(fake.message_handler)
         return client, fake
+
+    async def test_custom_listing_rechecks_names_after_change(self) -> None:
+        """Honor removal while a custom listing is awaiting postprocessing."""
+        captured, release = asyncio.Event(), asyncio.Event()
+
+        class DelayedListing(MCPClient):
+            """Pause after taking a snapshot of the current catalog."""
+
+            async def list_raw_tools(self) -> list[mcp.types.Tool]:
+                tools = await super().list_raw_tools()
+                captured.set()
+                await asyncio.wait_for(release.wait(), 5)
+                return tools
+
+        client, fake = await self._connect(DelayedListing)
+        pending = asyncio.create_task(client.list_tools())
+        await asyncio.wait_for(captured.wait(), 5)
+        fake.tool_names = ["echo_v2"]
+        await fake.message_handler(
+            mcp.types.ToolListChangedNotification(
+                method="notifications/tools/list_changed",
+            ),
+        )
+        release.set()
+        with self.assertRaisesRegex(ValueError, "Tool 'echo' not found"):
+            await pending
+        tool = await client.get_tool("echo_v2")
+        self.assertEqual(
+            (tool.name, fake.list_calls),
+            ("mcp__list_changed__echo_v2", 2),
+        )
 
     async def test_get_tool_rediscovers_after_notification(self) -> None:
         """A tool added after the notification must be discoverable."""
@@ -483,6 +518,59 @@ class MCPClientConcurrentDiscoveryTest(IsolatedAsyncioTestCase):
         self.release.set()
         self.assertEqual(await self.client.list_raw_tools(), self.catalog)
         self.assertEqual(len(self.connections), 2)
+
+    async def test_anyio_cancellation_finishes_discovery_cleanup(self) -> None:
+        """Cancelling the last waiter must let the SDK finish closing."""
+        self.close_gate = asyncio.Event()
+        scope = anyio.CancelScope()
+
+        async def discover() -> None:
+            """Run discovery inside the caller's cancellation scope."""
+            with scope:
+                await self.client.list_raw_tools()
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(discover())
+            await self.started.wait()
+            scope.cancel()
+            await self.closing.wait()
+            self.close_gate.set()
+
+        self.assertTrue(scope.cancelled_caught)
+        self.assertEqual(self.closed, self.connections)
+
+    async def test_stalled_cleanup_allows_cancel_and_retry(self) -> None:
+        """A slow transport can still be unwinding when discovery retries."""
+        self.client.mcp_config.timeout = 0.1
+        release = asyncio.Event()
+
+        async def stalled() -> list[mcp.types.Tool]:
+            self.started.set()
+            # Model a transport that defers cancellation until it closes.
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+            return []
+
+        with patch.object(MCPClient, "_fetch_tools", side_effect=stalled):
+            caller = await self._start()
+            await self.started.wait()
+            discovery = self.client._discovery_task
+            assert discovery is not None
+            caller.cancel()
+
+        try:
+            _, pending = await asyncio.wait((caller,), timeout=1)
+            self.assertEqual(pending, set())
+            self.assertTrue(caller.cancelled())
+            self.assertFalse(discovery.done())
+            self.release.set()
+            self.assertEqual(await self.client.list_raw_tools(), self.catalog)
+        finally:
+            release.set()
+            await asyncio.gather(discovery, return_exceptions=True)
 
     async def test_failed_discovery_reaches_all_callers_and_can_retry(
         self,

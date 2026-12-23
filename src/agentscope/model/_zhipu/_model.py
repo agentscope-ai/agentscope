@@ -14,11 +14,7 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._utils import (
-    _CHAT_TERMINAL_REASONS,
-    _chat_finish_reason,
-    _iter_chat_choices,
-)
+from .._utils import _chat_choice, _chat_finish_reason, _iter_chat_choices
 from ..._utils._common import _generate_id
 from ...credential import ZhipuCredential
 from ...exception import ContentBlockedError, ContentBlockedPhase
@@ -387,7 +383,7 @@ class ZhipuChatModel(ChatModelBase):
         has_output = False
 
         async with response as stream:
-            async for chunk, choice in _iter_chat_choices(stream):
+            async for chunk, choice, terminal in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -424,7 +420,6 @@ class ZhipuChatModel(ChatModelBase):
                         yield delta_res
                     continue
 
-                delta_res.finished_reason = _chat_finish_reason([choice])
                 if self.raise_on_content_filter:
                     blocked_error = _zhipu_response_block_error(
                         choice,
@@ -433,6 +428,12 @@ class ZhipuChatModel(ChatModelBase):
                     )
                     if blocked_error is not None:
                         raise blocked_error
+                if terminal:
+                    delta_res.finished_reason = _chat_finish_reason(
+                        choice,
+                        "zhipu",
+                        response_id,
+                    )
                 delta = choice.delta
 
                 # Thinking block
@@ -500,18 +501,20 @@ class ZhipuChatModel(ChatModelBase):
         """
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
-        if response.choices:
-            choice = response.choices[0]
-            if self.raise_on_content_filter:
-                blocked_error = _zhipu_response_block_error(
-                    choice,
-                    request_id=getattr(response, "id", None),
-                )
-                if blocked_error is not None:
-                    raise blocked_error
-            reason = getattr(choice, "finish_reason", None)
-            if reason not in _CHAT_TERMINAL_REASONS:
-                raise RuntimeError(f"Zhipu generation failed: {reason}.")
+        choice = _chat_choice(response)
+        if self.raise_on_content_filter:
+            blocked_error = _zhipu_response_block_error(
+                choice,
+                request_id=getattr(response, "id", None),
+            )
+            if blocked_error is not None:
+                raise blocked_error
+        reason = _chat_finish_reason(
+            choice,
+            "zhipu",
+            getattr(response, "id", None),
+        )
+        if choice is not None:
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -545,7 +548,7 @@ class ZhipuChatModel(ChatModelBase):
 
         resp_kwargs: dict[str, Any] = {
             "content": content_blocks,
-            "finished_reason": _chat_finish_reason(response.choices),
+            "finished_reason": reason,
             "is_last": True,
             "usage": usage,
         }

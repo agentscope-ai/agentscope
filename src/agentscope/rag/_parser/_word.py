@@ -244,7 +244,8 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
 
 def _extract_table_data(table: DocxTable) -> list[list[str]]:
     """Extract table data from a python-docx Table, preserving line breaks
-    and run-level tabs within cells.
+    and run-level tabs within cells. Blank paragraphs between text
+    paragraphs in the same cell are preserved.
 
     Horizontal merges (``w:gridSpan``) are expanded with empty strings so
     that every row has the same number of columns. Omitted leading and
@@ -271,6 +272,9 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     deleted_tag = qn("w:del")
     break_tags = {qn("w:br"), qn("w:cr")}
     move_source_tag = qn("w:moveFrom")
+    cell_tag = qn("w:tc")
+    table_tag = qn("w:tbl")
+    cell_blocks = f"{_TABLE_PARAGRAPHS} | .//w:tbl[not(ancestor::w:p)]"
     table_data: list[list[str]] = []
     # Content controls (``w:sdt``) can wrap whole rows and cells; read
     # through them as ``_body_elements`` does for the document body.
@@ -282,11 +286,22 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
         if grid_before is not None:
             row_data.extend([""] * int(grid_before.get(qn("w:val"), "0")))
         for tc in _body_elements(tr):
-            if tc.tag != qn("w:tc"):
+            if tc.tag != cell_tag:
                 continue
             paragraphs: list[str] = []
-            # Include visible nested rows and content controls.
-            for p_elem in tc.xpath(_TABLE_PARAGRAPHS):
+            last_text_cell = None
+            pending_blanks = 0
+            for p_elem in tc.xpath(cell_blocks):
+                # A nested table can have no visible rows or paragraphs.
+                if p_elem.tag == table_tag:
+                    last_text_cell = None
+                    pending_blanks = 0
+                    continue
+                # Do not carry blank lines across nested cell boundaries.
+                cell = next(p_elem.iterancestors(cell_tag))
+                if cell is not last_text_cell:
+                    last_text_cell = None
+                    pending_blanks = 0
                 if p_elem.xpath(
                     ".//w:txbxContent[not(ancestor::w:del"
                     " or ancestor::w:moveFrom)]",
@@ -298,6 +313,10 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                         preserve_whitespace=True,
                     )
                     if para_text:
+                        if pending_blanks:
+                            paragraphs.extend([""] * pending_blanks)
+                            pending_blanks = 0
+                        last_text_cell = cell
                         paragraphs.append(para_text)
                     continue
                 text_parts: list[str] = []
@@ -343,7 +362,15 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                             text_parts.append("\n")
                 para_text = "".join(text_parts)
                 if para_text:
+                    if pending_blanks:
+                        paragraphs.extend([""] * pending_blanks)
+                        pending_blanks = 0
+                    last_text_cell = cell
                     paragraphs.append(para_text)
+                elif cell is last_text_cell and _is_blank_paragraph(
+                    Paragraph(p_elem, table),
+                ):
+                    pending_blanks += 1
             row_data.append("\n".join(paragraphs))
 
             tc_pr = tc.find(qn("w:tcPr"))

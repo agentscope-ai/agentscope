@@ -8,14 +8,18 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import MagicMock, patch
+from typing import Any, Coroutine
 
 from fastapi import HTTPException
 
 from agentscope.agent import ContextConfig, ReActConfig
+from agentscope.app._manager import ChatRunRegistry, WakeupDispatcher
 from agentscope.app._router._schema import UpdateSessionRequest
 from agentscope.app._router._session import update_session
 from agentscope.app._service import SessionService
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
+from agentscope.app.middleware import ToolOffloadMiddleware
+from agentscope.message import HintBlock
 from agentscope.app.storage import (
     AgentData,
     AgentRecord,
@@ -208,7 +212,37 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
         )
 
     async def _race_patch_and_delete(self, patch_first: bool) -> None:
-        """Pause the first SQLite write until its competitor reaches it."""
+        """Race a session rename against deletion in either order."""
+        sid = self.session.id
+        rename = update_session(
+            sid,
+            UpdateSessionRequest(name="renamed"),
+            self.agent_id,
+            self.user_id,
+            self.storage,
+            MagicMock(),
+            self.bus,
+        )
+        updated = await self._race_with_delete(
+            rename,
+            patch_first,
+            self.storage,
+            "upsert_session",
+        )
+        if patch_first:
+            self.assertEqual(updated.config.name, "renamed")
+        else:
+            self.assertIsInstance(updated, HTTPException)
+            self.assertEqual(updated.status_code, 404)
+
+    async def _race_with_delete(
+        self,
+        operation: Coroutine[Any, Any, Any],
+        operation_first: bool,
+        target: object,
+        method: str,
+    ) -> Any:
+        """Pause the first write until the other operation needs the lock."""
         sid = self.session.id
         config_key = MessageBusKeys.session_config_lock(sid)
         writing = asyncio.Event()
@@ -225,49 +259,41 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
             async with acquire(key, **kwargs):
                 yield
 
-        method = "upsert_session" if patch_first else "delete_session"
-        write = getattr(self.storage, method)
+        if not operation_first:
+            target, method = self.storage, "delete_session"
+        write = getattr(target, method)
 
         async def paused_write(*args: object, **kwargs: object) -> object:
+            held = await self.bus.is_locked(config_key)
             writing.set()
             await resume.wait()
+            self.assertTrue(held)
             return await write(*args, **kwargs)
 
-        rename = update_session(
-            sid,
-            UpdateSessionRequest(name="renamed"),
-            self.agent_id,
-            self.user_id,
-            self.storage,
-            MagicMock(),
-            self.bus,
-        )
         delete = self.service.delete_session(self.user_id, self.agent_id, sid)
+        first, second = operation, delete
+        if not operation_first:
+            first, second = second, first
         with (
-            patch.object(self.storage, method, side_effect=paused_write),
+            patch.object(target, method, side_effect=paused_write),
             patch.object(self.bus, "acquire_lock", observe_lock),
         ):
             async with asyncio.timeout(5):
-                first = asyncio.create_task(rename if patch_first else delete)
+                owner = asyncio.create_task(first)
                 await writing.wait()
-                second = asyncio.create_task(delete if patch_first else rename)
-                # A missing lock lets the competitor finish the race early.
-                second.add_done_callback(lambda _: resume.set())
+                waiter = asyncio.create_task(second)
+                waiter.add_done_callback(lambda _: resume.set())
                 results = await asyncio.gather(
-                    first,
-                    second,
+                    owner,
+                    waiter,
                     return_exceptions=True,
                 )
-        updated, deleted = results if patch_first else reversed(results)
+        updated, deleted = results if operation_first else reversed(results)
         self.assertIs(deleted, True)
         self.assertIsNone(
             await self.storage.get_session(self.user_id, self.agent_id, sid),
         )
-        if patch_first:
-            self.assertEqual(updated.config.name, "renamed")
-        else:
-            self.assertIsInstance(updated, HTTPException)
-            self.assertEqual(updated.status_code, 404)
+        return updated
 
     async def test_patch_before_delete(self) -> None:
         """A PATCH already writing cannot resurrect a deleted session."""
@@ -276,6 +302,85 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
     async def test_delete_before_patch(self) -> None:
         """A pending PATCH sees 404 after the deletion commits."""
         await self._race_patch_and_delete(patch_first=False)
+
+    async def _deliver_result(self) -> None:
+        """Deliver a result belonging to the original session."""
+        middleware = ToolOffloadMiddleware(
+            MagicMock(),
+            self.bus,
+            self.user_id,
+            self.agent_id,
+            storage=self.storage,
+            session_generation=self.session.generation,
+        )
+        await middleware._deliver_result(  # pylint: disable=protected-access
+            self.session.id,
+            HintBlock(hint="old result"),
+        )
+
+    async def test_recreated_session_rejects_old_result(self) -> None:
+        """Even matching timestamps must not revive old results or wakes."""
+        sid = self.session.id
+        await self._deliver_result()
+        await self.service.delete_session(self.user_id, self.agent_id, sid)
+        fresh = await self.storage.upsert_session(
+            self.user_id,
+            self.agent_id,
+            self.session.config,
+            session_id=sid,
+        )
+        self.assertNotEqual(fresh.generation, self.session.generation)
+        # Simulate two sessions created in the same MySQL DATETIME tick.
+        self.session.created_at = fresh.created_at
+        await self._deliver_result()
+        self.assertEqual(
+            await self.bus.queue_read(MessageBusKeys.inbox(sid)),
+            [],
+        )
+        wakes = await self.bus.queue_read(MessageBusKeys.wakeup_queue())
+        self.assertEqual(
+            [payload["session_generation"] for _, payload in wakes],
+            [self.session.generation],
+        )
+        chat = MagicMock()
+        dispatcher = WakeupDispatcher(
+            self.bus,
+            self.storage,
+            chat,
+            ChatRunRegistry(),
+        )
+        # pylint: disable-next=protected-access
+        await dispatcher._drain_and_dispatch()
+        chat.run.assert_not_called()
+        self.assertEqual(await self.bus.log_read(self.events_key), [])
+
+    async def _race_delivery_and_delete(self, deliver_first: bool) -> None:
+        """Block the first writer until its peer attempts the same lock."""
+        sid = self.session.id
+        result = await self._race_with_delete(
+            self._deliver_result(),
+            deliver_first,
+            self.bus,
+            "queue_push",
+        )
+        self.assertIsNone(result)
+        self.assertEqual(
+            await self.bus.queue_read(MessageBusKeys.inbox(sid)),
+            [],
+        )
+        wakes = await self.bus.queue_read(MessageBusKeys.wakeup_queue())
+        self.assertEqual(
+            [payload["session_id"] for _, payload in wakes],
+            [sid] if deliver_first else [],
+        )
+
+    async def test_delivery_before_delete(self) -> None:
+        """Deletion purges the result after the writer releases the lock."""
+        await self._race_delivery_and_delete(deliver_first=True)
+
+    async def test_delete_before_delivery(self) -> None:
+        """A waiting delivery rechecks storage after deletion commits."""
+        await self._race_delivery_and_delete(deliver_first=False)
 
     async def test_unowned_delete_preserves_run_and_inbox(self) -> None:
         """A 404-equivalent result must have no cross-user side effects."""

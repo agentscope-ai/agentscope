@@ -339,7 +339,9 @@
 		"externalExecution": {
 			"title": "{{name}} 正在等待外部执行器",
 			"rejected": "提交的结果未被接受，请检查回答后重新提交。",
-			"unconfirmed": "连接中断时，工具结果尚未确认。如果工具仍在等待，你可以重新提交。",
+			"unconfirmed": "本次提交尚未确认，你可以重试。",
+			"notAccepted": "工具调用已结束，本次答案未被采纳。",
+			"restoreTool": "请重新启用 {{name}}，或使用配置了原工具的客户端重新提交。",
 			"endedWithoutResult": "工具调用已结束，本次提交的结果未被采用。",
 			"unknownAnswer": "工具调用已完成，服务端未指明采用了哪次提交的答案。",
 			"reconnecting": "请等待聊天重新连接后，再提交工具结果。",
@@ -520,7 +522,7 @@
 	},
 	"dialog-knowledge-base-edit": {
 		"title": "编辑知识库",
-		"description": "修改知识库的名称与描述。",
+		"description": "修改知识库信息与分块配置。",
 		"name": {
 			"label": "名称",
 			"placeholder": "我的知识库"
@@ -535,8 +537,15 @@
 		"chunker": {
 			"label": "分块策略"
 		},
+		"reindex": {
+			"title": "将重建知识库索引",
+			"description": "保存后会重建全部已有文档，可能产生新的 Embedding 调用费用。替换分块期间，搜索结果可能不完整。如果中途失败，搜索结果可能持续缺少该文档的部分或全部内容。可在文档列表中点击「重试」重新索引。",
+			"submit": "保存并重建索引"
+		},
 		"errors": {
-			"nameRequired": "请填写知识库名称。"
+			"nameRequired": "请填写知识库名称。",
+			"chunkerRequired": "请选择分块策略。",
+			"chunkerNotSaved": "服务器未保存本次分块设置。你编辑的内容仍保留在表单中。"
 		}
 	},
 	"dialog-knowledge-base-delete": {
@@ -586,6 +595,7 @@
 			"deleteConfirmTitle": "删除文档",
 			"deleteConfirmDescription": "确认删除 \"{{name}}\"？该操作将一并移除文档及其全部已索引分块，且不可撤销。",
 			"deleteError": "删除文档失败。",
+			"indexFailureHint": "搜索结果可能缺少该文档的部分或全部内容。有编辑权限的用户可点击「重试」重新索引。",
 			"dropHintIdle": "或拖拽文件到此处",
 			"unsupportedExtension": "\"{{name}}\" 已跳过——不支持该文件类型。",
 			"status": {
@@ -603,6 +613,7 @@
 				"cancel": "取消",
 				"dismiss": "关闭",
 				"remove": "删除",
+				"retry": "重试",
 				"clearFinished": "清除已完成"
 			},
 			"title": "文档"
@@ -629,6 +640,7 @@
 			"counts": "内容",
 			"countsValue": "{{documents}} 个文档 · {{chunks}} 个分块",
 			"status": "索引状态",
+			"preparingReindex": "正在准备重建文档索引",
 			"statusValue": "{{ready}} 就绪 · {{indexing}} 处理中 · {{failed}} 失败",
 			"createdAt": "创建时间"
 		},
@@ -803,14 +815,27 @@
 		"pickModelFirst": "请先选择 Embedding 模型"
 	},
 	"permission-mode": {
-		"placeholder": "选择权限模式",
-		"trigger-tooltip": "权限模式",
-		"label": "权限模式",
-		"default-tooltip": "默认模式：所有操作需要明确授权（最安全）",
-		"accept_edits-tooltip": "自动允许工作目录内的文件读写及文件系统命令（mkdir、rm、mv 等），其他操作按正常规则处理",
-		"explore-tooltip": "只读模式：允许读取/Grep/Glob 工具，禁止写入/编辑/Bash 等修改操作",
-		"bypass-tooltip": "所有操作自动允许，无需权限检查（适用于可信/沙箱环境）",
-		"dont_ask-tooltip": "将所有 ASK 决策转为 DENY，适合定时任务或用户不在场时的后台执行"
+		"constraints": "访问与审批设置",
+		"interactive": "需要人工审批时询问我",
+		"interactive-tooltip": "开启后，需要你确认的操作会暂停并等待答复。关闭后，这些操作会被拒绝，已获批准的操作仍可执行。",
+		"placeholder": "选择审批模式",
+		"trigger-tooltip": "审批模式",
+		"label": "审批模式",
+		"ask": "询问确认",
+		"auto": "自动审批",
+		"bypass": "跳过审批",
+		"ask-tooltip": "按规则判断权限，需要审批时询问你。显式拒绝和环境限制始终生效。",
+		"ask-unattended": "仅执行已授权操作",
+		"ask-unattended-tooltip": "仅执行权限规则已允许的操作。需要人工审批的操作会被自动拒绝，不会询问你。",
+		"auto-tooltip": "按规则判断权限，需要审批时由模型评估风险和授权。审核失败转人工；无人值守时拒绝。",
+		"bypass-tooltip": "跳过工具自身的审批提示，仍遵守拒绝规则和环境限制。明确要求人工确认的操作会询问你，无法询问时拒绝执行。",
+		"read-only": "仅允许只读操作",
+		"read-only-tooltip": "开启后，即使跳过审批，也会拒绝所有未被工具判定为只读的操作。关闭后，修改操作按权限规则和审批模式处理。",
+		"workspace-edits": "工作目录内文件操作免审批",
+		"workspace-edits-paused": "已开启（只读时不生效）",
+		"workspace-edits-tooltip": "开启后，工作目录内符合规则的文件操作（包括新建、修改、移动和删除）可免审批。关闭后，这些操作按常规审批流程处理。",
+		"workspace-edits-disabled-tooltip": "只读限制会阻止文件修改。关闭「仅允许只读操作」后会恢复原设置。",
+		"unattended": "无人值守：无法确认时拒绝"
 	},
 	"dialog-mcp-create": {
 		"configLabel": "MCP 配置",
