@@ -31,6 +31,10 @@ import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
+from ._compression import (
+    _append_truncation_notice,
+    _should_stop_compression,
+)
 from ._tool_dispatch import (
     check_dispatch_inputs,
     dispatch_stream,
@@ -108,7 +112,6 @@ from ..exception import (
     ModelGenerationError,
 )
 from ..exception._classification import _classify_error
-from ..exception._model import _IncompleteStructuredOutputError
 from ..model import (
     ChatResponse,
     ChatUsage,
@@ -162,18 +165,6 @@ if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
 else:
     MiddlewareBase = Any
-
-
-def _should_stop_compression(error: Exception) -> bool:
-    """Protect history when a summary request cannot be replayed."""
-    if isinstance(error, ContentBlockedError):
-        return error.partial_output or error.requires_review
-    if isinstance(error, _IncompleteStructuredOutputError):
-        return True
-    return (
-        isinstance(error, ModelGenerationError)
-        and not error.can_retry_and_fallback
-    )
 
 
 class Agent:
@@ -3869,37 +3860,13 @@ class Agent:
             if reserved is None:
                 reserved = result.model_copy(update={"output": []})
             reserved.state = ToolResultState.RUNNING
-            self._append_truncation_notice(reserved, None)
+            _append_truncation_notice(reserved, None)
             self._save_to_context([reserved])
             raise
 
         if remainder is not None:
-            self._append_truncation_notice(reserved, path)
+            _append_truncation_notice(reserved, path)
         self._save_to_context([reserved])
-
-    @staticmethod
-    def _append_truncation_notice(
-        result: ToolResultBlock,
-        path: str | None,
-    ) -> None:
-        """Point to the omitted output only after a successful offload."""
-        location = (
-            f" You can refer to the file in '{path}' "
-            "for the truncated content if needed."
-            if path
-            else ""
-        )
-        notice = (
-            "\n<<<TRUNCATED>>>\n<system-reminder>The remaining content "
-            f"has been omitted for limited context.{location}"
-            "</system-reminder>"
-        )
-        if isinstance(result.output, str):
-            result.output += notice
-        elif result.output and isinstance(result.output[-1], TextBlock):
-            result.output[-1].text += notice
-        else:
-            result.output.append(TextBlock(text=notice))
 
     async def _split_tool_result_for_compression(
         self,
