@@ -322,6 +322,8 @@ class RealtimeAgent:
         self._live_transcript_chars = 0
         self._transcript_end = 0
         self._claimed_transcript = 0
+        # Absolute end positions uniquely identify retained input fragments.
+        self._claimed_fragments: set[int] = set()
         self._session_start = 0
         self._timeline_ms = 0
         self._last_live_checkpoint_at: float | None = None
@@ -553,6 +555,7 @@ class RealtimeAgent:
         self._delegation_events.clear()
         self._completed_delegations.clear()
         self._historical_user_items.clear()
+        self._claimed_fragments.clear()
         self._delegation_queue.clear()
         self._delegated_tool_calls.clear()
         self._active_delegation_id = None
@@ -1376,6 +1379,7 @@ class RealtimeAgent:
             case me.SessionStartedEvent():
                 self._session_start = self._transcript_end
                 self._claimed_transcript = self._session_start
+                self._claimed_fragments.clear()
                 self._timeline_ms = 0
                 self._live_playout_id = f"live:{event.session_id}"
                 self._last_live_checkpoint_at = None
@@ -1699,7 +1703,7 @@ class RealtimeAgent:
     ) -> bool:
         """Revisions can predate a later task's delivery."""
         since = self._claimed_transcript if require_input else details.cursor
-        transcript, cursor = self._delegation_transcript(
+        transcript, cursor, fragments = self._delegation_transcript(
             since=since,
             until=event.offset_ms,
         )
@@ -1708,8 +1712,8 @@ class RealtimeAgent:
             _HISTORY_MAX_TEXT_CHARS,
             self._historical_user_items,
             require_input=require_input,
-            queued=bool(self._delegations)
-            and event.delegation_id not in self._delegations,
+            fragments=fragments,
+            claimed=self._claimed_fragments,
             transcript=transcript,
             cursor=cursor,
         )
@@ -1761,7 +1765,7 @@ class RealtimeAgent:
                 require_input=True,
             )
         else:
-            transcript, _ = self._delegation_transcript(
+            transcript, _, _ = self._delegation_transcript(
                 until=event.offset_ms if event else None,
             )
             content = self._build_delegation_prompt(transcript)
@@ -2436,29 +2440,22 @@ class RealtimeAgent:
         *,
         until: int | None,
         since: int | None = None,
-    ) -> tuple[str, int]:
-        """Read a timeline prefix without consuming later user speech."""
+    ) -> tuple[str, int, dict[int, tuple[int, int] | None]]:
+        """Return text, its cursor and the source times of whole fragments."""
+        fragments: dict[int, tuple[int, int] | None] = {}
         if since == self._transcript_end:
-            return "", since
-        # Skip only speech positively identified by a different task.
-        # Its offset alone is not enough to claim the whole prefix.
-        claimed = []
-        if since is not None and since < self._claimed_transcript:
-            claimed = [
-                task.details
-                for task in self._delegations.values()
-                if task.details and task.details.cursor > since
-            ]
+            return "", since, fragments
         lines: list[str] = []
         previous = ""
         position = self._transcript_end - self._live_transcript_chars
         cursor = since or 0
         for role, delta, start, end in self._live_transcript:
-            # Advance by the original size even when only a prefix remains.
             origin = position
             position += len(delta)
             if since is not None and (
-                position <= since or role == "assistant"
+                position <= since
+                or role == "assistant"
+                or position in self._claimed_fragments
             ):
                 previous = ""
                 continue
@@ -2473,11 +2470,9 @@ class RealtimeAgent:
                     break
                 previous = ""
                 continue
-            for owner in claimed:
-                delta = owner.unclaimed_speech(origin, delta, start, end)
-            if not delta:
-                previous = ""
-                continue
+            if since is not None:
+                # Typed turns have a timeline bound, not an audio interval.
+                fragments[position] = (start, end) if role == "user" else None
             cursor = position
             label = "Voice assistant" if role == "assistant" else "User"
             if role == previous and role != "text":
@@ -2487,7 +2482,8 @@ class RealtimeAgent:
             else:
                 continue
             previous = role
-        return "\n".join(lines)[-_HISTORY_MAX_TEXT_CHARS:], cursor
+        text = "\n".join(lines)[-_HISTORY_MAX_TEXT_CHARS:]
+        return text, cursor, fragments
 
     @staticmethod
     def _build_delegation_prompt(
@@ -2711,6 +2707,9 @@ class RealtimeAgent:
                 self._live_transcript_chars -= excess
                 break
             self._live_transcript_chars -= len(text)
+            self._claimed_fragments.discard(
+                self._transcript_end - self._live_transcript_chars,
+            )
 
     def _start_user_turn(self, item_id: str = "") -> None:
         """Open the user's turn as a reply of its own. A local VAD sees it

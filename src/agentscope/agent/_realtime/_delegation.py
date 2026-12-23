@@ -47,8 +47,6 @@ class DelegationContext:
     cursor: int
     history_start: int
     offset_ms: int | None = None
-    _speech_span: tuple[int, int] | None = None
-    _audio: set[tuple[int, int]] = field(default_factory=set)
     _batch: tuple[str, ...] = ()
     pending: bool = False
     overflow: bool = False
@@ -59,22 +57,6 @@ class DelegationContext:
     _last_term: str = ""
     _users: set[str] = field(default_factory=set)
 
-    def unclaimed_speech(
-        self,
-        position: int,
-        delta: str,
-        start: int,
-        end: int,
-    ) -> str:
-        """Keep an earlier correction even if a delta spans two tasks."""
-        if self._speech_span:
-            lo, hi = self._speech_span
-            if lo < position + len(delta) <= hi:
-                return delta[: max(0, lo - position)]
-        if any(lo <= start <= end <= hi for lo, hi in self._audio):
-            return ""
-        return delta
-
     def append(
         self,
         event: DelegationCreatedEvent,
@@ -82,7 +64,8 @@ class DelegationContext:
         history: dict[str, tuple[int, int | None]],
         *,
         require_input: bool,
-        queued: bool,
+        fragments: dict[int, tuple[int, int] | None],
+        claimed: set[int],
         transcript: str,
         cursor: int,
     ) -> bool:
@@ -90,6 +73,7 @@ class DelegationContext:
         title = _text(event.summary)
         speech = transcript.removeprefix("User: ").strip()
         users: set[str] = set()
+        audio: set[tuple[int, int]] = set()
         lines: list[_Line] = []
         summaries = []
         entries: list[tuple[str, object]] = [(title, event.context)]
@@ -126,6 +110,7 @@ class DelegationContext:
                         messages,
                         history,
                         users,
+                        audio,
                         accepted,
                         require_input,
                         event.offset_ms,
@@ -153,14 +138,19 @@ class DelegationContext:
                 if title_id != self._title or restored:
                     lines.append(_Line("Task", title))
 
-        # A summary can identify the tail even without a snapshot.
-        matched = (
-            title
-            and transcript.endswith(title)
-            and (not users or title_id in users)
-        )
-        if queued and matched:
-            speech = title
+        # A shorter quote can omit a negation. Do not dispatch it or
+        # consume any part of the original utterance for another task.
+        if (
+            require_input
+            and not accepted
+            and title
+            and len(title) < len(speech)
+            and title.casefold() in speech.casefold()
+        ):
+            self._title = title_id
+            self._batch = batch
+            self.offset_ms = event.offset_ms
+            return False
         incomplete = incomplete or not users
         terms = [line for line in lines if not line.background]
         if not terms:
@@ -192,8 +182,14 @@ class DelegationContext:
 
         if event.offset_ms is not None:
             self.offset_ms = max(self.offset_ms or 0, event.offset_ms)
-        if matched:
-            self._speech_span = (cursor - len(title), cursor)
+        if title and speech == title and (not users or title_id in users):
+            claimed.update(fragments)
+        elif audio:
+            for position, times in fragments.items():
+                if times is not None and any(
+                    lo <= times[0] <= times[1] <= hi for lo, hi in audio
+                ):
+                    claimed.add(position)
         for key, (digest, end) in accepted.items():
             identities = [key]
             if key != digest:
@@ -220,6 +216,7 @@ class DelegationContext:
         messages: list,
         history: dict[str, tuple[int, int | None]],
         users: set[str],
+        audio: set[tuple[int, int]],
         accepted: dict[str, tuple[str, int | None]],
         require_input: bool,
         until: int | None,
@@ -292,7 +289,7 @@ class DelegationContext:
         if latest:
             index, start, end = latest
             if isinstance(start, int) and end is not None and start <= end:
-                self._audio.add((start, end))
+                audio.add((start, end))
             if trim_history:
                 lines[:index] = [
                     line._replace(background=True) for line in lines[:index]

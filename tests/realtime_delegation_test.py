@@ -860,8 +860,8 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             "item_id": "u1",
             "content": "Cancel the write",
         }
-        for snapshot in (True, False):
-            with self.subTest(snapshot=snapshot):
+        for source in ("snapshot", "spoken", "typed"):
+            with self.subTest(source=source):
                 event = DelegationCreatedEvent(
                     target="client",
                     delegation_id="task",
@@ -883,7 +883,25 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
                         for text in ("Cancelled", "Sunny")
                     ],
                 )
-                if not snapshot:
+                messages: list[dict] = []
+                if source == "snapshot":
+                    messages.append(cancel)
+                elif source == "typed":
+                    live._connected = True
+                    live.model.push_text = AsyncMock()
+                    live.model.interrupt_speech = AsyncMock()
+                    live._timeline_ms = 10
+                    with patch.object(live.model, "supports_text_input", True):
+                        await live.send(cancel["content"])
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Check weather",
+                            "audio_start_ms": 10,
+                            "audio_end_ms": 30,
+                        },
+                    )
+                else:
                     await live._on_model_event(
                         TimelineTranscriptDeltaEvent(
                             role="user",
@@ -898,11 +916,11 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
                         delegation_id="weather",
                         event_id="other",
                         summary="Forecast",
-                        context={"messages": [cancel] if snapshot else []},
+                        context={"messages": messages},
                     ),
                 )
                 context: dict = {"messages": [cancel]}
-                if not snapshot:
+                if source != "snapshot":
                     context = {"incomplete": True}
                 await live._on_model_event(
                     event.model_copy(

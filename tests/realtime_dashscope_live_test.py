@@ -851,6 +851,8 @@ class _LiveAgentCase(IsolatedAsyncioTestCase):
                 asyncio.gather(*list(self.agent._tasks)),
                 timeout=2,
             )
+            # A completed clarification still has a queued discard callback.
+            await asyncio.sleep(0)
 
 
 class LiveSessionTest(_LiveAgentCase):
@@ -1336,6 +1338,123 @@ class LiveSupplementTest(_LiveAgentCase):
         self.assertTrue(self.agent._delegations["B"].needs_input)
 
 
+class LiveTranscriptOwnershipTest(_LiveAgentCase):
+    """Keep full user turns intact across overlapping tasks."""
+
+    async def test_english_negation(self) -> None:
+        """A summary cannot drop a negation from the same delta."""
+        await self._check_ambiguous_summary(
+            ["Do not buy a hat"],
+            "buy a hat",
+        )
+
+    async def test_chinese_negation(self) -> None:
+        """A fragment boundary does not separate a negation from its verb."""
+        await self._check_ambiguous_summary(
+            ["不要", "买帽子"],
+            "买帽子",
+        )
+
+    async def test_ambiguous_task_boundary(self) -> None:
+        """A suffix alone cannot establish a separate request."""
+        await self._check_ambiguous_summary(
+            ["CancelCheck ", "weather"],
+            "Check weather",
+        )
+
+    async def _check_ambiguous_summary(
+        self,
+        deltas: list[str],
+        title: str,
+    ) -> None:
+        await self._deliver("1", "A", "Order tools", offset_ms=10)
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 2)
+        for index, text in enumerate(deltas, 1):
+            await self.agent._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=text,
+                    start_ms=10 * index + 1,
+                    end_ms=10 * index + 10,
+                ),
+            )
+        await self._deliver("2", "B", title, offset_ms=31)
+        await self._deliver("3", "A", "Order tools", offset_ms=32)
+        self.assertTrue(self.agent._delegations["B"].needs_input)
+        await self._release_backends(1)
+        self.assertEqual(
+            [
+                m.get_text_content().split("updates\n")[-1]
+                for m in backend.inputs
+            ],
+            ["Task: Order tools", f"User: {''.join(deltas)}"],
+        )
+        self.ask.assert_awaited_once()
+        await self._deliver("4", "B", title, offset_ms=33)
+        self.assertEqual(self.backends, [backend])
+        await self._deliver("5", "B", "Only check status")
+        await self._release_backends(2)
+        prompt = self.backends[1].inputs[0].get_text_content()
+        self.assertEqual(
+            prompt.split("updates\n")[-1],
+            "Task: Only check status",
+        )
+
+    async def test_revisions_keep_all_claimed_fragments(self) -> None:
+        """Both weather turns stay with the queued task."""
+        await self._deliver("1", "A", "Order tools", offset_ms=10)
+        await asyncio.wait_for(self.backends[0].started.wait(), 2)
+        turns = [(20, "Check weather"), (40, "Check Shanghai weather")]
+        for start, text in turns:
+            await self.agent._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=text,
+                    start_ms=start,
+                    end_ms=start + 9,
+                ),
+            )
+            await self._deliver(str(start), "B", text, offset_ms=start + 10)
+        await self._deliver("4", "A", "Order tools", offset_ms=55)
+        await self._release_backends(2)
+        self.assertEqual(
+            [
+                [m.get_text_content().split("updates\n")[-1] for m in b.inputs]
+                for b in self.backends
+            ],
+            [
+                ["Task: Order tools"],
+                ["Task: Check weather\nTask: Check Shanghai weather"],
+            ],
+        )
+
+    async def test_claims_expire_with_transcript_window(self) -> None:
+        """Discard ownership when the corresponding fragment is evicted."""
+        await self._deliver("1", "A", "Order tools")
+        for index, text in enumerate(("Weather", "Forecast"), 1):
+            await self.agent._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=text,
+                    start_ms=index,
+                    end_ms=index,
+                ),
+            )
+            await self._deliver(str(index + 1), "B", text)
+        self.assertEqual(self.agent._claimed_fragments, {7, 15})
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="assistant",
+                delta="x" * 31992,
+                start_ms=3,
+                end_ms=4,
+            ),
+        )
+        self.assertEqual(self.agent._claimed_fragments, {15})
+        await self._release_backends(2)
+
+
 class LiveEvidenceTest(_LiveAgentCase):
     """Verify task ownership, timing and complete prompt delivery."""
 
@@ -1544,30 +1663,6 @@ class LiveEvidenceTest(_LiveAgentCase):
         self.assertEqual(
             [c.args for c in self.result.await_args_list],
             [("D", "Done 1"), ("B", "Done 1")],
-        )
-
-    async def test_summary_only_claims_just_the_matching_suffix(self) -> None:
-        """A correction and a new request can share a transcript delta."""
-        await self._deliver("1", "A", "Order tools", offset_ms=10)
-        await asyncio.wait_for(self.backends[0].started.wait(), 2)
-        for start, text in [(21, "CancelCheck "), (31, "weather")]:
-            await self.agent._on_model_event(
-                TimelineTranscriptDeltaEvent(
-                    role="user",
-                    delta=text,
-                    start_ms=start,
-                    end_ms=start + 9,
-                ),
-            )
-        await self._deliver("2", "B", "Check weather", offset_ms=41)
-        await self._deliver("3", "A", "Order tools", offset_ms=42)
-        await self._release_backends(2)
-        self.assertEqual(
-            [
-                [m.get_text_content().split("updates\n")[-1] for m in b.inputs]
-                for b in self.backends
-            ],
-            [["Task: Order tools", "User: Cancel"], ["Task: Check weather"]],
         )
 
     async def test_point_caption_belongs_to_its_snapshot(self) -> None:
