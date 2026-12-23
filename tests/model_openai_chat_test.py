@@ -23,6 +23,7 @@ import httpx
 
 from utils import AnyString
 
+from agentscope.exception import ContentBlockedError
 from agentscope.message import (
     TextBlock,
     ToolCallBlock,
@@ -93,7 +94,10 @@ def _mock_completion(
         msg.tool_calls = tc_mocks
 
     choice = MagicMock()
+    choice.index = 0
+    choice.delta = None
     choice.message = msg
+    choice.finish_reason = "tool_calls" if tool_calls else "stop"
 
     resp = MagicMock()
     resp.id = response_id
@@ -251,6 +255,19 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(result.id, "resp-1")
+
+    async def test_refusal_precedes_missing_reason(self) -> None:
+        """An explicit refusal must retain its content-block type."""
+        self.model.raise_on_refusal = True
+        response = _mock_completion()
+        response.choices[0].finish_reason = None
+        response.choices[0].message.refusal = "blocked"
+        self.mock_client.chat.completions.create = AsyncMock(
+            return_value=response,
+        )
+        with self.assertRaises(ContentBlockedError) as caught:
+            await self.model([])
+        self.assertEqual(caught.exception.original_code, "refusal")
 
     async def test_refusal_only_fills_missing_content(self) -> None:
         """Prefer content when compatible providers also supply refusal."""
@@ -671,6 +688,27 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         self.model = _make_model(stream=True)
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
+
+    async def test_stream_placeholder_and_refusal(self) -> None:
+        """Ignore empty placeholders but handle refusals before errors."""
+        self.model.raise_on_refusal = True
+        first = _make_stream_chunk(delta_text="hi", finish_reason="")
+        last = _make_stream_chunk(finish_reason="stop")
+        self.mock_client.chat.completions.create = AsyncMock(
+            return_value=_MockAsyncStream([first, last]),
+        )
+        chunks = [c async for c in await self.model([])]
+        self.assertEqual(
+            [(c.is_last, c.content[0].text) for c in chunks],
+            [(False, "hi"), (True, "hi")],
+        )
+        last.choices[0].finish_reason = "unknown"
+        last.choices[0].delta.refusal = "blocked"
+        self.mock_client.chat.completions.create = AsyncMock(
+            return_value=_MockAsyncStream([last]),
+        )
+        with self.assertRaises(ContentBlockedError):
+            await anext(await self.model([]))
 
     async def test_first_stream_eof_does_not_emit_a_final_response(
         self,

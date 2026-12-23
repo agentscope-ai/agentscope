@@ -609,6 +609,19 @@ class StorageBase(ABC):
             `ScheduleRecord | None`: The record, or ``None`` if not found.
         """
 
+    async def get_schedules(
+        self,
+        user_id: str,
+        schedule_ids: list[str],
+    ) -> dict[str, ScheduleRecord]:
+        """Fetch the requested schedules, skipping missing records."""
+        records = {}
+        for schedule_id in schedule_ids:
+            record = await self.get_schedule(user_id, schedule_id)
+            if record is not None:
+                records[schedule_id] = record
+        return records
+
     @abstractmethod
     async def list_schedules(
         self,

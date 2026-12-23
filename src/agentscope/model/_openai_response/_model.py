@@ -15,7 +15,11 @@ from .._content_block import (
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from ...credential import OpenAICredential
-from ...exception import ContentBlockedError, ContentBlockedPhase
+from ...exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ...formatter import FormatterBase, OpenAIResponseFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -31,6 +35,7 @@ else:
 
 # kwargs accepted by Chat Completions but NOT by the Responses API.
 _RESPONSES_UNSUPPORTED_KWARGS = frozenset({"modalities", "audio"})
+_PENDING_STATUSES = ("queued", "in_progress")
 _RESPONSE_REVIEW_ERROR_CODES = frozenset(
     {
         "BIO_POLICY",
@@ -72,17 +77,69 @@ def _openai_response_error(
     )
 
 
-def _response_finish_reason(response: Any) -> FinishedReason:
-    """Distinguish an output limit from other incomplete responses."""
+def _unfinished_call(item: Any, previous: str | None) -> str | None:
+    """Keep an unfinished call visible even if a snapshot omits it."""
+    if getattr(item, "type", None) == "function_call":
+        status = getattr(item, "status", None)
+        if status in _PENDING_STATUSES:
+            return status
+        if isinstance(status, str) and status != "completed":
+            return previous or status
+    return previous
+
+
+def _response_finish_reason(
+    response: Any,
+    event_type: str | None = None,
+    call_status: str | None = None,
+) -> FinishedReason:
+    """Require a terminal status consistent with the stream event."""
+    status = getattr(response, "status", None)
+    request_id = getattr(response, "id", None)
     details = getattr(response, "incomplete_details", None)
-    if (
-        getattr(response, "status", None) == "incomplete"
-        and getattr(details, "reason", None) == "max_output_tokens"
+    reason = getattr(details, "reason", None)
+    error = getattr(response, "error", None)
+    if error is None and (
+        event_type is None or event_type == f"response.{status}"
     ):
-        return FinishedReason.LENGTH
-    if getattr(details, "reason", None) == "content_filter":
-        return FinishedReason.CONTENT_FILTER
-    return FinishedReason.COMPLETED
+        if status == "completed" and reason is None:
+            for item in getattr(response, "output", None) or []:
+                call_status = _unfinished_call(item, call_status)
+            if call_status is not None:
+                raise ModelGenerationError(
+                    f"OpenAI response '{request_id}' contains a function "
+                    f"call with status '{call_status}'.",
+                    provider="openai",
+                    reason=call_status,
+                    request_id=request_id,
+                    fallback_allowed=call_status not in _PENDING_STATUSES,
+                )
+            return FinishedReason.COMPLETED
+        if status == "incomplete":
+            if reason == "max_output_tokens":
+                return FinishedReason.LENGTH
+            if reason == "content_filter":
+                return FinishedReason.CONTENT_FILTER
+
+    if status == "failed":
+        code = error.code if error else None
+        message = f"{code}: {error.message}" if error else "no error details"
+        raise ModelGenerationError(
+            f"OpenAI response '{request_id}' failed: {message}",
+            provider="openai",
+            reason=code or status,
+            request_id=request_id,
+            retryable=code == "server_error",
+        )
+
+    raise ModelGenerationError(
+        f"OpenAI response '{request_id}' ended with status '{status}' "
+        f"(reason={reason}, event={event_type}).",
+        provider="openai",
+        reason=reason if status == "incomplete" and reason else status,
+        request_id=request_id,
+        fallback_allowed=status not in _PENDING_STATUSES,
+    )
 
 
 def _openai_response_block_error(
@@ -458,8 +515,27 @@ class OpenAIResponseModel(ChatModelBase):
         # Track the call identity and latest snapshot by Responses item id.
         tool_call_mapping: dict = OrderedDict()
         emitted_tool_calls: set[str] = set()
+        call_status = None
         has_output = False
         finished = False
+
+        def stream_finish_reason(event: ResponseStreamEvent) -> FinishedReason:
+            """Preserve the SDK failure details for stream consumers."""
+            try:
+                return _response_finish_reason(
+                    event.response,
+                    event.type,
+                    call_status,
+                )
+            except ModelGenerationError as exc:
+                if event.type != "response.failed":
+                    raise
+                error = event.response.error
+                raise exc from openai.APIError(
+                    message=error.message if error else str(exc),
+                    request=stream.response.request,
+                    body=error.model_dump() if error else None,
+                )
 
         def append_pending_calls(chunk: ChatResponse) -> None:
             for item_id, (call_id, name, args) in tool_call_mapping.items():
@@ -491,25 +567,20 @@ class OpenAIResponseModel(ChatModelBase):
                     if blocked_error is not None:
                         raise blocked_error
 
-                # The SDK doesn't raise on these events, so surface them here
-                if event_type in ("response.failed", "error"):
-                    error = (
-                        event.response.error
-                        if event_type == "response.failed"
-                        else event
-                    )
-                    if event_type == "error" and self.raise_on_content_filter:
+                # Preserve SDK errors separately from failed generations.
+                if event_type == "error":
+                    if self.raise_on_content_filter:
                         blocked_error = _openai_response_error(
-                            error,
+                            event,
                             request_id=response_id,
                             partial_output=has_output,
                         )
                         if blocked_error is not None:
                             raise blocked_error
                     raise openai.APIError(
-                        message=error.message if error else "Response failed",
+                        message=event.message,
                         request=stream.response.request,
-                        body=error.model_dump() if error else None,
+                        body=event.model_dump(),
                     )
 
                 if (
@@ -568,9 +639,14 @@ class OpenAIResponseModel(ChatModelBase):
                         ),
                     )
 
+                elif event_type == "response.output_item.done":
+                    call_status = _unfinished_call(event.item, call_status)
+
                 elif event_type == "response.output_item.added":
                     item = event.item
                     if getattr(item, "type", None) == "function_call":
+                        if getattr(item, "status", None) == "incomplete":
+                            call_status = call_status or "incomplete"
                         # item.call_id (call_xxx) is used as ToolCallBlock.id
                         # so the formatter can echo it back as
                         # function_call.call_id / function_call_output.call_id.
@@ -616,16 +692,12 @@ class OpenAIResponseModel(ChatModelBase):
                 elif event_type in {
                     "response.completed",
                     "response.incomplete",
+                    "response.failed",
+                    "response.cancelled",
                 }:
                     finished = True
                     resp = event.response
-                    delta_res.finished_reason = _response_finish_reason(resp)
-                    if (
-                        event_type == "response.incomplete"
-                        and delta_res.finished_reason
-                        == FinishedReason.COMPLETED
-                    ):
-                        raise RuntimeError("OpenAI response ended incomplete.")
+                    delta_res.finished_reason = stream_finish_reason(event)
                     if delta_res.finished_reason == FinishedReason.LENGTH:
                         # A call may end before its first argument delta, or
                         # appear only in the terminal output snapshot.
@@ -721,7 +793,7 @@ class OpenAIResponseModel(ChatModelBase):
 
         Raises:
             `RuntimeError`:
-                If the response generation failed.
+                If the response generation does not complete successfully.
         """
         blocked_error = _openai_response_block_error(
             response,
@@ -730,19 +802,6 @@ class OpenAIResponseModel(ChatModelBase):
         )
         if blocked_error is not None:
             raise blocked_error
-
-        # HTTP 200 responses can contain failed generations without the SDK
-        # raising an exception. Surface them before parsing partial output.
-        if response.status == "failed":
-            error = response.error
-            details = (
-                f"{error.code}: {error.message}"
-                if error
-                else "no error details"
-            )
-            raise RuntimeError(
-                f"OpenAI response '{response.id}' failed: {details}",
-            )
 
         finish_reason = _response_finish_reason(response)
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []

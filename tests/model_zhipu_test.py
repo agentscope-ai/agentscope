@@ -184,7 +184,18 @@ class TestZhipuThinking(unittest.IsolatedAsyncioTestCase):
                     model.client.chat.completions,
                     "create",
                     new_callable=AsyncMock,
-                    return_value=SimpleNamespace(choices=[], usage=None),
+                    return_value=SimpleNamespace(
+                        choices=[
+                            SimpleNamespace(
+                                finish_reason="stop",
+                                message=SimpleNamespace(
+                                    content="ok",
+                                    tool_calls=None,
+                                ),
+                            ),
+                        ],
+                        usage=None,
+                    ),
                 ) as create:
                     await model(
                         [UserMsg(name="user", content="Hi")],

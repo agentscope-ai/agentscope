@@ -1,14 +1,19 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=abstract-method,protected-access
 """Unit tests for middleware system."""
+import asyncio
+from contextlib import aclosing, nullcontext, suppress
+from itertools import product
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 from typing import Any, AsyncGenerator, Awaitable, Callable, Union
 
 from utils import AnyString, MockModel
 from pydantic import BaseModel
-from agentscope.event import AgentEvent, ReplyEndEvent
+from agentscope.state._state import ToolApproval
+from agentscope.event import AgentEvent, ReplyEndEvent, ReplyStartEvent
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
+from agentscope.agent._utils import _stream_through_middleware
 from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse
 from agentscope.message import (
@@ -1486,6 +1491,335 @@ class TestMiddleware(IsolatedAsyncioTestCase):
         self.execution_log.clear()
 
 
+class _Passthrough(MiddlewareBase):
+    """Forwards the chain with a bare ``async for``, like most middleware."""
+
+    async def on_reply(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Callable[..., AsyncGenerator],
+    ) -> AsyncGenerator:
+        """Forward the reply stream."""
+        async for item in next_handler():
+            yield item
+
+
+class _Recording(MiddlewareBase):
+    """Records when the ``finally`` block of its reply hook runs."""
+
+    def __init__(self, name: str, log: list[str]) -> None:
+        """Initialize the recording middleware."""
+        self.name = name
+        self.log = log
+
+    async def on_reply(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Callable[..., AsyncGenerator],
+    ) -> AsyncGenerator:
+        """Record the cleanup of the reply hook."""
+        try:
+            async for item in next_handler():
+                yield item
+        finally:
+            self.log.append(self.name)
+
+
+class MiddlewareCloseTest(IsolatedAsyncioTestCase):
+    """Test the cleanup of inner middleware on an early close."""
+
+    def _agent(self, middlewares: list[MiddlewareBase]) -> Agent:
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="hello")], is_last=True)],
+        )
+        return Agent(
+            name="agent",
+            system_prompt="prompt",
+            model=model,
+            middlewares=middlewares,
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+    async def test_closing_a_reply_runs_inner_middleware_cleanup(
+        self,
+    ) -> None:
+        """An outer middleware that drains ``next_handler`` with a bare
+        ``async for`` must not keep the inner middleware suspended."""
+        log: list[str] = []
+        agent = self._agent([_Passthrough(), _Recording("inner", log)])
+
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            event = await anext(stream)
+            self.assertIsInstance(event, ReplyStartEvent)
+            self.assertEqual(log, [])
+
+        self.assertEqual(log, ["inner"])
+
+    async def test_closing_a_reply_cleans_up_each_layer_once(self) -> None:
+        """All layers finish cleanup before the reply closes."""
+        log: list[str] = []
+        agent = self._agent(
+            [
+                _Recording("outer", log),
+                _Passthrough(),
+                _Recording("middle", log),
+                _Passthrough(),
+                _Recording("inner", log),
+            ],
+        )
+
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            await anext(stream)
+
+        self.assertCountEqual(log, ["inner", "middle", "outer"])
+
+    async def test_hook_can_signal_before_closing_downstream(self) -> None:
+        """The hook can release a resource needed by downstream cleanup."""
+        stop = asyncio.Event()
+        log: list[str] = []
+
+        async def downstream() -> AsyncGenerator:
+            try:
+                yield "first"
+            finally:
+                await stop.wait()
+                log.append("closed")
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            async with aclosing(next_handler()) as stream:
+                try:
+                    async for item in stream:
+                        yield item
+                finally:
+                    log.append("signal")
+                    stop.set()
+
+        reply = _stream_through_middleware(hook, downstream, {})
+        self.assertEqual(await anext(reply), "first")
+        await asyncio.wait_for(reply.aclose(), timeout=5)
+        self.assertEqual(log, ["signal", "closed"])
+
+    async def test_fallback_cleanup_preserves_hook_error(self) -> None:
+        """Keep a hook failure primary if its abandoned stream also fails."""
+
+        async def downstream() -> AsyncGenerator:
+            try:
+                yield "first"
+            finally:
+                raise OSError("downstream cleanup")
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            async for item in next_handler():
+                try:
+                    if fail_on_close:
+                        yield item
+                finally:
+                    raise ValueError("hook failed")
+
+        for fail_on_close in (False, True):
+            with self.subTest(fail_on_close=fail_on_close):
+                reply = _stream_through_middleware(hook, downstream, {})
+                with self.assertRaisesRegex(ValueError, "hook failed") as ctx:
+                    async with aclosing(reply):
+                        await anext(reply)
+                self.assertEqual(
+                    ctx.exception.__notes__,
+                    [
+                        "Reply stream cleanup failed: "
+                        "OSError('downstream cleanup')",
+                    ],
+                )
+
+    async def test_fallback_cleanup_distinguishes_worker_cancellation(
+        self,
+    ) -> None:
+        """Only cancellation of the reply itself overrides a hook error."""
+        closing = asyncio.Event()
+
+        async def downstream() -> AsyncGenerator:
+            worker = asyncio.create_task(asyncio.Event().wait())
+            try:
+                yield "first"
+            finally:
+                closing.set()
+                if not cancel_reply:
+                    worker.cancel()
+                await worker
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            try:
+                async for item in next_handler():
+                    yield item
+            finally:
+                raise ValueError("hook failed")
+
+        async def run_reply(prior_cancels: int) -> None:
+            current = asyncio.current_task()
+            assert current is not None
+            for _ in range(prior_cancels):
+                current.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.sleep(0)
+            self.assertEqual(current.cancelling(), prior_cancels)
+            reply = _stream_through_middleware(hook, downstream, {})
+            async with aclosing(reply):
+                self.assertEqual(await anext(reply), "first")
+
+        for prior, cancel_reply in product((0, 1, 2), (False, True)):
+            with self.subTest(prior=prior, cancel_reply=cancel_reply):
+                closing.clear()
+                task = asyncio.create_task(run_reply(prior))
+                await asyncio.wait_for(closing.wait(), timeout=5)
+                if cancel_reply:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertTrue(task.cancelled())
+                else:
+                    with self.assertRaises(ValueError) as ctx:
+                        await task
+                    self.assertFalse(task.cancelled())
+                    self.assertEqual(ctx.exception.args, ("hook failed",))
+                    self.assertEqual(
+                        ctx.exception.__notes__,
+                        ["Reply stream cleanup failed: CancelledError()"],
+                    )
+
+    async def test_a_completed_reply_runs_every_cleanup_once(self) -> None:
+        """Draining the stream must not run a cleanup twice."""
+        log: list[str] = []
+        agent = self._agent([_Passthrough(), _Recording("inner", log)])
+
+        await agent.reply(UserMsg("user", "hi"))
+
+        self.assertEqual(log, ["inner"])
+
+    async def test_downstream_cleanup_error_reaches_explicit_aclose(
+        self,
+    ) -> None:
+        """Only the hook closing its stream can suppress a cleanup error."""
+        log: list[str] = []
+
+        class FailingCleanup(MiddlewareBase):
+            """Fail while unwinding the inner hook."""
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                try:
+                    async for item in next_handler():
+                        yield item
+                finally:
+                    log.append("inner")
+                    raise OSError("downstream cleanup")
+
+        class Managed(MiddlewareBase):
+            """Close the delegated stream within the hook's error handler."""
+
+            def __init__(self, ignore_errors: bool) -> None:
+                self.ignore_errors = ignore_errors
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                handler = (
+                    suppress(OSError) if self.ignore_errors else nullcontext()
+                )
+                with handler:
+                    async with aclosing(next_handler()) as stream:
+                        async for item in stream:
+                            yield item
+                log.append("handled")
+
+        agent = self._agent([Managed(True), FailingCleanup()])
+        async with aclosing(agent.reply_stream(UserMsg("user", "hi"))) as s:
+            await anext(s)
+        self.assertEqual(log, ["inner", "handled"])
+
+        for outer in (Managed(False), _Passthrough()):
+            with self.subTest(outer=type(outer).__name__):
+                log.clear()
+                agent = self._agent([outer, FailingCleanup()])
+                stream = agent.reply_stream(UserMsg("user", "hi"))
+                await anext(stream)
+                with self.assertRaisesRegex(OSError, "downstream cleanup"):
+                    await stream.aclose()
+                self.assertEqual(log, ["inner"])
+
+    async def test_next_handler_merges_kwargs_on_first_iteration(self) -> None:
+        """Read the latest inputs while preserving explicit overrides."""
+        inputs = {"inputs": "original", "structured_schema": None}
+
+        async def downstream(**kwargs: object) -> AsyncGenerator:
+            yield kwargs
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            stream = next_handler(structured_schema="override")
+            inputs.update(inputs="rewritten", structured_schema="default")
+            async for item in stream:
+                yield item
+
+        reply = _stream_through_middleware(hook, downstream, inputs)
+        self.assertEqual(
+            [item async for item in reply],
+            [{"inputs": "rewritten", "structured_schema": "override"}],
+        )
+
+    async def test_close_during_background_prefetch(self) -> None:
+        """Let the hook cancel its pending read before closing the stream."""
+        started = asyncio.Event()
+        log: list[str] = []
+
+        async def downstream() -> AsyncGenerator:
+            try:
+                yield "first"
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                log.append("downstream")
+
+        async def hook(
+            next_handler: Callable[..., AsyncGenerator],
+        ) -> AsyncGenerator:
+            stream = next_handler()
+            first = await anext(stream)
+            pending = asyncio.ensure_future(anext(stream))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                yield first
+            finally:
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+                log.append("hook")
+
+        reply = _stream_through_middleware(hook, downstream, {})
+        async with aclosing(reply):
+            self.assertEqual(await anext(reply), "first")
+        self.assertEqual(log, ["downstream", "hook"])
+
+
 class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
     """Test the permission-checking middleware onion."""
 
@@ -1543,7 +1877,14 @@ class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
             )
 
         self.assertIs(actual, expected)
-        engine.assert_awaited_once_with(tool, tool_input)
+        engine.assert_awaited_once_with(
+            tool,
+            tool_input,
+            messages=agent.state.context,
+            instructions=agent._get_permission_instructions,
+            confirmed=False,
+            rechecks=None,
+        )
 
     async def test_on_check_permission_follows_onion_order(self) -> None:
         """Permission middleware wraps the engine in registration order."""
@@ -1615,10 +1956,18 @@ class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
         async def check_permission(
             checked_tool: ToolBase,
             checked_input: dict,
+            messages: list,
+            instructions: Callable[[], Awaitable[str]],
+            confirmed: bool,
+            rechecks: list,
         ) -> PermissionDecision:
             self.execution_log.append("engine")
             self.assertIs(checked_tool, tool)
             self.assertEqual(checked_input, {"value": "original"})
+            self.assertEqual(messages, agent.state.context)
+            self.assertEqual(instructions, agent._get_permission_instructions)
+            self.assertEqual(rechecks, [])
+            self.assertFalse(confirmed)
             return engine_decision
 
         with patch.object(
@@ -1855,7 +2204,14 @@ class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
         self.assertEqual(tool_call.input, '{"value": "original"}')
         self.assertEqual(tool_input, {"value": "original"})
         self.assertIs(seen_by_inner[0], forwarded_input)
-        engine.assert_awaited_once_with(tool, forwarded_input)
+        engine.assert_awaited_once_with(
+            tool,
+            forwarded_input,
+            messages=agent.state.context,
+            instructions=agent._get_permission_instructions,
+            confirmed=False,
+            rechecks=[],
+        )
 
     async def test_on_check_permission_exception_propagates(self) -> None:
         """Permission middleware failures propagate to the caller."""
@@ -1962,7 +2318,7 @@ class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
         self.assertTrue(events)
         self.assertListEqual(executed, [])
 
-    async def test_confirmed_tool_call_runs_hook_without_rechecking_engine(
+    async def test_confirmed_tool_call_rechecks_policy_through_hook(
         self,
     ) -> None:
         """Application policy can override a user-confirmed ALLOW."""
@@ -1983,8 +2339,11 @@ class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
                 tool_input: dict[str, Any],
                 context: PermissionContext,
             ) -> PermissionDecision:
-                """The confirmed path must skip this method."""
-                raise AssertionError("permission should not be rechecked")
+                """Recheck tool policy before accepting confirmation."""
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ASK,
+                    message="Confirmation required",
+                )
 
             async def call(self) -> ToolChunk:
                 executed.append(True)
@@ -2014,6 +2373,12 @@ class TestCheckPermissionMiddleware(IsolatedAsyncioTestCase):
             model=self.mock_model,
             toolkit=Toolkit(tools=[tool]),
             middlewares=[ObserveMiddleware()],
+        )
+        agent.state.reply_context.tool_approvals[
+            "call_permission"
+        ] = ToolApproval(
+            user_confirmed=True,
+            confirmation_target=tool.confirmation_identity(),
         )
         tool_call = ToolCallBlock(
             id="call_permission",
