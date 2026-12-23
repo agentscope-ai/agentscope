@@ -491,26 +491,33 @@ class PermissionEngine:
             return deny, None
 
         async def current_decision() -> PermissionDecision | None:
-            ask = await self._check_ask_rules(tool, tool_input, operations)
-            if ask:
-                return ask
-            if (
-                tool_decision.behavior == PermissionBehavior.ASK
-                and tool_decision.bypass_immune
-            ):
-                return tool_decision
-            allow = await self._check_allow_rules(tool, tool_input, operations)
-            if allow:
-                return allow
+            nonlocal tool_decision
+            rule = await self._check_ask_rules(tool, tool_input, operations)
+            if rule is None:
+                if (
+                    tool_decision.behavior == PermissionBehavior.ASK
+                    and tool_decision.bypass_immune
+                ):
+                    return tool_decision
+                rule = await self._check_allow_rules(
+                    tool,
+                    tool_input,
+                    operations,
+                )
             if isinstance(tool_decision, _WorkspaceEditGrant):
-                # A session can replace its entire context during path I/O.
                 policy = (
                     self.context_provider()
                     if self.context_provider
                     else self.context
                 )
                 if not tool_decision.is_current(policy):
-                    return None
+                    # Review and recheck must see the same ungranted result.
+                    tool_decision = PermissionDecision(
+                        behavior=PermissionBehavior.PASSTHROUGH,
+                        message="",
+                    )
+            if rule is not None:
+                return rule
             if tool_decision.behavior == PermissionBehavior.ALLOW:
                 return tool_decision
             return None

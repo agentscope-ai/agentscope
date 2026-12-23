@@ -23,6 +23,8 @@ from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
     PermissionEngine,
+    PermissionMode,
+    PermissionReview,
 )
 from agentscope.tool import Edit, LocalBackend, Write
 from agentscope.workspace._k8s._k8s_backend import K8sBackend
@@ -68,37 +70,42 @@ class TestK8sFilePermissions(unittest.IsolatedAsyncioTestCase):
     async def test_live_workspace_grants(self) -> None:
         """Use current grants on the first check after a Pod lookup."""
         cases = (
-            ("disable", "/work/notes.txt", PermissionBehavior.DENY),
-            ("remove", "/shared/notes.txt", PermissionBehavior.DENY),
-            ("remove", "/work/notes.txt", PermissionBehavior.ALLOW),
+            ("disable", "/work/notes.txt", True),
+            ("remove", "/shared/notes.txt", True),
+            ("remove", "/work/notes.txt", False),
         )
-        variants = product((Edit, Write), (False, True), cases)
-        for tool_type, replace_context, case in variants:
-            change, target, expected = case
+        modes = (PermissionMode.ASK, PermissionMode.AUTO)
+        variants = product((Edit, Write), modes, (False, True), cases)
+        for tool_type, mode, replace_context, case in variants:
+            change, target, revoked = case
             with self.subTest(
                 tool=tool_type.name,
+                mode=mode,
                 replace=replace_context,
                 case=case,
             ):
                 await self._check_live_grant(
                     tool_type,
+                    mode,
                     replace_context,
                     change,
                     target,
-                    expected,
+                    revoked,
                 )
 
     async def _check_live_grant(
         self,
         tool_type: type[Edit] | type[Write],
+        mode: PermissionMode,
         replace_context: bool,
         change: str,
         target: str,
-        expected: PermissionBehavior,
+        revoked: bool,
     ) -> None:
         pod = K8sBackend(None, "ns", "pod", "container", "/work")
         tool = tool_type(backend=pod)
         context = PermissionContext(
+            mode=mode,
             allow_workspace_edits=True,
             interactive=False,
             working_directories={
@@ -108,7 +115,19 @@ class TestK8sFilePermissions(unittest.IsolatedAsyncioTestCase):
                 ),
             },
         )
-        engine = PermissionEngine(context, context_provider=lambda: context)
+        reviewer = AsyncMock(
+            return_value=PermissionReview(
+                risk_level="low",
+                user_authorization="high",
+                policy_violation=False,
+                rationale="Approved the requested edit.",
+            ),
+        )
+        engine = PermissionEngine(
+            context,
+            reviewer=reviewer,
+            context_provider=lambda: context,
+        )
         started = asyncio.Event()
         resume = asyncio.Event()
 
@@ -131,6 +150,27 @@ class TestK8sFilePermissions(unittest.IsolatedAsyncioTestCase):
                     del context.working_directories["/shared"]
                 resume.set()
             again = await engine.check_permission(tool, {"file_path": target})
+            if revoked and mode == PermissionMode.AUTO:
+                passthrough = {
+                    "behavior": PermissionBehavior.PASSTHROUGH.value,
+                    "message": "",
+                    "decision_reason": None,
+                    "bypass_immune": False,
+                }
+                self.assertEqual(
+                    [
+                        request.args[0]["tool_decision"]
+                        for request in reviewer.await_args_list
+                    ],
+                    [passthrough, passthrough],
+                )
+            else:
+                reviewer.assert_not_awaited()
+            expected = (
+                PermissionBehavior.DENY
+                if revoked and mode == PermissionMode.ASK
+                else PermissionBehavior.ALLOW
+            )
             self.assertEqual(
                 (pending.result().behavior, again.behavior),
                 (expected, expected),
