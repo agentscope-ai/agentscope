@@ -488,7 +488,7 @@ class OpenAILiveModel(RealtimeModelBase):
                 delegation_id=delegation.get("id", ""),
                 target=delegation.get("target", "responses"),
                 response_id=delegation.get("response_id"),
-                offset_ms=data.get("offset_ms", 0),
+                offset_ms=data.get("offset_ms"),
             )
 
         if kind == "response.event":

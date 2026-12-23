@@ -195,6 +195,7 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
         external: bool,
         call_ids: list[str],
         event: DelegationCreatedEvent | None = None,
+        update: DelegationCreatedEvent | None = None,
     ) -> tuple[RealtimeAgent, Agent, list[str]]:
         """Create one parked delegation and record actual tool executions."""
         executed: list[str] = []
@@ -227,6 +228,8 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
         live = _create_live_agent(model, Toolkit(tools=[tool]))
         self.addAsyncCleanup(live.close)
         live._start_client_delegation("task", event)
+        if update:
+            await live._on_model_event(update)
         await asyncio.gather(*list(live._tasks))
         backend = live._delegations["task"].agent
         assert backend is not None
@@ -356,6 +359,117 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
         live.model.send_delegation_result.assert_awaited_once_with(
             "task",
             "Done.",
+        )
+
+    async def test_repeated_correction_without_transcript(self) -> None:
+        """A change via another field makes an earlier value new again."""
+        cancel = "Cancel the write"
+        write = "Write one"
+        base = DelegationCreatedEvent(
+            target="client",
+            delegation_id="task",
+            event_id="first",
+        )
+        item = {"role": "user", "item_id": "u", "content": write}
+        question = {"role": "assistant", "content": "Go ahead?"}
+        stop = {"role": "user", "content": cancel}
+        suffix = "x" * 32000
+        cases: list[tuple[dict, dict, dict]] = [
+            (
+                {"summary": write + suffix},
+                {},
+                {"summary": cancel + suffix},
+            ),
+            (
+                {"summary": cancel},
+                {"summary": cancel, "context": {"messages": [item]}},
+                {"summary": cancel},
+            ),
+            (
+                {"context": {"messages": [stop]}},
+                {
+                    "context": {
+                        "messages": [{"role": "user", "content": write}],
+                    },
+                },
+                {"context": {"messages": [stop]}},
+            ),
+            (
+                {"summary": write, "supplements": [{"summary": cancel}]},
+                {"context": {"messages": [item]}},
+                {"supplements": [{"summary": cancel}]},
+            ),
+            (
+                {"summary": cancel},
+                {"supplements": [{"summary": write}]},
+                {"summary": cancel, "context": {"messages": [question]}},
+            ),
+        ]
+        for first, middle, last in cases:
+            with self.subTest(last=last):
+                live, backend, executed = await self._start(
+                    False,
+                    ["one"],
+                    base.model_copy(update=first),
+                    base.model_copy(update={"event_id": "resume", **middle}),
+                )
+                stale = self._input(backend, False, ["one"])
+                # Inspect the delivered update before automatic context
+                # compression can remove it from the backend's history.
+                with patch.object(
+                    backend,
+                    "reply_stream",
+                    wraps=backend.reply_stream,
+                ) as reply:
+                    await live._on_model_event(
+                        base.model_copy(update={"event_id": "stop", **last}),
+                    )
+                    await live.send(stale)
+                    async with asyncio.timeout(3):
+                        while live._tasks:
+                            await asyncio.wait(live._tasks)
+                self.assertEqual(executed, [])
+                self.assertEqual(live._delegations, {})
+                self.assertEqual(reply.call_count, 2)
+                update = reply.call_args.args[0]
+                self.assertIn(cancel, update.get_text_content())
+                live.model.send_delegation_result.assert_awaited_once_with(
+                    "task",
+                    "Done.",
+                )
+
+    async def test_gpt_zero_offset_is_a_boundary(self) -> None:
+        """GPT Live distinguishes a zero timeline offset from no offset."""
+        live = _create_live_agent(MockModel(), Toolkit())
+        self.addAsyncCleanup(live.close)
+        await live._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Later request",
+                start_ms=1,
+                end_ms=2,
+            ),
+        )
+        with patch.object(live, "_schedule_client_delegation"):
+            cases: list[tuple[str, dict]] = [
+                ("zero", {"offset_ms": 0}),
+                ("none", {}),
+            ]
+            for task, extra in cases:
+                event = live.model._parse(
+                    {
+                        "type": "session.delegation.created",
+                        "delegation": {"id": task, "target": "client"},
+                        **extra,
+                    },
+                )
+                await live._on_model_event(event)
+        self.assertEqual(
+            [
+                t.prompt.get_text_content().split("## Live transcript\n")[-1]
+                for t in live._delegations.values()
+            ],
+            ["No transcript text is available.", "User: Later request"],
         )
 
     async def test_gpt_live_delayed_delegation(self) -> None:

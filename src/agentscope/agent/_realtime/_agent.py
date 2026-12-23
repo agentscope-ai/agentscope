@@ -321,13 +321,15 @@ class RealtimeAgent:
         self._live_transcript: deque[tuple[str, str, int, int]] = deque()
         self._live_transcript_chars = 0
         self._transcript_end = 0
-        self._new_task_cursor = 0
+        self._claimed_transcript = 0
+        self._session_start = 0
+        self._timeline_ms = 0
         self._last_live_checkpoint_at: float | None = None
         self._last_live_checkpoint_end_ms: int | None = None
         self._delegations: dict[str, _ClientDelegation] = {}
         self._delegation_events: set[str] = set()
         self._completed_delegations: set[str] = set()
-        self._historical_user_items: set[str] = set()
+        self._historical_user_items: dict[str, int] = {}
         self._delegation_queue: deque[str] = deque()
         self._active_delegation_id: str | None = None
         self._delegated_tool_calls: dict[str, str] = {}
@@ -844,11 +846,13 @@ class RealtimeAgent:
                     self._mark_disconnected()
                     raise
                 if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
+                    # A typed turn cannot predate the latest observed
+                    # point on the provider's current session timeline.
                     event = me.TimelineTranscriptDeltaEvent(
                         role="user",
                         delta=text,
-                        start_ms=0,
-                        end_ms=0,
+                        start_ms=self._timeline_ms,
+                        end_ms=self._timeline_ms,
                     )
                     self._append_live_transcript(event, typed=True)
                     completed = ReplyFinishedReason.COMPLETED
@@ -1370,12 +1374,18 @@ class RealtimeAgent:
         """Project one full-duplex timeline event into public events."""
         match event:
             case me.SessionStartedEvent():
-                self._new_task_cursor = self._transcript_end
+                self._session_start = self._transcript_end
+                self._claimed_transcript = self._session_start
+                self._timeline_ms = 0
                 self._live_playout_id = f"live:{event.session_id}"
                 self._last_live_checkpoint_at = None
                 self._last_live_checkpoint_end_ms = None
 
             case me.TimelineAudioDeltaEvent():
+                self._timeline_ms = max(
+                    self._timeline_ms,
+                    event.end_ms or event.start_ms or 0,
+                )
                 if self._transport is None:
                     return
                 reply = self._start_live_reply("assistant")
@@ -1387,6 +1397,7 @@ class RealtimeAgent:
                 self._emit_audio(reply, event.pcm, event.sample_rate)
 
             case me.TimelineTranscriptDeltaEvent():
+                self._timeline_ms = max(self._timeline_ms, event.end_ms)
                 self._append_live_transcript(event)
                 self._segment_live_text(event)
 
@@ -1410,6 +1421,10 @@ class RealtimeAgent:
                 self._finish_live_replies(ReplyFinishedReason.ERROR)
 
             case me.DelegationCreatedEvent(target="client"):
+                self._timeline_ms = max(
+                    self._timeline_ms,
+                    event.offset_ms or 0,
+                )
                 self._receive_client_delegation(event)
 
             case me.DelegationCreatedEvent() | me.DelegatedResponseEvent():
@@ -1662,6 +1677,7 @@ class RealtimeAgent:
             task.details,
             event,
             require_input=task.needs_input,
+            backend=task.agent,
         ):
             return
         if task.needs_input:
@@ -1681,13 +1697,16 @@ class RealtimeAgent:
         event: me.DelegationCreatedEvent,
         *,
         require_input: bool,
+        backend: Agent | None = None,
     ) -> bool:
-        """Use only the user speech available at this delivery's offset."""
-        # Another task's speech cannot answer a question. Pending approvals
-        # still need their own full window to catch overlapping corrections.
-        since = details.cursor
-        if require_input:
-            since = max(since, self._new_task_cursor)
+        """Claim only unassigned speech, except for tool corrections."""
+        since = self._claimed_transcript
+        # A different task must not hide a cancellation during approval
+        # or while a tool is being dispatched.
+        if backend is not None and not require_input:
+            reply = backend.state.get_reply_message(self.name)
+            if reply and reply.get_content_blocks("tool_call"):
+                since = details.cursor
         transcript, cursor = self._delegation_transcript(
             since=since,
             until=event.offset_ms,
@@ -1701,7 +1720,7 @@ class RealtimeAgent:
         )
         if require_input or changed:
             details.cursor = cursor
-            self._new_task_cursor = max(self._new_task_cursor, cursor)
+            self._claimed_transcript = max(self._claimed_transcript, cursor)
         return changed
 
     def _interrupt_stale_approval(self, task: _ClientDelegation) -> None:
@@ -1738,7 +1757,10 @@ class RealtimeAgent:
         needs_input = False
         content = ""
         if event and event.event_id:
-            details = DelegationContext(cursor=self._new_task_cursor)
+            details = DelegationContext(
+                cursor=self._claimed_transcript,
+                history_start=len(self._historical_user_items),
+            )
             needs_input = not self._merge_task_input(
                 details,
                 event,
@@ -1746,7 +1768,7 @@ class RealtimeAgent:
             )
         else:
             transcript, _ = self._delegation_transcript(
-                until=event.offset_ms if event else 0,
+                until=event.offset_ms if event else None,
             )
             content = self._build_delegation_prompt(transcript)
         prompt = UserMsg(
@@ -2254,6 +2276,9 @@ class RealtimeAgent:
                 )
                 if delegation.details and (question := clarification(content)):
                     delegation.needs_input = True
+                    delegation.details.history_start = len(
+                        self._historical_user_items,
+                    )
                     await self._ask_for_details(delegation, question)
                     return
                 if not content:
@@ -2400,7 +2425,7 @@ class RealtimeAgent:
     def _delegation_transcript(
         self,
         *,
-        until: int,
+        until: int | None,
         since: int | None = None,
     ) -> tuple[str, int]:
         """Read a timeline prefix without consuming later user speech."""
@@ -2418,8 +2443,11 @@ class RealtimeAgent:
                 continue
             # GPT Live retains pre-reconnect history. Its timestamps
             # belong to the previous session, outside the current clock.
-            current = since is not None or position >= self._new_task_cursor
-            if current and until and max(start, end) > until:
+            if (
+                position >= self._session_start
+                and until is not None
+                and max(start, end) > until
+            ):
                 if since is not None:
                     break
                 position += len(delta)

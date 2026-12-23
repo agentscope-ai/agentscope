@@ -59,11 +59,12 @@ def _delegation(frame: dict) -> me.DelegationCreatedEvent | None:
             legacy = None
         if isinstance(legacy, dict):
             summary = legacy.get("summary") or ""
+    offset = frame.get("offset_ms")
     return me.DelegationCreatedEvent(
         target="client",
         event_id=frame["event_id"],
         delegation_id=frame["delegation_id"],
-        offset_ms=round(frame.get("offset_ms", 0)),
+        offset_ms=round(offset) if offset is not None else None,
         summary=summary,
         context=frame.get("context") or {},
         supplements=frame.get("supplements") or [],

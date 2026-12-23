@@ -125,7 +125,7 @@ class DelegationCreatedEvent(ModelEvent):
     delegation_id: str
     target: Literal["responses", "client"]
     response_id: str | None = None
-    offset_ms: int = 0
+    offset_ms: int | None = None
     event_id: str | None = None
     summary: str = ""
     context: dict[str, Any] = Field(default_factory=dict)
