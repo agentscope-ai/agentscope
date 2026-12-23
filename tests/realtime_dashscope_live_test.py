@@ -28,6 +28,7 @@ from agentscope.realtime import (
     TimelineTranscriptDeltaEvent,
 )
 from agentscope.state import AgentState
+from agentscope.tool import Toolkit
 
 _NAME = "qwen-audio-3.1-live"
 _FRONTEND = "qwen-audio-4.0-realtime-preview"
@@ -188,6 +189,7 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
                 SessionClosedEvent(
                     session_id="live",
                     reason="close_requested",
+                    terminal=True,
                     usage_seconds=12.5,
                 ),
             ],
@@ -275,11 +277,11 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
         self.ws.ack_tasks = False
         await self.model.connect("")
         first, second = [
-            asyncio.create_task(self.model.send_delegation_progress(key, "Hi"))
+            asyncio.create_task(self.model.send_delegation_result(key, "Hi"))
             for key in ("D", "B")
         ]
         await asyncio.sleep(0)
-        ack = {"type": "session.thinking.appended"}
+        ack = {"type": "session.commentary.appended"}
         self.ws.frames.put_nowait(ack)
         await asyncio.sleep(0)
         self.assertEqual((first.done(), second.done()), (False, False))
@@ -326,61 +328,121 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
             await asyncio.wait_for(pending, 1)
         self.assertEqual(self.model._receipts, {})
 
-    async def test_anonymous_receipt_recovers_after_timeout(self) -> None:
-        """A missing ACK cannot poison every future clarification."""
+    async def test_late_anonymous_ack_cannot_confirm_next_ask(self) -> None:
+        """After a timeout only a correlated ACK proves delivery."""
         self.ws.frames.put_nowait(_READY)
         self.ws.ack_tasks = False
-        self.model.parameters.ack_timeout_s = 0.05
+        self.model.parameters.ack_timeout_s = 0.02
         await self.model.connect("")
         with self.assertRaises(TimeoutError):
             await self.model.request_delegation_input("D", "When?")
-        ack = {"type": "session.instructions.appended"}
+        self.model.parameters.ack_timeout_s = 1
         pending = asyncio.create_task(
             self.model.request_delegation_input("B", "Where?"),
         )
-        await asyncio.sleep(0)
-        self.ws.frames.put_nowait(ack)
-        await asyncio.sleep(0)
-        self.assertFalse(pending.done())
         async with asyncio.timeout(1):
             while len(self.ws.sent) < 3:
-                await asyncio.sleep(0.001)
+                await asyncio.sleep(0)
+        ack = {"type": "session.instructions.appended"}
         self.ws.frames.put_nowait(ack)
-        self.assertTrue(await asyncio.wait_for(pending, 1))
+        self.ws.frames.put_nowait({"type": "session.usage.updated"})
+        async with asyncio.timeout(1):
+            async for event in self.model.events():
+                if isinstance(event, SessionUsageEvent):
+                    break
+        self.assertFalse(pending.done())
+        self.ws.frames.put_nowait(
+            {**ack, "client_event_id": self.ws.sent[-1]["event_id"]},
+        )
+        self.assertTrue(await pending)
         self.assertEqual(self.model._receipts, {})
 
-    async def test_receipt_cooldown_cannot_cross_connections(self) -> None:
-        """An old deferred command never writes into a new session."""
+    async def test_anonymous_receipts_reset_on_reconnect(self) -> None:
+        """Only the old connection can receive its outstanding ACKs."""
         self.ws.frames.put_nowait(_READY)
         self.ws.ack_tasks = False
-        self.model.parameters.ack_timeout_s = 0.05
+        self.model.parameters.ack_timeout_s = 0.02
         await self.model.connect("")
         with self.assertRaises(TimeoutError):
             await self.model.request_delegation_input("D", "When?")
+        self.model.parameters.ack_timeout_s = 1
         pending = asyncio.create_task(
             self.model.request_delegation_input("B", "Where?"),
         )
         await asyncio.sleep(0)
         await self.model.push_audio(bytes(2))
         other = _Socket()
+        other.ack_tasks = False
         self.connect.return_value = other
         other.frames.put_nowait(_READY)
         await self.model.connect("")
         with self.assertRaises(ModelDisconnectedError):
             await pending
-        self.assertEqual(
-            [f["type"] for f in other.sent],
-            ["session.update"],
+        self.assertEqual([f["type"] for f in other.sent], ["session.update"])
+        ask = asyncio.create_task(
+            self.model.request_delegation_input("C", "What?"),
         )
-        self.assertEqual(
-            [f["type"] for f in self.ws.sent],
-            [
-                "session.update",
-                "session.instruction.append",
-                "session.input_audio.append",
-                "session.close",
-            ],
+        await asyncio.sleep(0)
+        other.frames.put_nowait({"type": "session.instructions.appended"})
+        self.assertTrue(await ask)
+
+    async def test_progress_ack_never_blocks_backend(self) -> None:
+        """Start work even if the server never confirms progress."""
+        self.ws.frames.put_nowait(_READY)
+        self.ws.ack_tasks = False
+        self.model.parameters.ack_timeout_s = 10
+        backend = _Backend(AgentState())
+        agent = RealtimeAgent(
+            "Friday",
+            "Help",
+            self.model,
+            delegation_agent_factory=lambda _: backend,
         )
+        async with agent:
+            self.ws.frames.put_nowait(
+                {
+                    "type": "session.delegation.created",
+                    "event_id": "e1",
+                    "delegation_id": "D",
+                    "summary": "Check inventory",
+                },
+            )
+            await asyncio.wait_for(backend.started.wait(), 1)
+            self.assertEqual(self.model._receipts, {})
+            self.assertEqual(
+                self.ws.sent[-1]["type"],
+                "session.thinking.append",
+            )
+            self.ws.ack_tasks = True
+            backend.release.set()
+            async with asyncio.timeout(1):
+                while "D" not in agent._completed_delegations:
+                    await asyncio.sleep(0)
+
+    async def test_close_during_sdk_preparation(self) -> None:
+        """Closing during toolkit preparation must invalidate the send."""
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def prepare(_groups: object) -> str:
+            entered.set()
+            await resume.wait()
+            return ""
+
+        toolkit = Toolkit()
+        self.ws.frames.put_nowait(_READY)
+        agent = RealtimeAgent("Friday", "Help", self.model, toolkit=toolkit)
+        self.addAsyncCleanup(agent.close)
+        with patch.object(toolkit, "get_skill_instructions", prepare):
+            send = asyncio.create_task(agent.send("late"))
+            await asyncio.wait_for(entered.wait(), 1)
+            await agent.close()
+            resume.set()
+            with self.assertRaises(ModelDisconnectedError):
+                await asyncio.wait_for(send, 1)
+        self.connect.assert_not_awaited()
+        self.assertEqual(self.ws.sent, [])
+        await agent.connect()
+        self.assertEqual([f["type"] for f in self.ws.sent], ["session.update"])
 
     async def test_voice_clarification_wire_round_trip(self) -> None:
         """Run the real chat agent through request, supplement and result."""
@@ -443,6 +505,26 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
             )
             self.assertEqual(agent.state.context, [])
 
+    def test_close_reason_controls_reconnect(self) -> None:
+        """Only transient provider closes permit another automatic call."""
+        for reason in (
+            "close_requested",
+            "remote_hangup",
+            "content",
+            "expired",
+            "connection_lost",
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    self.model._parse({**_CLOSED, "reason": reason}),
+                    SessionClosedEvent(
+                        session_id="",
+                        reason=reason,
+                        usage_seconds=12.5,
+                        terminal=reason not in ("expired", "connection_lost"),
+                    ),
+                )
+
     async def test_timeline_and_remote_end(self) -> None:
         """Preserve overlapping streams and end on the application frame."""
         self.ws.frames.put_nowait(_READY)
@@ -487,6 +569,7 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
                 SessionClosedEvent(
                     session_id="live",
                     reason="close_requested",
+                    terminal=True,
                     usage_seconds=12.5,
                 ),
             ],
@@ -982,6 +1065,64 @@ class LiveSupplementTest(_LiveAgentCase):
         await self._settle()
         self.assertEqual(len(self.backends), 2)
 
+    async def test_ordered_supplement_context(self) -> None:
+        """Keep each correction beside its own summary."""
+        await self._deliver("1", summary="Ship order")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 1)
+        item = {"role": "user", "item_id": "u", "content": "Ship to C"}
+        await self._deliver(
+            "2",
+            supplements=[
+                {"summary": "Ship to B"},
+                {"summary": "Change address", "context": {"messages": [item]}},
+            ],
+        )
+        backend.release.set()
+        await self._settle()
+        self.assertEqual(
+            backend.inputs[1].get_text_content().split("updates\n")[-1],
+            "Update: Ship to B\nuser: Ship to C\nUpdate: Change address",
+        )
+
+    async def test_newer_context_does_not_replay_base_title(self) -> None:
+        """A repeated title cannot override a later user correction."""
+        await self._deliver("1", summary="Ship to A")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 1)
+        await self._deliver("2", supplements=[{"summary": "Ship to B"}])
+        await self._deliver(
+            "3",
+            summary="Ship to A",
+            context={"messages": [{"role": "user", "content": "Cancel"}]},
+        )
+        backend.release.set()
+        await self._settle()
+        self.assertEqual(
+            backend.inputs[1].get_text_content().split("updates\n")[-1],
+            "Update: Ship to B\nuser: Cancel",
+        )
+
+    async def test_long_transcript_keeps_explicit_correction(self) -> None:
+        """A transcript fallback only uses space left after corrections."""
+        await self._deliver("1", summary="Ship order")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 1)
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="x" * 32000,
+                start_ms=1,
+                end_ms=2,
+            ),
+        )
+        await self._deliver("2", summary="Cancel", context={"truncated": True})
+        backend.release.set()
+        await self._settle()
+        text = backend.inputs[1].get_text_content().split("updates\n")[-1]
+        self.assertLessEqual(len(text), 32000)
+        self.assertTrue(text.endswith("Task: Cancel"))
+
     async def test_corrected_task_outranks_long_history(self) -> None:
         """Assistant context cannot displace a new task condition."""
         await self._deliver("1", summary="ship")
@@ -1061,6 +1202,28 @@ class LiveClarificationTest(_LiveAgentCase):
         )
         self.result.assert_awaited_once_with("D", "Done 3")
         self.assertEqual(self.agent.state.context, [])
+
+    async def test_assistant_snapshot_does_not_answer_question(self) -> None:
+        """A summary of the question cannot resume a waiting backend."""
+        await self._deliver("1", summary="Check stock")
+        backend = self.backends[0]
+        backend.question = "Which product?"
+        backend.release.set()
+        await self._settle()
+        await self._deliver(
+            "2",
+            summary="Check stock",
+            context={
+                "summary": "Assistant asked which product",
+                "messages": [{"role": "assistant", "content": "Which?"}],
+            },
+        )
+        await self._settle()
+        self.assertEqual(len(backend.inputs), 1)
+        self.result.assert_not_awaited()
+        await self._deliver("3", supplements=[{"summary": "Umbrella"}])
+        await self._settle()
+        self.result.assert_awaited_once_with("D", "Done 2")
 
     async def test_backend_question_timeout_advances_queue(self) -> None:
         """Expire voice input without interrupting a completed chat reply."""

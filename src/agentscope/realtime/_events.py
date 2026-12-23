@@ -34,6 +34,8 @@ class SessionClosedEvent(ModelEvent):
     session_id: str
     reason: str = ""
     usage_seconds: float | None = None
+    # Only reconnect automatically when the adapter allows it.
+    terminal: bool = True
 
 
 class SessionUsageEvent(ModelEvent):

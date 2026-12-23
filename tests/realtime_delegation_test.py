@@ -347,6 +347,73 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
                     "Done.",
                 )
 
+    async def test_other_task_cannot_consume_cancellation(self) -> None:
+        """Overlapping snapshots and transcripts must retire old grants."""
+        cancel = {
+            "role": "user",
+            "item_id": "u1",
+            "content": "Cancel the write",
+        }
+        for snapshot in (True, False):
+            with self.subTest(snapshot=snapshot):
+                event = DelegationCreatedEvent(
+                    target="client",
+                    delegation_id="task",
+                    event_id="first",
+                    summary="Write one",
+                )
+                live, backend, executed = await self._start(
+                    False,
+                    ["one"],
+                    event,
+                )
+                stale = self._input(backend, False, ["one"])
+                backend.model.set_responses(
+                    [
+                        ChatResponse(
+                            content=[TextBlock(text=text)],
+                            is_last=True,
+                        )
+                        for text in ("Cancelled", "Sunny")
+                    ],
+                )
+                if not snapshot:
+                    await live._on_model_event(
+                        TimelineTranscriptDeltaEvent(
+                            role="user",
+                            delta=cancel["content"],
+                            start_ms=1,
+                            end_ms=2,
+                        ),
+                    )
+                await live._on_model_event(
+                    DelegationCreatedEvent(
+                        target="client",
+                        delegation_id="weather",
+                        event_id="other",
+                        summary="Forecast",
+                        context={"messages": [cancel] if snapshot else []},
+                    ),
+                )
+                context: dict = {"messages": [cancel]}
+                if not snapshot:
+                    context = {"incomplete": True}
+                await live._on_model_event(
+                    event.model_copy(
+                        update={"event_id": "next", "context": context},
+                    ),
+                )
+                await live.send(stale)
+                async with asyncio.timeout(3):
+                    while live._tasks:
+                        await asyncio.wait(live._tasks)
+                self.assertEqual(executed, [])
+                result = live.model.send_delegation_result
+                self.assertEqual(
+                    [call.args for call in result.await_args_list],
+                    [("task", "Cancelled"), ("weather", "Sunny")],
+                )
+
     async def test_correction_during_confirmation(self) -> None:
         """Recheck an approval after routing but before applying it."""
         event = DelegationCreatedEvent(

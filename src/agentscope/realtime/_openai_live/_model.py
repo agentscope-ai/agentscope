@@ -515,12 +515,15 @@ class OpenAILiveModel(RealtimeModelBase):
             )
             self._finalized = True
             self._closed.set()
+            reason = data.get("reason", "")
+            stop = reason in ("close_requested", "remote_hangup", "content")
             return me.SessionClosedEvent(
                 session_id=data.get("session", {}).get(
                     "id",
                     self._session_id,
                 ),
-                reason=data.get("reason", ""),
+                reason=reason,
+                terminal=stop,
                 usage_seconds=self._usage_seconds,
             )
 

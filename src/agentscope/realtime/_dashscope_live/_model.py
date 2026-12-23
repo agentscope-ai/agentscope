@@ -19,7 +19,6 @@ from ...message import ToolResultBlock
 
 _FRONTEND = "qwen-audio-4.0-realtime-preview"
 _RECEIPTS = {
-    "session.thinking.append": "session.thinking.appended",
     "session.instruction.append": "session.instructions.appended",
     "session.commentary.append": "session.commentary.appended",
 }
@@ -118,7 +117,7 @@ class DashScopeLiveModel(RealtimeModelBase):
             str,
             tuple[str, asyncio.Future[Exception | None]],
         ] = {}
-        self._receipt_resume_at: dict[str, float] = {}
+        self._ambiguous_receipts: set[str] = set()
         self._closing = False
         self._session_id = ""
         self.usage_seconds = 0.0
@@ -156,7 +155,7 @@ class DashScopeLiveModel(RealtimeModelBase):
         self._ready = asyncio.Event()
         self._failure = None
         self._session_id = ""
-        self._receipt_resume_at.clear()
+        self._ambiguous_receipts.clear()
         self.usage_seconds = 0.0
         self.usage_finalized = False
         self.context_usage_ratio = None
@@ -216,14 +215,6 @@ class DashScopeLiveModel(RealtimeModelBase):
             await self._write(kind, event_id, payload)
             return
         loop = asyncio.get_running_loop()
-        reader = self._reader
-        # Drain late anonymous ACKs for one deadline before sending the
-        # next command of this kind. Other commands and audio stay live.
-        delay = self._receipt_resume_at.get(expected, 0) - loop.time()
-        if delay > 0 and reader is not None:
-            await asyncio.wait([reader], timeout=delay)
-            if reader.done() or reader is not self._reader:
-                raise ModelDisconnectedError("Live connection changed.")
         future = loop.create_future()
         try:
             async with asyncio.timeout(self.parameters.ack_timeout_s):
@@ -235,9 +226,9 @@ class DashScopeLiveModel(RealtimeModelBase):
             if event_id in self._receipts and (
                 not future.done() or future.cancelled()
             ):
-                self._receipt_resume_at[expected] = (
-                    loop.time() + self.parameters.ack_timeout_s
-                )
+                # A late anonymous ACK has no documented maximum delay.
+                # Only tagged ACKs can prove delivery until reconnect.
+                self._ambiguous_receipts.add(expected)
             self._receipts.pop(event_id, None)
 
     async def _write(
@@ -404,8 +395,7 @@ class DashScopeLiveModel(RealtimeModelBase):
     def _acknowledge(self, kind: str, event_id: str | None) -> None:
         """Accept an untagged receipt only for an unambiguous command."""
         if event_id is None:
-            resume_at = self._receipt_resume_at.get(kind)
-            if resume_at and asyncio.get_running_loop().time() < resume_at:
+            if kind in self._ambiguous_receipts:
                 return
             matching = [
                 key
@@ -444,9 +434,12 @@ class DashScopeLiveModel(RealtimeModelBase):
         if kind == "session.closed":
             self._update_usage(frame)
             self.usage_finalized = True
+            reason = frame.get("reason", "")
+            stop = reason in ("close_requested", "remote_hangup", "content")
             return me.SessionClosedEvent(
                 session_id=self._session_id,
-                reason=frame.get("reason", ""),
+                reason=reason,
+                terminal=stop,
                 usage_seconds=self.usage_seconds,
             )
         if kind == "session.updated" and not self._session_id:
