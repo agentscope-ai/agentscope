@@ -56,6 +56,16 @@ Use the existing confirmation cards to approve tools. The Web UI uses the
 current session's Chat model. Stopping local playback leaves tasks running
 and further audio may arrive. See the [Live protocol](https://docs.bailian.console.aliyun.com/zh/model-studio/qwen-audio-live).
 
+When a required detail is missing, the chat backend can return a single
+JSON object such as `{"needs_input":"Which product?"}` as its entire
+text reply. The agent asks the voice frontend to collect that detail and
+resumes the same task when its supplement arrives. Ordinary questions
+remain spoken replies. Tool approvals still require confirmation cards.
+
+Calling `await agent.close()` stops the Live uplink. To start again, call
+`await agent.connect()` and open a new reply stream. A transient connection
+loss still allows the next input to reconnect automatically.
+
 ### GPT-Live prototype
 
 The GPT-Live integration uses a server-side WebSocket and client delegation.

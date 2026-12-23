@@ -302,6 +302,51 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             "Done.",
         )
 
+    async def test_context_corrections_invalidate_approval(self) -> None:
+        """An unchanged task title must not mask newer evidence."""
+        cancel = {"summary": "Cancel the write", "messages": []}
+        cases: list[dict] = [
+            {"context": cancel},
+            {"supplements": [{"summary": "", "context": cancel}]},
+            {"context": {"incomplete": True, "messages": []}},
+        ]
+        for fields in cases:
+            with self.subTest(fields=fields):
+                event = DelegationCreatedEvent(
+                    target="client",
+                    delegation_id="task",
+                    event_id="first",
+                    summary="Write one",
+                )
+                live, backend, executed = await self._start(
+                    False,
+                    ["one"],
+                    event,
+                )
+                stale = self._input(backend, False, ["one"])
+                if fields.get("context", {}).get("incomplete"):
+                    await live._on_model_event(
+                        TimelineTranscriptDeltaEvent(
+                            role="user",
+                            delta="Cancel the write",
+                            start_ms=1,
+                            end_ms=2,
+                        ),
+                    )
+                await live._on_model_event(
+                    event.model_copy(update={"event_id": "next", **fields}),
+                )
+                await live.send(stale)
+                async with asyncio.timeout(3):
+                    while live._tasks:
+                        await asyncio.wait(live._tasks)
+                self.assertEqual(executed, [])
+                self.assertEqual(live._delegations, {})
+                live.model.send_delegation_result.assert_awaited_once_with(
+                    "task",
+                    "Done.",
+                )
+
     async def test_correction_during_confirmation(self) -> None:
         """Recheck an approval after routing but before applying it."""
         event = DelegationCreatedEvent(

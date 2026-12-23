@@ -118,7 +118,7 @@ class DashScopeLiveModel(RealtimeModelBase):
             str,
             tuple[str, asyncio.Future[Exception | None]],
         ] = {}
-        self._require_receipt_id: set[str] = set()
+        self._receipt_resume_at: dict[str, float] = {}
         self._closing = False
         self._session_id = ""
         self.usage_seconds = 0.0
@@ -156,7 +156,7 @@ class DashScopeLiveModel(RealtimeModelBase):
         self._ready = asyncio.Event()
         self._failure = None
         self._session_id = ""
-        self._require_receipt_id.clear()
+        self._receipt_resume_at.clear()
         self.usage_seconds = 0.0
         self.usage_finalized = False
         self.context_usage_ratio = None
@@ -215,7 +215,16 @@ class DashScopeLiveModel(RealtimeModelBase):
         if expected is None:
             await self._write(kind, event_id, payload)
             return
-        future = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        reader = self._reader
+        # Drain late anonymous ACKs for one deadline before sending the
+        # next command of this kind. Other commands and audio stay live.
+        delay = self._receipt_resume_at.get(expected, 0) - loop.time()
+        if delay > 0 and reader is not None:
+            await asyncio.wait([reader], timeout=delay)
+            if reader.done() or reader is not self._reader:
+                raise ModelDisconnectedError("Live connection changed.")
+        future = loop.create_future()
         try:
             async with asyncio.timeout(self.parameters.ack_timeout_s):
                 await self._write(kind, event_id, payload, future)
@@ -226,8 +235,9 @@ class DashScopeLiveModel(RealtimeModelBase):
             if event_id in self._receipts and (
                 not future.done() or future.cancelled()
             ):
-                # An anonymous reply might now belong to an older command.
-                self._require_receipt_id.add(expected)
+                self._receipt_resume_at[expected] = (
+                    loop.time() + self.parameters.ack_timeout_s
+                )
             self._receipts.pop(event_id, None)
 
     async def _write(
@@ -394,7 +404,8 @@ class DashScopeLiveModel(RealtimeModelBase):
     def _acknowledge(self, kind: str, event_id: str | None) -> None:
         """Accept an untagged receipt only for an unambiguous command."""
         if event_id is None:
-            if kind in self._require_receipt_id:
+            resume_at = self._receipt_resume_at.get(kind)
+            if resume_at and asyncio.get_running_loop().time() < resume_at:
                 return
             matching = [
                 key

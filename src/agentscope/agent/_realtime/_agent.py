@@ -16,7 +16,7 @@ import jsonschema
 
 from ...realtime import _events as me
 from ._aggregator import TurnAggregator
-from ._delegation import DelegationContext
+from ._delegation import DelegationContext, clarification
 from ...realtime._base import (
     InteractionMode,
     ModelDisconnectedError,
@@ -102,8 +102,6 @@ _HISTORY_MAX_TEXT_CHARS = 32_000
 _LIVE_SEGMENT_MAX_TEXT_CHARS = 4_000
 _LIVE_CHECKPOINT_INTERVAL_SECS = 2.0
 _DELEGATION_INPUT_TIMEOUT_SECS = 300.0
-# Never evict an accepted ID and accidentally repeat its side effects.
-_MAX_DELEGATION_EVENTS = 4096
 
 
 @dataclass
@@ -328,6 +326,7 @@ class RealtimeAgent:
         self._delegations: dict[str, _ClientDelegation] = {}
         self._delegation_events: set[str] = set()
         self._completed_delegations: set[str] = set()
+        self._delegated_user_items: set[str] = set()
         self._delegation_queue: deque[str] = deque()
         self._active_delegation_id: str | None = None
         self._delegated_tool_calls: dict[str, str] = {}
@@ -376,7 +375,7 @@ class RealtimeAgent:
             if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
                 # A new Live session cannot accept old delegation IDs.
                 # Close and persist its tasks before opening the new socket.
-                await self.close()
+                await self._disconnect()
         self._closing = False
         self._live_ended = False
         self._fresh_user_text = ""
@@ -478,6 +477,18 @@ class RealtimeAgent:
 
     async def close(self) -> None:
         """Cancel everything in flight and close the model session."""
+        if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
+            self._live_ended = True
+            self._closing = True
+            self._backlog.clear()
+            uplink = self._uplink
+            if uplink is not None and uplink is not asyncio.current_task():
+                uplink.cancel()
+                await asyncio.gather(uplink, return_exceptions=True)
+        await self._disconnect()
+
+    async def _disconnect(self) -> None:
+        """Retire one provider generation without stopping a reconnect."""
         self._closing = True
         self._stop_image_reply()
         self._discard_images()
@@ -523,6 +534,7 @@ class RealtimeAgent:
         self._delegations.clear()
         self._delegation_events.clear()
         self._completed_delegations.clear()
+        self._delegated_user_items.clear()
         self._delegation_queue.clear()
         self._delegated_tool_calls.clear()
         self._active_delegation_id = None
@@ -562,6 +574,8 @@ class RealtimeAgent:
 
         The one way back to a live session, whichever input asks for it.
         """
+        if self._live_ended:
+            return False
         if self._connected:
             return True
         if not await self._try_connect():
@@ -783,6 +797,8 @@ class RealtimeAgent:
                 )
 
             case str() | Msg():
+                if self._live_ended:
+                    raise ModelDisconnectedError("Call connect() to resume.")
                 if not self.model.supports_text_input:
                     raise NotImplementedError(
                         f"{type(self.model).__name__} accepts no text input.",
@@ -805,23 +821,18 @@ class RealtimeAgent:
                 except ModelDisconnectedError:
                     self._mark_disconnected()
                     raise
-                if (
-                    self.model.interaction_mode is InteractionMode.FULL_DUPLEX
-                    and isinstance(inputs, str)
-                ):
+                if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
+                    event = me.TimelineTranscriptDeltaEvent(
+                        role="user",
+                        delta=text,
+                        start_ms=0,
+                        end_ms=0,
+                    )
+                    self._append_live_transcript(event, typed=True)
                     completed = ReplyFinishedReason.COMPLETED
                     self._finish_live_role("user", completed)
-                    user = self._start_live_reply("user")
-                    self._emit_live_text("user", user, text, 0)
+                    self._segment_live_text(event, source=msg)
                     self._finish_live_role("user", completed)
-                    self._append_live_transcript(
-                        me.TimelineTranscriptDeltaEvent(
-                            role="user",
-                            delta=text,
-                            start_ms=0,
-                            end_ms=0,
-                        ),
-                    )
                 else:
                     self.state.context.append(msg)
 
@@ -1122,7 +1133,7 @@ class RealtimeAgent:
                 # WebRTC suppresses late chunks for the cleared item.
                 self._live_playout_id = f"live:{uuid.uuid4().hex}"
                 await self._transport.clear_audio()
-            if self._connected:
+            if self._connected and not self._closing:
                 await self.model.interrupt_speech()
             self._finish_live_role(
                 "assistant",
@@ -1358,7 +1369,7 @@ class RealtimeAgent:
 
             case me.SessionClosedEvent():
                 self._closing = True
-                self._live_ended = event.reason in (
+                self._live_ended = self._live_ended or event.reason in (
                     "remote_hangup",
                     "close_requested",
                     "content",
@@ -1422,6 +1433,7 @@ class RealtimeAgent:
         reply: _Reply,
         delta: str,
         end_ms: int,
+        source: Msg | None = None,
     ) -> None:
         """Append a timestamped Live transcript to its speaker's message."""
         reply.text_chars += len(delta)
@@ -1445,7 +1457,10 @@ class RealtimeAgent:
             message = Msg(
                 id=reply.reply_id,
                 role="user" if role == "user" else "assistant",
-                name="user" if role == "user" else self.name,
+                name=source.name
+                if source
+                else ("user" if role == "user" else self.name),
+                metadata=deepcopy(source.metadata) if source else {},
                 content=[TextBlock(id=reply.text_block_id, text=delta)],
             )
             self.state.context.append(message)
@@ -1469,6 +1484,7 @@ class RealtimeAgent:
     def _segment_live_text(
         self,
         event: me.TimelineTranscriptDeltaEvent,
+        source: Msg | None = None,
     ) -> None:
         """Rotate bounded transcript segments without changing playback."""
         offset = 0
@@ -1477,7 +1493,13 @@ class RealtimeAgent:
             available = _LIVE_SEGMENT_MAX_TEXT_CHARS - reply.text_chars
             chunk = event.delta[offset : offset + available]
             self._prune_live_context(len(chunk))
-            self._emit_live_text(event.role, reply, chunk, event.end_ms)
+            self._emit_live_text(
+                event.role,
+                reply,
+                chunk,
+                event.end_ms,
+                source,
+            )
             offset += len(chunk)
             if reply.text_chars >= _LIVE_SEGMENT_MAX_TEXT_CHARS:
                 # Persist the completed segment before any later event can
@@ -1607,12 +1629,8 @@ class RealtimeAgent:
             or event.delegation_id in self._completed_delegations
         ):
             return
-        if len(self._delegation_events) >= _MAX_DELEGATION_EVENTS:
-            # Do not lose a correction and then dispatch the old request.
-            logger.warning("Ending Live session at delegation capacity.")
-            self._closing = True
-            self._live_ended = True
-            return
+        # Keep only delivery and completed task IDs for this connection.
+        # Eviction could repeat a write or discard a later correction.
         self._delegation_events.add(event.event_id)
         task = self._delegations.get(event.delegation_id)
         if task is None:
@@ -1621,9 +1639,20 @@ class RealtimeAgent:
         if task.details is None or task.expiring or task.sending:
             logger.info("Ignoring a late Live delegation update.")
             return
-        changed = task.details.append(event, _HISTORY_MAX_TEXT_CHARS)
-        if not changed and task.needs_input and self._fresh_user_text.strip():
-            task.details.transcript = f"User: {self._fresh_user_text}"
+        changed = task.details.append(
+            event,
+            _HISTORY_MAX_TEXT_CHARS,
+            self._delegated_user_items,
+            active=not task.needs_input or task.agent is not None,
+        )
+        fresh = self._fresh_user_text.strip()
+        if fresh and (
+            event.context.get("incomplete")
+            or event.context.get("truncated")
+            or not event.context
+            or task.needs_input
+        ):
+            task.details.add_line(f"user: {fresh}", _HISTORY_MAX_TEXT_CHARS)
         elif not changed:
             return
         self._fresh_user_text = ""
@@ -1631,7 +1660,10 @@ class RealtimeAgent:
             task.needs_input = False
             if self._active_delegation_id == task.delegation_id:
                 self._cancel_delegation_timeout(task)
-                self._activate_client_delegation(task)
+                if task.agent is None:
+                    self._activate_client_delegation(task)
+                else:
+                    self._continue_delegation(task)
         elif task.timeout_task is not None:
             self._interrupt_stale_approval(task)
 
@@ -1669,7 +1701,11 @@ class RealtimeAgent:
         needs_input = False
         if event is not None:
             details = DelegationContext()
-            details.append(event, _HISTORY_MAX_TEXT_CHARS)
+            details.append(
+                event,
+                _HISTORY_MAX_TEXT_CHARS,
+                self._delegated_user_items,
+            )
             fresh = self._fresh_user_text.strip()
             self._fresh_user_text = ""
             if not details.pending and fresh:
@@ -1785,21 +1821,42 @@ class RealtimeAgent:
         self._active_delegation_id = delegation.delegation_id
         self._schedule_client_delegation(delegation, delegation.prompt)
 
-    async def _ask_for_details(self, task: _ClientDelegation) -> None:
+    def _continue_delegation(self, task: _ClientDelegation) -> None:
+        """Continue the same backend with a private, untrusted update."""
+        update = UserMsg(
+            name="user",
+            content=(
+                "Continue the same task with the new details. "
+                "Preserve verified results. Do not repeat "
+                "completed actions or reuse prior approvals."
+            ),
+            metadata={"authorization_source": "generated"},
+        )
+        task.prompt_ids.add(update.id)
+        task.visible = False
+        task.buffered_events.clear()
+        self._schedule_client_delegation(task, update)
+
+    async def _ask_for_details(
+        self,
+        task: _ClientDelegation,
+        question: str = "Ask the user to clarify what they want me to do.",
+    ) -> None:
         """Wait for a supplement without running an underspecified task."""
         if not task.needs_input or self._closing:
             return
+        backend = task.agent
         try:
             sent = await self.model.request_delegation_input(
                 task.delegation_id,
-                "Ask the user to clarify what they want me to do.",
+                question,
             )
         except ModelDisconnectedError:
             return
         except Exception:
             logger.warning("Live clarification request failed.")
             sent = False
-        if task.needs_input and not self._closing:
+        if task.needs_input and task.agent is backend and not self._closing:
             if sent:
                 self._schedule_delegation_timeout(task)
             else:
@@ -1877,7 +1934,7 @@ class RealtimeAgent:
             ):
                 return
             delegation.expiring = True
-            if delegation.agent is None:
+            if delegation.needs_input or delegation.agent is None:
                 try:
                     await self._send_delegation_result(
                         delegation.delegation_id,
@@ -2152,19 +2209,7 @@ class RealtimeAgent:
                     and not self._closing
                     and not delegation.expiring
                 ):
-                    update = UserMsg(
-                        name="user",
-                        content=(
-                            "Continue the same task with the new details. "
-                            "Preserve verified results. Do not repeat "
-                            "completed actions or reuse prior approvals."
-                        ),
-                        metadata={"authorization_source": "generated"},
-                    )
-                    delegation.prompt_ids.add(update.id)
-                    delegation.visible = False
-                    delegation.buffered_events.clear()
-                    self._schedule_client_delegation(delegation, update)
+                    self._continue_delegation(delegation)
                     return
                 if final is None:
                     raise RuntimeError(
@@ -2177,6 +2222,10 @@ class RealtimeAgent:
                 content = (
                     result_override or (final.get_text_content() or "").strip()
                 )
+                if delegation.details and (question := clarification(content)):
+                    delegation.needs_input = True
+                    await self._ask_for_details(delegation, question)
+                    return
                 if not content:
                     content = (
                         "The delegated task completed without a text result."
@@ -2296,13 +2345,21 @@ class RealtimeAgent:
         """Consume corrections as generated evidence at a reply boundary."""
         if task.details is None:
             return
-        text = task.details.pending
-        task.details.pending = ""
+        text = task.details.consume(_HISTORY_MAX_TEXT_CHARS)
         if inputs is task.prompt:
             remaining = _HISTORY_MAX_TEXT_CHARS - len(text)
             history = task.details.transcript[-remaining:] if remaining else ""
             inputs.content = [
-                TextBlock(text=self._build_delegation_prompt(history)),
+                TextBlock(
+                    text=(
+                        "If essential details are missing, do not act. "
+                        "Return only a JSON object of the form "
+                        '{"needs_input":"question for the user"} '
+                        "to request clarification by voice. "
+                        "Never use this for authorization.\n\n"
+                        + self._build_delegation_prompt(history)
+                    ),
+                ),
             ]
             task.details.transcript = ""
         if text:
@@ -2313,12 +2370,14 @@ class RealtimeAgent:
     def _delegation_transcript(self) -> str:
         """Snapshot the current conversation before entering the queue."""
         lines: list[str] = []
+        previous = ""
         for role, delta, _, _ in self._live_transcript:
-            label = "User" if role == "user" else "Voice assistant"
-            if lines and lines[-1].startswith(f"{label}: "):
+            label = "Voice assistant" if role == "assistant" else "User"
+            if role == previous and role != "text":
                 lines[-1] = f"{lines[-1]}{delta}"
             else:
                 lines.append(f"{label}: {delta}")
+            previous = role
         return "\n".join(lines)[-_HISTORY_MAX_TEXT_CHARS:]
 
     @staticmethod
@@ -2512,14 +2571,20 @@ class RealtimeAgent:
     def _append_live_transcript(
         self,
         event: me.TimelineTranscriptDeltaEvent,
+        *,
+        typed: bool = False,
     ) -> None:
         """Keep a timestamped transcript window within the prompt budget."""
         if event.role == "user":
+            if self._fresh_user_text and (
+                typed or self._live_transcript[-1][0] != "user"
+            ):
+                self._fresh_user_text += "\nUser: "
             self._fresh_user_text = (self._fresh_user_text + event.delta)[
                 -_HISTORY_MAX_TEXT_CHARS:
             ]
         fragment = (
-            event.role,
+            "text" if typed else event.role,
             event.delta,
             event.start_ms,
             event.end_ms,

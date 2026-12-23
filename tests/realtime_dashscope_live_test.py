@@ -7,12 +7,15 @@ from typing import AsyncIterator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from agentscope.agent import RealtimeAgent
+from utils import MockModel
+
+from agentscope.agent import Agent, RealtimeAgent
 from agentscope.app._service._webrtc_audio_transport import (
     WebRTCAudioTransport,
 )
 from agentscope.credential import DashScopeCredential
-from agentscope.message import AssistantMsg, Msg
+from agentscope.message import AssistantMsg, Msg, TextBlock, UserMsg
+from agentscope.model import ChatResponse
 from agentscope.realtime import (
     DashScopeLiveModel,
     DelegationCreatedEvent,
@@ -307,6 +310,9 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
         self.ws.frames.put_nowait(ack)
         await asyncio.sleep(0)
         self.assertFalse(next_result.done())
+        async with asyncio.timeout(1):
+            while len(self.ws.sent) < 3:
+                await asyncio.sleep(0.001)
         self.ws.frames.put_nowait(
             {**ack, "client_event_id": self.ws.sent[-1]["event_id"]},
         )
@@ -319,6 +325,123 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
         with self.assertRaises(ModelDisconnectedError):
             await asyncio.wait_for(pending, 1)
         self.assertEqual(self.model._receipts, {})
+
+    async def test_anonymous_receipt_recovers_after_timeout(self) -> None:
+        """A missing ACK cannot poison every future clarification."""
+        self.ws.frames.put_nowait(_READY)
+        self.ws.ack_tasks = False
+        self.model.parameters.ack_timeout_s = 0.05
+        await self.model.connect("")
+        with self.assertRaises(TimeoutError):
+            await self.model.request_delegation_input("D", "When?")
+        ack = {"type": "session.instructions.appended"}
+        pending = asyncio.create_task(
+            self.model.request_delegation_input("B", "Where?"),
+        )
+        await asyncio.sleep(0)
+        self.ws.frames.put_nowait(ack)
+        await asyncio.sleep(0)
+        self.assertFalse(pending.done())
+        async with asyncio.timeout(1):
+            while len(self.ws.sent) < 3:
+                await asyncio.sleep(0.001)
+        self.ws.frames.put_nowait(ack)
+        self.assertTrue(await asyncio.wait_for(pending, 1))
+        self.assertEqual(self.model._receipts, {})
+
+    async def test_receipt_cooldown_cannot_cross_connections(self) -> None:
+        """An old deferred command never writes into a new session."""
+        self.ws.frames.put_nowait(_READY)
+        self.ws.ack_tasks = False
+        self.model.parameters.ack_timeout_s = 0.05
+        await self.model.connect("")
+        with self.assertRaises(TimeoutError):
+            await self.model.request_delegation_input("D", "When?")
+        pending = asyncio.create_task(
+            self.model.request_delegation_input("B", "Where?"),
+        )
+        await asyncio.sleep(0)
+        await self.model.push_audio(bytes(2))
+        other = _Socket()
+        self.connect.return_value = other
+        other.frames.put_nowait(_READY)
+        await self.model.connect("")
+        with self.assertRaises(ModelDisconnectedError):
+            await pending
+        self.assertEqual(
+            [f["type"] for f in other.sent],
+            ["session.update"],
+        )
+        self.assertEqual(
+            [f["type"] for f in self.ws.sent],
+            [
+                "session.update",
+                "session.instruction.append",
+                "session.input_audio.append",
+                "session.close",
+            ],
+        )
+
+    async def test_voice_clarification_wire_round_trip(self) -> None:
+        """Run the real chat agent through request, supplement and result."""
+        chat = MockModel(context_size=10000)
+        chat.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ('{"needs_input":"Which product?"}', "Seven")
+            ],
+        )
+        created = []
+
+        def factory(state: AgentState) -> Agent:
+            backend = Agent("Friday", "Help", chat, state=state)
+            created.append(backend)
+            return backend
+
+        agent = RealtimeAgent(
+            "Friday",
+            "Help",
+            self.model,
+            delegation_agent_factory=factory,
+        )
+        self.ws.frames.put_nowait(_READY)
+        task = {
+            "type": "session.delegation.created",
+            "event_id": "e1",
+            "delegation_id": "D",
+            "summary": "Check inventory",
+            "offset_ms": 1,
+        }
+        async with agent, asyncio.timeout(3):
+            self.ws.frames.put_nowait(task)
+            while len(self.ws.sent) < 3:
+                await asyncio.sleep(0.001)
+            self.ws.frames.put_nowait(
+                {
+                    **task,
+                    "event_id": "e2",
+                    "supplements": [{"summary": "Umbrella"}],
+                },
+            )
+            while "D" not in agent._completed_delegations:
+                await asyncio.sleep(0.001)
+            self.assertEqual((len(created), chat.cnt), (1, 2))
+            self.assertEqual(
+                [
+                    (f["type"], f["delegation_id"], f["content"])
+                    for f in self.ws.sent[1:]
+                ],
+                [
+                    (
+                        "session.thinking.append",
+                        "D",
+                        "Processing the request.",
+                    ),
+                    ("session.instruction.append", "D", "Which product?"),
+                    ("session.commentary.append", "D", "Seven"),
+                ],
+            )
+            self.assertEqual(agent.state.context, [])
 
     async def test_timeline_and_remote_end(self) -> None:
         """Preserve overlapping streams and end on the application frame."""
@@ -507,6 +630,7 @@ class _Backend:
     def __init__(self, state: AgentState) -> None:
         self.state = state
         self.inputs: list[Msg] = []
+        self.question = ""
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
@@ -521,14 +645,21 @@ class _Backend:
         self.started.set()
         await self.release.wait()
         if yield_final_msg:
+            if self.question:
+                question, self.question = self.question, ""
+                yield AssistantMsg(
+                    name="Friday",
+                    content=json.dumps({"needs_input": question}),
+                )
+                return
             yield AssistantMsg(
                 name="Friday",
                 content=f"Done {len(self.inputs)}",
             )
 
 
-class LiveSupplementTest(IsolatedAsyncioTestCase):
-    """Exercise delivery identity, corrections and clarification."""
+class _LiveAgentCase(IsolatedAsyncioTestCase):
+    """Run a Live session with a controllable chat backend."""
 
     def setUp(self) -> None:
         self.model = DashScopeLiveModel(_NAME, _CRED)
@@ -575,6 +706,10 @@ class LiveSupplementTest(IsolatedAsyncioTestCase):
                 asyncio.gather(*list(self.agent._tasks)),
                 timeout=2,
             )
+
+
+class LiveSessionTest(_LiveAgentCase):
+    """Exercise playback and connection ownership."""
 
     async def test_playout_after_interrupt_and_text(self) -> None:
         """A new playout segment must survive the WebRTC clear filter."""
@@ -638,20 +773,53 @@ class LiveSupplementTest(IsolatedAsyncioTestCase):
         self.assertEqual(self.agent._delegations, {})
         self.assertEqual(connect.await_count, 1)
 
-    async def test_delegation_capacity_fails_closed(self) -> None:
-        """Exhaustion cannot evict an old ID or ignore a cancellation."""
-        with patch(
-            "agentscope.agent._realtime._agent._MAX_DELEGATION_EVENTS",
-            1,
-        ):
-            await self._deliver("1", summary="write")
-            await self._deliver("2", summary="cancel")
-            self.backends[0].release.set()
-            await self._settle()
-        self.assertTrue(self.agent._live_ended)
-        self.assertEqual(self.agent._delegation_events, {"1"})
-        self.assertEqual(self.backends[0].inputs, [])
-        self.result.assert_not_awaited()
+    async def test_long_session_keeps_dedup_and_corrections(self) -> None:
+        """Crossing 4096 deliveries cannot end a call or lose an update."""
+        await self._deliver("0", summary="write")
+        for index in range(1, 4096):
+            await self._deliver(str(index), summary="write")
+        await self._deliver("4096", summary="cancel")
+        await self._deliver("0", summary="stale")
+        self.backends[0].release.set()
+        await self._settle()
+        self.assertFalse(self.agent._live_ended)
+        self.assertEqual(
+            self.backends[0]
+            .inputs[0]
+            .get_text_content()
+            .split("updates\n")[-1],
+            "Task: write\nTask: cancel",
+        )
+        await self.agent.close()
+        self.assertEqual(self.agent._delegation_events, set())
+
+    async def test_sdk_close_stops_uplink_until_explicit_connect(self) -> None:
+        """Do not start a second billed session from a silent frame."""
+        transport = WebRTCAudioTransport(16000, 24000)
+        self.addAsyncCleanup(transport.close)
+        sockets = [_Socket(), _Socket()]
+        for socket in sockets:
+            socket.frames.put_nowait(_READY)
+        connect = self.enterContext(
+            patch("websockets.connect", AsyncMock(side_effect=sockets)),
+        )
+        await self.agent.connect()
+        stream = asyncio.create_task(anext(self.agent.reply_stream(transport)))
+        await asyncio.sleep(0)
+        await self.agent.close()
+        await self.agent._forward_audio(bytes(640), None)
+        self.assertEqual(connect.await_count, 1)
+        with self.assertRaises(StopAsyncIteration):
+            await asyncio.wait_for(stream, 1)
+        self.assertFalse(transport._closed)
+        with self.assertRaises(ModelDisconnectedError):
+            await self.agent.send("late")
+        await self.agent.connect()
+        await self.agent._forward_audio(bytes(640), None)
+        self.assertEqual(
+            [f["type"] for f in sockets[1].sent],
+            ["session.update", "session.input_audio.append"],
+        )
 
     async def test_transient_disconnect_allows_audio_reconnect(self) -> None:
         """Only a terminal close should stop the microphone permanently."""
@@ -672,6 +840,10 @@ class LiveSupplementTest(IsolatedAsyncioTestCase):
             [frame["type"] for frame in sockets[1].sent],
             ["session.update", "session.input_audio.append"],
         )
+
+
+class LiveSupplementTest(_LiveAgentCase):
+    """Exercise delivery identity, corrections and clarification."""
 
     async def test_supplements_and_fifo(self) -> None:
         """Updates to running and queued tasks do not create new backends."""
@@ -769,6 +941,191 @@ class LiveSupplementTest(IsolatedAsyncioTestCase):
             ["D", "B"],
         )
         self.assertEqual(self.agent._delegations, {})
+
+    async def test_mixed_revisions_and_repeated_batches(self) -> None:
+        """Retain A after B while discarding unchanged multi-item batches."""
+        await self._deliver("1", summary="A")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 1)
+        await self._deliver("2", supplements=[{"summary": "B"}])
+        await self._deliver("3", summary="A")
+        batch = [{"summary": "C"}, {"summary": "D"}]
+        await self._deliver("4", summary="A", supplements=batch)
+        await self._deliver("5", summary="A", supplements=batch)
+        await self._deliver("6", supplements=[*batch, {"summary": "E"}])
+        backend.release.set()
+        await self._settle()
+        self.assertEqual(
+            [
+                msg.get_text_content().split("updates\n")[-1]
+                for msg in backend.inputs
+            ],
+            [
+                "Task: A",
+                "Update: B\nTask: A\nUpdate: C\nUpdate: D\nUpdate: E",
+            ],
+        )
+
+    async def test_snapshot_cannot_restart_completed_work(self) -> None:
+        """Old user messages and context summaries alone are background."""
+        item = {"role": "user", "item_id": "u1", "content": "Buy a hat"}
+        context = {"messages": [item], "summary": "Hat order"}
+        await self._deliver("1", context=context)
+        self.backends[0].release.set()
+        await self._settle()
+        await self._deliver("2", "B", context=context)
+        self.assertEqual(len(self.backends), 1)
+        await self._settle()
+        self.ask.assert_awaited_once()
+        await self._deliver("3", "B", summary="Track the order")
+        self.backends[1].release.set()
+        await self._settle()
+        self.assertEqual(len(self.backends), 2)
+
+    async def test_corrected_task_outranks_long_history(self) -> None:
+        """Assistant context cannot displace a new task condition."""
+        await self._deliver("1", summary="ship")
+        backend = self.backends[0]
+        await asyncio.wait_for(backend.started.wait(), 1)
+        item = {"role": "assistant", "content": "x" * 33000}
+        await self._deliver(
+            "2",
+            summary="Cancel shipment",
+            supplements=[{"context": {"messages": [item]}}],
+        )
+        backend.release.set()
+        await self._settle()
+        update = backend.inputs[1].get_text_content().split("updates\n")[-1]
+        self.assertLessEqual(len(update), 32000)
+        self.assertTrue(update.endswith("Task: Cancel shipment"))
+
+    async def test_typed_turns_and_history_budget(self) -> None:
+        """SDK and browser text stay separate and use bounded history."""
+        self.agent._connected = True
+        self.model.push_text = AsyncMock()
+        await self.agent.send("Order 1")
+        await self.agent.send(UserMsg(name="user", content="2 units instead"))
+        await self._deliver("1")
+        self.backends[0].release.set()
+        await self._settle()
+        self.ask.assert_not_awaited()
+        prompt = self.backends[0].inputs[0].get_text_content()
+        self.assertEqual(
+            prompt.split("## Live transcript\n")[-1],
+            "User: Order 1\nUser: 2 units instead",
+        )
+        self.assertEqual(
+            [m.get_text_content() for m in self.agent.state.context],
+            ["Order 1", "2 units instead"],
+        )
+        for _ in range(105):
+            await self.agent.send("x" * 400)
+        await self.agent.send(UserMsg(name="user", content="y" * 8001))
+        sizes = [
+            len(msg.get_text_content()) for msg in self.agent.state.context
+        ]
+        self.assertLessEqual(len(sizes), 100)
+        self.assertLessEqual(sum(sizes), 32000)
+        self.assertEqual(sizes[-3:], [4000, 4000, 1])
+
+
+class LiveClarificationTest(_LiveAgentCase):
+    """Exercise voice questions from the application and chat backend."""
+
+    async def test_backend_clarification_resumes_same_agent(self) -> None:
+        """A structured question keeps its task open for the next update."""
+        await self._deliver("1", summary="Check stock")
+        backend = self.backends[0]
+        backend.question = "Which product?"
+        backend.release.set()
+        await self._settle()
+        self.ask.assert_awaited_once_with("D", "Which product?")
+        self.result.assert_not_awaited()
+        backend.question = "Which store?"
+        await self._deliver("2", supplements=[{"summary": "Umbrella"}])
+        await self._settle()
+        self.assertEqual(
+            [c.args for c in self.ask.await_args_list],
+            [("D", "Which product?"), ("D", "Which store?")],
+        )
+        self.result.assert_not_awaited()
+        await self._deliver("3", supplements=[{"summary": "West"}])
+        await self._settle()
+        self.assertEqual(self.backends, [backend])
+        self.assertEqual(len(backend.inputs), 3)
+        self.assertTrue(
+            backend.inputs[1].get_text_content().endswith("Update: Umbrella"),
+        )
+        self.assertTrue(
+            backend.inputs[2].get_text_content().endswith("Update: West"),
+        )
+        self.result.assert_awaited_once_with("D", "Done 3")
+        self.assertEqual(self.agent.state.context, [])
+
+    async def test_backend_question_timeout_advances_queue(self) -> None:
+        """Expire voice input without interrupting a completed chat reply."""
+        with patch(
+            "agentscope.agent._realtime._agent._DELEGATION_INPUT_TIMEOUT_SECS",
+            0,
+        ):
+            await self._deliver("1", summary="Check stock")
+            await self._deliver("2", "B", "Forecast")
+            backend = self.backends[0]
+            backend.question = "Which product?"
+            backend.release.set()
+            async with asyncio.timeout(2):
+                while len(self.backends) < 2:
+                    await asyncio.sleep(0)
+        self.backends[1].release.set()
+        await self._settle()
+        self.assertEqual(len(backend.inputs), 1)
+        self.assertEqual(
+            [c.args for c in self.result.await_args_list],
+            [
+                ("D", "The task timed out while waiting for details."),
+                ("B", "Done 1"),
+            ],
+        )
+        self.assertEqual(self.agent._delegations, {})
+
+    async def test_correction_before_question_receipt(self) -> None:
+        """A late rejection cannot finish a task that already has input."""
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def ask(_task: str, _question: str) -> bool:
+            waiting.set()
+            await release.wait()
+            return False
+
+        self.ask.side_effect = ask
+        await self._deliver("1", summary="Check stock")
+        backend = self.backends[0]
+        backend.question = "Which product?"
+        backend.release.set()
+        await asyncio.wait_for(waiting.wait(), 1)
+        await self._deliver("2", supplements=[{"summary": "Umbrella"}])
+        release.set()
+        await self._settle()
+        self.result.assert_awaited_once_with("D", "Done 2")
+        self.assertEqual(self.agent._delegations, {})
+
+    async def test_ordinary_question_is_not_a_control_signal(self) -> None:
+        """Only the explicit JSON envelope parks a voice delegation."""
+
+        async def finish(
+            _backend: _Backend,
+            _inputs: Msg,
+            yield_final_msg: bool,
+        ) -> AsyncIterator[Msg]:
+            if yield_final_msg:
+                yield AssistantMsg(name="Friday", content="Anything else?")
+
+        with patch.object(_Backend, "reply_stream", finish):
+            await self._deliver("1", summary="Forecast")
+            await self._settle()
+        self.ask.assert_not_awaited()
+        self.result.assert_awaited_once_with("D", "Anything else?")
 
     async def test_clarification(self) -> None:
         """A missing task waits for a useful supplement."""
