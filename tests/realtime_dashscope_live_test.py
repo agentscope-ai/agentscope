@@ -20,6 +20,7 @@ from agentscope.realtime import (
     DashScopeLiveModel,
     DelegationCreatedEvent,
     ModelDisconnectedError,
+    ModelErrorEvent,
     SessionClosedEvent,
     SessionEndedEvent,
     SessionStartedEvent,
@@ -418,6 +419,58 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
             async with asyncio.timeout(1):
                 while "D" not in agent._completed_delegations:
                     await asyncio.sleep(0)
+
+    async def test_rejected_progress_preserves_both_speakers(self) -> None:
+        """Only errors correlated with a progress write are nonfatal."""
+        self.ws.frames.put_nowait(_READY)
+        self.ws.ack_tasks = False
+        agent = RealtimeAgent("Friday", "Help", self.model)
+        async with agent, asyncio.timeout(2):
+            for role in ("input", "output"):
+                self.ws.frames.put_nowait(
+                    {
+                        "type": f"session.{role}_transcript.delta",
+                        "delta": "Hello",
+                        "start_ms": 10,
+                        "end_ms": 20,
+                    },
+                )
+            while len(agent._live_replies) != 2:
+                await asyncio.sleep(0)
+            replies = dict(agent._live_replies)
+            await self.model.send_delegation_progress("D", "Checking")
+            error: dict = {
+                "type": "error",
+                "error": {
+                    "event_id": self.ws.sent[-1]["event_id"],
+                    "code": "invalid_event_state",
+                    "message": "Progress rejected",
+                },
+            }
+            self.ws.frames.put_nowait(error)
+            self.ws.frames.put_nowait(
+                {
+                    "type": "session.input_transcript.delta",
+                    "delta": " again",
+                    "start_ms": 21,
+                    "end_ms": 30,
+                },
+            )
+            while agent._live_transcript_chars < 16:
+                await asyncio.sleep(0)
+            self.assertEqual(agent._live_replies, replies)
+            self.assertEqual(
+                [m.get_text_content() for m in agent.state.context],
+                ["Hello again", "Hello"],
+            )
+            error["error"]["event_id"] = "other"
+            self.assertEqual(
+                self.model._parse(error),
+                ModelErrorEvent(
+                    code="invalid_event_state",
+                    message="Progress rejected",
+                ),
+            )
 
     async def test_close_during_sdk_preparation(self) -> None:
         """Closing during toolkit preparation must invalidate the send."""
@@ -1065,6 +1118,85 @@ class LiveSupplementTest(_LiveAgentCase):
         await self._settle()
         self.assertEqual(len(self.backends), 2)
 
+    async def test_empty_task_rejects_late_old_snapshot(self) -> None:
+        """Receiving another frame cannot turn history into a new intent."""
+        item = {"role": "user", "item_id": "u1", "content": "Order 42"}
+        context = {"messages": [item], "summary": ""}
+        await self._deliver("1", context=context)
+        self.backends[0].release.set()
+        await self._settle()
+        await self._deliver("2", "B")
+        await self._settle()
+        self.ask.assert_awaited_once()
+        await self._deliver("3", "B", context=context)
+        self.assertEqual(len(self.backends), 1)
+        self.assertTrue(self.agent._delegations["B"].needs_input)
+        await self._deliver("4", "B", summary="Track order 42")
+        self.backends[1].release.set()
+        await self._settle()
+        self.assertEqual(
+            [c.args for c in self.result.await_args_list],
+            [("D", "Done 1"), ("B", "Done 1")],
+        )
+
+    async def test_queued_transcript_survives_supplement(self) -> None:
+        """Preserve the original request and include the quantity once."""
+        await self._deliver("1", summary="First")
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Order umbrellas",
+                start_ms=10,
+                end_ms=15,
+            ),
+        )
+        await self._deliver("2", "B", offset_ms=16)
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Two please",
+                start_ms=20,
+                end_ms=25,
+            ),
+        )
+        await self._deliver(
+            "3",
+            "B",
+            offset_ms=26,
+            supplements=[{"summary": "Two please"}],
+        )
+        self.backends[0].release.set()
+        async with asyncio.timeout(2):
+            while len(self.backends) < 2:
+                await asyncio.sleep(0)
+        backend = self.backends[1]
+        backend.release.set()
+        await self._settle()
+        text = backend.inputs[0].get_text_content()
+        self.assertEqual(text.count("Order umbrellas"), 1)
+        self.assertEqual(text.count("Two please"), 1)
+        self.assertLess(
+            text.index("Order umbrellas"),
+            text.index("Two please"),
+        )
+
+    async def test_recent_user_correction_outranks_old_title(self) -> None:
+        """Preserve a late cancellation even if the title fills the budget."""
+        await self._deliver("1", summary="First")
+        await self._deliver("2", "B", summary="x" * 32000)
+        item = {"role": "user", "item_id": "u2", "content": "Cancel"}
+        await self._deliver("3", "B", context={"messages": [item]})
+        self.backends[0].release.set()
+        async with asyncio.timeout(2):
+            while len(self.backends) < 2:
+                await asyncio.sleep(0)
+        backend = self.backends[1]
+        backend.release.set()
+        await self._settle()
+        text = backend.inputs[0].get_text_content().split("updates\n")[-1]
+        self.assertEqual(len(text), 32000)
+        self.assertTrue(text.endswith("\nuser: Cancel"))
+
     async def test_ordered_supplement_context(self) -> None:
         """Keep each correction beside its own summary."""
         await self._deliver("1", summary="Ship order")
@@ -1202,6 +1334,75 @@ class LiveClarificationTest(_LiveAgentCase):
         )
         self.result.assert_awaited_once_with("D", "Done 3")
         self.assertEqual(self.agent.state.context, [])
+
+    async def test_delayed_question_ignores_future_speech(self) -> None:
+        """A later weather request cannot fill an earlier product slot."""
+        await self._deliver("1", summary="Order tools", offset_ms=10)
+        backend = self.backends[0]
+        backend.question = "Which product?"
+        backend.release.set()
+        await self._settle()
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Check weather",
+                start_ms=21,
+                end_ms=30,
+            ),
+        )
+        await self._deliver("2", "B", "Check weather", offset_ms=31)
+        await self._deliver(
+            "3",
+            summary="Order tools",
+            context={"incomplete": True},
+            offset_ms=18,
+        )
+        self.assertTrue(self.agent._delegations["D"].needs_input)
+        self.assertEqual(len(backend.inputs), 1)
+        self.result.assert_not_awaited()
+        await self._deliver("4", context={"incomplete": True}, offset_ms=35)
+        self.assertTrue(self.agent._delegations["D"].needs_input)
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Hammer",
+                start_ms=40,
+                end_ms=50,
+            ),
+        )
+        await self._deliver("5", context={"incomplete": True}, offset_ms=50)
+        async with asyncio.timeout(2):
+            while len(self.backends) < 2:
+                await asyncio.sleep(0)
+        self.backends[1].release.set()
+        await self._settle()
+        self.assertEqual(
+            backend.inputs[1].get_text_content().split("updates\n")[-1],
+            "User: Hammer",
+        )
+
+    async def test_delayed_input_remains_for_next_task(self) -> None:
+        """An older task must leave subsequent speech available."""
+        for start, text in [(1, "Order"), (21, "Weather")]:
+            await self.agent._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=text,
+                    start_ms=start,
+                    end_ms=start + 9,
+                ),
+            )
+        for task, offset in [("A", 10), ("B", 30)]:
+            await self._deliver(task, task, offset_ms=offset)
+            self.backends[-1].release.set()
+            await self._settle()
+        self.assertEqual(
+            [
+                b.inputs[0].get_text_content().split("transcript\n")[-1]
+                for b in self.backends
+            ],
+            ["User: Order", "User: Weather"],
+        )
 
     async def test_assistant_snapshot_does_not_answer_question(self) -> None:
         """A summary of the question cannot resume a waiting backend."""

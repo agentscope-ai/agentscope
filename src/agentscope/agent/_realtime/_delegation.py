@@ -27,48 +27,13 @@ def _text(value: object, limit: int) -> str:
 
 @dataclass
 class DelegationContext:
-    """Retain only unconsumed evidence and this task's snapshot identity."""
+    """One ordered buffer for the request and its unconsumed corrections."""
 
     cursor: int
-    transcript: str = ""
     pending: list[tuple[str, str]] = field(default_factory=list)
     _messages: dict[str, bytes] = field(default_factory=dict)
     _title: str = ""
     _batch: tuple[str, ...] = ()
-
-    def _revisions(
-        self,
-        event: DelegationCreatedEvent,
-        limit: int,
-    ) -> dict[int, str]:
-        """Keep the position of each new summary within this delivery."""
-        title = _text(event.summary, limit)
-        updates = {
-            pos: text
-            for pos, item in enumerate(event.supplements, 1)
-            if (text := _text(item.get("summary"), limit))
-        }
-        batch = tuple(updates.values())
-        last = self._batch[-1] if self._batch else self._title
-        lines = {}
-        # A repeated base title accompanying a snapshot is background.
-        standalone = not event.context and not event.supplements
-        if title and (title != self._title or standalone):
-            if title != last:
-                lines[0] = title
-            self._title, self._batch = title, ()
-            last = title
-        if batch:
-            # A snapshot can repeat a prefix of previously sent updates.
-            prefix = len(self._batch)
-            if batch[:prefix] != self._batch:
-                prefix = 0
-            for pos, text in list(updates.items())[prefix:]:
-                if text != last:
-                    lines[pos] = text
-                last = text
-            self._batch = batch
-        return lines
 
     def _changed(self, key: str, text: str) -> bool:
         """Remember revisions without retaining full historical snapshots."""
@@ -84,18 +49,25 @@ class DelegationContext:
         limit: int,
         history: set[str],
         *,
-        initial: bool,
-        waiting: bool,
+        require_input: bool,
         transcript: str,
     ) -> bool:
-        """Merge in delivery order, keeping each summary beside its context."""
-        revisions = self._revisions(event, limit)
+        """Keep each new summary beside the evidence that came with it."""
+        title = _text(event.summary, limit)
+        batch = tuple(
+            _text(item.get("summary"), limit) for item in event.supplements
+        )
+        last = self._batch[-1] if self._batch else self._title
+        prefix = len(self._batch)
+        if batch[:prefix] != self._batch or (title and title != self._title):
+            prefix = 0
+
         lines: list[tuple[str, str]] = []
         contexts = [
             event.context,
             *(s.get("context") for s in event.supplements),
         ]
-        incomplete = not event.context
+        incomplete = not event.context.get("messages")
         for pos, context in enumerate(contexts):
             if not isinstance(context, dict):
                 context = {}
@@ -107,27 +79,45 @@ class DelegationContext:
             messages = context.get("messages")
             if isinstance(messages, list):
                 lines.extend(
-                    self._snapshot(messages, pos, limit, history, initial),
+                    self._snapshot(
+                        messages,
+                        pos,
+                        limit,
+                        history,
+                        require_input,
+                    ),
                 )
-            if pos in revisions:
-                lines.append(("Update" if pos else "Task", revisions[pos]))
+            if pos == 0:
+                # Never replay a base title over a new user correction.
+                repeated = title == self._title and (
+                    batch or lines or require_input
+                )
+                if title and not repeated:
+                    if title != last:
+                        lines.append(("Task", title))
+                    self._title, self._batch = title, ()
+                    last = title
+            elif pos > prefix:
+                text = batch[pos - 1]
+                if text and text != last:
+                    lines.append(("Update", text))
+                    last = text
+        if batch:
+            self._batch = batch
 
-        # A summary may invalidate an approval, but cannot answer a question.
+        # Background alone cannot supply intent or answer a question.
         roles = {role for role, _ in lines}
-        changed = (
-            bool(revisions)
-            or "user" in roles
-            or (not (initial or waiting) and "Context" in roles)
+        changed = bool(roles & {"user", "Task", "Update"}) or (
+            not require_input and "Context" in roles
         )
+        speech = transcript.removeprefix("User: ").strip()
         if not changed:
-            if not transcript or not (initial or incomplete):
+            # An unchanged snapshot cannot override fresh user speech.
+            if not speech:
                 return False
-            if initial:
-                self.transcript = transcript
-                return True
-            lines = [("user", transcript.removeprefix("User: "))]
-        elif incomplete and transcript:
-            self.transcript = transcript
+            lines = [("User", speech)]
+        elif incomplete and speech and all(speech != t for _, t in lines):
+            lines.insert(0, ("User", speech))
         self._extend(lines, limit)
         return True
 
@@ -137,9 +127,9 @@ class DelegationContext:
         pos: int,
         limit: int,
         history: set[str],
-        initial: bool,
+        require_input: bool,
     ) -> list[tuple[str, str]]:
-        """Only new tasks must reject user items from earlier requests."""
+        """History alone cannot start a task or answer a question."""
         lines = []
         for index, item in enumerate(messages):
             if not isinstance(item, dict):
@@ -158,7 +148,7 @@ class DelegationContext:
                     key = f"index:{pos}:{index}"
                 if not self._changed(key, text):
                     continue
-                if initial and key in history:
+                if require_input and key in history:
                     continue
                 if not key.startswith("index:"):
                     history.add(key)
@@ -166,7 +156,7 @@ class DelegationContext:
         return lines
 
     def _extend(self, lines: list[tuple[str, str]], limit: int) -> None:
-        """Keep the latest conditions before allocating space to history."""
+        """Trim background first, then retain task evidence by recency."""
         for role, text in lines:
             if self.pending and self.pending[-1][1] == text:
                 if role in ("assistant", "Context"):
@@ -176,17 +166,20 @@ class DelegationContext:
         if sum(len(r) + len(t) + 3 for r, t in self.pending) <= limit + 1:
             return
         kept = {}
-        for roles in (("Task", "Update"), ("user",), ("Context", "assistant")):
+        for background in (False, True):
             for i in reversed(range(len(self.pending))):
                 role, text = self.pending[i]
+                if (role in ("assistant", "Context")) != background:
+                    continue
                 available = limit - len(role) - 2
-                if role in roles and available > 0:
+                if available > 0:
                     kept[i] = role, text[-available:]
                     limit -= len(role) + len(kept[i][1]) + 3
         self.pending = [kept[i] for i in sorted(kept)]
 
-    def consume(self) -> str:
-        """Keep assistant background separate from ordered user revisions."""
+    def consume(self) -> tuple[str, bool]:
+        """Flush once at the next backend invocation."""
         lines = sorted(self.pending, key=lambda item: item[0] != "assistant")
         self.pending.clear()
-        return "\n".join(f"{role}: {text}" for role, text in lines)
+        text = "\n".join(f"{role}: {text}" for role, text in lines)
+        return text, any(role != "User" for role, _ in lines)

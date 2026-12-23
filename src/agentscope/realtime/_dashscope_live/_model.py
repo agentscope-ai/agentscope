@@ -18,6 +18,7 @@ from ...credential import DashScopeCredential
 from ...message import ToolResultBlock
 
 _FRONTEND = "qwen-audio-4.0-realtime-preview"
+_PROGRESS_PREFIX = "live_progress_"
 _RECEIPTS = {
     "session.instruction.append": "session.instructions.appended",
     "session.commentary.append": "session.commentary.appended",
@@ -302,10 +303,11 @@ class DashScopeLiveModel(RealtimeModelBase):
         content: str,
     ) -> None:
         """Send a non-spoken progress update."""
-        await self._send(
+        # Identify late rejections without tracking outstanding progress.
+        await self._write(
             "session.thinking.append",
-            delegation_id=delegation_id,
-            content=content,
+            f"{_PROGRESS_PREFIX}{uuid.uuid4().hex}",
+            {"delegation_id": delegation_id, "content": content},
         )
 
     async def request_delegation_input(
@@ -423,7 +425,13 @@ class DashScopeLiveModel(RealtimeModelBase):
             )
             if not self._session_id:
                 raise ModelDisconnectedError(message)
-            receipt = self._receipts.get(error.get("event_id", ""))
+            request = error.get("event_id") or ""
+            if isinstance(request, str) and request.startswith(
+                _PROGRESS_PREFIX,
+            ):
+                logger.warning("Live progress update rejected.")
+                return None
+            receipt = self._receipts.get(request)
             if receipt and not receipt[1].done():
                 receipt[1].set_result(RuntimeError(message))
                 return None

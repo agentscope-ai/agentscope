@@ -302,6 +302,123 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             "Done.",
         )
 
+    async def test_reverted_title_retires_approval(self) -> None:
+        """Background must not hide a return to the original request."""
+        original = {"role": "user", "item_id": "u1", "content": "Write one"}
+        snapshots: list[list[dict]] = [
+            [],
+            [{"role": "assistant", "content": "Go ahead?"}],
+            [original],
+        ]
+        for messages in snapshots:
+            with self.subTest(messages=messages):
+                await self._check_reverted_title(original, messages)
+
+    async def _check_reverted_title(
+        self,
+        original: dict,
+        messages: list[dict],
+    ) -> None:
+        event = DelegationCreatedEvent(
+            target="client",
+            delegation_id="task",
+            event_id="first",
+            summary="Cancel the write",
+            context={"messages": [original]},
+            supplements=[{"summary": "Write one"}],
+        )
+        live, backend, executed = await self._start(False, ["one"], event)
+        stale = self._input(backend, False, ["one"])
+        await live._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Cancel the write",
+                start_ms=20,
+                end_ms=30,
+            ),
+        )
+        await live._on_model_event(
+            DelegationCreatedEvent(
+                target="client",
+                delegation_id="task",
+                event_id="next",
+                offset_ms=35,
+                summary="Cancel the write",
+                context={"summary": "", "messages": messages},
+            ),
+        )
+        await live.send(stale)
+        async with asyncio.timeout(3):
+            while live._tasks:
+                await asyncio.wait(live._tasks)
+        self.assertEqual(executed, [])
+        self.assertEqual(live._delegations, {})
+        live.model.send_delegation_result.assert_awaited_once_with(
+            "task",
+            "Done.",
+        )
+
+    async def test_gpt_live_delayed_delegation(self) -> None:
+        """An earlier GPT Live request cannot see later conversation."""
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="Done.")], is_last=True)],
+        )
+        live = _create_live_agent(model, Toolkit())
+        self.addAsyncCleanup(live.close)
+        for start, text in [(1, "Order umbrellas"), (21, "Check weather")]:
+            await live._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=text,
+                    start_ms=start,
+                    end_ms=start + 9,
+                ),
+            )
+        await live._on_model_event(
+            DelegationCreatedEvent(
+                target="client",
+                delegation_id="task",
+                offset_ms=18,
+            ),
+        )
+        task = live._delegations["task"]
+        await asyncio.gather(*list(live._tasks))
+        self.assertIsNone(task.details)
+        self.assertEqual(
+            task.prompt.get_text_content().split("## Live transcript\n")[-1],
+            "User: Order umbrellas",
+        )
+
+    async def test_gpt_offset_applies_to_current_session_only(self) -> None:
+        """A new timeline starts at zero but retains earlier conversation."""
+        live = _create_live_agent(MockModel(), Toolkit())
+        self.addAsyncCleanup(live.close)
+        for session, end, text in [
+            ("old", 900, "Order 42"),
+            ("new", 15, "Track it"),
+        ]:
+            await live._on_model_event(SessionStartedEvent(session_id=session))
+            await live._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=text,
+                    start_ms=end - 5,
+                    end_ms=end,
+                ),
+            )
+        with patch.object(live, "_schedule_client_delegation"):
+            await live._on_model_event(
+                DelegationCreatedEvent(
+                    target="client",
+                    delegation_id="task",
+                    offset_ms=15,
+                ),
+            )
+        prompt = live._delegations["task"].prompt.get_text_content()
+        self.assertIn("Order 42", prompt)
+        self.assertIn("Track it", prompt)
+
     async def test_context_corrections_invalidate_approval(self) -> None:
         """An unchanged task title must not mask newer evidence."""
         cancel = {"summary": "Cancel the write", "messages": []}

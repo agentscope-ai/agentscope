@@ -387,7 +387,6 @@ class RealtimeAgent:
                 await self._disconnect()
         self._check_connection(generation)
         self._closing = False
-        self._new_task_cursor = self._transcript_end
         self._connection_generation += 1
         generation = self._connection_generation
 
@@ -1371,6 +1370,7 @@ class RealtimeAgent:
         """Project one full-duplex timeline event into public events."""
         match event:
             case me.SessionStartedEvent():
+                self._new_task_cursor = self._transcript_end
                 self._live_playout_id = f"live:{event.session_id}"
                 self._last_live_checkpoint_at = None
                 self._last_live_checkpoint_end_ms = None
@@ -1640,7 +1640,7 @@ class RealtimeAgent:
     ) -> None:
         """Deduplicate deliveries while accepting new task information."""
         if not event.event_id:
-            self._start_client_delegation(event.delegation_id)
+            self._start_client_delegation(event.delegation_id, event)
             return
         if (
             self._closing
@@ -1661,7 +1661,7 @@ class RealtimeAgent:
         if not self._merge_task_input(
             task.details,
             event,
-            waiting=task.needs_input,
+            require_input=task.needs_input,
         ):
             return
         if task.needs_input:
@@ -1680,20 +1680,28 @@ class RealtimeAgent:
         details: DelegationContext,
         event: me.DelegationCreatedEvent,
         *,
-        initial: bool = False,
-        waiting: bool = False,
+        require_input: bool,
     ) -> bool:
-        """Read this task's independent slice of the shared Live timeline."""
+        """Use only the user speech available at this delivery's offset."""
+        # Another task's speech cannot answer a question. Pending approvals
+        # still need their own full window to catch overlapping corrections.
+        since = details.cursor
+        if require_input:
+            since = max(since, self._new_task_cursor)
+        transcript, cursor = self._delegation_transcript(
+            since=since,
+            until=event.offset_ms,
+        )
         changed = details.append(
             event,
             _HISTORY_MAX_TEXT_CHARS,
             self._historical_user_items,
-            initial=initial,
-            waiting=waiting,
-            transcript=self._delegation_transcript(details.cursor),
+            require_input=require_input,
+            transcript=transcript,
         )
-        if initial or changed:
-            details.cursor = self._new_task_cursor = self._transcript_end
+        if require_input or changed:
+            details.cursor = cursor
+            self._new_task_cursor = max(self._new_task_cursor, cursor)
         return changed
 
     def _interrupt_stale_approval(self, task: _ClientDelegation) -> None:
@@ -1722,24 +1730,28 @@ class RealtimeAgent:
         ):
             return
         if self._delegation_agent_factory is None:
-            if event:
+            if event and event.event_id:
                 self._completed_delegations.add(delegation_id)
             self._schedule_delegation_failure(delegation_id)
             return
         details = None
         needs_input = False
-        if event is not None:
+        content = ""
+        if event and event.event_id:
             details = DelegationContext(cursor=self._new_task_cursor)
             needs_input = not self._merge_task_input(
                 details,
                 event,
-                initial=True,
+                require_input=True,
             )
+        else:
+            transcript, _ = self._delegation_transcript(
+                until=event.offset_ms if event else 0,
+            )
+            content = self._build_delegation_prompt(transcript)
         prompt = UserMsg(
             name="user",
-            content=self._build_delegation_prompt(
-                self._delegation_transcript() if details is None else "",
-            ),
+            content=content,
             metadata={"authorization_source": "generated"},
         )
         delegation = _ClientDelegation(
@@ -2363,10 +2375,7 @@ class RealtimeAgent:
         """Consume corrections as generated evidence at a reply boundary."""
         if task.details is None:
             return
-        text = task.details.consume()
-        remaining = _HISTORY_MAX_TEXT_CHARS - len(text) - 1
-        history = task.details.transcript[-remaining:] if remaining > 0 else ""
-        task.details.transcript = ""
+        text, structured = task.details.consume()
         if inputs is task.prompt:
             inputs.content = [
                 TextBlock(
@@ -2376,43 +2385,67 @@ class RealtimeAgent:
                         '{"needs_input":"question for the user"} '
                         "to request clarification by voice. "
                         "Never use this for authorization.\n\n"
-                        + self._build_delegation_prompt(history)
+                        + self._build_delegation_prompt(
+                            text,
+                            structured=structured,
+                        )
                     ),
                 ),
             ]
-        elif history:
-            text = f"{history}\n{text}"
-        if text:
+        elif text:
             inputs.content.append(
                 TextBlock(text=f"\n\n## Delegated task and updates\n{text}"),
             )
 
-    def _delegation_transcript(self, since: int | None = None) -> str:
-        """Read the conversation or just new user input after a cursor."""
+    def _delegation_transcript(
+        self,
+        *,
+        until: int,
+        since: int | None = None,
+    ) -> tuple[str, int]:
+        """Read a timeline prefix without consuming later user speech."""
+        if since == self._transcript_end:
+            return "", since
         lines: list[str] = []
         previous = ""
-        if since == self._transcript_end:
-            return ""
         position = self._transcript_end - self._live_transcript_chars
-        for role, delta, _, _ in self._live_transcript:
+        for role, delta, start, end in self._live_transcript:
+            if since is not None and (
+                position + len(delta) <= since or role == "assistant"
+            ):
+                position += len(delta)
+                previous = ""
+                continue
+            # GPT Live retains pre-reconnect history. Its timestamps
+            # belong to the previous session, outside the current clock.
+            current = since is not None or position >= self._new_task_cursor
+            if current and until and max(start, end) > until:
+                if since is not None:
+                    break
+                position += len(delta)
+                previous = ""
+                continue
             position += len(delta)
-            if since is not None:
-                if position <= since or role == "assistant":
-                    previous = ""
-                    continue
-                if not delta.strip() and not lines:
-                    continue
             label = "Voice assistant" if role == "assistant" else "User"
             if role == previous and role != "text":
                 lines[-1] = f"{lines[-1]}{delta}"
-            else:
+            elif delta.strip():
                 lines.append(f"{label}: {delta}")
+            else:
+                continue
             previous = role
-        return "\n".join(lines)[-_HISTORY_MAX_TEXT_CHARS:]
+        return "\n".join(lines)[-_HISTORY_MAX_TEXT_CHARS:], position
 
     @staticmethod
-    def _build_delegation_prompt(transcript: str) -> str:
+    def _build_delegation_prompt(
+        transcript: str,
+        *,
+        structured: bool = False,
+    ) -> str:
         """Build the backend instructions from bounded conversation data."""
+        heading = (
+            "Delegated task and updates" if structured else "Live transcript"
+        )
         if not transcript.strip():
             transcript = "No transcript text is available."
         return (
@@ -2423,7 +2456,7 @@ class RealtimeAgent:
             f"intent. Do not claim an action succeeded until a tool confirms "
             f"it. Return verified facts, current status, and the next step in "
             f"a concise result of at most 300 words for the voice assistant "
-            f"to communicate.\n\n## Live transcript\n{transcript}"
+            f"to communicate.\n\n## {heading}\n{transcript}"
         )
 
     def _show_delegation_interaction(
