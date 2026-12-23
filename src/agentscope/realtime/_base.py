@@ -52,6 +52,12 @@ class RealtimeModelBase(ABC):
     supports_image_input: bool = False
     """Whether this adapter and model accept image snapshots."""
 
+    requires_explicit_tool_followup: bool = False
+    """Set when a tool result cannot trigger generation on its own.
+
+    The agent may then omit ``request_response()`` to end a reply.
+    """
+
     image_commit_sent: asyncio.Event | None = None
     """For a joint commit, set once audio can enter the next buffer."""
 
