@@ -6,6 +6,7 @@ parsing, archive generation, and K8sBackend extraction all run normally.
 """
 
 import asyncio
+import errno
 from itertools import product
 import os
 from pathlib import Path
@@ -197,15 +198,42 @@ class TestK8sFilePermissions(unittest.IsolatedAsyncioTestCase):
         pod = K8sBackend(None, "ns", "pod", "container", "/work")
         context = PermissionContext(allow_workspace_edits=True)
         engine = PermissionEngine(context)
-        for method, error in (
-            ("realpaths", RuntimeError),
-            ("exec_shell", ServerDisconnectedError),
+        path = "/work/notes.txt"
+        for method, error, reason, code in (
+            ("realpaths", RuntimeError(path), "RuntimeError", None),
+            (
+                "realpaths",
+                PermissionError(errno.EACCES, "Access denied", path),
+                "PermissionError",
+                errno.EACCES,
+            ),
+            (
+                "exec_shell",
+                ServerDisconnectedError(path),
+                "ServerDisconnectedError",
+                None,
+            ),
+            (
+                "exec_shell",
+                FileNotFoundError(path),
+                "PathResolutionUnavailable",
+                None,
+            ),
         ):
             with patch.object(pod, method, side_effect=error):
                 for tool in (Edit(backend=pod), Write(backend=pod)):
-                    decision = await engine.check_permission(
-                        tool,
-                        {"file_path": "/work/notes.txt"},
+                    with self.assertLogs("as", level="DEBUG") as logs:
+                        decision = await engine.check_permission(
+                            tool,
+                            {"file_path": path},
+                        )
+                    self.assertEqual(
+                        logs.output,
+                        [
+                            "DEBUG:as:Workspace path resolution failed "
+                            f"tool={tool.name} backend=K8sBackend "
+                            f"error={reason} errno={code}",
+                        ],
                     )
                     self.assertEqual(
                         (decision.behavior, decision.bypass_immune),

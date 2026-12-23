@@ -25,6 +25,7 @@ import jsonschema
 
 from pydantic import BaseModel
 
+from .._logging import logger
 from ..message import ToolResultState
 from ._constants import DEFAULT_DANGEROUS_FILES, DEFAULT_DANGEROUS_DIRECTORIES
 from ..permission import (
@@ -704,9 +705,19 @@ class ToolBase(ABC):
             target, *resolved_roots = await backend.realpaths(
                 [path, *roots.values()],
             )
-        except Exception:  # pylint: disable=broad-except
+        except Exception as exc:  # pylint: disable=broad-except
             # Backend SDKs have distinct transport errors. Cancellation
             # propagates because asyncio.CancelledError is a BaseException.
+            # Exception messages and tracebacks can contain private paths.
+            code = exc.errno if isinstance(exc, OSError) else None
+            logger.debug(
+                "Workspace path resolution failed "
+                "tool=%s backend=%s error=%s errno=%s",
+                self.name,
+                type(backend).__name__,
+                type(exc).__name__,
+                code if isinstance(code, int) else None,
+            )
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
                 message=f"Could not verify {self.name} path {file_path}",
