@@ -9,7 +9,12 @@ from typing import Any, List
 
 from pydantic import Field
 
-from .._base import ParamsBase, ToolBase, ToolMiddlewareBase
+from .._base import (
+    ParamsBase,
+    ToolBase,
+    ToolMiddlewareBase,
+    _match_path_rule,
+)
 from ...permission import (
     PermissionContext,
     PermissionDecision,
@@ -214,7 +219,7 @@ Usage:
         file_path = tool_input.get("file_path", "")
         if not file_path:
             return False
-        return fnmatch.fnmatch(file_path, rule_content)
+        return _match_path_rule(file_path, rule_content)
 
     async def generate_suggestions(
         self,

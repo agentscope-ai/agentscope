@@ -2,6 +2,7 @@
 # pylint: disable=unused-argument
 """The tool protocol in agentscope."""
 import asyncio
+import fnmatch
 import hashlib
 import inspect
 import json
@@ -73,6 +74,63 @@ def _windows_name(
         # Only a single trailing period is removed before a separator.
         return owner if owner.endswith("..") else owner.removesuffix(".")
     return owner.rstrip(". ")
+
+
+def _match_path_rule(file_path: str, pattern: str) -> bool:
+    """Match a file path against a permission-rule glob pattern.
+
+    The raw path is matched first, preserving existing rule semantics.
+    The symlink-resolved path (and the path with only its parent
+    directory resolved, for a file that is itself a symlink) is
+    then matched as well, so a path that
+    reaches a protected directory through a symlink cannot evade a
+    deny/ask rule written for the real directory (and an allow rule
+    for the real directory covers the same file reached through a
+    link). The pattern's literal directory prefix is resolved too,
+    so a rule written through a symlinked prefix (e.g. ``/tmp`` on
+    macOS) still matches the resolved path.
+
+    Args:
+        file_path (`str`):
+            The path from the tool input.
+        pattern (`str`):
+            The glob pattern from the permission rule.
+
+    Returns:
+        `bool`:
+            True if either form of the path matches the pattern.
+    """
+    if fnmatch.fnmatch(file_path, pattern):
+        return True
+    # Also try resolving only the parent directory: if the file
+    # itself is a symlink (e.g. ``protected/.env -> /shared/env``),
+    # full resolution leaves the protected tree entirely, so a
+    # ``protected/**`` rule would not match ``lnk/.env``.
+    parent, name = os.path.split(file_path)
+    candidates = (
+        os.path.realpath(file_path),
+        os.path.join(os.path.realpath(parent), name),
+    )
+    if any(fnmatch.fnmatch(path, pattern) for path in candidates):
+        return True
+    # Resolve symlinks in the pattern's literal (non-glob) prefix.
+    glob_at = len(pattern)
+    for char in "*?[":
+        at = pattern.find(char)
+        if at != -1:
+            glob_at = min(glob_at, at)
+    literal = pattern[:glob_at]
+    if literal.endswith((os.sep, "/")):
+        prefix, rest = literal, pattern[len(literal) :]
+    else:
+        prefix = os.path.dirname(literal)
+        rest = pattern[len(prefix) :].lstrip("/" + os.sep)
+    if not prefix:
+        return False
+    resolved_pattern = os.path.join(os.path.realpath(prefix), rest)
+    return any(
+        fnmatch.fnmatch(path, resolved_pattern) for path in candidates
+    )
 
 
 class ParamsBase(BaseModel):
