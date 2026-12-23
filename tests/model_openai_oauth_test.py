@@ -411,17 +411,18 @@ class OAuthModelTest(IsolatedAsyncioTestCase):
             "name": "generate_structured_output",
             "arguments": '{"number":42}',
         }
-        self.queue.append(_events(_completed(call)))
-        result = await self.model(True).generate_structured_output(
-            [UserMsg("user", "answer")],
-            {
-                "type": "object",
-                "properties": {"number": {"type": "integer"}},
-                "required": ["number"],
-            },
-        )
-        self.assertEqual(result.content, {"number": 42})
-        self.assertEqual(len(self.requests), 1)
+        for streaming in (False, True):
+            self.queue.append(_events(_completed(call)))
+            result = await self.model(streaming).generate_structured_output(
+                [UserMsg("user", "answer")],
+                {
+                    "type": "object",
+                    "properties": {"number": {"type": "integer"}},
+                    "required": ["number"],
+                },
+            )
+            self.assertEqual(result.content, {"number": 42})
+        self.assertEqual(len(self.requests), 2)
 
     async def test_billing_boundary(self) -> None:
         """Neither an HTTP nor an in-stream quota failure may fall back."""

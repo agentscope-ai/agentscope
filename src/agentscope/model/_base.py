@@ -1045,16 +1045,14 @@ class ChatModelBase:
             **kwargs,
         )
 
-        completed_response: ChatResponse | None = None
-        if self.stream:
-            completed_response = await _StreamAccumulator.collect(res)
-        else:
-            completed_response = res
-
-        if completed_response is None:
+        if res is None:
             raise StructuredOutputError(
                 f"Failed to get a response from model {model_name}.",
             )
+        if isinstance(res, ChatResponse):
+            completed_response = res
+        else:
+            completed_response = await _StreamAccumulator.collect(res)
         if completed_response.finished_reason == FinishedReason.INTERRUPTED:
             raise asyncio.CancelledError()
         if completed_response.finished_reason == FinishedReason.LENGTH:
