@@ -4,7 +4,7 @@ from copy import deepcopy
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
@@ -32,6 +32,14 @@ class WeatherReportWithUnit(BaseModel):
 
     city: str
     unit: str = "celsius"
+
+
+class WeatherReportWithSources(BaseModel):
+    """The structured output schema with a default_factory field."""
+
+    city: str
+    unit: str = "celsius"
+    sources: list[str] = Field(default_factory=list)
 
 
 class MockConfirmTool(ToolBase):
@@ -644,6 +652,29 @@ class AgentStructuredOutputTest(IsolatedAsyncioTestCase):
             res.structured_output,
             {"city": "Hangzhou", "note": "sunny", "unit": "celsius"},
         )
+
+    async def test_default_factory_survives_state_serialization(
+        self,
+    ) -> None:
+        """A ``default_factory`` field keeps its default after the state
+        is dumped and reloaded, matching the in-process result."""
+        from agentscope.agent._structured_output_tool import (
+            _GenerateStructuredOutput,
+        )
+
+        live = AgentState()
+        live.reply_context.structured_schema = WeatherReportWithSources
+        reloaded = AgentState.model_validate_json(live.model_dump_json())
+
+        for state in (live, reloaded):
+            tool = _GenerateStructuredOutput(
+                state.reply_context.structured_schema,
+            )
+            await tool.call(_agent_state=state, city="Hangzhou")
+            self.assertDictEqual(
+                state.reply_context.structured_output,
+                {"city": "Hangzhou", "unit": "celsius", "sources": []},
+            )
 
     async def test_schema_ignored_on_resume(self) -> None:
         """A schema given with a HITL resume event only warns, and the
