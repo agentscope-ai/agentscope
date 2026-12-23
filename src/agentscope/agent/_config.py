@@ -454,12 +454,17 @@ class ModelConfig(BaseModel):
         default=0,
         ge=0,
         description=(
-            "Extra attempts per model, shared across request setup and "
-            "retryable generation failures before the first stream chunk. "
-            "Zero disables retries but still allows eligible fallback."
+            "Number of retries on top of the initial call before falling "
+            "over to the fallback model. Request setup and retryable "
+            "generation failures before the first stream chunk share this "
+            "budget. Zero disables Agent retries but still allows eligible "
+            "fallback. Defaults to 0 to avoid compounding with the model's "
+            "own inner retry loop."
         ),
     )
-    """Agent retries per model, separate from ``ChatModelBase.max_retries``.
+    """Number of retries on top of the initial call before falling over to
+    the fallback model. ``0`` means a single attempt with no retries.
+    Each model has its own budget, separate from ``ChatModelBase.max_retries``.
 
     Request setup and first-chunk failures share this budget. During stream
     consumption, only a ``ModelGenerationError`` before the first chunk with

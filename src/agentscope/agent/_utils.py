@@ -12,7 +12,11 @@ from pydantic import BaseModel
 from ..tool import ToolChoice
 from ..message import ToolCallBlock, HintBlock, Msg
 from ..event import AgentEvent
-from ..exception import ModelGenerationError
+from ..exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ..model import ChatResponse
 from .._logging import logger
 
@@ -21,6 +25,54 @@ _ModelAttempts = AsyncGenerator[
     ChatResponse | AsyncGenerator[ChatResponse, None],
     None,
 ]
+
+
+def _model_retry_action(
+    error: Exception,
+    *,
+    attempt: int,
+    max_retries: int,
+    model_name: str,
+    agent_name: str,
+) -> Literal["raise", "retry", "fallback"]:
+    """Decide whether to propagate, retry, or try the next model.
+
+    The zero-based attempt index covers request setup and the first read.
+    A fallback decision propagates the last error if no model remains.
+    """
+    if isinstance(error, ModelGenerationError):
+        if error.partial_output:
+            return "raise"
+        if not error.retryable or attempt >= max_retries:
+            return "fallback" if error.fallback_allowed else "raise"
+    if isinstance(error, ContentBlockedError):
+        # Custom models or middleware may consume a stream before returning.
+        if error.partial_output or error.requires_review:
+            return "raise"
+        if error.phase != ContentBlockedPhase.OUTPUT:
+            logger.warning(
+                "Model %s blocked content for agent %s; skipping retries "
+                "with the same payload.",
+                model_name,
+                agent_name,
+            )
+            return "fallback"
+    if attempt < max_retries:
+        logger.warning(
+            "Model %s call failed for agent %s. Retrying (%d/%d)...",
+            model_name,
+            agent_name,
+            attempt + 1,
+            max_retries,
+        )
+        return "retry"
+    logger.warning(
+        "Model %s exhausted all %d attempt(s) for agent %s.",
+        model_name,
+        max_retries + 1,
+        agent_name,
+    )
+    return "fallback"
 
 
 async def _recover_model_stream(
