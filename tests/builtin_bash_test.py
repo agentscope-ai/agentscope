@@ -74,16 +74,84 @@ class BashCwdTest(IsolatedAsyncioTestCase):
             create_process.call_args.kwargs["cwd"],
             os.path.abspath("workspace"),
         )
-        expected_argv = (
-            ("cmd", "/c", "pwd")
-            if os.name == "nt"
-            else ("/bin/sh", "-c", "pwd")
-        )
-        self.assertEqual(
-            create_process.call_args.args,
-            expected_argv,
-        )
+        if os.name == "nt":
+            self.assertEqual(
+                create_process.call_args.args,
+                ("cmd", "/c", "pwd"),
+            )
+        else:
+            # POSIX commands are wrapped so the final $PWD can be
+            # captured and persisted between calls.
+            argv = create_process.call_args.args
+            self.assertEqual(argv[:2], ("/bin/sh", "-c"))
+            self.assertIn("pwd", argv[2])
+            self.assertIn("__AGENTSCOPE_CWD__", argv[2])
         self.assertEqual(chunks[0].state, "running")
+
+    async def _run(self, bash: Bash, command: str) -> tuple[str, str]:
+        chunks = [chunk async for chunk in bash.call(command=command)]
+        text = "".join(
+            block.text
+            for chunk in chunks
+            for block in chunk.content
+            if isinstance(block, TextBlock)
+        )
+        return chunks[-1].state, text
+
+    @unittest.skipIf(os.name == "nt", "cwd capture is POSIX-only")
+    async def test_cd_persists_between_commands(self) -> None:
+        """A `cd` in one call sets the directory of the next call."""
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "archive"))
+            bash = Bash(cwd=root)
+            state, text = await self._run(bash, "cd archive")
+            self.assertEqual(state, "running")
+            self.assertNotIn("__AGENTSCOPE_CWD__", text)
+            state, text = await self._run(bash, "pwd")
+            self.assertEqual(state, "running")
+            self.assertEqual(
+                os.path.realpath(text.strip()),
+                os.path.realpath(os.path.join(root, "archive")),
+            )
+
+    @unittest.skipIf(os.name == "nt", "cwd capture is POSIX-only")
+    async def test_failed_cd_keeps_directory_and_reports_error(
+        self,
+    ) -> None:
+        """A failed `cd` leaves the directory unchanged."""
+        with tempfile.TemporaryDirectory() as root:
+            bash = Bash(cwd=root)
+            state, _ = await self._run(bash, "cd no-such-dir")
+            self.assertEqual(state, "error")
+            state, text = await self._run(bash, "pwd")
+            self.assertEqual(state, "running")
+            self.assertEqual(
+                os.path.realpath(text.strip()),
+                os.path.realpath(root),
+            )
+
+    @unittest.skipIf(os.name == "nt", "cwd capture is POSIX-only")
+    async def test_cwd_capture_preserves_output_and_failure(
+        self,
+    ) -> None:
+        """Output, stderr and failure survive cwd capture, and a
+        directory change before a failing command still persists."""
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "archive"))
+            bash = Bash(cwd=root)
+            state, text = await self._run(
+                bash,
+                "cd archive && echo out && echo err >&2 && false",
+            )
+            self.assertEqual(state, "error")
+            self.assertIn("out", text)
+            self.assertIn("err", text)
+            self.assertNotIn("__AGENTSCOPE_CWD__", text)
+            state, text = await self._run(bash, "pwd")
+            self.assertEqual(
+                os.path.realpath(text.strip()),
+                os.path.realpath(os.path.join(root, "archive")),
+            )
 
 
 class _PosixSandboxBackend(BackendBase):
@@ -669,10 +737,11 @@ class BashShellSelectionTest(IsolatedAsyncioTestCase):
             ):
                 chunks.append(chunk)
 
-        self.assertEqual(
-            (backend.commands, backend.cwd, chunks[-1].content[0].text),
-            ([["/bin/sh", "-c", "pwd"]], "/workspace/child", "ok\n"),
-        )
+        self.assertEqual(backend.cwd, "/workspace/child")
+        self.assertEqual(chunks[-1].content[0].text, "ok\n")
+        self.assertEqual(len(backend.commands), 1)
+        self.assertEqual(backend.commands[0][:2], ["/bin/sh", "-c"])
+        self.assertIn("pwd", backend.commands[0][2])
 
     def test_local_backend_os_name_follows_host(self) -> None:
         """LocalBackend reports the host OS; the base default is posix."""
