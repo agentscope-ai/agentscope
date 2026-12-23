@@ -8,7 +8,11 @@ from typing import Any, Awaitable, Callable, List, TYPE_CHECKING
 
 from ._context import PermissionContext
 from ._rule import PermissionRule
-from ._decision import PermissionDecision, PermissionBehavior
+from ._decision import (
+    PermissionDecision,
+    PermissionBehavior,
+    _WorkspaceEditGrant,
+)
 from ._types import PermissionMode
 from ._review import (
     PermissionReview,
@@ -498,6 +502,15 @@ class PermissionEngine:
             allow = await self._check_allow_rules(tool, tool_input, operations)
             if allow:
                 return allow
+            if isinstance(tool_decision, _WorkspaceEditGrant):
+                # A session can replace its entire context during path I/O.
+                policy = (
+                    self.context_provider()
+                    if self.context_provider
+                    else self.context
+                )
+                if not tool_decision.is_current(policy):
+                    return None
             if tool_decision.behavior == PermissionBehavior.ALLOW:
                 return tool_decision
             return None

@@ -103,7 +103,26 @@ Usage:
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check writing permissions in the backend workspace."""
+        """Check permissions for file writing.
+
+        This method implements Write-specific permission checks:
+        1. Dangerous path check (safety check, bypass-immune)
+        2. Workspace edit grants for the backend working directory and
+           additional working directories
+
+        Args:
+            tool_input (`dict[str, Any]`):
+                The tool input containing "file_path" key
+            context (`PermissionContext`):
+                The permission context with mode and rules
+
+        Returns:
+            `PermissionDecision`:
+                ASK for dangerous or unverifiable paths, ALLOW for safe
+                operations covered by a current workspace edit grant,
+                PASSTHROUGH otherwise
+        """
+
         return await self._check_file_permissions(
             tool_input.get("file_path"),
             context,

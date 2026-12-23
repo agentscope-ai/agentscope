@@ -33,6 +33,7 @@ from ..permission import (
     PermissionRule,
     PermissionBehavior,
 )
+from ..permission._decision import _WorkspaceEditGrant
 from ._response import ToolChunk
 from ._utils import _remove_title_field
 
@@ -685,7 +686,7 @@ class ToolBase(ABC):
 
         try:
             path = await backend.expanduser(file_path)
-            roots: list[str] = []
+            roots: dict[str | None, str] = {}
             if context.allow_workspace_edits or not backend.isabs(path):
                 cwd = await backend.getcwd()
                 if not backend.isabs(cwd):
@@ -694,14 +695,18 @@ class ToolBase(ABC):
                 if not backend.isabs(path):
                     path = backend.join_path(cwd, path)
                 if context.allow_workspace_edits:
-                    roots.append(cwd)
+                    roots[None] = cwd
             if roots:
                 for directory in tuple(context.working_directories):
                     root = await backend.expanduser(directory)
-                    if backend.isabs(root) and root not in roots:
-                        roots.append(root)
-            target, *resolved_roots = await backend.realpaths([path, *roots])
-        except (OSError, RuntimeError, ValueError):
+                    if backend.isabs(root) and root != roots[None]:
+                        roots[directory] = root
+            target, *resolved_roots = await backend.realpaths(
+                [path, *roots.values()],
+            )
+        except Exception:  # pylint: disable=broad-except
+            # Backend SDKs have distinct transport errors. Cancellation
+            # propagates because asyncio.CancelledError is a BaseException.
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
                 message=f"Could not verify {self.name} path {file_path}",
@@ -721,14 +726,22 @@ class ToolBase(ABC):
                 bypass_immune=True,
             )
 
-        if any(backend.is_within(target, root) for root in resolved_roots):
-            return PermissionDecision(
+        matching = tuple(
+            key
+            for key, root in zip(roots, resolved_roots, strict=True)
+            if backend.is_within(target, root)
+        )
+        if matching:
+            grant = _WorkspaceEditGrant(
                 behavior=PermissionBehavior.ALLOW,
+                roots=matching,
                 message=f"Permission granted for {action} {file_path} "
                 "(in working directory)",
                 decision_reason="File is in working directory and not "
                 "a dangerous path",
             )
+            if grant.is_current(context):
+                return grant
         return PermissionDecision(
             behavior=PermissionBehavior.PASSTHROUGH,
             message="",

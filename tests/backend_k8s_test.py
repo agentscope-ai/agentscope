@@ -5,6 +5,8 @@ Only the exec transport is replaced with a local subprocess. Filename
 parsing, archive generation, and K8sBackend extraction all run normally.
 """
 
+import asyncio
+from itertools import product
 import os
 from pathlib import Path
 import shutil
@@ -13,9 +15,15 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from aiohttp import ServerDisconnectedError
 from pytest import MonkeyPatch
 
-from agentscope.permission import PermissionBehavior, PermissionContext
+from agentscope.permission import (
+    AdditionalWorkingDirectory,
+    PermissionBehavior,
+    PermissionContext,
+    PermissionEngine,
+)
 from agentscope.tool import Edit, LocalBackend, Write
 from agentscope.workspace._k8s._k8s_backend import K8sBackend
 from agentscope.workspace._overwrite import WriteUnconfirmedError
@@ -57,19 +65,112 @@ class TestK8sFilePermissions(unittest.IsolatedAsyncioTestCase):
                         expected,
                     )
 
+    async def test_live_workspace_grants(self) -> None:
+        """Use current grants on the first check after a Pod lookup."""
+        cases = (
+            ("disable", "/work/notes.txt", PermissionBehavior.DENY),
+            ("remove", "/shared/notes.txt", PermissionBehavior.DENY),
+            ("remove", "/work/notes.txt", PermissionBehavior.ALLOW),
+        )
+        variants = product((Edit, Write), (False, True), cases)
+        for tool_type, replace_context, case in variants:
+            change, target, expected = case
+            with self.subTest(
+                tool=tool_type.name,
+                replace=replace_context,
+                case=case,
+            ):
+                await self._check_live_grant(
+                    tool_type,
+                    replace_context,
+                    change,
+                    target,
+                    expected,
+                )
+
+    async def _check_live_grant(
+        self,
+        tool_type: type[Edit] | type[Write],
+        replace_context: bool,
+        change: str,
+        target: str,
+        expected: PermissionBehavior,
+    ) -> None:
+        pod = K8sBackend(None, "ns", "pod", "container", "/work")
+        tool = tool_type(backend=pod)
+        context = PermissionContext(
+            allow_workspace_edits=True,
+            interactive=False,
+            working_directories={
+                "/shared": AdditionalWorkingDirectory(
+                    path="/shared",
+                    source="test",
+                ),
+            },
+        )
+        engine = PermissionEngine(context, context_provider=lambda: context)
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def resolve(paths: list[str]) -> list[str]:
+            started.set()
+            await resume.wait()
+            return paths
+
+        with patch.object(pod, "realpaths", side_effect=resolve):
+            async with asyncio.TaskGroup() as group:
+                pending = group.create_task(
+                    engine.check_permission(tool, {"file_path": target}),
+                )
+                await asyncio.wait_for(started.wait(), timeout=5)
+                if replace_context:
+                    context = context.model_copy(deep=True)
+                if change == "disable":
+                    context.allow_workspace_edits = False
+                else:
+                    del context.working_directories["/shared"]
+                resume.set()
+            again = await engine.check_permission(tool, {"file_path": target})
+            self.assertEqual(
+                (pending.result().behavior, again.behavior),
+                (expected, expected),
+            )
+
+    async def test_cancel_path_resolution(self) -> None:
+        """Cancelling a Pod request must cancel the permission check."""
+        pod = K8sBackend(None, "ns", "pod", "container", "/work")
+        with (
+            patch.object(
+                pod,
+                "exec_shell",
+                side_effect=asyncio.CancelledError,
+            ),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await PermissionEngine(PermissionContext()).check_permission(
+                Write(backend=pod),
+                {"file_path": "/work/notes.txt"},
+            )
+
     async def test_unavailable_resolution_requires_review(self) -> None:
         """An unavailable Pod cannot supply an automatic edit grant."""
         pod = K8sBackend(None, "ns", "pod", "container", "/work")
-        with patch.object(pod, "realpaths", side_effect=RuntimeError):
-            for tool in (Edit(backend=pod), Write(backend=pod)):
-                decision = await tool.check_permissions(
-                    {"file_path": "/work/notes.txt"},
-                    PermissionContext(allow_workspace_edits=True),
-                )
-                self.assertEqual(
-                    (decision.behavior, decision.bypass_immune),
-                    (PermissionBehavior.ASK, True),
-                )
+        context = PermissionContext(allow_workspace_edits=True)
+        engine = PermissionEngine(context)
+        for method, error in (
+            ("realpaths", RuntimeError),
+            ("exec_shell", ServerDisconnectedError),
+        ):
+            with patch.object(pod, method, side_effect=error):
+                for tool in (Edit(backend=pod), Write(backend=pod)):
+                    decision = await engine.check_permission(
+                        tool,
+                        {"file_path": "/work/notes.txt"},
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        (PermissionBehavior.ASK, True),
+                    )
 
 
 class TestK8sOverwrite(unittest.IsolatedAsyncioTestCase):
