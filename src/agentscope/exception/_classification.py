@@ -8,8 +8,8 @@ matching is by class name so httpx / openai / anthropic / aiohttp are all
 covered whether or not they are installed."""
 from typing import Iterator
 
-from ...exception import DeveloperOrientedException
-from ...types import ErrorType, ErrorInfo
+from ._base import DeveloperOrientedException
+from ..types import ErrorType, ErrorInfo
 
 
 _STATUS_MAP: dict[int, ErrorType] = {

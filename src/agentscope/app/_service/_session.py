@@ -204,7 +204,7 @@ class SessionService:
         # persisted context is by definition a stale snapshot, and we
         # save a storage round-trip.
         if await self._bus.is_locked(
-            MessageBusKeys.session_lock(session_id),
+            MessageBusKeys.session_execution_lock(session_id),
         ):
             return SessionStatus.RUNNING
 
@@ -253,9 +253,16 @@ class SessionService:
         tool_calls = last_msg.get_content_blocks("tool_call")
         if not tool_calls:
             return SessionStatus.IDLE
-        if any(tc.state == ToolCallState.ASKING for tc in tool_calls):
+        return SessionService.derive_tool_call_status(
+            [tc.state for tc in tool_calls],
+        )
+
+    @staticmethod
+    def derive_tool_call_status(states: list[str]) -> SessionStatus:
+        """Resolve tail tool states with permission taking precedence."""
+        if ToolCallState.ASKING in states:
             return SessionStatus.AWAITING_PERMISSION
-        if any(tc.state == ToolCallState.SUBMITTED for tc in tool_calls):
+        if ToolCallState.SUBMITTED in states:
             return SessionStatus.AWAITING_EXTERNAL_RESULT
         return SessionStatus.IDLE
 
@@ -314,7 +321,7 @@ class SessionService:
         deadline = asyncio.get_event_loop().time() + timeout
         while True:
             if not await self._bus.is_locked(
-                MessageBusKeys.session_lock(session_id),
+                MessageBusKeys.session_execution_lock(session_id),
             ):
                 return True
             if asyncio.get_event_loop().time() >= deadline:
@@ -398,22 +405,23 @@ class SessionService:
             *(self.cancel_session_run(sid) for sid in all_sids),
         )
         async with AsyncExitStack() as locks:
-            # Match approval creation and run persistence. Ordered locking
-            # also covers worker sessions removed by the storage cascade.
-            deadline = (
-                asyncio.get_running_loop().time() + self._DELETE_LOCK_WAIT_SECS
-            )
+            # Serialize deletion with config PATCH, approvals and runs,
+            # including worker sessions removed by the storage cascade.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self._DELETE_LOCK_WAIT_SECS
             try:
                 for sid in sorted(set(all_sids)):
-                    await locks.enter_async_context(
-                        self._bus.acquire_lock_bounded(
-                            MessageBusKeys.session_lock(sid),
-                            timeout_secs=max(
-                                0.0,
-                                deadline - asyncio.get_running_loop().time(),
+                    for key in (
+                        MessageBusKeys.session_config_lock(sid),
+                        MessageBusKeys.session_lock(sid),
+                    ):
+                        remaining = deadline - loop.time()
+                        await locks.enter_async_context(
+                            self._bus.acquire_lock_bounded(
+                                key,
+                                timeout_secs=max(0.0, remaining),
                             ),
-                        ),
-                    )
+                        )
             except TimeoutError as exc:
                 raise SessionBusyError(
                     "The session is still busy. "
@@ -543,9 +551,21 @@ class SessionService:
             `bool`:
                 ``True`` if the agent record existed and was deleted.
         """
-        # Collected before the sessions go, since a deleted session can
-        # no longer tell us which workspace held the agent's skills.
-        workspaces: dict[str, str] = {}
+        if self._workspace_manager is None:
+            return await self._delete_agent(user_id, agent_id, {})
+        async with self._workspace_manager.agent_deletion_bindings(
+            user_id,
+            agent_id,
+        ) as workspaces:
+            return await self._delete_agent(user_id, agent_id, workspaces)
+
+    async def _delete_agent(
+        self,
+        user_id: str,
+        agent_id: str,
+        workspaces: dict[str, str],
+    ) -> bool:
+        """Merge current bindings with those saved by a failed attempt."""
         for session in await self._storage.list_sessions(user_id, agent_id):
             if session.config.workspace_id:
                 workspaces[session.config.workspace_id] = session.id
@@ -580,11 +600,40 @@ class SessionService:
             if schedule.agent_id == agent_id:
                 await self.delete_schedule(user_id, schedule.id)
 
+        # Purging permanently blocks skill writes on this workspace.
+        # Only do it once storage has committed the agent deletion.
+        deleted = await self._storage.delete_agent(user_id, agent_id)
+        if not workspaces or self._workspace_manager is None:
+            return deleted
+        if not deleted and await self._storage.get_agent(user_id, agent_id):
+            return deleted
+
+        # Finish all purges even if the caller cancels repeatedly.
+        cleanup = asyncio.create_task(
+            self._purge_agent_workspaces(user_id, agent_id, workspaces),
+        )
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+            cleanup.result()
+            raise
+        return deleted
+
+    async def _purge_agent_workspaces(
+        self,
+        user_id: str,
+        agent_id: str,
+        workspaces: dict[str, str],
+    ) -> None:
+        """Clean up the agent's partitions using the saved bindings."""
         # Best-effort: a workspace that cannot be resolved (backend
         # down, sandbox gone) must not fail a committed deletion.
         for workspace_id, session_id in workspaces.items():
-            if not self._workspace_manager:
-                break
             try:
                 workspace = await self._workspace_manager.get_workspace(
                     user_id,
@@ -600,12 +649,7 @@ class SessionService:
                     agent_id,
                     e,
                 )
-
-        # storage.delete_agent re-iterates sessions and schedules —
-        # those re-runs are idempotent no-ops because the records were
-        # already removed above. What remains is the agent record,
-        # the agent index entry, and team back-reference scrubbing.
-        return await self._storage.delete_agent(user_id, agent_id)
+        workspaces.clear()
 
     async def delete_schedule(
         self,
@@ -623,19 +667,22 @@ class SessionService:
             `bool`:
                 ``True`` if the schedule record existed and was deleted.
         """
-        for session in await self._storage.list_sessions_by_schedule(
-            user_id,
-            schedule_id,
+        async with self._bus.acquire_lock(
+            MessageBusKeys.schedule_lock(schedule_id),
         ):
-            await self.delete_session(
+            for session in await self._storage.list_sessions_by_schedule(
                 user_id,
-                session.agent_id,
-                session.id,
-            )
+                schedule_id,
+            ):
+                await self.delete_session(
+                    user_id,
+                    session.agent_id,
+                    session.id,
+                )
 
-        # storage.delete_schedule re-iterates the same sessions —
-        # idempotent no-ops; only schedule record + indexes remain.
-        return await self._storage.delete_schedule(user_id, schedule_id)
+            # storage.delete_schedule re-iterates the same sessions —
+            # idempotent no-ops; only schedule record + indexes remain.
+            return await self._storage.delete_schedule(user_id, schedule_id)
 
     # ------------------------------------------------------------------
     # Internals
@@ -690,6 +737,9 @@ class SessionService:
     async def _purge_session_bus(self, session_id: str) -> None:
         """Drop all per-session bus state for one session."""
         await purge_session_approvals(self._bus, session_id)
+        await self._bus.registry_drop(
+            MessageBusKeys.session_interrupts(session_id),
+        )
         await self._bus.log_trim(
             MessageBusKeys.session_events(session_id),
         )
@@ -706,6 +756,12 @@ class SessionService:
         await self._bus.registry_del(
             MessageBusKeys.chat_input_inflight_registry(),
             session_id,
+        )
+        await self._bus.registry_drop(
+            MessageBusKeys.chat_input_cancellations(session_id),
+        )
+        await self._bus.registry_drop(
+            MessageBusKeys.chat_submissions(session_id),
         )
         await cleanup_session(self._bus, session_id)
         await self._bus.registry_drop(

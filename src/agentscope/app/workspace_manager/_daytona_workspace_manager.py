@@ -34,6 +34,9 @@ from ...workspace._daytona._constants import (
     DEFAULT_SWEEP_INTERVAL,
     DEFAULT_TIMEOUT,
 )
+from ...workspace._daytona._daytona_workspace import (
+    _validate_auto_stop_interval,
+)
 from ._base import IsolationPolicy, WorkspaceManagerBase
 
 
@@ -60,6 +63,7 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
         default_mcps: list[MCPClient] | None = None,
         skill_paths: list[str] | None = None,
         os_user: str | None = None,
+        auto_stop_interval: int | None = None,
         ttl: float = 3600.0,
         sweep_interval: float = DEFAULT_SWEEP_INTERVAL,
     ) -> None:
@@ -79,8 +83,8 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
             target (`str`, defaults to `""`):
                 Optional Daytona target / region.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Timeout forwarded to workspace create/start/recover/stop
-                operations.
+                Timeout for create, start, recover, stop, waiting for a pause,
+                and applying the auto-stop interval on reattachment.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -100,13 +104,30 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
             os_user (`str | None`, optional):
                 Optional Daytona OS user forwarded to workspace create
                 params. ``None`` leaves user selection to Daytona.
+            auto_stop_interval (`int | None`, optional):
+                Minutes of inactivity before Daytona automatically stops
+                a sandbox. ``None`` preserves the provider's policy;
+                ``0`` disables auto-stop and a positive integer sets the
+                interval. Cache hits return the workspace without checking
+                sandbox state. Daytona tracks provider activity, while
+                ``ttl`` tracks workspace access. For long tasks, set
+                ``auto_stop_interval=0`` to disable provider auto-stop.
+                Reattachment fails if the requested policy cannot be applied.
             ttl (`float`, defaults to `3600.0`):
                 Seconds before an idle cached workspace is evicted and
                 its sandbox stopped.
             sweep_interval (`float`, defaults to `DEFAULT_SWEEP_INTERVAL`):
                 How often (seconds) the background sweeper wakes up to
                 look for idle workspaces.
+
+        Raises:
+            TypeError:
+                If ``auto_stop_interval`` is not ``None`` or an integer
+                (booleans are not accepted).
+            ValueError:
+                If ``auto_stop_interval`` is negative.
         """
+        _validate_auto_stop_interval(auto_stop_interval)
         self._api_key = api_key
         self._api_url = api_url
         self._target = target
@@ -118,6 +139,7 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
         self._default_mcps = list(default_mcps or [])
         self._skill_paths = list(skill_paths or [])
         self._os_user = os_user
+        self._auto_stop_interval = auto_stop_interval
         self._ttl = ttl
         self._sweep_interval = sweep_interval
         super().__init__(isolation=isolation)
@@ -170,6 +192,7 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
             default_mcps=self._default_mcps,
             skill_paths=self._skill_paths,
             os_user=self._os_user,
+            auto_stop_interval=self._auto_stop_interval,
         )
         try:
             await ws.initialize()
@@ -249,6 +272,8 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
                 agent_id=agent_id,
                 session_id="",
             )
+        # assign_workspace_id returns str, including on the fallback path.
+        workspace_id = cast(str, workspace_id)
 
         async with self._lock:
             cached = self._cache.get(workspace_id)
@@ -259,7 +284,7 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
 
         # Cache miss: build under the lock to prevent two concurrent
         # calls for the same workspace_id from creating two sandboxes.
-        async with self._lock:
+        async with self._workspace_lock(workspace_id), self._lock:
             cached = self._cache.get(workspace_id)
             if cached is not None:
                 ws, _ = cached
@@ -347,20 +372,12 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
                 logger.exception("Daytona workspace sweeper tick failed")
 
     async def _sweep_once(self) -> None:
-        """One sweeper tick: evict expired entries and close them."""
-        now = time.monotonic()
-        async with self._lock:
-            expired_ids = [
-                wid
-                for wid, (_, ts) in self._cache.items()
-                if now - ts > self._ttl
-            ]
-            evicted = [self._cache.pop(wid)[0] for wid in expired_ids]
-        if not evicted:
-            return
-        await asyncio.gather(
-            *(self._safe_close(ws) for ws in evicted),
-            return_exceptions=True,
+        """Evict idle workspaces that no run holds."""
+        await self._sweep_expired(
+            self._cache,
+            self._lock,
+            time.monotonic() - self._ttl,
+            self._safe_close,
         )
 
     @staticmethod

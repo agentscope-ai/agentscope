@@ -27,16 +27,21 @@ from agentscope.app.storage import (
     SOPAgentRef,
     SOPData,
     SOPRecord,
+    SOPRunRecord,
     SOPStepDataV1,
 )
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.message import (
     AssistantMsg,
+    TextBlock,
     ToolCallBlock,
     ToolCallState,
+    ToolResultState,
     UserMsg,
 )
-from agentscope.sop import SOPPhase
+from agentscope.sop import SOPPhase, VerificationResult
+from agentscope.permission import PermissionEngine
+from agentscope.permission._evidence import retain_authorization_evidence
 
 
 class _Workspaces:
@@ -411,6 +416,75 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
                     ),
                     "verifier": "sop",
                     "created_at": AnyString(),
+                },
+            ],
+        )
+
+    async def test_authenticated_verdict_keeps_its_user_source(self) -> None:
+        """A person's retry constraint is not treated as generated feedback."""
+        sop = _sop("user-1", HumanVerifier(), ("modeller", "modeller"))
+        await self.storage.upsert_sop("user-1", sop)
+        service = SOPService(
+            self.storage,
+            _Workspaces(),
+            self.bus,
+            None,
+            self.sessions,
+        )
+        run = await service.create_run("user-1", sop.id)
+        await self._drive(
+            _ScriptedChat(
+                self.storage,
+                self.bus,
+                [(SubmitHandover, {"handover": "draft"})],
+            ),
+            run.id,
+        )
+        restriction = "Do not upload anything without my confirmation."
+        await service.record_verdict(
+            "user-1",
+            run.id,
+            0,
+            False,
+            restriction,
+        )
+        retry = _ScriptedChat(
+            self.storage,
+            self.bus,
+            [(SubmitHandover, {"handover": "revised draft"})],
+        )
+        await self._drive(retry, run.id)
+        feedback = retry.asked[0][1][1]
+        text = f"Your last attempt was not accepted:\n{restriction}\n"
+        self.assertEqual(
+            # pylint: disable-next=protected-access
+            PermissionEngine._review_transcript(
+                [feedback],
+            ),
+            [
+                {
+                    "role": "user",
+                    "name": "sop",
+                    "content": [{"type": "text", "text": text}],
+                },
+            ],
+        )
+        self.assertEqual(
+            [
+                item.model_dump()
+                for item in retain_authorization_evidence(
+                    [],
+                    [feedback],
+                )
+            ],
+            [
+                {
+                    "source": "user",
+                    "message_id": feedback.id,
+                    "block_id": feedback.content[0].id,
+                    "author": "sop",
+                    "created_at": feedback.content[0].created_at,
+                    "text": text,
                 },
             ],
         )
@@ -952,3 +1026,286 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
         self.assertIsNone(
             await chat._parked_dispatch("user-1", run.sessions["modeller"]),
         )
+
+    async def test_human_refusal_at_max_attempts_fails_without_extra_attempt(
+        self,
+    ) -> None:
+        """Exhausting max_attempts via human refusal settles FAILED cleanly."""
+        sop = _sop(
+            "user-1",
+            HumanVerifier(question="Watertight?"),
+            ("modeller", "modeller"),
+        )
+        sop.data.steps[0].max_attempts = 2
+        await self.storage.upsert_sop("user-1", sop)
+        service = SOPService(
+            self.storage,
+            _Workspaces(),
+            self.bus,
+            None,
+            self.sessions,
+        )
+        run = await service.create_run("user-1", sop.id)
+
+        await self._drive(
+            _ScriptedChat(
+                self.storage,
+                self.bus,
+                [(SubmitHandover, {"handover": "hull v1"})],
+            ),
+            run.id,
+        )
+        first_verdict = await service.record_verdict(
+            "user-1",
+            run.id,
+            0,
+            False,
+            "panel 1 leaks",
+        )
+        expected = run.state.model_dump(mode="json")
+        expected["steps"][0]["verifications"] = [
+            {
+                "passed": False,
+                "message": "panel 1 leaks",
+                "verifier": "user-1",
+                "created_at": AnyString(),
+            },
+        ]
+        self.assertEqual(
+            first_verdict.state.model_dump(mode="json"),
+            expected,
+        )
+
+        await self._drive(
+            _ScriptedChat(
+                self.storage,
+                self.bus,
+                [(SubmitHandover, {"handover": "hull v2"})],
+            ),
+            run.id,
+        )
+        final_verdict = await service.record_verdict(
+            "user-1",
+            run.id,
+            0,
+            False,
+            "still leaks",
+        )
+        expected = first_verdict.state.model_dump(mode="json")
+        expected["phase"] = "failed"
+        expected["steps"][0]["phase"] = "failed"
+        expected["steps"][0]["verifications"].append(
+            {
+                "passed": False,
+                "message": "still leaks",
+                "verifier": "user-1",
+                "created_at": AnyString(),
+            },
+        )
+        self.assertEqual(
+            final_verdict.state.model_dump(mode="json"),
+            expected,
+        )
+
+        follow_up = _ScriptedChat(self.storage, self.bus, [])
+        await self._drive(follow_up, run.id)
+        self.assertListEqual(follow_up.asked, [])
+        stored = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(stored.state, final_verdict.state)
+
+    async def _park_reviewer(
+        self,
+        max_attempts: int,
+    ) -> tuple[SOPRunRecord, SubmitVerdict]:
+        """Park the reviewer after a handover and bind its verdict tool."""
+        sop = _sop(
+            "user-1",
+            AgentVerifier(
+                agent=SOPAgentRef(agent_id="a-2", session_key="reviewer"),
+            ),
+            ("modeller", "reviewer"),
+        )
+        sop.data.steps[0].max_attempts = max_attempts
+        await self.storage.upsert_sop("user-1", sop)
+        service = SOPService(
+            self.storage,
+            _Workspaces(),
+            self.bus,
+            None,
+            self.sessions,
+        )
+        run = await service.create_run("user-1", sop.id)
+
+        await self._drive(
+            _ScriptedChat(
+                self.storage,
+                self.bus,
+                [(SubmitHandover, {"handover": "a hull"}), "park"],
+            ),
+            run.id,
+        )
+        parked = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(parked.state.phase, SOPPhase.AWAITING)
+
+        return run, SubmitVerdict(
+            storage=self.storage,
+            user_id="user-1",
+            sop_run_id=run.id,
+            step_index=0,
+            verifier="ve",
+        )
+
+    async def test_resumed_parked_reviewer_refusal_at_max_attempts_fails(
+        self,
+    ) -> None:
+        """Refusing a parked agent review on the last try fails immediately."""
+        run, submit = await self._park_reviewer(max_attempts=1)
+        result = await submit(passed=False, message="panel 3 leaks")
+        self.assertEqual(
+            result.model_dump(mode="json"),
+            {
+                "id": AnyString(),
+                "state": "success",
+                "is_last": True,
+                "metadata": {},
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Refused; no attempts left.",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+            },
+        )
+
+        stored = await self.storage.get_sop_run("user-1", run.id)
+        expected = run.state.model_dump(mode="json")
+        expected["phase"] = "failed"
+        expected["steps"][0]["phase"] = "failed"
+        expected["steps"][0]["verifications"] = [
+            {
+                "passed": False,
+                "message": "panel 3 leaks",
+                "verifier": "ve",
+                "created_at": AnyString(),
+            },
+        ]
+        self.assertEqual(stored.state.model_dump(mode="json"), expected)
+
+        follow_up = _ScriptedChat(self.storage, self.bus, [])
+        await self._drive(follow_up, run.id)
+        self.assertListEqual(follow_up.asked, [])
+        stored_after = await self.storage.get_sop_run("user-1", run.id)
+        self.assertEqual(stored_after.state, stored.state)
+
+    async def test_repeated_verdict_preserves_the_terminal_step(self) -> None:
+        """A reviewer cannot change or charge an already settled step."""
+        for phase, budget in ((SOPPhase.FAILED, 1), (SOPPhase.COMPLETED, 2)):
+            run, submit = await self._park_reviewer(max_attempts=budget)
+            await submit(passed=phase is SOPPhase.COMPLETED)
+            settled = await self.storage.get_sop_run("user-1", run.id)
+            self.assertEqual(settled.state.phase, phase)
+            for passed in (True, False):
+                with self.subTest(phase=phase, passed=passed):
+                    result = await submit(passed=passed)
+                    self.assertEqual(result.state, ToolResultState.ERROR)
+                    after = await self.storage.get_sop_run("user-1", run.id)
+                    self.assertEqual(after.state, settled.state)
+
+    async def test_refusal_requires_a_new_handover_before_review(self) -> None:
+        """A second verdict must wait for the executor to submit new work."""
+        for passed in (True, False):
+            with self.subTest(passed=passed):
+                run, submit = await self._park_reviewer(max_attempts=2)
+                await submit(passed=False, message="leaks")
+                pending = await self.storage.get_sop_run("user-1", run.id)
+                expected = run.state.model_dump(mode="json")
+                expected["steps"][0]["verifications"] = [
+                    {
+                        "passed": False,
+                        "message": "leaks",
+                        "verifier": "ve",
+                        "created_at": AnyString(),
+                    },
+                ]
+                self.assertEqual(
+                    pending.state.model_dump(mode="json"),
+                    expected,
+                )
+
+                result = await submit(passed=passed)
+                after = await self.storage.get_sop_run("user-1", run.id)
+                self.assertEqual(result.state, ToolResultState.ERROR)
+                self.assertEqual(after.state, pending.state)
+
+                chat = _ScriptedChat(
+                    self.storage,
+                    self.bus,
+                    [
+                        (SubmitHandover, {"handover": "sealed hull"}),
+                        (SubmitVerdict, {"passed": True}),
+                    ],
+                )
+                await self._drive(chat, run.id)
+                final = await self.storage.get_sop_run("user-1", run.id)
+                self.assertEqual(final.state.phase, SOPPhase.COMPLETED)
+                self.assertEqual(
+                    [v.passed for v in final.state.steps[0].verifications],
+                    [False, True],
+                )
+
+    async def test_exhausted_awaiting_checkpoints_fail_on_advance(
+        self,
+    ) -> None:
+        """No parked step can resume work or approve it past the budget."""
+        human = HumanVerifier(question="Watertight?")
+        reviewer = AgentVerifier(
+            agent=SOPAgentRef(agent_id="a-2", session_key="reviewer"),
+        )
+        for case, verifier, submitted in (
+            ("human", human, True),
+            ("reviewer", reviewer, True),
+            ("automatic", None, True),
+            ("executor", reviewer, False),
+        ):
+            with self.subTest(case=case):
+                chat = _ScriptedChat(self.storage, self.bus, [None])
+                service = SOPService(
+                    self.storage,
+                    _Workspaces(),
+                    self.bus,
+                    chat,
+                    self.sessions,
+                )
+                sop = _sop("user-1", verifier, ("modeller", "reviewer"))
+                sop.data.steps[0].max_attempts = 1
+                await self.storage.upsert_sop("user-1", sop)
+                run = await service.create_run("user-1", sop.id)
+                step = run.state.steps[0]
+                step.phase = SOPPhase.AWAITING
+                if submitted:
+                    step.submission = [TextBlock(text="a hull")]
+                step.verifications = [
+                    VerificationResult(
+                        passed=False,
+                        message="leaks",
+                        verifier="ve",
+                    ),
+                ]
+                await self.storage.update_sop_run("user-1", run.id, run.state)
+
+                if isinstance(verifier, HumanVerifier):
+                    with self.assertRaises(ValueError):
+                        await service.record_verdict("user-1", run.id, 0, True)
+                    stored = await self.storage.get_sop_run("user-1", run.id)
+                    self.assertEqual(stored.state, run.state)
+
+                expected = run.state.model_copy(deep=True)
+                expected.steps[0].phase = SOPPhase.FAILED
+                self.assertEqual(await service.run("user-1", run.id), expected)
+                stored = await self.storage.get_sop_run("user-1", run.id)
+                self.assertEqual(stored.state, expected)
+                self.assertEqual(await service.run("user-1", run.id), expected)
+                self.assertListEqual(chat.asked, [])

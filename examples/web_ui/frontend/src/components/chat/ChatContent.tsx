@@ -1,27 +1,30 @@
-import {
-	type ExternalExecutionResultEvent,
-	ReplyFinishedReason,
-} from '@agentscope-ai/agentscope/event';
+import { ReplyFinishedReason } from '@agentscope-ai/agentscope/event';
 import {
 	type ContentBlock,
 	type Msg,
 	type TextBlock,
 	type ToolCallBlock,
 } from '@agentscope-ai/agentscope/message';
-import { GitBranch, TriangleAlert } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
+import { FolderOpen, GitBranch, TriangleAlert } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 
+import { ArtifactDrawer } from './artifacts/ArtifactDrawer';
+import { type FileArtifact, fileChangeVersion } from './artifacts/artifacts';
+import { useFileChanges } from './artifacts/useFileChanges';
+import { WorkspaceFilesDrawer } from './artifacts/WorkspaceFilesDrawer';
 import type { GitStatus } from '@/api';
 import type { ChatQueueItem } from '@/api/chat';
+import { getBaseUrl, getUserId } from '@/api/client';
 import { ASMessageBubble, SteeringMessageBubble } from '@/components/chat/ASMessageBubble.tsx';
 import { ClientToolsMenu } from '@/components/chat/ClientToolsMenu';
 import { ConfirmCard } from '@/components/chat/ConfirmCard.tsx';
 import { ExternalExecutionCard } from '@/components/chat/ExternalExecutionCard.tsx';
 import { FlipCard } from '@/components/chat/FlipCard.tsx';
-import { ManualClientToolCard } from '@/components/chat/ManualClientToolCard';
 import { QueuedMessages } from '@/components/chat/QueuedMessages.tsx';
-import { TextInput } from '@/components/chat/TextInput.tsx';
+import { TextInput, type TextInputRef } from '@/components/chat/TextInput.tsx';
 import { DiffStats } from '@/components/chat/tool-renderers/_shared';
+import { TurnHistory } from '@/components/chat/TurnHistory';
 import { WorkingDirectoryDialog } from '@/components/dialog/WorkingDirectoryDialog';
 import { Alert, AlertAction, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
 import { Button } from '@/components/ui/button';
@@ -33,9 +36,11 @@ import {
 	MessageScrollerItem,
 	MessageScrollerProvider,
 	MessageScrollerViewport,
+	useMessageScroller,
 } from '@/components/ui/message-scroller.tsx';
 import { Spinner } from '@/components/ui/spinner';
-import type { ReplyPhase } from '@/hooks/useMessages';
+import { UnacknowledgedToolSubmission, type ReplyPhase } from '@/hooks/useMessages';
+import { useSearchHistory } from '@/hooks/useSearchHistory';
 import { useTranslation } from '@/i18n/useI18n';
 import type { RealtimeASRConfig } from '@/lib/browserRealtimeASRTransport';
 import type { RealtimeConnectionState } from '@/lib/browserWebRTCTransport';
@@ -75,6 +80,7 @@ function markerStamp(at: Date, previous: Date, language: string): string {
 
 interface ChatContentProps {
 	msgs: Msg[];
+	hasEarlierMessages: boolean;
 	/**
 	 * Whether the history for the currently selected session is still on
 	 * the wire. Takes precedence over {@link msgs}, which still holds the
@@ -92,7 +98,8 @@ interface ChatContentProps {
 	queueReorderDisabled: boolean;
 	activeReplyId: string | null;
 	disabled: boolean;
-	onSend: (content: ContentBlock[]) => Promise<void> | void;
+	onSend: (content: ContentBlock[], source?: 'continue') => Promise<void> | void;
+	onBackToLatest: () => void;
 	onUserConfirm: (
 		toolCall: ToolCallBlock,
 		confirm: boolean,
@@ -103,8 +110,8 @@ interface ChatContentProps {
 		toolCall: ToolCallBlock,
 		result: ClientExternalToolResult,
 		replyId: string,
+		onUnconfirmed?: (error: Error) => void,
 	) => Promise<void>;
-	onExternalExecutionResult: (event: ExternalExecutionResultEvent) => Promise<void>;
 	autoComplete?: (input: string) => string | null;
 	className?: string;
 	/** Called when the user clicks the stop button. */
@@ -117,6 +124,7 @@ interface ChatContentProps {
 	voiceState?: RealtimeConnectionState;
 	onVoiceToggle?: () => void;
 	voiceDisabled?: boolean;
+	voiceDisabledReason?: string;
 	/** Audio media types accepted by the selected ASR model. */
 	asrInputTypes?: string[];
 	/** Transcribes one completed browser recording. */
@@ -155,8 +163,27 @@ interface ChatContentProps {
 	onRefreshGit?: () => void | Promise<void>;
 }
 
+/** Release the form for a manual retry while the hook still listens for its receipt. */
+function waitForReceiptOrRetry(submit: (allowRetry: (error: Error) => void) => Promise<void>) {
+	return new Promise<void>((resolve, reject) => {
+		submit(reject).then(resolve, reject);
+	});
+}
+
+function ScrollToMatch({ id }: { id: string }) {
+	const { scrollToMessage } = useMessageScroller();
+	useEffect(() => {
+		const frame = requestAnimationFrame(() =>
+			scrollToMessage(id, { align: 'center', behavior: 'instant' }),
+		);
+		return () => cancelAnimationFrame(frame);
+	}, [id, scrollToMessage]);
+	return null;
+}
+
 const ChatContentComponent: React.FC<ChatContentProps> = ({
-	msgs,
+	msgs: liveMessages,
+	hasEarlierMessages,
 	loading = false,
 	phase,
 	queuedCount,
@@ -165,9 +192,9 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	activeReplyId,
 	disabled,
 	onSend,
+	onBackToLatest,
 	onUserConfirm,
 	onClientExternalToolResult,
-	onExternalExecutionResult,
 	autoComplete,
 	className,
 	onInterrupt,
@@ -179,6 +206,7 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	voiceState,
 	onVoiceToggle,
 	voiceDisabled,
+	voiceDisabledReason,
 	asrInputTypes,
 	onTranscribe,
 	asrRealtime,
@@ -196,6 +224,38 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	onRefreshGit,
 }) => {
 	const { t, i18n } = useTranslation();
+	const location = useLocation();
+	const target = location.state?.messageId as string | undefined;
+	const history = useSearchHistory(
+		agentId,
+		sessionId,
+		target,
+		liveMessages,
+		loading,
+		hasEarlierMessages,
+	);
+	const { messages: msgs, pending, error, retry, browsing } = history;
+	const inputRef = useRef<TextInputRef>(null);
+	const scope = JSON.stringify([getBaseUrl(), getUserId(), agentId, sessionId]);
+	const fileChanges = useFileChanges(liveMessages, scope, loading);
+	const [fileView, setFileView] = useState<
+		| { scope: string; kind: 'preview'; artifact: FileArtifact }
+		| { scope: string; kind: 'browse' }
+		| null
+	>(null);
+	useEffect(() => setFileView(null), [scope]);
+	const openArtifact = useCallback(
+		(artifact: FileArtifact) => {
+			setFileView({ scope, kind: 'preview', artifact });
+		},
+		[scope],
+	);
+	const referenceFile = (path: string) => {
+		inputRef.current?.insertText(t('artifacts.referenceText', { path: JSON.stringify(path) }));
+		setFileView(null);
+		requestAnimationFrame(() => inputRef.current?.focus());
+	};
+
 	const { deferredItems, steeringMessages } = useMemo(() => {
 		const deferred: ChatQueueItem[] = [];
 		const steering: Pick<Msg, 'id' | 'content' | 'created_at'>[] = [];
@@ -235,7 +295,7 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 		return () => clearTimeout(timer);
 	}, [loading]);
 
-	const pendingHitlCalls = useMemo(() => getPendingHitlCalls(msgs), [msgs]);
+	const pendingHitlCalls = useMemo(() => getPendingHitlCalls(liveMessages), [liveMessages]);
 	const toConfirmedToolCalls = pendingHitlCalls.filter((call) => call.kind === 'confirmation');
 	const externalToolCalls = pendingHitlCalls.filter((call) => call.kind === 'external_execution');
 
@@ -243,10 +303,6 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	const pendingExternalToolRegistration = pendingExternalTool
 		? getClientExternalToolRegistration(pendingExternalTool.toolCall.name)
 		: undefined;
-	const PendingExternalToolComponent = pendingExternalToolRegistration?.PendingComponent;
-	const isManualClientTool =
-		pendingExternalTool?.toolCall.name.startsWith('client__') === true &&
-		!PendingExternalToolComponent;
 	const acceptsInput =
 		Boolean(pendingExternalToolRegistration?.composerResult) &&
 		(!pendingExternalToolRegistration?.canCompose ||
@@ -255,7 +311,7 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 				pendingExternalToolRegistration.canCompose(pendingExternalTool.toolCall),
 			));
 
-	const handleSend = async (content: ContentBlock[]) => {
+	const handleSend = async (content: ContentBlock[], allowRetry?: () => void) => {
 		const pending = pendingExternalTool;
 		if (!pending || !acceptsInput) {
 			await onSend(content);
@@ -264,7 +320,12 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 
 		const result = pendingExternalToolRegistration?.composerResult?.(content, pending.toolCall);
 		if (result === null || result === undefined) return;
-		await onClientExternalToolResult(pending.toolCall, result, pending.replyId);
+		try {
+			await onClientExternalToolResult(pending.toolCall, result, pending.replyId, allowRetry);
+		} catch (error) {
+			// The question already has an answer. Keep the draft for the next question.
+			if (!(error instanceof UnacknowledgedToolSubmission)) throw error;
+		}
 	};
 
 	// On an empty session the prompt and the input centre together, so every box
@@ -277,6 +338,51 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 				className,
 			)}
 		>
+			{!loading &&
+				agentId &&
+				sessionId &&
+				fileView?.scope === scope &&
+				(fileView.kind === 'preview' ? (
+					<ArtifactDrawer
+						key={JSON.stringify([scope, fileView.artifact.path])}
+						artifact={fileView.artifact}
+						changeVersion={fileChangeVersion(fileChanges, fileView.artifact.path)}
+						agentId={agentId}
+						sessionId={sessionId}
+						onClose={() => setFileView(null)}
+						referenceDisabled={disabled}
+						onReference={referenceFile}
+					/>
+				) : (
+					<WorkspaceFilesDrawer
+						key={scope}
+						agentId={agentId}
+						sessionId={sessionId}
+						initialPath={cwd ?? ''}
+						fileChanges={fileChanges}
+						onClose={() => setFileView(null)}
+						referenceDisabled={disabled}
+						onReference={referenceFile}
+					/>
+				))}
+			{(pending || error) && (
+				<p role="status" className="text-xs text-muted-foreground">
+					{t(
+						history.notFoundKey ??
+							(error ? 'chat.session.jumpError' : 'chat.session.loadingMatch'),
+					)}
+					{error && !history.notFoundKey && (
+						<Button variant="ghost" size="sm" onClick={() => void retry()}>
+							{t('common.retry')}
+						</Button>
+					)}
+				</p>
+			)}
+			{target && !loading && (
+				<Button variant="secondary" size="sm" onClick={onBackToLatest}>
+					{t('chat.session.backToLatest')}
+				</Button>
+			)}
 			{loading ? (
 				<div className="flex flex-1 w-full items-center justify-center">
 					{showSpinner ? <Spinner className="size-5 text-muted-foreground" /> : null}
@@ -286,10 +392,28 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 					{t('chat.greeting')}
 				</span>
 			) : (
-				<MessageScrollerProvider autoScroll={true} defaultScrollPosition={'end'}>
-					<MessageScroller>
-						<MessageScrollerViewport>
+				<MessageScrollerProvider
+					key={browsing ? 'history' : target ? 'match' : 'latest'}
+					autoScroll={!target}
+					defaultScrollPosition={browsing ? 'start' : 'end'}
+				>
+					<MessageScroller className="flex-row">
+						<TurnHistory key={scope} messages={msgs} />
+						{target && msgs.some((msg) => msg.id === target) && (
+							<ScrollToMatch key={location.key} id={target} />
+						)}
+						<MessageScrollerViewport className="flex-1" preserveScrollOnPrepend>
 							<MessageScrollerContent>
+								{history.hasOlder && (
+									<Button
+										variant="ghost"
+										size="sm"
+										disabled={history.fetching}
+										onClick={history.loadOlder}
+									>
+										{t('chat.session.loadOlder')}
+									</Button>
+								)}
 								{msgs.map((message, index) => {
 									const previous = msgs[index - 1];
 									const at = new Date(message.created_at);
@@ -300,6 +424,9 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 										<MessageScrollerItem
 											key={message.id}
 											messageId={message.id}
+											className={
+												target ? '[content-visibility:visible]' : undefined
+											}
 										>
 											{at.getTime() - previousAt.getTime() >
 												TIME_MARKER_GAP_MS && (
@@ -315,23 +442,38 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 											<ASMessageBubble
 												message={message}
 												onUserConfirm={onUserConfirm}
+												onOpenArtifact={
+													agentId && sessionId ? openArtifact : undefined
+												}
 											/>
 										</MessageScrollerItem>
 									);
 								})}
-								{steeringMessages.map((message) => (
-									<MessageScrollerItem
-										key={message.id}
-										messageId={`steering:${message.id}`}
+								{history.hasNewer && (
+									<Button
+										variant="ghost"
+										size="sm"
+										disabled={history.fetching}
+										onClick={history.loadNewer}
 									>
-										<SteeringMessageBubble
-											blocks={message.content}
-											createdAt={message.created_at}
-											status="steering"
-										/>
-									</MessageScrollerItem>
-								))}
-								{msgs.length > 0 &&
+										{t('chat.session.loadNewer')}
+									</Button>
+								)}
+								{!browsing &&
+									steeringMessages.map((message) => (
+										<MessageScrollerItem
+											key={message.id}
+											messageId={`steering:${message.id}`}
+										>
+											<SteeringMessageBubble
+												blocks={message.content}
+												createdAt={message.created_at}
+												status="steering"
+											/>
+										</MessageScrollerItem>
+									))}
+								{!browsing &&
+									msgs.length > 0 &&
 									msgs[msgs.length - 1].finished_reason ===
 										ReplyFinishedReason.EXCEED_MAX_ITERS &&
 									phase === 'idle' && (
@@ -350,20 +492,17 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 												<Button
 													size={'xs'}
 													onClick={() => {
+														const block: TextBlock = {
+															id: crypto.randomUUID(),
+															type: 'text',
+															text: t(
+																'chat.maxItersExceeded.continue',
+															),
+															created_at: new Date().toISOString(),
+															finished_at: new Date().toISOString(),
+														};
 														void Promise.resolve(
-															onSend([
-																{
-																	id: crypto.randomUUID(),
-																	type: 'text',
-																	text: t(
-																		'chat.maxItersExceeded.continue',
-																	),
-																	created_at:
-																		new Date().toISOString(),
-																	finished_at:
-																		new Date().toISOString(),
-																} as TextBlock,
-															]),
+															onSend([block], 'continue'),
 														).catch(() => {
 															// The send handler reports the failure.
 														});
@@ -376,7 +515,7 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 									)}
 							</MessageScrollerContent>
 						</MessageScrollerViewport>
-						<MessageScrollerButton className="rounded-full" />
+						{!browsing && <MessageScrollerButton className="rounded-full" />}
 					</MessageScroller>
 				</MessageScrollerProvider>
 			)}
@@ -393,7 +532,11 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 					>
 						{toConfirmedToolCalls.length > 0 ? (
 							<ConfirmCard
-								key={`${toConfirmedToolCalls[0].replyId}:${toConfirmedToolCalls[0].toolCall.id}`}
+								key={JSON.stringify([
+									toConfirmedToolCalls[0].replyId,
+									toConfirmedToolCalls[0].toolCall.id,
+									toConfirmedToolCalls[0].requestId,
+								])}
 								toolCall={toConfirmedToolCalls[0].toolCall}
 								onUserConfirm={(confirm, rules) =>
 									onUserConfirm(
@@ -405,42 +548,25 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 								}
 							/>
 						) : pendingExternalTool ? (
-							PendingExternalToolComponent ? (
-								<PendingExternalToolComponent
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									toolCall={pendingExternalTool.toolCall}
-									onSubmit={(result) =>
+							<ExternalExecutionCard
+								key={JSON.stringify([
+									pendingExternalTool.replyId,
+									pendingExternalTool.toolCall.id,
+								])}
+								toolCall={pendingExternalTool.toolCall}
+								onSubmit={(result) =>
+									waitForReceiptOrRetry((allowRetry) =>
 										onClientExternalToolResult(
 											pendingExternalTool.toolCall,
 											result,
 											pendingExternalTool.replyId,
-										)
-									}
-									onCancel={onInterrupt}
-									cancelling={phase === 'interrupting'}
-								/>
-							) : isManualClientTool ? (
-								<ManualClientToolCard
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									toolCall={pendingExternalTool.toolCall}
-									onSubmit={(result) =>
-										onClientExternalToolResult(
-											pendingExternalTool.toolCall,
-											result,
-											pendingExternalTool.replyId,
-										)
-									}
-									onCancel={onInterrupt}
-									cancelling={phase === 'interrupting'}
-								/>
-							) : (
-								<ExternalExecutionCard
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									replyId={pendingExternalTool.replyId}
-									toolCall={pendingExternalTool.toolCall}
-									onResult={onExternalExecutionResult}
-								/>
-							)
+											allowRetry,
+										),
+									)
+								}
+								onCancel={onInterrupt}
+								cancelling={phase === 'interrupting'}
+							/>
 						) : (
 							footerSlot
 						)}
@@ -461,7 +587,9 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 				    edges parallel — a plain rectangle here would show the
 				    pill's corners cutting into it. */}
 					<TextInput
-						key={JSON.stringify([agentId, sessionId])}
+						key={scope}
+						ref={inputRef}
+						draftKey={scope}
 						className="min-w-full max-w-full w-full rounded-[32px] bg-muted p-1"
 						onSend={handleSend}
 						disabled={disabled}
@@ -475,6 +603,7 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 						voiceState={voiceState}
 						onVoiceToggle={onVoiceToggle}
 						voiceDisabled={voiceDisabled}
+						voiceDisabledReason={voiceDisabledReason}
 						asrInputTypes={asrInputTypes}
 						onTranscribe={onTranscribe}
 						asrRealtime={asrRealtime}
@@ -482,14 +611,25 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 						asrDisabled={asrDisabled}
 						asrResetKey={asrResetKey}
 						headerSlot={
-							<div className="flex w-full items-center justify-between px-2 py-1 text-sm text-muted-foreground">
-								<WorkingDirectoryDialog
-									agentId={agentId}
-									sessionId={sessionId}
-									value={cwd}
-									onChange={onCwdChange}
-								/>
-								<div className="flex items-center gap-1.5">
+							<div className="flex w-full flex-wrap items-center justify-between gap-1 px-2 py-1 text-sm text-muted-foreground">
+								<div className="flex min-w-0 flex-wrap items-center gap-1">
+									<WorkingDirectoryDialog
+										agentId={agentId}
+										sessionId={sessionId}
+										value={cwd}
+										onChange={onCwdChange}
+									/>
+									<Button
+										variant="ghost"
+										size="sm"
+										disabled={!agentId || !sessionId || loading}
+										onClick={() => setFileView({ scope, kind: 'browse' })}
+									>
+										<FolderOpen />
+										{t('artifacts.browseFiles')}
+									</Button>
+								</div>
+								<div className="flex flex-wrap items-center gap-1.5">
 									<ClientToolsMenu agentId={agentId} sessionId={sessionId} />
 									{git && (
 										<Button
