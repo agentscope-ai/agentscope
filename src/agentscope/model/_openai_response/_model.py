@@ -355,6 +355,7 @@ class OpenAIResponseModel(ChatModelBase):
         import openai
 
         if isinstance(credential, OpenAIOAuthCredential):
+            self.allow_agent_recovery = False
             self.client = _oauth.client_for(credential, self.client_kwargs)
         else:
             self.client = openai.AsyncClient(

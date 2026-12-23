@@ -456,6 +456,104 @@ class OAuthModelTest(_OAuthTestCase):
 class OAuthRecoveryTest(_OAuthTestCase):
     """Check authentication, model retries and agent recovery."""
 
+    async def test_middleware_failure_after_oauth(self) -> None:
+        """Wrapping and postprocessing must not replay a subscription call."""
+        oauth = self.model()
+        key = OpenAIResponseModel(OpenAICredential(api_key="x"), "key")
+        fallback = OpenAIResponseModel(OpenAICredential(api_key="x"), "paid")
+        self.addAsyncCleanup(key.client.close)
+        self.addAsyncCleanup(fallback.client.close)
+        success = ChatResponse(content=[], is_last=True)
+        regular = AsyncMock(side_effect=RuntimeError("key failure"))
+        paid = AsyncMock(return_value=success)
+        self.enterContext(patch.object(key, "_call_api", regular))
+        self.enterContext(patch.object(fallback, "_call_api", paid))
+
+        class Wrap(MiddlewareBase):
+            """Route the primary and transform failures or completed calls."""
+
+            mode = "wrap"
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> Any:
+                current = input_kwargs["current_model"]
+                if current is fallback or self.mode == "key":
+                    return await next_handler()
+                try:
+                    if current is oauth:
+                        result = await next_handler()
+                    else:
+                        result = await next_handler(current_model=oauth)
+                except Exception as exc:
+                    if self.mode == "hide":
+                        raise RuntimeError("wrapped") from None
+                    raise RuntimeError("wrapped") from exc
+                if oauth.stream:
+                    async for _ in result:
+                        pass
+                if self.mode == "second":
+                    return await next_handler(current_model=key)
+                raise ValueError("postprocessing")
+
+        middleware = Wrap()
+        for primary in (oauth, key):
+            agent = Agent(
+                name="test",
+                system_prompt="",
+                model=primary,
+                middlewares=[middleware],
+                model_config=ModelConfig(
+                    max_retries=2,
+                    fallback_model=fallback,
+                ),
+            )
+            for mode, error, expected in (
+                ("wrap", RuntimeError, "wrapped"),
+                ("hide", RuntimeError, "wrapped"),
+                ("post", ValueError, "postprocessing"),
+                ("stream", ValueError, "postprocessing"),
+                ("second", RuntimeError, "key failure"),
+            ):
+                with self.subTest(primary=primary.model, mode=mode):
+                    middleware.mode = mode
+                    oauth.stream = mode == "stream"
+                    self.requests.clear()
+                    paid.reset_mock()
+                    regular.reset_mock()
+                    if mode in ("wrap", "hide"):
+                        response = httpx.Response(
+                            429,
+                            json={"error": {"code": _LIMIT}},
+                        )
+                    else:
+                        response = _events(_TEXT, _completed())
+                    self.queue.append(response)
+                    with self.assertRaisesRegex(error, expected):
+                        await agent._call_model(messages=[], tools=[])
+                    self.assertEqual(
+                        (
+                            len(self.requests),
+                            regular.await_count,
+                            paid.await_count,
+                        ),
+                        (1, int(mode == "second"), 0),
+                    )
+
+            if primary is key:
+                # The same agent may recover on a new API-key-only call.
+                middleware.mode = "key"
+                regular.reset_mock()
+                paid.reset_mock()
+                result = await agent._call_model(messages=[], tools=[])
+                self.assertEqual(
+                    (result, regular.await_count, paid.await_count),
+                    (success, 3, 1),
+                )
+
     async def test_routed_billing_boundary(self) -> None:
         """A middleware-selected model owns its recovery permissions."""
         primary = OpenAIResponseModel(OpenAICredential(api_key="x"), "key")

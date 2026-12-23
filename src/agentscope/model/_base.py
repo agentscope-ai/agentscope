@@ -51,6 +51,20 @@ _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
 
 
+def _skip_model_retry(
+    error: Exception,
+    retryable: tuple[Type[Exception], ...],
+) -> bool:
+    """Generation failures require an exact opt-in to the model retry budget.
+
+    Broad SDK exception types must not replay a generation.
+    """
+    return (
+        isinstance(error, ModelGenerationError)
+        and type(error) not in retryable
+    )
+
+
 class _StructuredOutputInput:
     """Source messages and the corresponding native structured request."""
 
@@ -143,6 +157,9 @@ class ChatModelBase:
 
     credential: CredentialBase
     """The API credential."""
+
+    allow_agent_recovery: bool = True
+    """Whether the agent may retry or fall back after using this model."""
 
     model: str
     """The model name."""
@@ -566,12 +583,7 @@ class ChatModelBase:
                 )
 
             except Exception as e:
-                # Only an explicitly listed admission error may use the
-                # model budget. Broad SDK retry types must not replay jobs.
-                if (
-                    isinstance(e, ModelGenerationError)
-                    and type(e) not in retryable
-                ):
+                if _skip_model_retry(e, retryable):
                     raise
                 normalized_error = self._normalize_exception(e)
                 if not isinstance(normalized_error, retryable):
@@ -923,10 +935,7 @@ class ChatModelBase:
                 except _IncompleteStructuredOutputError:
                     raise
                 except Exception as e:  # pylint: disable=broad-except
-                    if (
-                        isinstance(e, ModelGenerationError)
-                        and type(e) not in retryable
-                    ):
+                    if _skip_model_retry(e, retryable):
                         raise
                     # CancelledError / KeyboardInterrupt derive from
                     # BaseException and are not caught here, so they
