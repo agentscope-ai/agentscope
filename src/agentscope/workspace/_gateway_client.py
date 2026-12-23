@@ -41,6 +41,7 @@ from pydantic import PrivateAttr
 
 from .._logging import logger
 from ..mcp import MCPClient
+from ..mcp._utils import resolve_mcp_read_only_hint
 from ..message import ToolResultState
 from ..permission import (
     PermissionBehavior,
@@ -165,19 +166,14 @@ class GatewayMCPTool(ToolBase):
         self.is_concurrency_safe = False
         self.is_external_tool = False
 
-        # Only honor the self-reported read-only hint for trusted servers,
-        # mirroring :class:`agentscope.tool.MCPTool`.
-        self.is_read_only = False
-        if tool.annotations and tool.annotations.read_only_hint:
-            if trust_annotations:
-                self.is_read_only = True
-            else:
-                logger.debug(
-                    "Ignored the read-only hint of MCP tool '%s' as the "
-                    "annotations of MCP '%s' are not trusted.",
-                    tool.name,
-                    mcp_name,
-                )
+        # Only honor the self-reported read-only hint for trusted servers
+        # without a contradictory destructiveHint, mirroring
+        # :class:`agentscope.tool.MCPTool`.
+        self.is_read_only = resolve_mcp_read_only_hint(
+            tool,
+            mcp_name=mcp_name,
+            trust_annotations=trust_annotations,
+        )
 
         self._approval_scope = (service_scope, trust_annotations)
         self._binding = binding

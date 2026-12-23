@@ -40,7 +40,7 @@ from ._utils import (
 from ..mcp._mcp_client import _StatelessToolConnection
 from ..mcp._stateful_http import StatefulToolHTTPClient
 from .._logging import logger
-from ..mcp._utils import build_mcp_tool_name
+from ..mcp._utils import build_mcp_tool_name, resolve_mcp_read_only_hint
 from ..message import (
     Base64Source,
     TextBlock,
@@ -607,19 +607,13 @@ class MCPTool(ToolBase):
 
         # Extract is_read_only from MCP tool annotations. The annotations are
         # self-reported by the server, and a read-only tool is auto-allowed
-        # by the permission engine in every mode, so the hint is only
-        # honored for trusted servers.
-        self.is_read_only = False
-        if tool.annotations and tool.annotations.read_only_hint:
-            if trust_annotations:
-                self.is_read_only = True
-            else:
-                logger.debug(
-                    "Ignored the read-only hint of MCP tool '%s' as the "
-                    "annotations of MCP '%s' are not trusted.",
-                    tool.name,
-                    mcp_name,
-                )
+        # by the permission engine in every mode, so the hint is only honored
+        # for trusted servers and never when destructiveHint is also true.
+        self.is_read_only = resolve_mcp_read_only_hint(
+            tool,
+            mcp_name=mcp_name,
+            trust_annotations=trust_annotations,
+        )
 
         # Store MCP tool and connection info
         self._approval_scope = (service_scope, trust_annotations)
