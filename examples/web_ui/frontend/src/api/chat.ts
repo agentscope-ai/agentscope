@@ -1,7 +1,12 @@
+import type { ExternalExecutionResultEvent } from '@agentscope-ai/agentscope/event';
 import type { Msg } from '@agentscope-ai/agentscope/message';
 
-import { client } from './client';
+import { client, type ApiRequestOptions } from './client.ts';
 import type { ChatRequest } from './types';
+import {
+	getEnabledClientBuiltinTools,
+	getEnabledClientExternalToolDefinitions,
+} from '../lib/client-external-tool-store.ts';
 
 export interface ChatQueueItem {
 	/** Stable business id used by queue mutation endpoints. */
@@ -21,6 +26,21 @@ export interface ChatQueueResponse {
 	items: ChatQueueItem[];
 }
 
+function withClientTools(
+	body: ChatRequest,
+	toolSession: Pick<ChatRequest, 'agent_id' | 'session_id'> = body,
+) {
+	return {
+		...body,
+		client_builtin_tools:
+			body.client_builtin_tools ??
+			getEnabledClientBuiltinTools(toolSession.agent_id, toolSession.session_id),
+		client_external_tools:
+			body.client_external_tools ??
+			getEnabledClientExternalToolDefinitions(toolSession.agent_id, toolSession.session_id),
+	};
+}
+
 /**
  * Chat API — accept queued user turns and fire-and-forget control triggers.
  *
@@ -29,6 +49,30 @@ export interface ChatQueueResponse {
  * response body of this POST.
  */
 export const chatApi = {
+	createSubmission: (agentId: string, sessionId: string, options?: ApiRequestOptions) =>
+		client.post<{ submission_id: string; expires_at: number }>(
+			'/chat/submissions',
+			null,
+			{ agent_id: agentId, session_id: sessionId },
+			options,
+		),
+	cancelSubmission: (
+		submissionId: string,
+		agentId: string,
+		sessionId: string,
+		options?: ApiRequestOptions,
+	) =>
+		client.post<{
+			state: 'cancelled' | 'started' | 'unknown';
+			reply_id?: string;
+			queue_item_id: string | null;
+			before_claim?: boolean;
+		}>(
+			`/chat/submissions/${encodeURIComponent(submissionId)}/cancel`,
+			null,
+			{ agent_id: agentId, session_id: sessionId },
+			options,
+		),
 	/**
 	 * Trigger a chat run for the specified session.
 	 *
@@ -40,12 +84,30 @@ export const chatApi = {
 	 * @param body - The chat request payload.
 	 * @returns Acceptance status (``queued`` for ordinary user turns).
 	 */
-	trigger: (body: ChatRequest) =>
+	trigger: (
+		body: ChatRequest,
+		options?: ApiRequestOptions,
+		toolSession?: Pick<ChatRequest, 'agent_id' | 'session_id'>,
+	) =>
 		client.post<{
 			status: 'started' | 'queued';
 			session_id: string;
 			queue_item_id: string | null;
-		}>('/chat/', body),
+		}>('/chat/', withClientTools(body, toolSession), undefined, options),
+
+	/** Only the SSE receipt confirms execution. Ignore the 2xx response body. */
+	submitExternalResult: async (
+		body: ChatRequest & { input: ExternalExecutionResultEvent },
+		options?: ApiRequestOptions,
+		toolSession?: Pick<ChatRequest, 'agent_id' | 'session_id'>,
+	) => {
+		const response = await client.stream('/chat/', {
+			method: 'POST',
+			body: withClientTools(body, toolSession),
+			...options,
+		});
+		await response.body?.cancel().catch(() => {});
+	},
 
 	/**
 	 * Read the complete editable pending queue.
@@ -55,14 +117,14 @@ export const chatApi = {
 	 * @param silent - Suppress global error notifications for repair polling.
 	 * @returns Current pending items in FIFO order.
 	 */
-	queue: (agentId: string, sessionId: string, silent = false) =>
+	queue: (agentId: string, sessionId: string, silent = false, options?: ApiRequestOptions) =>
 		client.get<ChatQueueResponse>(
 			'/chat/queue',
 			{
 				agent_id: agentId,
 				session_id: sessionId,
 			},
-			{ silent },
+			{ silent, ...options },
 		),
 
 	/**
@@ -85,11 +147,17 @@ export const chatApi = {
 	 * @param sessionId - Session whose item should be deleted.
 	 * @returns Complete queue snapshot after deletion.
 	 */
-	deleteQueued: (itemId: string, agentId: string, sessionId: string) =>
-		client.delete<ChatQueueResponse>(`/chat/queue/${encodeURIComponent(itemId)}`, {
-			agent_id: agentId,
-			session_id: sessionId,
-		}),
+	deleteQueued: (
+		itemId: string,
+		agentId: string,
+		sessionId: string,
+		options?: ApiRequestOptions,
+	) =>
+		client.delete<ChatQueueResponse>(
+			`/chat/queue/${encodeURIComponent(itemId)}`,
+			{ agent_id: agentId, session_id: sessionId },
+			options,
+		),
 
 	/**
 	 * Reserve one pending item for the reply that is currently active.

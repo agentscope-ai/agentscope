@@ -43,13 +43,37 @@ responsibility.
 import asyncio
 import json
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Callable, Self
 
 from typing_extensions import deprecated
 
 from ._keys import MessageBusKeys
+
+
+# Register a coroutine that waits for previously received broadcasts to be
+# yielded to this subscriber. Each subscription has one sequential caller.
+RegisterSubscriptionBarrier = Callable[[Callable[[], Awaitable[None]]], None]
+
+
+def session_event_payload(notification: dict) -> dict:
+    """Strip replay cursors before delivering a live event to a client."""
+    return {
+        k: v
+        for k, v in notification.items()
+        if k not in ("_entry_id", "_previous_entry_id")
+    }
+
+
+def _stream_cursor_precedes(left: str, right: str) -> bool | None:
+    """Compare native Redis-style stream IDs, if both use that format."""
+    try:
+        return tuple(map(int, left.split("-"))) < tuple(
+            map(int, right.split("-")),
+        )
+    except ValueError:
+        return None
 
 
 class MessageBus(ABC):  # pylint: disable=too-many-public-methods
@@ -118,9 +142,8 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 caller's responsibility.
             ttl_secs (`int | None`, optional):
                 If set, refresh the queue key's expiry to this many
-                seconds on every push (sliding TTL). When ``None``, the
-                key never expires and must be drained or deleted
-                explicitly.
+                seconds on every push (sliding TTL). ``None`` leaves an
+                existing expiry unchanged; a new key has no expiry.
 
         Returns:
             `str`:
@@ -128,6 +151,34 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 id). Useful for tracing; not required for normal
                 consumption.
         """
+
+    async def queue_push_consuming(
+        self,
+        key: str,
+        payload: dict,
+        source_key: str,
+        entry_ids: list[str],
+    ) -> bool:
+        """Append a payload and remove the given source IDs atomically.
+
+        Require a nonempty selection of distinct, existing source IDs.
+        Return False if it is stale or invalid. Preserve unselected entries
+        and queue TTLs. Callers hold the destination queue mutation lock.
+        A transport failure may leave the outcome unknown to the caller.
+        """
+        raise NotImplementedError("This bus does not support atomic enqueue.")
+
+    supports_queue_deduplication: bool = False
+    """Opt in only when queue_push_missing checks the entire live queue."""
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Atomically append entries missing by their identity fields."""
+        raise NotImplementedError("This bus cannot deduplicate queue entries.")
 
     @abstractmethod
     async def queue_drain(
@@ -203,6 +254,33 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
         """
         raise NotImplementedError("This bus does not support editable queues.")
 
+    async def queue_remove_if(
+        self,
+        key: str,
+        matches: list[dict[str, str]],
+    ) -> bool:
+        """Atomically remove entries matching the supplied field values.
+
+        Each predicate must match exactly one distinct entry. Check all
+        predicates before deleting anything. Preserve other entries, their
+        transport IDs, order, and the queue's expiry. An empty list is a no-op.
+
+        Args:
+            key (`str`):
+                Queue identifier.
+            matches (`list[dict[str, str]]`):
+                Required top-level string field values for each target.
+
+        Returns:
+            `bool`:
+                True when all targets matched and were removed; False when
+                this execution made no change because a predicate failed.
+                Transport failures can leave the outcome unknown.
+        """
+        raise NotImplementedError(
+            "This bus cannot conditionally remove inputs.",
+        )
+
     @abstractmethod
     async def queue_delete(self, key: str) -> None:
         """Delete the drain queue at ``key`` and all of its entries.
@@ -257,6 +335,28 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 Transport-level entry id, useful as a cursor for
                 subsequent :meth:`log_read` calls.
         """
+
+    async def log_append_with_previous(
+        self,
+        key: str,
+        payload: dict,
+        *,
+        max_len: int,
+    ) -> tuple[str, str | None]:
+        """Append and return (entry ID, immediate predecessor if known).
+
+        A predecessor must be established atomically with the append.
+        An empty string confirms the log was empty. None means unknown.
+        """
+        return await self.log_append(key, payload, max_len=max_len), None
+
+    @staticmethod
+    def log_cursor_precedes(left: str, right: str) -> bool | None:
+        """Order cursors when both log records may already be trimmed.
+
+        Return None for distinct cursors when only log_read exposes order.
+        """
+        return False if left == right else None
 
     @abstractmethod
     async def log_read(
@@ -334,6 +434,7 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
         key: str,
         *,
         on_ready: Callable[[], None] | None = None,
+        on_barrier: RegisterSubscriptionBarrier | None = None,
     ) -> AsyncGenerator[dict, None]:
         """Yield broadcast payloads for ``key`` until the consumer
         closes the generator.
@@ -354,6 +455,11 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 ``SessionTriggerListenerManager.start``) until the
                 subscription is live, so a publish-immediately-after
                 race is impossible.
+            on_barrier (optional):
+                Register a flush coroutine once the subscription is ready.
+                It must wait until this iterator has yielded all preceding
+                notifications. The caller may cancel a pending flush when
+                closing the subscription.
 
         Yields:
             `dict`:
@@ -437,6 +543,45 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 )
             yield
 
+    # Allow custom network transports one bounded acquisition after probing.
+    _available_lock_timeout_secs = 2.0
+
+    @asynccontextmanager
+    async def acquire_lock_if_available(
+        self,
+        key: str,
+        *,
+        ttl_secs: int = 600,
+    ) -> AsyncGenerator[bool, None]:
+        """Yield whether a renewable lock was acquired for this context.
+
+        Skip held locks. Custom transports without an atomic attempt can
+        race another writer after the probe, so bound their acquisition.
+        """
+        async with AsyncExitStack() as stack:
+            acquired = False
+            if not await self.is_locked(key):
+                try:
+                    await stack.enter_async_context(
+                        self.acquire_lock_bounded(
+                            key,
+                            ttl_secs=ttl_secs,
+                            timeout_secs=self._available_lock_timeout_secs,
+                        ),
+                    )
+                except TimeoutError:
+                    pass
+                else:
+                    acquired = True
+            yield acquired
+
+    async def first_locked(self, *keys: str) -> str | None:
+        """Return the first held key in input order, or None."""
+        for key in keys:
+            if await self.is_locked(key):
+                return key
+        return None
+
     @abstractmethod
     async def is_locked(self, key: str) -> bool:
         """Return whether ``key`` currently holds a lock.
@@ -514,7 +659,7 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
         field: str,
         value: str,
         *,
-        expected: str,
+        expected: str | None,
         ttl_secs: int | None = None,
     ) -> bool:
         """Set ``field`` only while it still holds ``expected``.
@@ -531,9 +676,10 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
                 Field name within the registry.
             value (`str`):
                 Serialized value to store.
-            expected (`str`):
+            expected (`str | None`):
                 The value the caller last read. The write is skipped
-                when the stored value differs.
+                when the stored value differs. ``None`` creates the field
+                only if it does not exist.
             ttl_secs (`int | None`, optional):
                 Refresh the namespace expiry when the write happens.
 
@@ -541,6 +687,29 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
             `bool`:
                 ``True`` when the value was written.
         """
+
+    async def registry_del_if(  # pylint: disable=unused-argument
+        self,
+        namespace: str,
+        field: str,
+        *,
+        expected: str,
+    ) -> bool:
+        """Delete a field atomically only if its value still matches.
+
+        Backends may override this optional operation. The default leaves
+        data intact so existing adapters remain usable without an unsafe
+        read-then-delete fallback.
+
+        Args:
+            namespace (`str`): The registry key.
+            field (`str`): The field to remove.
+            expected (`str`): The previously observed value.
+
+        Returns:
+            `bool`: True if deleted; False if absent, changed, or unsupported.
+        """
+        return False
 
     @abstractmethod
     async def registry_pop(self, namespace: str, field: str) -> str | None:
@@ -588,6 +757,10 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
             `bool`:
                 ``True`` if the field is present.
         """
+
+    async def registry_has_entries(self, namespace: str) -> bool:
+        """Return whether the registry contains at least one field."""
+        return bool(await self.registry_getall(namespace))
 
     @abstractmethod
     async def registry_getall(
@@ -739,7 +912,7 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
 
     @deprecated(
         "Use subscribe(MessageBusKeys.session_events(sid), ...) directly, "
-        "stripping _entry_id from each payload.",
+        "skipping SESSION_BARRIER_FIELD markers and stripping _entry_id.",
     )
     async def session_subscribe_events(
         self,
@@ -750,7 +923,8 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
         """Live-subscribe to session events, stripping _entry_id."""
         key = self._SESSION_EVENTS_KEY.format(sid=session_id)
         async for payload in self.subscribe(key, on_ready=on_ready):
-            yield {k: v for k, v in payload.items() if k != "_entry_id"}
+            if MessageBusKeys.SESSION_BARRIER_FIELD not in payload:
+                yield session_event_payload(payload)
 
     # Cross-process cancel ---------------------------------------------
 
@@ -799,16 +973,23 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
             session_id,
         )
         if routing is not None:
+            user_id = json.loads(routing)["user_id"]
             await self.registry_del(
-                MessageBusKeys.chat_input_user_sessions(
-                    json.loads(routing)["user_id"],
-                ),
+                MessageBusKeys.chat_input_user_sessions(user_id),
+                session_id,
+            )
+            await self.registry_del(
+                MessageBusKeys.chat_idle_receipt_counts(user_id),
                 session_id,
             )
         await self.registry_drop(
             MessageBusKeys.chat_input_payloads(session_id),
         )
         await self.registry_drop(MessageBusKeys.chat_input_claim(session_id))
+        await self.registry_drop(MessageBusKeys.chat_submissions(session_id))
+        await self.registry_drop(
+            MessageBusKeys.chat_input_cancellations(session_id),
+        )
         await self.registry_del(
             MessageBusKeys.chat_input_pending_registry(),
             session_id,

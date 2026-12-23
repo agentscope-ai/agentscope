@@ -22,11 +22,24 @@ export interface TTSModelConfig {
 	parameters: Record<string, unknown>;
 }
 
+export interface ASRModelConfig {
+	type: string;
+	credential_id: string;
+	model: string;
+	parameters: Record<string, unknown>;
+}
+
 export interface RealtimeModelConfig {
 	type: string;
 	credential_id: string;
 	model: string;
 	parameters: Record<string, unknown>;
+}
+
+export interface PipelineVoiceConfig {
+	chat_model_config?: ChatModelConfig | null;
+	asr_model_config: ASRModelConfig | null;
+	tts_model_config: TTSModelConfig | null;
 }
 
 export interface ContextConfig {
@@ -159,6 +172,9 @@ export interface SessionConfig {
 	fallback_chat_model_config: ChatModelConfig | null;
 	/** TTS model configuration. null means TTS is not enabled. */
 	tts_model_config: TTSModelConfig | null;
+	/** ASR model configuration. null means speech input is not enabled. */
+	asr_model_config: ASRModelConfig | null;
+	pipeline_voice_config?: PipelineVoiceConfig | null;
 	/** Realtime voice model configuration. null disables voice mode. */
 	realtime_model_config: RealtimeModelConfig | null;
 	/** Knowledge bases attached to this session + KB middleware parameters. */
@@ -198,6 +214,9 @@ export interface CreateSessionRequest {
 	fallback_chat_model_config?: ChatModelConfig | null;
 	/** Optional TTS model. Omit (or pass null) for no TTS. */
 	tts_model_config?: TTSModelConfig | null;
+	/** Optional ASR model. Omit (or pass null) for no speech input. */
+	asr_model_config?: ASRModelConfig | null;
+	pipeline_voice_config?: PipelineVoiceConfig | null;
 	/** Optional realtime voice model. Omit (or pass null) for none. */
 	realtime_model_config?: RealtimeModelConfig | null;
 	/** Optional knowledge base attachment. Omit (or null) for none. */
@@ -212,7 +231,7 @@ export interface InterruptSessionResponse {
 	session_id: string;
 }
 
-export interface UpdateSessionRequest {
+export interface UpdateSessionRequest extends PermissionConstraints {
 	name?: string;
 	chat_model_config?: ChatModelConfig;
 	/**
@@ -229,6 +248,9 @@ export interface UpdateSessionRequest {
 	 *   - set to a value → replace the existing TTS config
 	 */
 	tts_model_config?: TTSModelConfig | null;
+	/** New ASR model, or null to disable speech input. */
+	asr_model_config?: ASRModelConfig | null;
+	pipeline_voice_config?: Partial<PipelineVoiceConfig> | null;
 	/** New realtime voice model, or null to disable voice mode. */
 	realtime_model_config?: RealtimeModelConfig | null;
 	/**
@@ -254,14 +276,9 @@ export interface SessionListResponse {
 	total: number;
 }
 
-/**
- * Response body for `GET /schedule/{id}/sessions`. Returns plain
- * `SessionRecord[]` (no team / is_running enrichment) because
- * scheduled-execution sessions are listed for audit purposes only,
- * not for opening in the chat UI.
- */
+/** Session links shown in the schedule's execution history. */
 export interface ScheduleSessionsResponse {
-	sessions: SessionRecord[];
+	sessions: Pick<SessionRecord, 'id' | 'created_at'>[];
 	total: number;
 }
 
@@ -382,11 +399,8 @@ export type SessionStatus = 'running' | 'idle' | 'awaiting_permission' | 'awaiti
  */
 export interface SessionView {
 	/**
-	 * The record with the bulk of `state` stripped: `context`, `summary`
-	 * and `tool_context` arrive cleared, since they hold the model's
-	 * conversation and every file it has read. `permission_context` and
-	 * `tasks_context` survive — the panels seed from them. Messages come
-	 * from `GET /sessions/{id}/messages`.
+	 * List state contains only effective permissions and tasks. Fetch the
+	 * conversation from `GET /sessions/{id}/messages`.
 	 */
 	session: SessionRecord;
 	/**
@@ -400,6 +414,31 @@ export interface SessionView {
 	team: TeamDetailResponse | null;
 }
 
+// ─── Background tools ─────────────────────────────────────────────────────────
+
+export type BackgroundTaskStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface BackgroundTaskInfo {
+	task_id: string;
+	session_id: string;
+	agent_id: string;
+	tool_name: string;
+	summary: string;
+	status: BackgroundTaskStatus;
+	/** UTC date-time when the tool was registered for background execution. */
+	started_at: string;
+	/** Actual execution start, absent or null in records created by older servers. */
+	execution_started_at?: string | null;
+	completed_at: string | null;
+	error_summary: string | null;
+}
+
+export interface ListBackgroundTasksResponse {
+	tasks: BackgroundTaskInfo[];
+	/** Includes retained terminal tasks; this is not the running count. */
+	total: number;
+}
+
 // ─── JSON Schema ──────────────────────────────────────────────────────────────
 
 /**
@@ -408,12 +447,15 @@ export interface SessionView {
  * hint we add via `json_schema_extra` for multi-line strings.
  */
 export interface JSONSchemaProperty {
+	/** Pydantic lookup order for a field that accepts nested input. */
+	'x-input-paths'?: (string | number)[][];
 	type?: string;
+	items?: JSONSchemaProperty;
 	format?: string;
 	description?: string;
 	default?: unknown;
 	const?: unknown;
-	anyOf?: Array<{ type: string }>;
+	anyOf?: JSONSchemaProperty[];
 	enum?: unknown[];
 	title?: string;
 	writeOnly?: boolean;
@@ -421,12 +463,15 @@ export interface JSONSchemaProperty {
 	maximum?: number;
 	exclusiveMinimum?: number;
 	exclusiveMaximum?: number;
+	minItems?: number;
+	maxItems?: number;
 }
 
 export interface JSONSchema {
 	title?: string;
 	type?: string;
 	properties: Record<string, JSONSchemaProperty>;
+	additionalProperties?: boolean | Record<string, unknown>;
 	required?: string[];
 }
 
@@ -488,10 +533,22 @@ import type {
 } from '@agentscope-ai/agentscope/event';
 import type { Msg } from '@agentscope-ai/agentscope/message';
 
+export interface ClientExternalToolDefinition {
+	name: string;
+	description: string;
+	read_only: boolean;
+	input_schema: Record<string, unknown>;
+}
+
 export interface ChatRequest {
+	mode?: 'chat' | 'pipeline_voice';
+	client_request_id?: string;
+	submission_id?: string;
 	agent_id: string;
 	session_id: string;
 	input: Msg | Msg[] | UserConfirmResultEvent | ExternalExecutionResultEvent | null;
+	client_external_tools?: ClientExternalToolDefinition[];
+	client_builtin_tools?: Array<'AskUser'>;
 }
 
 // ─── MCP ──────────────────────────────────────────────────────────────────────
@@ -518,15 +575,23 @@ export interface MCPClient {
 	/** Opt in to tool progress streaming; omitted means false. */
 	stream_progress?: boolean;
 	mcp_config: StdioMCPConfig | HttpMCPConfig;
+	enable_tools?: string[] | null;
+	disable_tools?: string[] | null;
 }
 
 export interface ToolInfo {
 	name: string;
+	raw_name: string;
 	description?: string | null;
+	input_schema?: Record<string, unknown>;
+	enabled: boolean;
 }
 
 export interface MCPClientStatus extends MCPClient {
-	is_healthy: boolean;
+	enabled: boolean;
+	is_healthy: boolean | null;
+	tool_catalog_read_only?: boolean;
+	tool_catalog_available: boolean;
 	tools: ToolInfo[];
 	/**
 	 * Why listing this MCP's tools failed. `null` when healthy — a red dot
@@ -747,17 +812,17 @@ export interface SkillRecord extends SkillView {
 
 // ─── Schedule ─────────────────────────────────────────────────────────────────
 
-export type PermissionMode =
-	| 'default'
-	| 'accept_edits'
-	| 'explore'
-	| 'bypass'
-	| 'dont_ask'
-	| (string & {});
+export type PermissionMode = 'ask' | 'auto' | 'bypass';
+
+export interface PermissionConstraints {
+	read_only?: boolean;
+	allow_workspace_edits?: boolean;
+	interactive?: boolean;
+}
 
 export type ScheduleSource = 'USER' | 'AGENT';
 
-export interface ScheduleData {
+export interface ScheduleData extends Omit<PermissionConstraints, 'interactive'> {
 	name: string;
 	description: string;
 	enabled: boolean;
@@ -778,7 +843,7 @@ export interface ScheduleRecord extends RecordBase {
 	data: ScheduleData;
 }
 
-export interface CreateScheduleRequest {
+export interface CreateScheduleRequest extends Omit<PermissionConstraints, 'interactive'> {
 	name: string;
 	description?: string;
 	cron_expression: string;
@@ -796,7 +861,7 @@ export interface CreateScheduleResponse {
 	schedule_id: string;
 }
 
-export interface UpdateScheduleRequest {
+export interface UpdateScheduleRequest extends Omit<PermissionConstraints, 'interactive'> {
 	name?: string;
 	description?: string;
 	cron_expression?: string;
@@ -820,6 +885,7 @@ export interface ModelCard {
 	label: string;
 	status: 'active' | 'deprecated' | 'sunset';
 	deprecated_at: string | null;
+	release_date: string | null;
 	input_types: string[];
 	output_types: string[];
 	context_size: number;
@@ -850,6 +916,8 @@ export interface RealtimeModelCard {
 	input_sample_rate: number;
 	output_sample_rate: number;
 	supports_tools: boolean;
+	interaction_mode: 'turn_based' | 'full_duplex';
+	delegation_backend: 'none' | 'session_chat';
 	max_context_tokens: number | null;
 	max_audio_turns: number | null;
 	max_audio_duration_s: number | null;
@@ -938,6 +1006,7 @@ export interface ChunkerInfo {
 }
 
 export interface ListChunkersResponse {
+	chunker_updates_enabled?: boolean;
 	chunkers: ChunkerInfo[];
 }
 
@@ -953,6 +1022,9 @@ export interface KnowledgeBaseView {
 	description: string;
 	embedding_model_config: EmbeddingModelConfig;
 	chunker_config?: ChunkerConfig;
+	editable_chunker_parameters?: Record<string, unknown> | null;
+	reindex_id?: string | null;
+	reindex_pending?: boolean;
 	created_at: string;
 	updated_at: string;
 	/**
@@ -1019,13 +1091,14 @@ export interface CreateKnowledgeBaseResponse {
 }
 
 /**
- * Body for `PATCH /knowledge_bases/{id}`. Only mutable fields can be
- * sent; the embedding model is pinned at creation time and cannot
- * change because the underlying collection is sized to its dimension.
+ * Body for `PATCH /knowledge_bases/{id}`. Changing the chunker rebuilds
+ * every existing document. The embedding model remains pinned because
+ * the underlying collection is sized to its dimension.
  */
 export interface UpdateKnowledgeBaseRequest {
 	name?: string;
 	description?: string;
+	chunker_config?: ChunkerConfig;
 }
 
 /**
@@ -1230,7 +1303,7 @@ export interface RoutingConfig {
 	bindings: ChannelBinding[];
 }
 
-export interface SessionSettings {
+export interface SessionSettings extends PermissionConstraints {
 	chat_model_config: ChatModelConfig;
 	fallback_chat_model_config?: ChatModelConfig | null;
 	permission_mode: PermissionMode;
@@ -1309,6 +1382,33 @@ export interface ChannelChatIdsResponse {
 	chats: { chat_id: string; name: string; source: string }[];
 }
 
+// ─── ASR ──────────────────────────────────────────────────────────────────────
+
+export interface ASRModelCard {
+	type: 'asr_model';
+	name: string;
+	label: string;
+	input_types: string[];
+	output_types: string[];
+	realtime: boolean;
+	parameter_schema: Record<string, unknown>;
+	parameters_overrides: Record<string, Record<string, unknown>>;
+}
+
+export interface ListASRModelResponse {
+	models: ASRModelCard[];
+	total: number;
+}
+
+export interface TranscriptionResponse {
+	text: string;
+}
+
+export interface RealtimeASRTokenResponse {
+	token: string;
+	expires_at: number;
+}
+
 // ─── TTS ──────────────────────────────────────────────────────────────────────
 
 export interface TTSModelCard {
@@ -1317,6 +1417,7 @@ export interface TTSModelCard {
 	label: string;
 	status: 'active' | 'deprecated' | 'sunset';
 	deprecated_at: string | null;
+	release_date: string | null;
 	input_types: string[];
 	output_types: string[];
 	realtime: boolean;

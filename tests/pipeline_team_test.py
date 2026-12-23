@@ -2,10 +2,12 @@
 # pylint: disable=redefined-builtin
 """Test the team pipeline."""
 import asyncio
+from contextlib import aclosing
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from jsonschema import ValidationError
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig
@@ -13,18 +15,24 @@ from agentscope.event import (
     AgentEvent,
     ConfirmResult,
     ExternalExecutionResultEvent,
+    ReplyEndEvent,
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
-from agentscope.message import TextBlock, ToolCallBlock, UserMsg
-from agentscope.model import ChatResponse
+from agentscope.message import (
+    TextBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+    UserMsg,
+)
+from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
     PermissionDecision,
 )
 from agentscope.pipeline import TeamMember, TeamPipeline
-from agentscope.tool import ToolBase, ToolChunk, Toolkit
+from agentscope.tool import AskUser, ToolBase, ToolChunk, Toolkit
 
 
 class AskTool(ToolBase):
@@ -40,7 +48,7 @@ class AskTool(ToolBase):
     is_concurrency_safe: bool = True
     is_read_only: bool = False
 
-    async def check_permissions(
+    async def check_permissions(  # pylint: disable=unused-argument
         self,
         tool_input: dict[str, Any],
         context: PermissionContext,
@@ -70,7 +78,7 @@ class SlowTool(ToolBase):
         super().__init__()
         self.started = asyncio.Event()
 
-    async def check_permissions(
+    async def check_permissions(  # pylint: disable=unused-argument
         self,
         tool_input: dict[str, Any],
         context: PermissionContext,
@@ -149,6 +157,37 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
         owners = {_.state.reply_id: _.name for _ in agents}
         return [(_.type.value, owners[_.reply_id]) for _ in events]
 
+    async def test_truncated_member_returns_success(self) -> None:
+        """Deliver partial text while retaining the member's end reason."""
+        self.leader.model.set_responses(
+            [
+                _tool_call("c1", '{"member":"researcher","prompt":"Find A"}'),
+                _text("Done."),
+            ],
+        )
+        partial = _text("Found A")
+        partial[-1].finished_reason = FinishedReason.LENGTH
+        self.researcher.model.set_responses([partial])
+        endings = [
+            (evt.reply_id, evt.finished_reason)
+            async for evt in self.pipeline.reply_stream(self.query)
+            if isinstance(evt, ReplyEndEvent)
+        ]
+        self.assertEqual(
+            endings,
+            [
+                (self.researcher.state.reply_id, "length"),
+                (self.leader.state.reply_id, "completed"),
+            ],
+        )
+        reply = self.leader.state.context[-1]
+        (result,) = reply.get_content_blocks("tool_result")
+        self.assertEqual(
+            (result.id, result.state, [b.text for b in result.output]),
+            ("c1", "success", ["Found A"]),
+        )
+        self.assertEqual(reply.get_text_content(), "Done.")
+
     async def test_delegation_round_trip(self) -> None:
         """The researcher's final reply becomes the leader's tool result,
         its intermediate events are streamed, and its context is reset once
@@ -224,7 +263,11 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                     "finished_reason": None,
                     "structured_output": None,
                     "error": None,
-                    "metadata": {},
+                    "metadata": {
+                        "external_result_receipts": {
+                            "call-1": AnyString(),
+                        },
+                    },
                     "name": "leader",
                     "role": "assistant",
                     "usage": None,
@@ -270,6 +313,27 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
             ],
         )
         self.assertListEqual(self.researcher.state.context, [])
+
+    async def test_member_history_reset_before_completed_event(self) -> None:
+        """Reset member history even if the client closes at reply end."""
+        state = self.researcher.state
+        state.context.append(UserMsg(name="user", content="old task"))
+        state.summary = "old summary"
+        self.leader.model.set_responses([_text("done")])
+
+        async with aclosing(self.pipeline.reply_stream(self.query)) as stream:
+            async for evt in stream:
+                if (
+                    isinstance(evt, ReplyEndEvent)
+                    and evt.reply_id == self.leader.state.reply_id
+                ):
+                    self.assertEqual(evt.finished_reason, "completed")
+                    self.assertEqual((state.context, state.summary), ([], ""))
+                    break
+            else:
+                self.fail("Missing leader ReplyEndEvent")
+
+        self.assertEqual((state.context, state.summary), ([], ""))
 
     async def test_member_model_failure_clears_parked_assignment(self) -> None:
         """Close a failed assignment and let the same member work next turn."""
@@ -422,6 +486,9 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                 reply_id=reply_id,
                 confirm_results=[
                     ConfirmResult(
+                        request_id=self.researcher.state.context[
+                            -1
+                        ].confirmation_request(calls[0].id),
                         confirmed=True,
                         tool_call=calls[0],
                     ),
@@ -429,6 +496,55 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(events[-1], ("REPLY_END", "leader"))
+
+    async def test_member_can_correct_rejected_form(self) -> None:
+        """Invalid form metadata leaves both sides of the assignment parked."""
+        await self.researcher.toolkit.add_tool(AskUser())
+        self.leader.model.set_responses(
+            [
+                _tool_call("assign", '{"member":"researcher","prompt":"Ask"}'),
+                _text("Done"),
+            ],
+        )
+        self.researcher.model.set_responses(
+            [
+                _tool_call(
+                    "form",
+                    '{"questions":[{"question":"Which?","header":"Pick",'
+                    '"options":[{"label":"A","description":"First"},'
+                    '{"label":"B","description":"Second"}]}]}',
+                    "AskUser",
+                ),
+                _text("Got it"),
+            ],
+        )
+        await self._run(self.query)
+        states = [agent.state for agent in (self.leader, self.researcher)]
+        self.assertEqual(
+            [
+                [c.name for c in s.get_awaiting_tool_calls(None)]
+                for s in states
+            ],
+            [["TeamAssign"], ["AskUser"]],
+        )
+        before = [s.model_dump() for s in states]
+        result = ToolResultBlock(
+            id="form",
+            name="AskUser",
+            output="A",
+            state="success",
+        )
+        event = ExternalExecutionResultEvent(
+            reply_id=self.researcher.state.reply_id,
+            execution_results=[result],
+        )
+        with self.assertRaises(ValidationError):
+            await self._run(event)
+        self.assertEqual([s.model_dump() for s in states], before)
+        event.execution_results[0].metadata = {
+            "answers": [{"question": "Which?", "selected": ["A"]}],
+        }
+        self.assertEqual((await self._run(event))[-1], ("REPLY_END", "leader"))
 
     async def test_cleanup_failure_preserves_member_error(self) -> None:
         """A failing interrupt must neither recurse nor replace the error."""
@@ -491,6 +607,9 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                     reply_id=self.researcher.state.reply_id,
                     confirm_results=[
                         ConfirmResult(
+                            request_id=self.researcher.state.context[
+                                -1
+                            ].confirmation_request(calls[0].id),
                             confirmed=True,
                             tool_call=calls[0],
                         ),
@@ -563,6 +682,11 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                 reply_id=self.researcher.state.reply_id,
                 confirm_results=[
                     ConfirmResult(
+                        request_id=self.researcher.state.context[
+                            -1
+                        ].confirmation_request(
+                            self.researcher.state.context[-1].content[0].id,
+                        ),
                         confirmed=True,
                         tool_call=self.researcher.state.context[-1].content[0],
                     ),
@@ -602,7 +726,7 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                     "finished_reason": None,
                     "structured_output": None,
                     "error": None,
-                    "metadata": {},
+                    "metadata": {"authorization_source": "generated"},
                     "name": "user",
                     "role": "user",
                     "usage": None,
@@ -784,6 +908,53 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
         )
         self.assertListEqual(self.researcher.state.context, [])
 
+    async def test_retried_interrupt_preserves_new_assignment(self) -> None:
+        """Retrying a previous stop leaves the new confirmation resumable."""
+        self.leader.model.set_responses(
+            [
+                _tool_call("a", '{"member":"researcher","prompt":"Find A"}'),
+                _tool_call("b", '{"member":"researcher","prompt":"Find B"}'),
+                _text("B is 42."),
+            ],
+        )
+        self.researcher.model.set_responses(
+            [
+                _tool_call("ask-a", '{"input":"A"}', "ask_tool"),
+                _tool_call("ask-b", '{"input":"B"}', "ask_tool"),
+                _text("Found B"),
+            ],
+        )
+        await self._run(self.query)
+        stop = UserInterruptEvent(reply_id=self.researcher.state.reply_id)
+        await self._run(stop)
+        await self._run(UserMsg("user", "What is B?"))
+
+        state = self.researcher.state
+        (call,) = state.get_awaiting_tool_calls("researcher")
+        self.assertEqual(call.id, "ask-b")
+        self.assertNotEqual(state.reply_id, stop.reply_id)
+        self.assertEqual(await self._run(stop), [])
+
+        await self._run(
+            UserConfirmResultEvent(
+                reply_id=state.reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        request_id=state.confirmation_request(
+                            None,
+                            call.id,
+                        ),
+                        confirmed=True,
+                        tool_call=call,
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(
+            self.leader.state.context[-1].get_text_content(),
+            "B is 42.",
+        )
+
     async def test_repaired_assignment_input(self) -> None:
         """An assignment input that only parses after repair still reaches
         the member instead of leaving the leader parked."""
@@ -809,7 +980,11 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                 "finished_reason": None,
                 "structured_output": None,
                 "error": None,
-                "metadata": {},
+                "metadata": {
+                    "external_result_receipts": {
+                        "call-1": AnyString(),
+                    },
+                },
                 "name": "leader",
                 "role": "assistant",
                 "usage": None,
@@ -820,8 +995,8 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                         "finished_at": None,
                         "id": "call-1",
                         "name": "TeamAssign",
-                        "input": "{'member': 'researcher', "
-                        "'prompt': 'Find A'}",
+                        "input": '{"member": "researcher", '
+                        '"prompt": "Find A"}',
                         "state": "finished",
                         "suggested_rules": [],
                     },
@@ -900,6 +1075,12 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
 
         await self._run(self.query)
 
+        # The coder has finished; stopping it must leave the researcher parked.
+        self.assertEqual(
+            await self._run(UserInterruptEvent(reply_id=coder.state.reply_id)),
+            [],
+        )
+
         self.assertListEqual(
             [
                 (_.id, _.state)
@@ -913,6 +1094,11 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                 reply_id=self.researcher.state.reply_id,
                 confirm_results=[
                     ConfirmResult(
+                        request_id=self.researcher.state.context[
+                            -1
+                        ].confirmation_request(
+                            self.researcher.state.context[-1].content[0].id,
+                        ),
                         confirmed=True,
                         tool_call=self.researcher.state.context[-1].content[0],
                     ),
@@ -929,7 +1115,12 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                 "finished_reason": None,
                 "structured_output": None,
                 "error": None,
-                "metadata": {},
+                "metadata": {
+                    "external_result_receipts": {
+                        "call-1": AnyString(),
+                        "call-2": AnyString(),
+                    },
+                },
                 "name": "leader",
                 "role": "assistant",
                 "usage": None,
@@ -1058,6 +1249,13 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                     reply_id=self.researcher.state.reply_id,
                     confirm_results=[
                         ConfirmResult(
+                            request_id=self.researcher.state.context[
+                                -1
+                            ].confirmation_request(
+                                self.researcher.state.context[-1]
+                                .content[0]
+                                .id,
+                            ),
                             confirmed=True,
                             tool_call=self.researcher.state.context[
                                 -1
@@ -1077,7 +1275,12 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                 "finished_reason": None,
                 "structured_output": None,
                 "error": None,
-                "metadata": {},
+                "metadata": {
+                    "external_result_receipts": {
+                        "call-1": AnyString(),
+                        "call-2": AnyString(),
+                    },
+                },
                 "name": "leader",
                 "role": "assistant",
                 "usage": None,
@@ -1284,6 +1487,11 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                 reply_id=self.researcher.state.reply_id,
                 confirm_results=[
                     ConfirmResult(
+                        request_id=self.researcher.state.context[
+                            -1
+                        ].confirmation_request(
+                            self.researcher.state.context[-1].content[0].id,
+                        ),
                         confirmed=True,
                         tool_call=self.researcher.state.context[-1].content[0],
                     ),
