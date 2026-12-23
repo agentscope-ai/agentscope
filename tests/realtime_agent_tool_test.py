@@ -100,16 +100,19 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
         while "c1" not in agent._confirmations:
             await asyncio.sleep(0)
 
-    def test_dashscope_tool_only_reply_requires_tools(self) -> None:
-        """Only DashScope cards that accept tools can finish on a result."""
+    def test_dashscope_tool_followup_is_explicit(self) -> None:
+        """The adapter controls follow-ups and the card controls schemas."""
         credential = DashScopeCredential(api_key="sk-x")
+        tools = [{"type": "function"}]
         for adapter in (DashScopeRealtimeModel, DashScopeAudioRealtimeModel):
             for card in adapter.list_models():
                 with self.subTest(model=card.name):
                     model = adapter(card.name, credential, model_card=card)
+                    self.assertTrue(model.requires_explicit_tool_followup)
+                    session = model._session_update("test", tools)["session"]
                     self.assertEqual(
-                        model.supports_tool_only_reply,
-                        card.supports_tools,
+                        session.get("tools"),
+                        tools if card.supports_tools else None,
                     )
 
     async def test_action_finishes_reply_after_reporting(self) -> None:
@@ -161,10 +164,11 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
 
     async def test_action_followup_fallbacks(self) -> None:
         """Keep normal follow-ups for failures, batches and implicit models."""
-        for case in ("error", "batch", "unsupported"):
+        for case in ("error", "batch", "default"):
             with self.subTest(case=case):
                 model = ScriptedModel([])
-                model.supports_tool_only_reply = case != "unsupported"
+                if case != "default":
+                    model.requires_explicit_tool_followup = True
                 tool = ActionTool()
                 if case == "error":
                     tool.state = ToolResultState.ERROR
@@ -198,7 +202,7 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
     async def test_late_action_result_cannot_end_new_reply(self) -> None:
         """Barge-in during delivery takes precedence over tool completion."""
         model = ScriptedModel([])
-        model.supports_tool_only_reply = True
+        model.requires_explicit_tool_followup = True
         tool = ActionTool()
         agent = RealtimeAgent("Friday", "", model, toolkit=Toolkit([tool]))
 

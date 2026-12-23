@@ -101,6 +101,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     type = "dashscope_omni_realtime"
     supports_text_input = False
+    requires_explicit_tool_followup = True
 
     @property
     def input_transcription_enabled(self) -> bool:
@@ -127,8 +128,6 @@ class DashScopeRealtimeModel(RealtimeModelBase):
                 The model card, looked up by name if omitted.
         """
         super().__init__(model, credential, parameters, model_card)
-        # A tool result only adds a conversation item. Generation is explicit.
-        self.supports_tool_only_reply = self.card.supports_tools
         self.supports_image_input = (
             "image/jpeg" in self.card.input_types
             and find_spec("PIL") is not None

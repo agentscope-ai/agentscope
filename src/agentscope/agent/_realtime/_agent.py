@@ -226,10 +226,10 @@ class RealtimeAgent:
                 next user input if the provider closes it.
             toolkit (`Toolkit | None`, optional):
                 Tools the model may call. Executed here, with permission
-                checks against ``state.permission_context``. On models with
-                ``supports_tool_only_reply``, a successful single action can
-                set ``metadata={"realtime_end_reply": True}`` on its result
-                to finish the reply without a spoken follow-up.
+                checks against ``state.permission_context``. A successful
+                single action can set ``metadata={"realtime_end_reply": True}``
+                on its result to finish the reply without a spoken follow-up
+                if the adapter declares ``requires_explicit_tool_followup``.
             state (`AgentState | None`, optional):
                 Conversation history, permission rules and tool context.
                 A new one is created if omitted.
@@ -2810,7 +2810,7 @@ class RealtimeAgent:
                         and len(calls) == 1
                         and len(self._reply_item_ids) == 1
                         and work is None
-                        and self.model.supports_tool_only_reply
+                        and self.model.requires_explicit_tool_followup
                     ):
                         self._finish_reply(ReplyFinishedReason.COMPLETED)
                     else:
