@@ -752,6 +752,54 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             ["Task: Run action", "User: Cancel"],
         )
 
+    async def test_summary_only_task_preserves_other_approval(self) -> None:
+        """Unrelated speech cannot retire a parked tool confirmation."""
+        event = DelegationCreatedEvent(
+            target="client",
+            delegation_id="task",
+            event_id="first",
+            summary="Order tools",
+            offset_ms=10,
+        )
+        live, backend, executed = await self._start(False, ["one"], event)
+        approval = self._input(backend, False, ["one"])
+        backend.model.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ("Ordered", "Sunny")
+            ],
+        )
+        await live._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Check weather",
+                start_ms=21,
+                end_ms=30,
+            ),
+        )
+        await live._on_model_event(
+            DelegationCreatedEvent(
+                target="client",
+                delegation_id="weather",
+                event_id="other",
+                summary="Check weather",
+                offset_ms=31,
+            ),
+        )
+        await live._on_model_event(
+            event.model_copy(update={"event_id": "next", "offset_ms": 35}),
+        )
+        await live.send(approval)
+        async with asyncio.timeout(3):
+            while live._tasks:
+                await asyncio.wait(live._tasks)
+        self.assertEqual(executed, ["one"])
+        result = live.model.send_delegation_result
+        self.assertEqual(
+            [c.args for c in result.await_args_list],
+            [("task", "Ordered"), ("weather", "Sunny")],
+        )
+
     async def test_old_snapshot_cannot_hide_spoken_cancellation(self) -> None:
         """A later task can arrive before the parked task's revision."""
         item = {"role": "user", "item_id": "old", "content": "Write one"}

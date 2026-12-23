@@ -59,20 +59,21 @@ class DelegationContext:
     _last_term: str = ""
     _users: set[str] = field(default_factory=set)
 
-    def owns_speech(
+    def unclaimed_speech(
         self,
         position: int,
-        size: int,
+        delta: str,
         start: int,
         end: int,
-    ) -> bool:
-        """Prefer the snapshot's audio interval over a text match."""
-        if any(lo <= start < end <= hi for lo, hi in self._audio):
-            return True
-        if self._speech_span is None:
-            return False
-        lo, hi = self._speech_span
-        return lo <= position and position + size <= hi
+    ) -> str:
+        """Keep an earlier correction even if a delta spans two tasks."""
+        if self._speech_span:
+            lo, hi = self._speech_span
+            if lo < position + len(delta) <= hi:
+                return delta[: max(0, lo - position)]
+        if any(lo <= start <= end <= hi for lo, hi in self._audio):
+            return ""
+        return delta
 
     def append(
         self,
@@ -81,6 +82,7 @@ class DelegationContext:
         history: dict[str, tuple[int, int | None]],
         *,
         require_input: bool,
+        queued: bool,
         transcript: str,
         cursor: int,
     ) -> bool:
@@ -151,6 +153,14 @@ class DelegationContext:
                 if title_id != self._title or restored:
                     lines.append(_Line("Task", title))
 
+        # A summary can identify the tail even without a snapshot.
+        matched = (
+            title
+            and transcript.endswith(title)
+            and (not users or title_id in users)
+        )
+        if queued and matched:
+            speech = title
         incomplete = incomplete or not users
         terms = [line for line in lines if not line.background]
         if not terms:
@@ -182,7 +192,7 @@ class DelegationContext:
 
         if event.offset_ms is not None:
             self.offset_ms = max(self.offset_ms or 0, event.offset_ms)
-        if not incomplete and title_id in users and transcript.endswith(title):
+        if matched:
             self._speech_span = (cursor - len(title), cursor)
         for key, (digest, end) in accepted.items():
             identities = [key]
@@ -253,14 +263,23 @@ class DelegationContext:
                 key,
                 history.get(fallback, (len(history), None)),
             )
-            newer = end is not None and last is not None and end > last
+            # A later timestamp distinguishes repeated speech only when
+            # there is no stable ID linking it to a previous turn.
+            newer = (
+                (not item_id or key not in history)
+                and end is not None
+                and last is not None
+                and end > last
+            )
             if not item_id and digest in self._users and not newer:
                 continue
-            if require_input and not prior:
+            # Starting a task must not turn old messages into revisions.
+            if not prior:
                 if seen < self.history_start and not newer:
                     continue
                 if (
-                    end is not None
+                    require_input
+                    and end is not None
                     and self.offset_ms is not None
                     and end <= self.offset_ms
                 ):
@@ -272,7 +291,7 @@ class DelegationContext:
         # Earlier turns can belong to other tasks in the same snapshot.
         if latest:
             index, start, end = latest
-            if isinstance(start, int) and end is not None and start < end:
+            if isinstance(start, int) and end is not None and start <= end:
                 self._audio.add((start, end))
             if trim_history:
                 lines[:index] = [

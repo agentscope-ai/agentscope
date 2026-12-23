@@ -46,6 +46,23 @@ def _live_url(base_url: str, model: str) -> str:
     return f"wss://{parsed.netloc}/api-ws/v1/live?{query}"
 
 
+def _snapshot(context: dict) -> dict:
+    """Round snapshot times on the same timeline as transcript deltas."""
+    messages = context.get("messages")
+    if not isinstance(messages, list):
+        return context
+    normalized = []
+    for message in messages:
+        if isinstance(message, dict):
+            message = message.copy()
+            for key in ("audio_start_ms", "audio_end_ms"):
+                value = message.get(key)
+                if isinstance(value, float):
+                    message[key] = round(value)
+        normalized.append(message)
+    return {**context, "messages": normalized}
+
+
 def _delegation(frame: dict) -> me.DelegationCreatedEvent | None:
     """Read top-level Live identifiers and the optional task snapshot."""
     if not frame.get("event_id") or not frame.get("delegation_id"):
@@ -66,8 +83,13 @@ def _delegation(frame: dict) -> me.DelegationCreatedEvent | None:
         delegation_id=frame["delegation_id"],
         offset_ms=round(offset) if offset is not None else None,
         summary=summary,
-        context=frame.get("context") or {},
-        supplements=frame.get("supplements") or [],
+        context=_snapshot(frame.get("context") or {}),
+        supplements=[
+            {**item, "context": _snapshot(item["context"])}
+            if isinstance(item.get("context"), dict)
+            else item
+            for item in frame.get("supplements") or []
+        ],
     )
 
 

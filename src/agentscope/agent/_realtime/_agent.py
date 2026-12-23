@@ -1708,6 +1708,8 @@ class RealtimeAgent:
             _HISTORY_MAX_TEXT_CHARS,
             self._historical_user_items,
             require_input=require_input,
+            queued=bool(self._delegations)
+            and event.delegation_id not in self._delegations,
             transcript=transcript,
             cursor=cursor,
         )
@@ -2452,30 +2454,30 @@ class RealtimeAgent:
         position = self._transcript_end - self._live_transcript_chars
         cursor = since or 0
         for role, delta, start, end in self._live_transcript:
+            # Advance by the original size even when only a prefix remains.
+            origin = position
+            position += len(delta)
             if since is not None and (
-                position + len(delta) <= since
-                or role == "assistant"
-                or any(
-                    owner.owns_speech(position, len(delta), start, end)
-                    for owner in claimed
-                )
+                position <= since or role == "assistant"
             ):
-                position += len(delta)
                 previous = ""
                 continue
             # GPT Live retains pre-reconnect history. Its timestamps
             # belong to the previous session, outside the current clock.
             if (
-                position >= self._session_start
+                origin >= self._session_start
                 and until is not None
                 and max(start, end) > until
             ):
                 if since is not None:
                     break
-                position += len(delta)
                 previous = ""
                 continue
-            position += len(delta)
+            for owner in claimed:
+                delta = owner.unclaimed_speech(origin, delta, start, end)
+            if not delta:
+                previous = ""
+                continue
             cursor = position
             label = "Voice assistant" if role == "assistant" else "User"
             if role == previous and role != "text":

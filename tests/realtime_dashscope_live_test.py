@@ -1127,6 +1127,53 @@ class LiveSupplementTest(_LiveAgentCase):
         await self._settle()
         self.assertEqual(len(self.backends), 2)
 
+    async def test_history_stays_filtered_while_running_and_queued(
+        self,
+    ) -> None:
+        """A new event ID cannot turn a previous order into an update."""
+        old = {
+            "role": "user",
+            "item_id": "u1",
+            "content": "Buy a hat",
+            "audio_end_ms": 9,
+        }
+        snapshot = {"messages": [old]}
+        await self._deliver("1", "A", "Buy a hat", context=snapshot)
+        await self._release_backends(1)
+
+        await self._deliver("2", "B", "Track my order", context=snapshot)
+        await asyncio.wait_for(self.backends[1].started.wait(), 2)
+        await self._deliver("3", "B", "Track my order", context=snapshot)
+        await self._deliver(
+            "retimed",
+            "B",
+            "Track my order",
+            context={"messages": [{**old, "audio_end_ms": 10}]},
+        )
+        item = {"role": "user", "item_id": "u2", "content": "Price"}
+        await self._deliver(
+            "4",
+            "C",
+            context={"messages": [old, item]},
+        )
+        await self._deliver(
+            "5",
+            "C",
+            context={"messages": [old, {**item, "content": "Price in USD"}]},
+        )
+        await self._release_backends(3)
+        self.assertEqual(
+            [
+                [m.get_text_content().split("updates\n")[-1] for m in b.inputs]
+                for b in self.backends
+            ],
+            [
+                ["Task: Buy a hat"],
+                ["Task: Track my order"],
+                ["user: Price\nuser: Price in USD"],
+            ],
+        )
+
     async def test_empty_task_rejects_late_old_snapshot(self) -> None:
         """Receiving another frame cannot turn history into a new intent."""
         item = {"role": "user", "item_id": "u1", "content": "Order 42"}
@@ -1498,6 +1545,98 @@ class LiveEvidenceTest(_LiveAgentCase):
             [c.args for c in self.result.await_args_list],
             [("D", "Done 1"), ("B", "Done 1")],
         )
+
+    async def test_summary_only_claims_just_the_matching_suffix(self) -> None:
+        """A correction and a new request can share a transcript delta."""
+        await self._deliver("1", "A", "Order tools", offset_ms=10)
+        await asyncio.wait_for(self.backends[0].started.wait(), 2)
+        for start, text in [(21, "CancelCheck "), (31, "weather")]:
+            await self.agent._on_model_event(
+                TimelineTranscriptDeltaEvent(
+                    role="user",
+                    delta=text,
+                    start_ms=start,
+                    end_ms=start + 9,
+                ),
+            )
+        await self._deliver("2", "B", "Check weather", offset_ms=41)
+        await self._deliver("3", "A", "Order tools", offset_ms=42)
+        await self._release_backends(2)
+        self.assertEqual(
+            [
+                [m.get_text_content().split("updates\n")[-1] for m in b.inputs]
+                for b in self.backends
+            ],
+            [["Task: Order tools", "User: Cancel"], ["Task: Check weather"]],
+        )
+
+    async def test_point_caption_belongs_to_its_snapshot(self) -> None:
+        """A point timestamp inside a paraphrased turn still has an owner."""
+        await self._deliver("1", "A", "Order tools", offset_ms=10)
+        await asyncio.wait_for(self.backends[0].started.wait(), 2)
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Check weather",
+                start_ms=25,
+                end_ms=25,
+            ),
+        )
+        item = {
+            "role": "user",
+            "content": "Check weather",
+            "audio_start_ms": 21,
+            "audio_end_ms": 30,
+        }
+        await self._deliver(
+            "2",
+            "B",
+            "Get forecast",
+            context={"messages": [item]},
+            offset_ms=31,
+        )
+        await self._deliver("3", "A", "Order tools", offset_ms=35)
+        await self._release_backends(2)
+        self.assertEqual(
+            [c.args for c in self.result.await_args_list],
+            [("A", "Done 1"), ("B", "Done 1")],
+        )
+
+    async def test_fractional_snapshot_boundaries(self) -> None:
+        """Both snapshot sources use the timeline's millisecond precision."""
+        self.model._parse(_READY)
+        item = {
+            "role": "user",
+            "content": "Future request",
+            "audio_start_ms": 20.5,
+            "audio_end_ms": 30.5,
+        }
+        context = {"messages": [item]}
+        frame = {
+            "type": "session.delegation.created",
+            "event_id": "first",
+            "delegation_id": "D",
+            "offset_ms": 10,
+            "context": context,
+            "supplements": [{"summary": "", "context": context}],
+        }
+        event = self.model._parse(frame)
+        assert isinstance(event, DelegationCreatedEvent)
+        await self.agent._on_model_event(event)
+        self.assertEqual(self.backends, [])
+        await self._settle()
+        self.ask.assert_awaited_once()
+        rounded = {
+            "messages": [{**item, "audio_start_ms": 20, "audio_end_ms": 30}],
+        }
+        self.assertEqual(
+            (event.context, event.supplements),
+            (rounded, [{"summary": "", "context": rounded}]),
+        )
+        later = {**frame, "event_id": "next", "offset_ms": 30.5}
+        await self.agent._on_model_event(self.model._parse(later))
+        await self._release_backends(1)
+        self.result.assert_awaited_once_with("D", "Done 1")
 
     async def test_queued_request_and_revision_budget(self) -> None:
         """Fallback yields to both original intent and later corrections."""
