@@ -21,13 +21,17 @@ import re
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from .._cache_base import EmbeddingCacheBase
 from .._embedding_response import EmbeddingResponse
 from .._embedding_usage import EmbeddingUsage
 from .._embedding_base import EmbeddingModelBase
 from ..._logging import logger
+from ..._utils._common import _normalize_media_type
 from ...credential import CredentialBase
+from ...credential._dashscope import DashScopeCredential
+from ...credential._dashscope_endpoints import _dashscope_url
 from ...message import DataBlock, Base64Source, TextBlock, URLSource
 
 #: Model name prefixes that route to the multimodal API.
@@ -140,7 +144,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         credential: CredentialBase,
         model: str,
         dimensions: int | None,
-        parameters: "DashScopeEmbeddingModel.Parameters | None" = None,
+        parameters: "EmbeddingModelBase.Parameters | None" = None,
         embedding_cache: EmbeddingCacheBase | None = None,
         context_size: int = 8192,
         max_retries: int = 3,
@@ -151,7 +155,11 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         Args:
             credential (`CredentialBase`):
                 A :class:`~agentscope.credential.DashScopeCredential`
-                instance providing the API key.
+                instance. The model captures the API key and any explicit
+                ``base_url`` together at initialization for both APIs.
+                Recreate the model to pick up credential changes.
+                A non-None SDK ``base_address`` takes precedence. Endpoint
+                query parameters require DashScope 1.20.13 or later.
             model (`str`):
                 The embedding model name (e.g.
                 ``"text-embedding-v4"`` or
@@ -188,6 +196,12 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         )
         self.supports_multimodal = model.startswith(_MULTIMODAL_PREFIXES)
         self.api_key: str = credential.api_key.get_secret_value()
+        self._credential_base_url = (
+            credential.base_url
+            if isinstance(credential, DashScopeCredential)
+            and "base_url" in credential.model_fields_set
+            else None
+        )
         self.embedding_cache: EmbeddingCacheBase | None = embedding_cache
 
         # Resolve multimodal constraints.
@@ -287,7 +301,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             is_image = False
             is_video = False
             if isinstance(item, DataBlock):
-                media_type = item.source.media_type
+                media_type = _normalize_media_type(item.source.media_type)
                 is_image = media_type.startswith("image/")
                 is_video = media_type.startswith("video/")
 
@@ -339,6 +353,41 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         Returns:
             `EmbeddingResponse`: Embedding vectors and usage info.
         """
+        if kwargs.get("base_address") is None:
+            kwargs.pop("base_address", None)
+        if not self.supports_multimodal:
+            kwargs = self.parameters.model_dump(exclude_none=True) | kwargs
+        if (
+            "base_address" not in kwargs
+            and self._credential_base_url is not None
+        ):
+            kwargs["base_address"] = _dashscope_url(
+                self._credential_base_url,
+                "/api/v1",
+            )
+        address = kwargs.get("base_address")
+        if address and ("?" in address or "#" in address):
+            from dashscope.version import __version__
+
+            # The SDK appends the service path to base_address verbatim.
+            endpoint = urlsplit(address)
+            kwargs["base_address"] = endpoint._replace(
+                query="",
+                fragment="",
+            ).geturl()
+            if endpoint.query:
+                # Older SDKs put extra_url_parameters in the request body.
+                release = re.match(r"1\.20\.(\d+)", __version__)
+                if release and int(release[1]) < 13:
+                    raise ValueError(
+                        "Endpoint query parameters require dashscope>=1.20.13",
+                    )
+                query = parse_qsl(endpoint.query, keep_blank_values=True)
+                extra = kwargs.get("extra_url_parameters") or {}
+                query.extend(
+                    extra.items() if isinstance(extra, dict) else extra,
+                )
+                kwargs["extra_url_parameters"] = query
         if self.supports_multimodal:
             return await self._call_multimodal(inputs, **kwargs)
         return await self._call_text(inputs, **kwargs)
@@ -377,7 +426,6 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             "model": self.model,
             "api_key": self.api_key,
             "dimension": self.dimensions,
-            **self.parameters.model_dump(exclude_none=True),
             **kwargs,
         }
 
@@ -546,7 +594,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         """
 
         source = block.source
-        media_type = source.media_type
+        media_type = _normalize_media_type(source.media_type)
 
         if media_type.startswith("video/"):
             if not isinstance(source, URLSource):

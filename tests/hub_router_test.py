@@ -12,12 +12,13 @@ from urllib.parse import quote
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, call, patch
 
-import fakeredis.aioredis
 import mcp.types as mcp_types
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
 from agentscope.app._router import _workspace as workspace_router
+from agentscope.app._service import WorkspaceService
 from agentscope.app.hub import (
     MCPCard,
     MCPHubBase,
@@ -27,8 +28,6 @@ from agentscope.app.hub import (
     SkillHubBase,
     SkillHubPage,
 )
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient
 from agentscope.workspace import LocalWorkspace
@@ -240,34 +239,12 @@ class FakeSkillHub(SkillHubBase):
         yield _zip_bytes({"SKILL.md": SKILL_MD, "notes.md": "x"})
 
 
-def _fake_backends() -> tuple:
-    """Build a fakeredis-backed storage and message bus."""
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    class _Storage(RedisStorage):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    class _Bus(RedisMessageBus):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    return _Storage(), _Bus()
-
-
 class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
     """Provide a local workspace and an agent/session for route tests."""
 
     _client: TestClient
     _scope: dict[str, str]
+    _workdir: str
 
     def _start_app(self, **options: Any) -> None:
         """Start a fresh app configured with the given create_app options."""
@@ -275,7 +252,8 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
         # manager to the test's lifetime; pylint does not recognise it.
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        storage, bus = _fake_backends()
+        self._workdir = workdir
+        storage, bus = fake_backends(self)
         app = create_app(
             storage=storage,
             message_bus=bus,
@@ -1899,6 +1877,55 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         ).json()
         self.assertEqual([skill["name"] for skill in listed], ["gifgrep"])
 
+    def test_skill_requests_racing_agent_deletion(self) -> None:
+        """Reject late uploads but keep skill deletion idempotent."""
+        resolve = WorkspaceService.resolve
+
+        async def resolve_then_purge(
+            service: WorkspaceService,
+            user_id: str,
+            agent_id: str,
+            session_id: str,
+        ) -> Any:
+            """Delete the agent's skills right after the session check."""
+            workspace = await resolve(service, user_id, agent_id, session_id)
+            await workspace.purge_agent(agent_id=agent_id)
+            return workspace
+
+        content = SKILL_MD.encode("utf-8")
+        with patch.object(WorkspaceService, "resolve", resolve_then_purge):
+            response = self._client.post(
+                "/workspace/skill/upload",
+                params=self._scope,
+                headers=HEADERS,
+                data={
+                    "manifest": json.dumps(
+                        {
+                            "entries": [
+                                {
+                                    "path": "pack/SKILL.md",
+                                    "size": len(content),
+                                },
+                            ],
+                        },
+                    ),
+                },
+                files=[("files", ("SKILL.md", content, "text/markdown"))],
+            )
+            removed = self._client.delete(
+                "/workspace/skill/gifgrep",
+                params=self._scope,
+                headers=HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual((removed.status_code, removed.content), (204, b""))
+        agent_id = self._scope["agent_id"]
+        self.assertEqual(
+            list(Path(self._workdir).glob(f"**/skills/{agent_id}")),
+            [],
+        )
+
     def test_workspace_skill_library_install_still_works(self) -> None:
         """Installing a library skill still downloads its archive."""
         skill_id = self._install_skill("gifgrep").json()["id"]
@@ -2053,7 +2080,7 @@ class HubRegistrationTest(IsolatedAsyncioTestCase):
 
     def test_rejects_duplicate_hub_ids(self) -> None:
         """Two hubs sharing an id could not be told apart in the routes."""
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError) as ctx:
                 create_app(

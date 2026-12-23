@@ -24,7 +24,12 @@ from agentscope.model import (
     StructuredResponse,
 )
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
-from agentscope.exception import ContentBlockedError, StructuredOutputError
+from agentscope.event import ReplyEndEvent, ToolResultEndEvent
+from agentscope.exception import (
+    ContentBlockedError,
+    ModelGenerationError,
+    StructuredOutputError,
+)
 from agentscope.state import AgentState
 from agentscope.message import (
     UserMsg,
@@ -1870,8 +1875,9 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         )
         self.assertListEqual(model.recorded_structured_messages, [])
 
-    async def test_compression_tool_keeps_its_call_result_pair(self) -> None:
-        """Compression invoked during acting preserves its own tool call."""
+    @staticmethod
+    def _make_compression_tool_agent() -> Agent:
+        """Request compression during acting, below the automatic threshold."""
         model = RecordingStructuredMockModel(context_size=500, stream=False)
         model.set_structured_response(
             StructuredResponse(
@@ -1902,7 +1908,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
-        agent = Agent(
+        return Agent(
             name="Friday",
             system_prompt="You are helpful.",
             model=model,
@@ -1925,6 +1931,68 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
 
+    async def test_compression_tool_propagates_failure(self) -> None:
+        """A failed summary must stop the reply before another model call."""
+        for error in (
+            ModelGenerationError(
+                "pending",
+                provider="openai",
+                reason="in_progress",
+                fallback_allowed=False,
+            ),
+            ModelGenerationError(
+                "partial",
+                provider="openai",
+                reason="server_error",
+                retryable=True,
+                partial_output=True,
+            ),
+            ContentBlockedError("blocked", requires_review=True),
+        ):
+            agent = self._make_compression_tool_agent()
+            events = []
+            with self.subTest(error=str(error)), patch.object(
+                agent.model,
+                "_call_api_with_structured_output",
+                new=AsyncMock(side_effect=error),
+            ) as summary:
+                with self.assertRaises(type(error)) as caught:
+                    async for event in agent.reply_stream(
+                        UserMsg("User", "continue"),
+                    ):
+                        events.append(event)
+                self.assertIs(caught.exception, error)
+                summary.assert_awaited_once()
+                self.assertEqual(agent.model.cnt, 1)
+                self.assertEqual(
+                    [
+                        (event.tool_call_id, event.state)
+                        for event in events
+                        if isinstance(event, ToolResultEndEvent)
+                    ],
+                    [("compress-1", ToolResultState.INTERRUPTED)],
+                )
+                self.assertEqual(
+                    [
+                        event.finished_reason
+                        for event in events
+                        if isinstance(event, ReplyEndEvent)
+                    ],
+                    ["error"],
+                )
+                self.assertEqual(
+                    [
+                        (block.id, block.state)
+                        for msg in agent.state.context
+                        for block in msg.content
+                        if isinstance(block, ToolResultBlock)
+                    ],
+                    [("compress-1", ToolResultState.INTERRUPTED)],
+                )
+
+    async def test_compression_tool_keeps_its_call_result_pair(self) -> None:
+        """Compression invoked during acting preserves its own tool call."""
+        agent = self._make_compression_tool_agent()
         result = await agent.reply(UserMsg("User", "continue"))
 
         self.assertEqual(result.get_text_content(), "done")
@@ -2965,6 +3033,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         """Summary failures fall back to lossy context truncation."""
         agent, _ = _make_failing_compression_agent()
         expected_state = agent.state.model_copy(deep=True)
+        expected_state.retain_authorization(expected_state.context[:1])
         expected_state.context = expected_state.context[1:]
         expected_state.summary = (
             "<system-info>Some earlier messages were truncated for limited "
@@ -2974,6 +3043,87 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         await agent.compress_context()
 
         self.assertEqual(agent.state, expected_state)
+
+    async def test_no_replay_or_truncation_on_stop(self) -> None:
+        """Never discard history on interruption or a non-replayable error."""
+        cases = (
+            ("pending", ModelGenerationError),
+            ("partial", ModelGenerationError),
+            ("filtered", StructuredOutputError),
+            ("cancelled", asyncio.CancelledError),
+        )
+        for (case, expected), overflow, via_tool in product(
+            cases,
+            (False, True),
+            (False, True),
+        ):
+            agent, model = _make_failing_compression_agent()
+            before = agent.state.model_copy(deep=True)
+            schema = agent.context_config.summary_schema
+            raw = ChatResponse(
+                content=[
+                    ToolCallBlock(
+                        id="t",
+                        name="generate_structured_output",
+                        input=json.dumps(
+                            dict.fromkeys(schema["required"], "summary"),
+                        ),
+                    ),
+                ],
+                is_last=True,
+                finished_reason=FinishedReason.CONTENT_FILTER
+                if case == "filtered"
+                else FinishedReason.INTERRUPTED,
+            )
+            error = ModelGenerationError(
+                case,
+                provider="openai",
+                reason="in_progress" if case == "pending" else "server_error",
+                partial_output=case == "partial",
+                retryable=case == "partial",
+                fallback_allowed=case != "pending",
+            )
+            model.stream = False
+            with (
+                self.subTest(
+                    overflow=overflow,
+                    case=case,
+                    tool=via_tool,
+                ),
+                patch.object(
+                    model,
+                    "count_tokens",
+                    new=AsyncMock(return_value=200 if overflow else 95),
+                ),
+                patch.object(
+                    agent,
+                    "_split_context_for_compression",
+                    new=AsyncMock(
+                        return_value=(before.context[:1], before.context[1:]),
+                    ),
+                ),
+                patch.object(
+                    type(model),
+                    "_call_api_with_structured_output",
+                    ChatModelBase._call_api_with_structured_output,
+                ),
+                patch.object(
+                    model,
+                    "_call_api",
+                    new=AsyncMock(
+                        side_effect=error
+                        if expected is ModelGenerationError
+                        else None,
+                        return_value=raw,
+                    ),
+                ) as call,
+            ):
+                with self.assertRaises(expected):
+                    if via_tool:
+                        await agent._compress_context_tool()
+                    else:
+                        await agent.compress_context()
+                self.assertEqual((call.await_count, agent.state), (1, before))
 
     async def test_content_block_stops_compression(self) -> None:
         """Stop errors survive every compression entry and failure path."""
@@ -3137,6 +3287,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         )
         expected_state = agent.state.model_copy(deep=True)
         expected_state.context = []
+        expected_state.retain_authorization(agent.state.context)
 
         await agent.compress_context()
 

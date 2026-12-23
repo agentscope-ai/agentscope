@@ -38,6 +38,7 @@ from ..storage import MCPRecord, StorageBase
 from ...mcp import MCPClient
 from ...mcp._config import DEFAULT_HTTP_TIMEOUT
 from ...skill import Skill
+from ...workspace import AgentPurgedError
 from ...workspace._base import (
     MCPConcurrentMutationError,
     MCPPersistenceError,
@@ -148,7 +149,7 @@ async def list_mcps(
             else:
                 raw_tools = await client.list_raw_tools()
             summaries = client.summarize_tools(raw_tools)
-            if include_disabled:
+            if include_disabled and not read_only:
                 await workspace.remember_mcp_catalog(
                     client,
                     summaries,
@@ -617,9 +618,8 @@ async def remove_skill(
     )
     try:
         await workspace.remove_skill(skill_name, agent_id=agent_id)
-    except KeyError:
-        # ``LocalWorkspace`` already treats a missing skill as a no-op.
-        # Keep DELETE idempotent for the other workspace implementations.
+    except (KeyError, AgentPurgedError):
+        # A missing skill or an already purged partition needs no removal.
         return
 
 

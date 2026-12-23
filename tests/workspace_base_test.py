@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Test cases for the shared workspace skill installers."""
+import asyncio
 import io
 import os
 import sys
 import tarfile
 import tempfile
 from collections.abc import AsyncIterator
+from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from agentscope.tool import LocalBackend
-from agentscope.workspace import WorkspaceBase
+from agentscope.workspace import AgentPurgedError, WorkspaceBase
 
 
 class _BareWorkspace(WorkspaceBase):  # pylint: disable=abstract-method
@@ -112,6 +115,93 @@ class TestWorkspaceBaseSkillInstall(IsolatedAsyncioTestCase):
                 await workspace.add_skill_archive(stream(), "tar", "demo")
 
             self.assertEqual(await workspace.list_skills(), [])
+
+    async def test_installs_for_a_purged_agent_are_refused(self) -> None:
+        """Both shared installers recheck the purge under the skill lock.
+
+        ``_BareWorkspace`` equips without the purge check, which stands in
+        for an install that equipped just before the agent was purged.
+        """
+        valid = "---\nname: demo\ndescription: d\n---\n\nBody.\n"
+        with tempfile.TemporaryDirectory() as workdir:
+            with tempfile.TemporaryDirectory() as src:
+                skill_dir = self._write_skill(src, valid)
+                buffer = io.BytesIO()
+                with tarfile.open(fileobj=buffer, mode="w") as archive:
+                    data = valid.encode()
+                    info = tarfile.TarInfo("demo/SKILL.md")
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+
+                async def stream() -> AsyncIterator[bytes]:
+                    """Yield the archive in one chunk."""
+                    yield buffer.getvalue()
+
+                workspace = _BareWorkspace(workdir)
+                await workspace.purge_agent(agent_id="A")
+
+                with self.assertRaises(AgentPurgedError):
+                    await workspace.add_skill(skill_dir, agent_id="A")
+                with self.assertRaises(AgentPurgedError):
+                    await workspace.add_skill_archive(
+                        stream(),
+                        "tar",
+                        "demo",
+                        agent_id="A",
+                    )
+
+                partition = workspace._skill_partition("A")
+                self.assertEqual(os.listdir(partition), [])
+
+    async def test_equip_does_not_recreate_a_purged_partition(self) -> None:
+        """The shared equip step serialises with the purge and refuses it.
+
+        A purge issued while the equip shim runs waits for it and then
+        deletes what it created; later calls do not equip again.
+        """
+        with tempfile.TemporaryDirectory() as workdir:
+            workspace = _SeededWorkspace(workdir)
+            partition = workspace._skill_partition("A")
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            exec_shell = workspace._backend.exec_shell
+
+            async def gated_exec(command: list[str], **kwargs: Any) -> Any:
+                """Hold the equip shim until the test releases it."""
+                if partition in command:
+                    entered.set()
+                    await release.wait()
+                return await exec_shell(command, **kwargs)
+
+            with patch.object(workspace._backend, "exec_shell", gated_exec):
+                listing = asyncio.create_task(
+                    workspace.list_skills(agent_id="A"),
+                )
+                purge = None
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    purge = asyncio.create_task(
+                        workspace.purge_agent(agent_id="A"),
+                    )
+                    # Give an unsynchronised purge time to finish first.
+                    await asyncio.wait({purge}, timeout=0.2)
+                finally:
+                    release.set()
+                    await asyncio.wait_for(listing, 5)
+                    if purge is not None:
+                        await asyncio.wait_for(purge, 5)
+
+            self.assertFalse(os.path.exists(partition))
+            self.assertEqual(await workspace.list_skills(agent_id="A"), [])
+            self.assertFalse(os.path.exists(partition))
+
+
+class _SeededWorkspace(_BareWorkspace):  # pylint: disable=abstract-method
+    """A bare workspace that equips partitions the shared way."""
+
+    async def _equip_partition(self, agent_id: str | None) -> str:
+        """Use the shared equip step instead of the bare shortcut."""
+        return await WorkspaceBase._equip_partition(self, agent_id)
 
 
 class TestWorkspaceBaseSkillSeed(IsolatedAsyncioTestCase):
