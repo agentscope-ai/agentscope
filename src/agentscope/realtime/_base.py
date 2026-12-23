@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The realtime model base class."""
+import asyncio
 import inspect
 from abc import ABC, abstractmethod
 from enum import StrEnum
@@ -26,7 +27,7 @@ class InteractionMode(StrEnum):
 
 
 class RealtimeModelBase(ABC):
-    """A bidirectional realtime model: audio in, audio and tool calls out.
+    """A realtime model with audio, optional images and tool calls.
 
     Facts live in three places: class attributes for what the adapter
     implements, the model card for what the model is, and properties for
@@ -47,6 +48,15 @@ class RealtimeModelBase(ABC):
 
     supports_text_input: bool = False
     """Whether a text turn can be injected mid-session."""
+
+    supports_image_input: bool = False
+    """Whether this adapter and model accept image snapshots."""
+
+    image_commit_sent: asyncio.Event | None = None
+    """For a joint commit, set once audio can enter the next buffer."""
+
+    input_buffer_generation: int = 0
+    """Increment when a new input buffer invalidates queued snapshots."""
 
     supports_history_replay: bool = False
     """Whether completed messages can seed a newly opened session."""
@@ -202,6 +212,28 @@ class RealtimeModelBase(ABC):
     @abstractmethod
     async def push_audio(self, pcm: bytes) -> None:
         """Feed user audio: PCM16 mono at :attr:`input_sample_rate`."""
+
+    @property
+    def image_input_delay(self) -> float | None:
+        """Seconds until the next image, or None until audio arrives."""
+        return 0.0
+
+    async def push_image(
+        self,
+        data: bytes,
+        media_type: str = "image/jpeg",
+    ) -> None:
+        """Append an image without committing a turn or seeking a reply.
+
+        Args:
+            data (`bytes`):
+                Image file bytes, without Base64 encoding.
+            media_type (`str`, optional):
+                MIME type of the image. Defaults to `image/jpeg`.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support image input.",
+        )
 
     @abstractmethod
     async def push_text(self, text: str) -> None:

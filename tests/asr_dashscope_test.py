@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, call as expected_call, patch
 
+from requests.exceptions import ReadTimeout
 from websockets.asyncio.server import ServerConnection, serve
 
 from agentscope.asr import (
@@ -281,6 +282,18 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
                         ),
                     ],
                 )
+
+    async def test_preserves_transport_errors(self) -> None:
+        """Direct callers can still handle the original transport error."""
+        model = DashScopeASRModel(DashScopeCredential(api_key="test-key"))
+        error = ReadTimeout("timeout")
+        with patch(
+            "dashscope.MultiModalConversation.call",
+            side_effect=error,
+        ):
+            with self.assertRaises(ReadTimeout) as raised:
+                await model.transcribe(b"audio")
+        self.assertIs(raised.exception, error)
 
     async def test_surfaces_provider_error(self) -> None:
         """Raise a useful error when the provider rejects the request."""

@@ -29,7 +29,7 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             model="MiniMax-M3",
             stream=False,
         )
-        response = MagicMock(id="msg-1", content=[])
+        response = MagicMock(id="msg-1", content=[], stop_reason="end_turn")
         response.usage = MagicMock(input_tokens=1, output_tokens=1)
         model.client = MagicMock()
         mock_create = AsyncMock(return_value=response)
@@ -64,7 +64,7 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             model="MiniMax-M3",
             stream=False,
         )
-        response = MagicMock(id="msg-1", content=[])
+        response = MagicMock(id="msg-1", content=[], stop_reason="end_turn")
         response.usage = MagicMock(input_tokens=1, output_tokens=1)
         model.client = MagicMock()
         model.client.messages.create = AsyncMock(return_value=response)
