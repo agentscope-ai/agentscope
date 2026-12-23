@@ -226,7 +226,10 @@ class RealtimeAgent:
                 next user input if the provider closes it.
             toolkit (`Toolkit | None`, optional):
                 Tools the model may call. Executed here, with permission
-                checks against ``state.permission_context``.
+                checks against ``state.permission_context``. A successful
+                single action can set ``metadata={"realtime_end_reply": True}``
+                on its result to finish the reply without a spoken follow-up
+                if the adapter declares ``requires_explicit_tool_followup``.
             state (`AgentState | None`, optional):
                 Conversation history, permission rules and tool context.
                 A new one is created if omitted.
@@ -2777,6 +2780,7 @@ class RealtimeAgent:
     ) -> None:
         """Execute tools serially, optionally requesting a follow-up."""
         try:
+            end_reply = False
             work = self._background_tools.get(reply_id)
             lock = work.lock if work is not None else nullcontext()
             async with lock:
@@ -2793,7 +2797,7 @@ class RealtimeAgent:
                             state=ToolResultState.INTERRUPTED,
                         )
                         continue
-                    await self._run_tool(reply_id, call)
+                    end_reply = await self._run_tool(reply_id, call)
             # Unless the user cut the reply short while the tools ran.
             async with self._barge_lock:
                 if (
@@ -2801,7 +2805,16 @@ class RealtimeAgent:
                     and not self._closing
                     and self._reply_id == reply_id
                 ):
-                    await self.model.request_response()
+                    if (
+                        end_reply
+                        and len(calls) == 1
+                        and len(self._reply_item_ids) == 1
+                        and work is None
+                        and self.model.requires_explicit_tool_followup
+                    ):
+                        self._finish_reply(ReplyFinishedReason.COMPLETED)
+                    else:
+                        await self.model.request_response()
         except Exception:  # noqa: BLE001
             logger.exception("RealtimeAgent: tool execution failed")
             async with self._barge_lock:
@@ -2836,8 +2849,8 @@ class RealtimeAgent:
         return instructions
 
     # pylint: disable-next=too-many-statements
-    async def _run_tool(self, reply_id: str, call: ToolCallBlock) -> None:
-        """Check permission for one call, run it, and report the result."""
+    async def _run_tool(self, reply_id: str, call: ToolCallBlock) -> bool:
+        """Report the result and return whether it requests completion."""
         assert self.toolkit is not None
         self._emit(
             ToolCallStartEvent(
@@ -2861,7 +2874,7 @@ class RealtimeAgent:
             tool, tool_input = await self._resolve_tool_call(call)
         except Exception as exc:  # noqa: BLE001
             await self._report_tool(reply_id, call, str(exc))
-            return
+            return False
 
         identity = tool.approval_identity()
         rechecks: list[ApprovalRecheck] = []
@@ -2894,7 +2907,7 @@ class RealtimeAgent:
                 "Reply interrupted before tool execution.",
                 state=ToolResultState.INTERRUPTED,
             )
-            return
+            return False
         if (
             self._reply_id != reply_id
             or decision.behavior == PermissionBehavior.DENY
@@ -2907,7 +2920,7 @@ class RealtimeAgent:
                 else decision.message,
                 state=ToolResultState.DENIED,
             )
-            return
+            return False
 
         source = call.model_copy(deep=True)
         confirmed = False
@@ -3018,7 +3031,7 @@ class RealtimeAgent:
             return bound
 
         while True:
-            output, result_state = await self._collect_tool_output(
+            output, result_state, end_reply = await self._collect_tool_output(
                 reply_id,
                 source,
                 start,
@@ -3039,7 +3052,7 @@ class RealtimeAgent:
                     interrupted,
                     state=ToolResultState.INTERRUPTED,
                 )
-                return
+                return False
             if not result:
                 denial = f'Tool "{requested_name}" denied by user.'
                 break
@@ -3082,13 +3095,16 @@ class RealtimeAgent:
             else:
                 basis = None
 
+        if denial:
+            result_state = ToolResultState.DENIED
         await self._report_tool(
             reply_id,
             call,
             denial or output,
-            state=ToolResultState.DENIED if denial else result_state,
+            state=result_state,
             started=started,
         )
+        return end_reply and result_state == ToolResultState.SUCCESS
 
     async def _resolve_tool_call(
         self,
@@ -3113,7 +3129,7 @@ class RealtimeAgent:
         start: Callable[[], None],
         authorize: Callable[[ToolBase, dict], Awaitable[ToolBase | bool]],
         edit_input: Callable[[ToolBase, dict], dict | None] | None,
-    ) -> tuple[str, ToolResultState]:
+    ) -> tuple[str, ToolResultState, bool]:
         """Stream one dispatch attempt and collect its provider response."""
         assert self.toolkit is not None
         streamed = False
@@ -3135,13 +3151,18 @@ class RealtimeAgent:
                     return (
                         "".join(texts) or "Tool executed successfully.",
                         chunk.state,
+                        chunk.metadata.get("realtime_end_reply") is True,
                     )
                 streamed = True
         except Exception:  # noqa: BLE001
             logger.exception("RealtimeAgent: tool %s failed", call.name)
-            return f"Error executing tool {call.name}.", ToolResultState.ERROR
+            return (
+                f"Error executing tool {call.name}.",
+                ToolResultState.ERROR,
+                False,
+            )
         # A parked or denied dispatch has no tool output.
-        return "", ToolResultState.SUCCESS
+        return "", ToolResultState.SUCCESS, False
 
     def _emit_tool_delta(self, reply_id: str, call_id: str, text: str) -> None:
         """Emit one fragment of tool output."""
