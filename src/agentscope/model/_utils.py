@@ -10,6 +10,7 @@ from ._model_response import ChatResponse, FinishedReason
 from ._model_usage import ChatUsage
 from .._logging import logger
 from .._utils._audio import _finalize_streaming_wav
+from ..exception import ModelGenerationError
 from ..message import (
     Base64Source,
     DataBlock,
@@ -24,41 +25,55 @@ from ..message import (
 # no name; it is replaced as soon as a delta supplies the real one.
 _UNKNOWN_TOOL_NAME = "unknown"
 
-_CHAT_TERMINAL_REASONS = (
-    "stop",
-    "length",
-    "tool_calls",
-    "content_filter",
-    "function_call",
-    "sensitive",
-)
+
+def _chat_choice(response: Any) -> Any:
+    """Select the same candidate in streaming and non-streaming mode."""
+    return next(
+        (
+            choice
+            for choice in getattr(response, "choices", None) or []
+            if getattr(choice, "index", 0) == 0
+        ),
+        None,
+    )
 
 
-def _chat_finish_reason(choices: list) -> FinishedReason:
-    """Normalize the finish reason of the selected chat choice."""
-    reason = getattr(choices[0], "finish_reason", None) if choices else None
+def _chat_finish_reason(
+    choice: Any,
+    provider: str,
+    request_id: str | None,
+) -> FinishedReason:
+    """Validate a terminal choice before accepting any tool arguments."""
+    reason = getattr(choice, "finish_reason", None)
+    if reason in ("stop", "tool_calls", "function_call"):
+        return FinishedReason.COMPLETED
     if reason in ("content_filter", "sensitive"):
         return FinishedReason.CONTENT_FILTER
     if reason == "length":
         return FinishedReason.LENGTH
-    return FinishedReason.COMPLETED
+    detail = reason or "missing finish_reason"
+    if choice is None:
+        detail = "missing choice zero"
+    raise ModelGenerationError(
+        f"{provider} generation failed: {detail}.",
+        provider=provider,
+        reason=reason,
+        request_id=request_id,
+        retryable=reason == "insufficient_system_resource",
+        fallback_allowed=reason not in ("queued", "in_progress"),
+    )
 
 
 async def _iter_chat_choices(
     stream: AsyncIterator[Any],
-) -> AsyncIterator[tuple[Any, Any | None]]:
+) -> AsyncIterator[tuple[Any, Any | None, bool]]:
     """Read choice zero to its terminal chunk and retain trailing usage."""
     finished = False
     async for chunk in stream:
-        choice = next(
-            (c for c in chunk.choices if getattr(c, "index", 0) == 0),
-            None,
-        )
-        if choice is None or finished:
-            yield chunk, None
-            continue
-        finished = choice.finish_reason in _CHAT_TERMINAL_REASONS
-        yield chunk, choice
+        choice = None if finished else _chat_choice(chunk)
+        if choice is not None:
+            finished = getattr(choice, "finish_reason", None) not in (None, "")
+        yield chunk, choice, finished
 
     # The SDK consumes [DONE] and also stops iterating on transport EOF.
     if not finished:

@@ -38,6 +38,7 @@ from ..storage import MCPRecord, StorageBase
 from ...mcp import MCPClient
 from ...mcp._config import DEFAULT_HTTP_TIMEOUT
 from ...skill import Skill
+from ...workspace import AgentPurgedError
 from ...workspace._base import (
     MCPConcurrentMutationError,
     MCPPersistenceError,
@@ -54,6 +55,7 @@ from ._schema import (
     DirectoryListing,
     DownloadTokenResponse,
     MCPClientStatus,
+    SetMCPEnabledRequest,
     ToolInfo,
     UpdateMCPToolRequest,
 )
@@ -89,22 +91,43 @@ async def list_mcps(
     agent_id: str = Query(...),
     session_id: str = Query(...),
     include_disabled: bool = Query(False),
+    declarations_only: bool = Query(False),
     user_id: str = Depends(get_current_user_id),
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> list[MCPClientStatus]:
-    """Return all MCP clients with live tool list and health status."""
+    """List session MCPs with a cached snapshot or live discovery."""
     workspace = await workspace_service.resolve(
         user_id,
         agent_id,
         session_id,
     )
-    clients = await workspace.list_mcps(
-        agent_id=agent_id,
-        session_id=session_id,
-    )
+    scope = {"agent_id": agent_id, "session_id": session_id}
 
-    async def _collect(client: MCPClient) -> MCPClientStatus:
+    async def _collect(
+        client: MCPClient,
+        connection_error: Exception | None = None,
+    ) -> MCPClientStatus:
         base = client.model_dump()
+        if connection_error is not None:
+            return MCPClientStatus(
+                **base,
+                error=_describe_exception(connection_error),
+            )
+        if declarations_only or not client.enabled:
+            catalog = workspace.get_mcp_catalog(client.name, **scope)
+            return MCPClientStatus(
+                **base,
+                tools=[
+                    ToolInfo(
+                        **tool.model_dump(),
+                        enabled=client.is_tool_selected(tool.raw_name),
+                    )
+                    for tool in catalog or []
+                ],
+                is_healthy=None if declarations_only else False,
+                tool_catalog_read_only=True,
+                tool_catalog_available=catalog is not None,
+            )
         try:
             read_only = False
             if include_disabled:
@@ -125,21 +148,26 @@ async def list_mcps(
                     read_only = True
             else:
                 raw_tools = await client.list_raw_tools()
-            tools = [
-                ToolInfo(
-                    name=client.get_model_tool_name(tool.name),
-                    raw_name=tool.name,
-                    description=tool.description or "",
-                    input_schema=tool.input_schema,
-                    enabled=client.is_tool_enabled(tool.name),
+            summaries = client.summarize_tools(raw_tools)
+            if include_disabled and not read_only:
+                await workspace.remember_mcp_catalog(
+                    client,
+                    summaries,
+                    **scope,
                 )
-                for tool in raw_tools
-            ]
             return MCPClientStatus(
                 **base,
                 is_healthy=True,
-                tools=tools,
+                tools=[
+                    ToolInfo(
+                        **summary.model_dump(),
+                        input_schema=tool.input_schema,
+                        enabled=client.is_tool_enabled(tool.name),
+                    )
+                    for tool, summary in zip(raw_tools, summaries)
+                ],
                 tool_catalog_read_only=read_only,
+                tool_catalog_available=True,
             )
         except Exception as e:
             return MCPClientStatus(
@@ -148,9 +176,62 @@ async def list_mcps(
                 error=_describe_exception(e),
             )
 
-    return list(
-        await asyncio.gather(*[_collect(client) for client in clients]),
-    )
+    if declarations_only:
+        return [
+            await _collect(spec)
+            for spec in workspace.list_mcp_specs(**scope)
+            if include_disabled or spec.enabled
+        ]
+    if include_disabled:
+        try:
+            rows = await workspace.list_mcp_status_clients(
+                **scope,
+                fallback_timeout=DEFAULT_HTTP_TIMEOUT,
+            )
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        requests = (_collect(client, error) for client, error in rows)
+    else:
+        clients = await workspace.list_mcps(**scope)
+        requests = (_collect(client) for client in clients)
+
+    return list(await asyncio.gather(*requests))
+
+
+@workspace_router.patch(
+    "/mcp/{mcp_name}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def set_mcp_enabled(
+    mcp_name: str,
+    body: SetMCPEnabledRequest,
+    agent_id: str = Query(...),
+    session_id: str = Query(...),
+    user_id: str = Depends(get_current_user_id),
+    workspace_service: WorkspaceService = Depends(get_workspace_service),
+) -> None:
+    """Update the session declaration even when the server is offline."""
+    workspace = await workspace_service.resolve(user_id, agent_id, session_id)
+    try:
+        await workspace.set_mcp_enabled(
+            mcp_name,
+            body.enabled,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+    except KeyError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MCP {mcp_name!r} is not configured in this session.",
+        ) from e
+    except MCPPersistenceError as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist the MCP server state.",
+        ) from e
 
 
 @workspace_router.patch(
@@ -189,6 +270,17 @@ async def set_mcp_tool_enabled(
                 DEFAULT_HTTP_TIMEOUT,
             ):
                 tools = await client.list_all_raw_tools()
+            await workspace.remember_mcp_catalog(
+                client,
+                client.summarize_tools(tools),
+                agent_id=agent_id,
+                session_id=session_id,
+            )
+    except MCPConcurrentMutationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        ) from e
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -314,7 +406,7 @@ async def add_mcps_from_library(
     )
     present = {
         client.name
-        for client in await workspace.list_mcps(
+        for client in workspace.list_mcp_specs(
             agent_id=agent_id,
             session_id=session_id,
         )
@@ -526,9 +618,8 @@ async def remove_skill(
     )
     try:
         await workspace.remove_skill(skill_name, agent_id=agent_id)
-    except KeyError:
-        # ``LocalWorkspace`` already treats a missing skill as a no-op.
-        # Keep DELETE idempotent for the other workspace implementations.
+    except (KeyError, AgentPurgedError):
+        # A missing skill or an already purged partition needs no removal.
         return
 
 

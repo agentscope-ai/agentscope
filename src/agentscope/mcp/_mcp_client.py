@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Unified MCP client implementation for AgentScope."""
 import asyncio
+import hashlib
+import json
 import math
 import re
 from contextlib import (
@@ -8,7 +10,7 @@ from contextlib import (
     AsyncExitStack,
     asynccontextmanager,
 )
-from typing import Any, AsyncGenerator, ClassVar, TYPE_CHECKING
+from typing import Any, AsyncGenerator, Callable, ClassVar, TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import anyio
@@ -22,8 +24,14 @@ from mcp.client.streamable_http import (
 )
 from pydantic import Field, BaseModel, PrivateAttr
 
-from ._config import DEFAULT_HTTP_TIMEOUT, StdioMCPConfig, HttpMCPConfig
+from ._config import (
+    DEFAULT_HTTP_TIMEOUT,
+    HttpMCPConfig,
+    MCPToolSummary,
+    StdioMCPConfig,
+)
 from ._utils import build_mcp_tool_name
+from ._stateful_http import StatefulToolHTTPClient
 from .._logging import logger
 
 if TYPE_CHECKING:
@@ -33,8 +41,45 @@ else:
     ToolBase = Any
 
 
+def _cleanup_timeout(timeout: float | None) -> float:
+    """Keep cleanup finite even when HTTP requests have no deadline."""
+    if timeout is None or not math.isfinite(timeout):
+        return DEFAULT_HTTP_TIMEOUT
+    return timeout
+
+
 class _HTTPSessionCleanupTimeout(TimeoutError):
     """A DELETE timeout, chained from any operation that triggered teardown."""
+
+
+class _StatelessToolConnection:  # pylint: disable=protected-access
+    """A live stateless factory that can freeze one approved connection."""
+
+    def __init__(self, client: "MCPClient") -> None:
+        self.client = client
+
+    def __call__(self) -> AbstractAsyncContextManager[Any]:
+        return self.client._get_client_gen()
+
+    def service_scope(self) -> bytes:
+        """Identify the current endpoint and credentials for approval."""
+        return self.client._approval_scope()
+
+    def bind(self) -> Callable[[], SDKClient]:
+        """Keep this invocation isolated from later URL and header changes."""
+        client = self.client
+        assert isinstance(client.mcp_config, HttpMCPConfig)
+        config = client.mcp_config.model_copy(deep=True)
+        headers = dict(client._runtime_headers)
+
+        def connect() -> SDKClient:
+            return SDKClient(
+                client._create_http_client(config, headers),
+                mode="auto",
+                message_handler=client._handle_server_message,
+            )
+
+        return connect
 
 
 class MCPClient(BaseModel):
@@ -119,6 +164,9 @@ class MCPClient(BaseModel):
         description="The MCP server configuration.",
     )
 
+    enabled: bool = True
+    """Whether this server is available for discovery and new tool calls."""
+
     enable_tools: list[str] | None = None
     """The tools enabled in this MCP, which will be returned in the
     `list_tools` function. If `None`, all tools from the MCP server will be
@@ -168,6 +216,11 @@ class MCPClient(BaseModel):
     _http_client: httpx2.AsyncClient | None = PrivateAttr(default=None)
     _static_headers: httpx2.Headers | None = PrivateAttr(default=None)
     _runtime_headers: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @property
+    def registration_pending(self) -> bool:
+        """Whether an unacknowledged remote registration needs recovery."""
+        return False
 
     @property
     def is_connected(self) -> bool:
@@ -272,17 +325,21 @@ class MCPClient(BaseModel):
 
     def _create_http_client(
         self,
+        config: HttpMCPConfig | None = None,
+        headers: dict[str, str] | None = None,
     ) -> AbstractAsyncContextManager[Any]:
         """Create an HTTP MCP transport (SSE or Streamable HTTP)."""
-        config = self.mcp_config
-        if self._is_sse:
+        if config is None:
+            assert isinstance(self.mcp_config, HttpMCPConfig)
+            config = self.mcp_config
+        if self._is_sse_url(config.url):
             return sse_client(
                 url=config.url,
                 headers=config.headers,
                 timeout=config.timeout,
             )
 
-        return self._create_streamable_http_client()
+        return self._create_streamable_http_client(config, headers)
 
     @property
     def _is_sse(self) -> bool:
@@ -290,30 +347,41 @@ class MCPClient(BaseModel):
         the path is inspected, so a query string (``/sse?key=...``) still
         resolves to SSE rather than falling through to streamable HTTP.
         """
-        path = urlsplit(self.mcp_config.url).path
+        return self._is_sse_url(self.mcp_config.url)
+
+    @staticmethod
+    def _is_sse_url(url: str) -> bool:
+        path = urlsplit(url).path
         return path.endswith("/sse") or path.endswith("/messages/")
 
     @asynccontextmanager
     async def _create_streamable_http_client(
         self,
+        config: HttpMCPConfig,
+        headers: dict[str, str] | None,
     ) -> AsyncGenerator[Any, None]:
         """Create an owned HTTP client that runtime headers can update."""
-        config = self.mcp_config
-        timeout = config.timeout
-        cleanup_timeout = (
-            timeout
-            if timeout is not None and math.isfinite(timeout)
-            else DEFAULT_HTTP_TIMEOUT
-        )
-        # Use the SDK factory to keep the transport's own client defaults
-        client = create_mcp_http_client(
-            headers=config.headers,
-            timeout=httpx2.Timeout(timeout) if timeout is not None else None,
-        )
+        cleanup_timeout = _cleanup_timeout(config.timeout)
+        if self.is_stateful:
+            client = StatefulToolHTTPClient(
+                config,
+                self._runtime_headers_generation,
+            )
+        else:
+            client = create_mcp_http_client(
+                headers=config.headers,
+                timeout=(
+                    httpx2.Timeout(config.timeout)
+                    if config.timeout is not None
+                    else None
+                ),
+            )
         # Snapshot before overlaying: clearing runtime headers restores it.
-        self._static_headers = httpx2.Headers(client.headers)
-        client.headers.update(self._runtime_headers)
-        self._http_client = client
+        if headers is None:
+            self._static_headers = httpx2.Headers(client.headers)
+            self._http_client = client
+            headers = self._runtime_headers
+        client.headers.update(headers)
 
         session_scope = anyio.CancelScope()
         operation_error: Exception | None = None
@@ -353,6 +421,13 @@ class MCPClient(BaseModel):
             if operation_error is not None:
                 operation_error.add_note(str(timeout_error))
             raise timeout_error from operation_error
+
+    def copy_for_session(self) -> "MCPClient":
+        """Copy config and runtime headers into a disconnected client."""
+        client = MCPClient.model_validate(self.model_dump(mode="json"))
+        # pylint: disable-next=protected-access
+        client._runtime_headers = self._runtime_headers.copy()
+        return client
 
     async def set_runtime_headers(
         self,
@@ -432,6 +507,10 @@ class MCPClient(BaseModel):
             self._http_client.headers = merged
         if changed:
             self._runtime_headers_generation += 1
+            if isinstance(self._http_client, StatefulToolHTTPClient):
+                self._http_client.credential_version = (
+                    self._runtime_headers_generation
+                )
             self._cached_tools = None
 
     async def connect(self) -> None:
@@ -443,6 +522,7 @@ class MCPClient(BaseModel):
             RuntimeError: If already connected, connecting, or closed during
                 the handshake.
         """
+        self._require_enabled()
         if not self.is_stateful:
             logger.debug(
                 "Stateless MCP '%s' does not require explicit connect.",
@@ -608,8 +688,10 @@ class MCPClient(BaseModel):
         :class:`mcp.types.Tool` form, applying ``enable_tools`` and
         ``disable_tools`` filtering.
 
-        The full (unfiltered) tool list is cached on ``_cached_tools`` so
-        :meth:`get_tool` can resolve names that were filtered out as well.
+        All pages are fetched in the same session. The full (unfiltered)
+        tool list is cached on ``_cached_tools`` only after every page
+        succeeds, so :meth:`get_tool` can resolve filtered-out names too.
+        A failed fetch never caches a partial list.
 
         Returns:
             `list[mcp.types.Tool]`:
@@ -633,14 +715,50 @@ class MCPClient(BaseModel):
         Raises:
             RuntimeError: If not connected (for stateful connections).
         """
-        return list(await self._discover_tools())
+        if not self.enabled:
+            return []
+        await self._discover_tools()
+        if self._cached_tools is None:
+            await self._discover_tools()
+        if self._cached_tools is None:
+            raise RuntimeError("MCP catalog changed; retry tool discovery.")
+        return list(self._cached_tools)
+
+    def _require_enabled(self) -> None:
+        """Reject a new operation on a paused MCP client."""
+        if not self.enabled:
+            raise RuntimeError(f"MCP {self.name!r} is disabled.")
 
     def get_model_tool_name(self, name: str) -> str:
         """Return the name advertised to the model for a raw tool."""
         return build_mcp_tool_name(self.name, name)
 
+    def summarize_tools(
+        self,
+        tools: list[mcp.types.Tool],
+    ) -> list[MCPToolSummary]:
+        """Keep display names and descriptions without executable schemas."""
+        return [
+            MCPToolSummary(
+                name=self.get_model_tool_name(tool.name),
+                raw_name=tool.name,
+                description=tool.description or "",
+            )
+            for tool in tools
+        ]
+
+    def cached_tool_summaries(self) -> list[MCPToolSummary] | None:
+        """Read tools already discovered by the agent without doing I/O."""
+        if self._cached_tools is None:
+            return None
+        return self.summarize_tools(self._cached_tools)
+
     def is_tool_enabled(self, name: str) -> bool:
         """Return whether a raw MCP tool name passes current filters."""
+        return self.enabled and self.is_tool_selected(name)
+
+    def is_tool_selected(self, name: str) -> bool:
+        """Return the saved tool selection even when the server is paused."""
         enable_tools = self.enable_tools
         disable_tools = self.disable_tools
         enabled = enable_tools is None or name in enable_tools
@@ -701,7 +819,16 @@ class MCPClient(BaseModel):
                     if not task.done():
                         # No callers remain to use the temporary connection.
                         task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
+                        # Drain late errors even if cleanup exceeds its budget.
+                        cleanup = asyncio.gather(task, return_exceptions=True)
+                        timeout = _cleanup_timeout(self.mcp_config.timeout)
+                        try:
+                            with anyio.CancelScope(shield=True):
+                                await asyncio.wait((cleanup,), timeout=timeout)
+                        finally:
+                            # Do not wait again if the SDK defers cancellation.
+                            if not task.done():
+                                task.cancel()
                     elif not task.cancelled():
                         task.exception()
 
@@ -715,21 +842,62 @@ class MCPClient(BaseModel):
             if not self.is_stateful:
                 async with self._get_client_gen() as client:
                     generation = self._tool_list_generation
-                    res = await client.list_tools(cache_mode="refresh")
+                    tools = await self._list_all_tools(
+                        client,
+                        generation,
+                        headers_generation,
+                    )
             else:
                 self._validate_connection()
                 generation = self._tool_list_generation
-                res = await self._client.list_tools(cache_mode="refresh")
-            if (
-                generation == self._tool_list_generation
-                and headers_generation == self._runtime_headers_generation
+                tools = await self._list_all_tools(
+                    self._client,
+                    generation,
+                    headers_generation,
+                )
+            if tools is not None and self._discovery_is_current(
+                generation,
+                headers_generation,
             ):
-                self._cached_tools = res.tools
-                return res.tools
+                self._cached_tools = tools
+                return tools
         raise RuntimeError(
             f"MCP {self.name!r} tool list changed during discovery; "
             "retry the lookup.",
         )
+
+    def _discovery_is_current(
+        self,
+        generation: int,
+        headers_generation: int,
+    ) -> bool:
+        """Check that both the tool list and request headers are unchanged."""
+        return (
+            generation == self._tool_list_generation
+            and headers_generation == self._runtime_headers_generation
+        )
+
+    async def _list_all_tools(
+        self,
+        client: SDKClient,
+        generation: int,
+        headers_generation: int,
+    ) -> list[mcp.types.Tool] | None:
+        """Fetch all pages in one session, or return None if invalidated."""
+        res = await client.list_tools(cache_mode="refresh")
+        tools = list(res.tools)
+        seen: set[str] = set()
+        while res.next_cursor is not None:
+            # A cursor belongs to the headers and catalog that produced it.
+            if not self._discovery_is_current(generation, headers_generation):
+                return None
+            cursor = res.next_cursor
+            if cursor in seen:
+                raise RuntimeError("MCP tools/list repeated a cursor.")
+            seen.add(cursor)
+            res = await client.list_tools(cursor=cursor, cache_mode="refresh")
+            tools.extend(res.tools)
+        return tools
 
     async def list_tools(self) -> list[ToolBase]:
         """List available tools from the MCP server as wrapped
@@ -744,8 +912,33 @@ class MCPClient(BaseModel):
         Raises:
             RuntimeError: If not connected (for stateful connections).
         """
+        return await self._list_tools(MCPClient)
+
+    async def _list_tools(
+        self,
+        defaults: type["MCPClient"],
+    ) -> list[ToolBase]:
+        """Batch only when discovery and name lookup use the same snapshot."""
         raw_tools = await self.list_raw_tools()
-        return [await self.get_tool(_.name) for _ in raw_tools]
+        if not raw_tools:
+            return []
+        if (
+            getattr(self.list_raw_tools, "__func__", None)
+            is not defaults.list_raw_tools
+            or getattr(self.get_tool, "__func__", None)
+            is not defaults.get_tool
+        ):
+            return [await self.get_tool(tool.name) for tool in raw_tools]
+        scope = self._approval_scope()
+        return [self._wrap_tool(tool, scope) for tool in raw_tools]
+
+    def _approval_scope(self) -> bytes:
+        """Snapshot service configuration without retaining credential text."""
+        config = json.dumps(
+            (self.mcp_config.model_dump(mode="json"), self._runtime_headers),
+            sort_keys=True,
+        )
+        return hashlib.sha256(config.encode()).digest()
 
     async def get_tool(
         self,
@@ -769,12 +962,14 @@ class MCPClient(BaseModel):
             ValueError: If the tool is not found.
             RuntimeError: If not connected (for stateful connections).
         """
-        # Avoid circular import by importing here
-        from ..tool import MCPTool
-
+        self._require_enabled()
+        if self._cached_tools is None:
+            await self._discover_tools()
+            self._require_enabled()
+        # An update can invalidate a shared discovery before its waiter runs.
         tools = self._cached_tools
         if tools is None:
-            tools = await self._discover_tools()
+            raise RuntimeError("MCP catalog changed; retry tool discovery.")
         target_tool = next(
             (tool for tool in tools if tool.name == name),
             None,
@@ -784,27 +979,39 @@ class MCPClient(BaseModel):
                 f"Tool {name!r} not found in MCP server {self.name!r}",
             )
 
-        # Create MCPTool based on stateful/stateless
+        return self._wrap_tool(target_tool, self._approval_scope())
+
+    def _wrap_tool(self, tool: mcp.types.Tool, scope: bytes) -> MCPTool:
+        """Bind a discovered descriptor to this client's connection."""
+        from ..tool import MCPTool
+
         if not self.is_stateful:
             # Stateless: pass client generator
             return MCPTool(
                 mcp_name=self.name,
-                tool=target_tool,
-                client_gen=self._get_client_gen,
+                tool=tool,
+                client_gen=_StatelessToolConnection(self),
+                check_enabled=self._require_enabled,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,
+                service_scope=scope,
             )
         else:
             # Stateful: pass session
             self._validate_connection()
             return MCPTool(
                 mcp_name=self.name,
-                tool=target_tool,
+                tool=tool,
                 session=self._client,
+                stateful_http=self._http_client
+                if isinstance(self._http_client, StatefulToolHTTPClient)
+                else None,
+                check_enabled=self._require_enabled,
                 timeout=self.execution_timeout,
                 stream_progress=self.stream_progress,
                 trust_annotations=self.trust_annotations,
+                service_scope=scope,
             )
 
     def _validate_connection(self) -> None:
