@@ -28,10 +28,11 @@ from time import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain, islice
-from typing import AsyncGenerator, Iterator, TYPE_CHECKING, Literal
+from typing import AsyncGenerator, Iterator, TYPE_CHECKING, Literal, TypeVar
 
 from .._logging import logger
 from ..event import CustomEvent
+from ..message import HintBlock
 from ..middleware import SteeringAcknowledgementUncertainError
 from .message_bus._base import MessageBus
 from .message_bus._keys import MessageBusKeys
@@ -79,8 +80,35 @@ class ChatQueueBusyError(RuntimeError):
     """Raised when a short queue mutation lock cannot be acquired."""
 
 
+class BufferedMediaUnavailableError(RuntimeError):
+    """The selected attachments expired or were consumed by another turn."""
+
+
+class ChannelDeliveryUncertainError(RuntimeError):
+    """A legacy bus could not confirm delivery of a buffered message."""
+
+
 class ChatSteeringUnavailableError(RuntimeError):
     """Raised when a queued turn cannot steer the requested active reply."""
+
+
+@asynccontextmanager
+async def session_execution(
+    bus: MessageBus,
+    session_id: str,
+) -> AsyncGenerator[None, None]:
+    """Serialize session state access and expose only execution as live."""
+    async with (
+        bus.acquire_lock(
+            MessageBusKeys.session_lock(session_id),
+            ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+        ),
+        bus.acquire_lock(
+            MessageBusKeys.session_execution_lock(session_id),
+            ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+        ),
+    ):
+        yield
 
 
 @asynccontextmanager
@@ -269,6 +297,7 @@ async def enqueue_run_trigger(
     client_external_tools: list[ClientExternalToolDefinition] | None = None,
     client_builtin_tools: list[ClientBuiltinToolName] | None = None,
     signal: bool = True,
+    session_generation: str | None = None,
 ) -> None:
     """Enqueue a typed run trigger and optionally signal dispatchers.
 
@@ -317,6 +346,8 @@ async def enqueue_run_trigger(
             Whether to publish the shared wakeup signal after pushing.
             Recovery sweeps pass ``False`` to batch many durable triggers
             behind one signal.
+        session_generation:
+            Original session generation for an inbox wake, if known.
     """
     payload: dict[str, object] = {
         "user_id": user_id,
@@ -325,6 +356,8 @@ async def enqueue_run_trigger(
         "kind": kind,
         "input": inputs.model_dump(mode="json") if inputs else None,
     }
+    if session_generation is not None:
+        payload["session_generation"] = session_generation
     if client_builtin_tools:
         payload["client_builtin_tools"] = client_builtin_tools
     if client_external_tools:
@@ -362,6 +395,68 @@ async def nudge_chat_inputs(
             )
     except Exception:
         logger.exception("Failed to nudge queued inputs for %s.", session_id)
+
+
+_CommitResult = TypeVar("_CommitResult")
+
+
+async def finish_cancelled_wait(
+    task: asyncio.Task[_CommitResult],
+) -> _CommitResult:
+    """Finish an owned commit before the caller propagates cancellation."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def _push_input(
+    bus: MessageBus,
+    key: str,
+    payload: dict,
+    buffered_media: tuple[str, list[str]] | None,
+) -> None:
+    """Publish only after admission, while holding the media queue lock."""
+    if buffered_media is None:
+        await bus.queue_push(key, payload)
+        return
+
+    if type(bus).queue_push_consuming is MessageBus.queue_push_consuming:
+        # Legacy buses only support at-most-once delivery. Drain first so
+        # a lost push response cannot attach the same media to another turn.
+        source, entry_ids = buffered_media
+
+        async def deliver() -> bool:
+            entries = await bus.queue_drain(source, max_count=len(entry_ids))
+            if [entry_id for entry_id, _ in entries] != entry_ids:
+                return False
+            await bus.queue_push(key, payload)
+            return True
+
+        task = asyncio.create_task(deliver())
+        try:
+            accepted = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await finish_cancelled_wait(task)
+            raise
+        except Exception as exc:
+            raise ChannelDeliveryUncertainError(
+                "Delivery could not be confirmed. Check the conversation "
+                "before resending your message and attachments.",
+            ) from exc
+    else:
+        accepted = await bus.queue_push_consuming(
+            key,
+            payload,
+            *buffered_media,
+        )
+    if not accepted:
+        raise BufferedMediaUnavailableError(
+            "The selected attachments are no longer available. "
+            "Please resend them with your message.",
+        )
 
 
 async def create_chat_submission(
@@ -408,6 +503,8 @@ async def enqueue_chat_input(
     *,
     client_external_tools: list[ClientExternalToolDefinition] | None = None,
     client_builtin_tools: list[ClientBuiltinToolName] | None = None,
+    buffered_media: tuple[str, list[str]] | None = None,
+    channel_requester_id: str = "",
     pipeline_tts_config: TTSModelConfig | None = None,
     pipeline_chat_config: ChatModelSnapshot | None = None,
     client_request_id: str | None = None,
@@ -437,6 +534,10 @@ async def enqueue_chat_input(
             Client tool definitions scoped to this queued turn.
         client_builtin_tools:
             Native external tool names supported by this turn's client.
+        buffered_media:
+            Channel media queue and the transport entry IDs to consume.
+        channel_requester_id:
+            Platform sender verified by the channel gateway.
         pipeline_tts_config:
             Server-resolved speech configuration for a pipeline voice turn.
         pipeline_chat_config:
@@ -472,6 +573,8 @@ async def enqueue_chat_input(
         "input": serialized,
         "state": "queued",
     }
+    if channel_requester_id:
+        item["channel_requester_id"] = channel_requester_id
     if client_external_tools:
         item["client_external_tools"] = [
             tool.model_dump(mode="json") for tool in client_external_tools
@@ -551,10 +654,16 @@ async def enqueue_chat_input(
             item["input_ref"],
             json.dumps(serialized),
         )
-        await bus.queue_push(
-            MessageBusKeys.chat_inputs(session_id),
-            queue_entry(item),
-        )
+        try:
+            await _push_input(
+                bus,
+                MessageBusKeys.chat_inputs(session_id),
+                queue_entry(item),
+                buffered_media,
+            )
+        except BufferedMediaUnavailableError:
+            await discard_input(bus, item)
+            raise
         try:
             await _publish_chat_queue_changed(bus, session_id)
         except Exception:
@@ -889,13 +998,22 @@ async def list_steering_chat_inputs(
         MessageBusKeys.chat_input_mutation_lock(session_id),
         ttl_secs=MessageBusKeys.CHAT_INPUT_MUTATION_TTL_SECS,
     ):
-        payloads = await _read_chat_input_payloads(bus, session_id)
-        return [
-            _public_chat_input(payload)
-            for payload in payloads
-            if payload.get("state", "queued") == "steering"
-            and payload.get("target_reply_id") == reply_id
-        ]
+        return await read_locked_steering_inputs(bus, session_id, reply_id)
+
+
+async def read_locked_steering_inputs(
+    bus: "MessageBus",
+    session_id: str,
+    reply_id: str,
+) -> list[dict]:
+    """Read reply reservations while holding the chat-input mutation lock."""
+    payloads = await _read_chat_input_payloads(bus, session_id)
+    return [
+        _public_chat_input(payload)
+        for payload in payloads
+        if payload.get("state", "queued") == "steering"
+        and payload.get("target_reply_id") == reply_id
+    ]
 
 
 async def acknowledge_steering_chat_inputs(
@@ -1175,6 +1293,7 @@ async def update_chat_input(
             agent_id,
         ):
             raise LookupError(f"Queued message '{item_id}' was cancelled.")
+        item.pop("channel_requester_id", None)
         item["input"] = serialized
         item["state"] = "queued"
         item.pop("target_reply_id", None)
@@ -1735,6 +1854,12 @@ async def _notify_chat_queue_changed(
 # it never spawns a run that has nothing to do.
 
 
+# Server-owned provenance, written only by the channel input adapter.
+CHANNEL_USER_INBOX_SOURCE = "_channel_user_session"
+SCHEDULE_POLICY_ID = "_schedule_policy_id"
+SCHEDULE_TRIGGER_ID = "_schedule_trigger_id"
+
+
 async def deliver_to_inbox(
     bus: "MessageBus",
     *,
@@ -1742,6 +1867,7 @@ async def deliver_to_inbox(
     session_id: str,
     agent_id: str,
     payload: dict,
+    session_generation: str | None = None,
 ) -> None:
     """Push a payload to a session inbox and wake the session if no run
     is currently consuming it.
@@ -1758,7 +1884,13 @@ async def deliver_to_inbox(
         payload (`dict`):
             JSON-serialisable payload, normally a serialised
             :class:`~agentscope.message.HintBlock`.
+        session_generation:
+            Bind the wake to the session that produced this payload.
     """
+    payload = dict(payload)
+    payload.pop(CHANNEL_USER_INBOX_SOURCE, None)
+    if "source_role" in payload:
+        payload["source_role"] = None
     async with bus.acquire_lock(
         MessageBusKeys.inbox_lock(session_id),
         ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
@@ -1775,7 +1907,37 @@ async def deliver_to_inbox(
             user_id=user_id,
             session_id=session_id,
             agent_id=agent_id,
+            session_generation=session_generation,
         )
+
+
+async def deliver_channel_input(
+    bus: "MessageBus",
+    *,
+    session_id: str,
+    hint: HintBlock,
+    buffered_media: tuple[str, list[str]] | None = None,
+) -> bool:
+    """Queue trusted user input only if a run still owns its consumption."""
+    async with bus.acquire_lock(
+        MessageBusKeys.inbox_lock(session_id),
+        ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+    ):
+        if not await bus.registry_exists(
+            MessageBusKeys.inbox_consumer(session_id),
+            MessageBusKeys.INBOX_CONSUMER_FIELD,
+        ):
+            return False
+        await _push_input(
+            bus,
+            MessageBusKeys.inbox(session_id),
+            {
+                **hint.model_dump(mode="json"),
+                CHANNEL_USER_INBOX_SOURCE: session_id,
+            },
+            buffered_media,
+        )
+        return True
 
 
 async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
@@ -1805,6 +1967,8 @@ async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
 async def has_pending_inbox_or_release(
     bus: "MessageBus",
     session_id: str,
+    *,
+    keep_consuming: bool = True,
 ) -> bool:
     """Report whether the inbox still holds anything, releasing the
     consumer registration when it does not.
@@ -1827,6 +1991,9 @@ async def has_pending_inbox_or_release(
             The application message bus.
         session_id (`str`):
             The session being consumed.
+        keep_consuming (`bool`):
+            Keep the registration when work remains. False for a run
+            that is exiting even with pending input.
 
     Returns:
         `bool`:
@@ -1844,16 +2011,15 @@ async def has_pending_inbox_or_release(
                 break
             payloads.extend(payload for _entry_id, payload in batch)
 
-        if not payloads:
+        if not payloads or not keep_consuming:
             await bus.registry_del(
                 MessageBusKeys.inbox_consumer(session_id),
                 MessageBusKeys.INBOX_CONSUMER_FIELD,
             )
-            return False
 
         for payload in payloads:
             await bus.queue_push(inbox, payload)
-        return True
+        return bool(payloads)
 
 
 async def abandon_inbox_consumer(
@@ -1862,6 +2028,7 @@ async def abandon_inbox_consumer(
     user_id: str,
     session_id: str,
     agent_id: str,
+    session_generation: str | None = None,
 ) -> None:
     """Give up the consumer registration without having drained the
     inbox, waking the session when payloads are still queued.
@@ -1880,24 +2047,37 @@ async def abandon_inbox_consumer(
             The session being abandoned.
         agent_id (`str`):
             The agent that owns the session.
+        session_generation:
+            Generation of the run handing back the inbox.
     """
-    pending = await has_pending_inbox_or_release(bus, session_id)
-    if not pending:
+    if not await has_pending_inbox_or_release(
+        bus,
+        session_id,
+        keep_consuming=False,
+    ):
         return
-
-    await bus.registry_del(
-        MessageBusKeys.inbox_consumer(session_id),
-        MessageBusKeys.INBOX_CONSUMER_FIELD,
-    )
     await enqueue_run_trigger(
         bus,
         user_id=user_id,
         session_id=session_id,
         agent_id=agent_id,
+        session_generation=session_generation,
     )
 
 
 # ── enqueue_index_task ─────────────────────────────────────────────────
+
+
+def _index_payload(
+    owner: str,
+    kb: str,
+    doc: str,
+    batch: str | None,
+) -> dict[str, str]:
+    payload = {"user_id": owner, "knowledge_base_id": kb, "document_id": doc}
+    if batch is not None:
+        payload["reindex_id"] = batch
+    return payload
 
 
 async def enqueue_index_task(
@@ -1905,36 +2085,50 @@ async def enqueue_index_task(
     user_id: str,
     knowledge_base_id: str,
     document_id: str,
+    *,
+    reindex_id: str | None = None,
+    first_upload: bool = False,
 ) -> None:
-    """Enqueue a knowledge-document indexing task and signal consumers.
-
-    Pushes a structured payload onto the durable index-task queue and
-    publishes a signal so any subscribed
-    :class:`~agentscope.app._service.IndexTaskConsumer` drains it within
-    one ``subscribe`` round-trip.
-
-    The push happens *before* the publish so a worker woken by the
-    signal is guaranteed to find the entry on its drain.  Re-enqueuing
-    the same document is safe — the worker's lease CAS rejects
-    duplicates — so the queue may legitimately hold multiple entries
-    for the same document (one from upload, one from sweeper).
-
-    Args:
-        bus (`MessageBus`):
-            The application message bus.
-        user_id (`str`):
-            The owning user id.
-        knowledge_base_id (`str`):
-            The parent knowledge base id.
-        document_id (`str`):
-            The document id to index.
-    """
-    await bus.queue_push(
-        MessageBusKeys.index_tasks_queue(),
-        {
-            "user_id": user_id,
-            "knowledge_base_id": knowledge_base_id,
-            "document_id": document_id,
-        },
+    """Append a fresh upload directly; check for duplicates on recovery."""
+    if first_upload:
+        await bus.queue_push(
+            MessageBusKeys.index_tasks_queue(),
+            _index_payload(
+                user_id,
+                knowledge_base_id,
+                document_id,
+                reindex_id,
+            ),
+        )
+        await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+        return
+    await enqueue_index_tasks(
+        bus,
+        [(user_id, knowledge_base_id, document_id, reindex_id)],
     )
+
+
+async def enqueue_index_tasks(
+    bus: "MessageBus",
+    tasks: list[tuple[str, str, str, str | None]],
+) -> int:
+    """Append missing tasks in order and retry the wake even on duplicates."""
+    queue = MessageBusKeys.index_tasks_queue()
+    if bus.supports_queue_deduplication:
+        added = await bus.queue_push_missing(
+            queue,
+            [_index_payload(*task) for task in tasks],
+            ("user_id", "knowledge_base_id", "document_id", "reindex_id"),
+        )
+    elif any(batch is not None for _, _, _, batch in tasks):
+        raise NotImplementedError(
+            "Rebuilds require queue deduplication.",
+        )
+    else:
+        # Ordinary uploads retain at-least-once recovery on write-only buses.
+        unique = dict.fromkeys(tasks)
+        for task in unique:
+            await bus.queue_push(queue, _index_payload(*task))
+        added = len(unique)
     await bus.publish(MessageBusKeys.index_tasks_signal(), {})
+    return added
