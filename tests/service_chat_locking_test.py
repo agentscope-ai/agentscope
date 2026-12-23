@@ -26,7 +26,7 @@ from agentscope.app.storage import (
     SessionRecord,
 )
 from agentscope.message import Msg, TextBlock, UserMsg
-from agentscope.event import ReplyStartEvent, ReplyEndEvent
+from agentscope.event import ReplyStartEvent, ReplyEndEvent, UserInterruptEvent
 from agentscope.permission import AdditionalWorkingDirectory
 from agentscope.state import AgentState
 
@@ -523,8 +523,9 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
             with self.subTest(stage=stage):
                 await self._check_inbox_cancel(stage)
 
-    async def _check_inbox_cancel(self, stage: str) -> None:
-        """Drive one cancellation boundary with the same service fixture."""
+    @staticmethod
+    def _inbox_fixture() -> tuple[ChatService, _Storage, _AgentController]:
+        """Build a chat run with a controllable first turn."""
         agent = AgentRecord(
             id="agent-1",
             user_id="user-1",
@@ -544,21 +545,28 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
                 ),
             ),
         )
-        namespace = MessageBusKeys.inbox_consumer(session.id)
-        field = MessageBusKeys.INBOX_CONSUMER_FIELD
-        payload = {"type": "hint", "hint": "pending"}
-        bus = _ContendedBus()
-        registration = asyncio.Event()
-        controller = _AgentController(bus)
+        storage = _Storage(session)
+        controller = _AgentController(_ContendedBus())
         service = ChatService(
-            _Storage(session),
+            storage,
             _WorkspaceManager("."),
             object(),
             object(),
-            bus,
+            controller.bus,
             _Access(agent),
             custom_agent_cls=_agent_class(controller),
         )
+        return service, storage, controller
+
+    async def _check_inbox_cancel(self, stage: str) -> None:
+        """Drive one cancellation boundary with the same service fixture."""
+        service, storage, controller = self._inbox_fixture()
+        session = storage.session
+        bus = controller.bus
+        namespace = MessageBusKeys.inbox_consumer(session.id)
+        field = MessageBusKeys.INBOX_CONSUMER_FIELD
+        payload = {"type": "hint", "hint": "pending"}
+        registration = asyncio.Event()
         original = bus.registry_set
         heartbeat = None
         checkpoints = []
@@ -599,9 +607,9 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
         ):
             task = asyncio.create_task(
                 service._run_impl(
-                    agent.user_id,
+                    session.user_id,
                     session.id,
-                    agent.id,
+                    session.agent_id,
                     None,
                 ),
             )
@@ -621,8 +629,8 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
                     ]
                 await deliver_to_inbox(
                     bus,
-                    user_id=agent.user_id,
-                    agent_id=agent.id,
+                    user_id=session.user_id,
+                    agent_id=session.agent_id,
                     session_id=session.id,
                     payload=payload,
                 )
@@ -644,9 +652,9 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
             [entry for _, entry in await bus.queue_read(wakes)],
             [
                 {
-                    "user_id": agent.user_id,
+                    "user_id": session.user_id,
                     "session_id": session.id,
-                    "agent_id": agent.id,
+                    "agent_id": session.agent_id,
                     "kind": "wake",
                     "input": None,
                     **(
@@ -665,6 +673,75 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
                 )
             ],
             [payload],
+        )
+
+    async def test_cancel_during_heartbeat_shutdown(self) -> None:
+        """Stop during lease exit must preserve both finalization paths."""
+        for parked in (False, True):
+            with self.subTest(parked=parked):
+                await self._cancel_during_shutdown(parked)
+
+    async def _cancel_during_shutdown(self, parked: bool) -> None:
+        service, storage, controller = self._inbox_fixture()
+        session = storage.session
+        bus = controller.bus
+        inbox = MessageBusKeys.inbox(session.id)
+        payload = {"type": "hint", "hint": "pending"}
+        if parked:
+            session.state.reply_id = "B"
+            await bus.queue_push(inbox, payload)
+
+        async def heartbeat_sleep(_delay: float) -> None:
+            # Let the turn finish once the heartbeat is running.
+            controller.bus.second_attempted.set()
+            try:
+                await asyncio.Future()
+            finally:
+                task.cancel()
+
+        with (
+            patch("agentscope.app._bus_ops.sleep", heartbeat_sleep),
+            patch("agentscope.app._service._chat.get_model", _get_model),
+            patch("agentscope.app._service._chat.get_toolkit", _get_toolkit),
+            patch.object(
+                AgentState,
+                "has_awaiting_tool_calls",
+                return_value=parked,
+            ),
+            patch.object(service, "_interrupt_parked_reply", new=AsyncMock()),
+        ):
+            task = asyncio.create_task(
+                service._run_impl(
+                    session.user_id,
+                    session.id,
+                    session.agent_id,
+                    UserInterruptEvent(reply_id="B") if parked else None,
+                ),
+            )
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+
+        wake = {
+            "user_id": session.user_id,
+            "session_id": session.id,
+            "agent_id": session.agent_id,
+            "kind": "wake",
+            "input": None,
+            "session_generation": session.generation,
+        }
+        wakes = await bus.queue_read(MessageBusKeys.wakeup_queue())
+        self.assertEqual(
+            (
+                [state.context for state in storage.persisted_states],
+                await bus.registry_getall(
+                    MessageBusKeys.inbox_consumer(session.id),
+                ),
+                [item for _, item in await bus.queue_read(inbox)],
+                [item for _, item in wakes],
+            ),
+            ([], {}, [payload], [wake])
+            if parked
+            else ([[_run_one_message()]], {}, [], []),
         )
 
     async def test_waiter_loads_state_persisted_by_preceding_holder(

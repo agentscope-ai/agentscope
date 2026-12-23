@@ -14,6 +14,7 @@ from agentscope.app.message_bus import (
     MessageBusKeys,
     RedisMessageBus,
 )
+from agentscope.message import HintBlock
 
 _SID = "lease-test"
 _KEY = MessageBusKeys.inbox_consumer(_SID)
@@ -124,6 +125,52 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
                         "next-owner" if successor else None,
                     )
                     self.assertLessEqual(await self.redis.pttl(_KEY), 10_000)
+
+    async def test_shutdown_stops_renewal_that_consumes_cancel(self) -> None:
+        """A completed Redis write may return success despite cancellation."""
+        started = asyncio.Event()
+
+        async def renew(*_args: object, **_kwargs: object) -> bool:
+            started.set()
+            try:
+                return await asyncio.Future[bool]()
+            except asyncio.CancelledError:
+                return True
+
+        with patch.object(self.bus, "registry_set_if", side_effect=renew):
+            async with asyncio.timeout(2), self._lease():
+                (await self._tick()).set_result(None)
+                await started.wait()
+        self.assertTrue(self.heartbeat.done())
+        self.assertTrue(self.ticks.empty())
+
+    async def test_channel_input_after_renewal(self) -> None:
+        """A late channel message still belongs to the running turn."""
+        hint = HintBlock(hint="late message", source="channel")
+        async with self._lease():
+            gate = await self._tick()
+            await self.redis.pexpire(_KEY, 15_000)
+            gate.set_result(None)
+            await self._tick()
+            self.assertGreater(await self.redis.pttl(_KEY), 15_000)
+            self.assertTrue(
+                await _bus_ops.deliver_channel_input(
+                    self.bus,
+                    session_id=_SID,
+                    hint=hint,
+                ),
+            )
+            entries = await self.bus.queue_read(MessageBusKeys.inbox(_SID))
+            self.assertEqual(
+                [item for _, item in entries],
+                [
+                    {
+                        **hint.model_dump(mode="json"),
+                        _bus_ops.CHANNEL_USER_INBOX_SOURCE: _SID,
+                    },
+                ],
+            )
+            self.assertEqual(await self.bus.queue_read(_WAKE), [])
 
     async def test_transient_error_uses_short_retry(self) -> None:
         """A prompt failure is retried without waiting another half TTL."""

@@ -1969,6 +1969,7 @@ async def _renew_inbox_consumer(
     namespace: str,
     token: str,
     ttl_secs: int,
+    stop: asyncio.Event,
 ) -> None:
     """Renew the marker only while this run still owns it.
 
@@ -1981,9 +1982,11 @@ async def _renew_inbox_consumer(
             The value registered by this run.
         ttl_secs (`int`):
             The marker's lease duration in seconds.
+        stop (`asyncio.Event`):
+            Stop even if an in-flight renewal consumes cancellation.
     """
     interval = delay = ttl_secs / 2
-    while True:
+    while not stop.is_set():
         await sleep(delay)
         try:
             renewed = await bus.registry_set_if(
@@ -2075,13 +2078,15 @@ async def inbox_consumer_lease(
             )
         raise
 
+    stop = asyncio.Event()
     heartbeat = asyncio.create_task(
-        _renew_inbox_consumer(bus, namespace, token, ttl_secs),
+        _renew_inbox_consumer(bus, namespace, token, ttl_secs, stop),
         name=f"inbox-consumer-heartbeat:{session_id}",
     )
     try:
         yield
     finally:
+        stop.set()
         heartbeat.cancel()
         await asyncio.gather(heartbeat, return_exceptions=True)
 
