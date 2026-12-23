@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from typing import Annotated, AsyncIterator, Literal
+from urllib.parse import urlencode
 
 from pydantic import Field
 
@@ -41,10 +42,6 @@ MovementKey = Literal[
 ]
 
 SEARCH_HOME = "https://www.google.com/"
-SEARCH_FIELD = (
-    ':is([role="searchbox"], input[type="search"], '
-    '[role="search"] textarea, [role="search"] input[type="text"]):visible'
-)
 
 PROMPT = """Control the browser and reply briefly in the user's language.
 For every action, even a repeat or a request for spoken confirmation,
@@ -155,16 +152,18 @@ async def browser_tools(client: MCPClient, *, local: bool) -> list[ToolBase]:
     if local:
         return tools
 
-    type_text = await client.get_tool("browser_type")
     back = await client.get_tool("browser_navigate_back")
     press = await client.get_tool("browser_press_key")
 
-    for name in ("browser_tabs", "browser_navigate"):
-        tool = await client.get_tool(name)
+    navigation = {
+        name: await client.get_tool(name)
+        for name in ("browser_tabs", "browser_navigate")
+    }
+    for name, tool in navigation.items():
         tools.append(
             FunctionTool(
                 partial(observe, tool),
-                name=tool.name,
+                name=name,
                 description=tool.description,
                 input_schema=tool.input_schema,
                 is_concurrency_safe=False,
@@ -172,12 +171,11 @@ async def browser_tools(client: MCPClient, *, local: bool) -> list[ToolBase]:
         )
 
     async def browser_search(query: str) -> ToolChunk:
-        """Submit a public query in the visible search box."""
+        """Search Google in the current tab and return the results page."""
+        params = urlencode({"q": query})
         return await observe(
-            type_text,
-            target=SEARCH_FIELD,
-            text=query,
-            submit=True,
+            navigation["browser_navigate"],
+            url=f"{SEARCH_HOME}search?{params}",
         )
 
     async def browser_navigate_back(silent: bool = False) -> ToolChunk:

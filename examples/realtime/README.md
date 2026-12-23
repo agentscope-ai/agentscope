@@ -66,6 +66,8 @@ REALTIME_MODEL=qwen3.5-omni-flash-realtime python examples/realtime/local_mic.py
 
 An unknown name prints the available ones.
 
+### DashScope workspace endpoint
+
 `qwen3.8-omni-flash-realtime` requires the endpoint bound to the same
 DashScope workspace as the API key. Set `DASHSCOPE_BASE_URL` to the HTTPS
 Chat Completions base URL (not the WebSocket URL):
@@ -102,9 +104,12 @@ an unanswered one after five minutes.
 window by voice. The terminal shows the transcript and tool calls.
 
 In addition to the [prerequisites](#prerequisites), install Google Chrome
-and Node.js with `npx` on a desktop with a graphical display. Set
-`DASHSCOPE_API_KEY` for `qwen3.8-omni-flash-realtime`. On the first run,
-`npx` downloads `@playwright/mcp@0.0.88`.
+and Node.js with `npx` on a desktop with a graphical display. On the first
+run, `npx` downloads `@playwright/mcp@0.0.88`.
+
+This example uses `qwen3.8-omni-flash-realtime` in both modes. Set
+`DASHSCOPE_API_KEY` and follow the [workspace endpoint instructions](#dashscope-workspace-endpoint)
+to set `DASHSCOPE_BASE_URL` for the same workspace and region.
 
 > **Browser actions run without confirmation.** DashScope receives your
 > audio, page text and URLs. Use public information only. Stop if a site
@@ -116,7 +121,8 @@ and Node.js with `npx` on a desktop with a graphical display. Set
 python examples/realtime/playwright_mcp.py
 ```
 
-Chrome opens Google. Try speaking one command at a time.
+Chrome opens Google. Searches always open Google results in the current
+tab, even after you navigate to another site. Try one command at a time.
 
 | Action | Example voice command |
 | --- | --- |
