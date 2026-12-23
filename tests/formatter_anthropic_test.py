@@ -1442,6 +1442,33 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
         # Repaired to a dict rather than crashing.
         self.assertIsInstance(tool_use["input"], dict)
 
+    async def test_tool_call_with_repaired_input(self) -> None:
+        """Preserve repaired arguments in tool-call history."""
+        for raw, content in (
+            (
+                '{"content":{"value":None,"count":3}}',
+                {"value": None, "count": 3},
+            ),
+            (r'{"content":"line\n"', "line\n"),
+            (r'{"content":"line\n",}', "line\n"),
+            (r'{"content":"line\n",', "line\n"),
+            (r'{"content":"line\n","next"', "line\n"),
+            (r'{"content":["line\n"  ', ["line\n"]),
+            (r'{"content":["line\n",', ["line\n"]),
+            (
+                r'{"content":{"text":"line\n","items":[1 2,3]}}',
+                {"text": "line\n", "items": [1, 2, 3]},
+            ),
+        ):
+            with self.subTest(raw=raw):
+                block = ToolCallBlock(id="call_1", name="record", input=raw)
+                msg = AssistantMsg(name="assistant", content=[block])
+                formatted = await AnthropicChatFormatter().format([msg])
+                self.assertDictEqual(
+                    formatted[0]["content"][0]["input"],
+                    {"content": content},
+                )
+
     async def test_empty_text_block_is_dropped(self) -> None:
         """Empty ``TextBlock`` must be skipped, not forwarded.
 

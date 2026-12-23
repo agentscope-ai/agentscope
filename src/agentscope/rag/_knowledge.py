@@ -29,17 +29,55 @@ buggy parser cannot rebind a record into another scope.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TypeVar
 
 from ._document import Chunk
-from ._vdb import VectorRecord, VectorSearchResult, VectorStoreBase
+from ._vdb import (
+    DocumentSummary,
+    ElasticsearchStore,
+    QdrantStore,
+    VectorRecord,
+    VectorSearchResult,
+    VectorStoreBase,
+)
 from .._logging import logger
 from .._utils._common import _generate_id
 from ..embedding import EmbeddingModelBase
 from ..message import DataBlock, TextBlock
-from ._vdb import DocumentSummary
 
 _ModelLoader = Callable[[], Awaitable[EmbeddingModelBase]]
+
+
+_Result = TypeVar("_Result")
+_read_handle: ContextVar[object | None] = ContextVar(
+    "knowledge_base_read_handle",
+    default=None,
+)
+
+
+@contextmanager
+def _read_existing(handle: object) -> Iterator[None]:
+    """Keep hosted reads non-creating through custom calls to super()."""
+    token = _read_handle.set(handle)
+    try:
+        yield
+    finally:
+        _read_handle.reset(token)
+
+
+def _declares_capability(method: object, name: str) -> bool:
+    """Only an explicit declaration on this callable survives wrapping."""
+    target = getattr(method, "__func__", method)
+    return getattr(target, name, None) is target
+
+
+def _supports_prepared_writes(insert: _Result) -> _Result:
+    """Allow the worker to separate embedding from the locked write."""
+    setattr(insert, "supports_prepared_writes", insert)
+    return insert
 
 
 class KnowledgeBase:
@@ -233,6 +271,10 @@ class KnowledgeBase:
             dimensions=self._dimensions,
         )
 
+    async def ensure_document_collection(self) -> None:
+        """Prepare the document collection without waiting for search."""
+        await self._ensure_document_collection()
+
     async def _ensure_document_collection(self) -> None:
         """Prepare the backing collection for document reads and writes."""
         if self._collection_ready:
@@ -307,7 +349,24 @@ class KnowledgeBase:
                 return []
 
         response = await model(queries)
-        await self.ensure_collection()
+        existing_only = _read_handle.get() is self
+        if not existing_only:
+            await self.ensure_collection()
+        elif type(self._vector_store) not in (ElasticsearchStore, QdrantStore):
+            # Native ES and Qdrant searches never create collections.
+            if not await self._vector_store.has_collection(self._collection):
+                return []
+            try:
+                await self._vector_store.ensure_search_index(
+                    self._collection,
+                    dimensions=self._dimensions,
+                )
+            except Exception:
+                if not await self._vector_store.has_collection(
+                    self._collection,
+                ):
+                    return []
+                raise
 
         async def search_vector(
             vector: list[float],
@@ -341,6 +400,14 @@ class KnowledgeBase:
                     cancellation = exc
             if cancellation is not None:
                 raise cancellation from search_error
+            if (
+                existing_only
+                and isinstance(search_error, Exception)
+                and not await self._vector_store.has_collection(
+                    self._collection,
+                )
+            ):
+                return []
             raise
 
         best: dict[tuple[str, int], VectorSearchResult] = {}
@@ -370,6 +437,15 @@ class KnowledgeBase:
     # Document management
     # ------------------------------------------------------------------
 
+    @property
+    def supports_prepared_writes(self) -> bool:
+        """Custom insert hooks own both embedding and insertion."""
+        return _declares_capability(
+            self.insert_document,
+            "supports_prepared_writes",
+        )
+
+    @_supports_prepared_writes
     async def insert_document(
         self,
         chunks: list[Chunk],
@@ -416,12 +492,25 @@ class KnowledgeBase:
                 If the embedding model returns a number of vectors
                 that does not match the number of chunks.
         """
-        if not chunks:
-            return document_id or _generate_id()
         document_id = document_id or _generate_id()
+        records = await self.prepare_document(
+            chunks,
+            document_id,
+            document_metadata,
+        )
+        await self.write_document_records(records)
+        return document_id
 
+    async def prepare_document(
+        self,
+        chunks: list[Chunk],
+        document_id: str,
+        document_metadata: dict | None = None,
+    ) -> list[VectorRecord]:
+        """Embed a document without modifying the backing collection."""
+        if not chunks:
+            return []
         model = await self.get_embedding_model()
-        await self._ensure_document_collection()
 
         # Precedence: metadata_filter wins (security boundary), then
         # chunk metadata, then document_metadata.  See docstring.
@@ -446,7 +535,15 @@ class KnowledgeBase:
                 f"vectors for {len(chunks)} chunks.",
             )
 
-        records = [
+        dimensions = getattr(self._embedding_model, "dimensions", None)
+        for vector in response.embeddings:
+            if dimensions is not None and len(vector) != dimensions:
+                raise ValueError(
+                    f"Expected {dimensions} embedding dimensions, "
+                    f"received {len(vector)}.",
+                )
+
+        return [
             VectorRecord(
                 vector=vector,
                 document_id=document_id,
@@ -454,6 +551,15 @@ class KnowledgeBase:
             )
             for vector, chunk in zip(response.embeddings, chunks)
         ]
+
+    async def write_document_records(
+        self,
+        records: list[VectorRecord],
+    ) -> None:
+        """Write previously prepared chunks without invoking the model."""
+        if not records:
+            return
+        await self._ensure_document_collection()
         if not self._index_submission_attempted:
             self._index_submission_attempted = True
             try:
@@ -474,7 +580,24 @@ class KnowledgeBase:
                     exc,
                 )
         await self._vector_store.insert(self._collection, records)
-        return document_id
+
+    async def finalize_document_upload(
+        self,
+        document_id: str,
+        chunk_count: int,
+        *,
+        refresh: bool,
+    ) -> int:
+        """Publish and count a completed document write."""
+        count = await self._vector_store.finalize_document_upload(
+            self._collection,
+            document_id,
+            self._metadata_filter,
+            chunk_count,
+        )
+        if refresh:
+            await self._vector_store.refresh_search(self._collection)
+        return count
 
     async def delete_document(self, document_id: str) -> None:
         """Remove every record for one source document within this scope.
@@ -549,11 +672,25 @@ class KnowledgeBase:
                 If the configured vector store does not support chunk
                 listing.
         """
-        await self._ensure_document_collection()
-        return await self._vector_store.list_chunks(
-            self._collection,
-            document_id,
-            offset=offset,
-            limit=limit,
-            metadata_filter=self._metadata_filter,
-        )
+        existing_only = _read_handle.get() is self
+        if existing_only:
+            if not await self._vector_store.has_collection(self._collection):
+                return []
+        else:
+            await self._ensure_document_collection()
+        try:
+            return await self._vector_store.list_chunks(
+                self._collection,
+                document_id,
+                offset=offset,
+                limit=limit,
+                metadata_filter=self._metadata_filter,
+            )
+        except NotImplementedError:
+            raise
+        except Exception:
+            if existing_only and not await self._vector_store.has_collection(
+                self._collection,
+            ):
+                return []
+            raise

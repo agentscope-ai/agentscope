@@ -41,8 +41,10 @@ import os
 import posixpath
 import shlex
 import shutil
+import signal
 import tempfile
 from abc import ABC, abstractmethod
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from stat import S_IMODE, S_ISDIR
@@ -51,6 +53,8 @@ from typing import Any, AsyncIterator
 from uuid import uuid4
 
 import aiofiles
+
+from ..._logging import logger
 
 # Chunk size for streamed reads. Large enough that a big file does not
 # turn into thousands of awaits, small enough to stay off the heap.
@@ -1002,6 +1006,110 @@ def _subprocess_creation_kwargs() -> dict[str, Any]:
     }
 
 
+async def _kill_windows_tree(
+    process: asyncio.subprocess.Process,
+    timeout: float,
+) -> None:
+    """Stop a live Windows process tree, falling back to its root."""
+    if process.returncode is not None:
+        return
+
+    taskkill = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "taskkill.exe",
+    )
+    killer = None
+    try:
+        async with asyncio.timeout(timeout):
+            killer = await asyncio.create_subprocess_exec(
+                taskkill,
+                "/F",
+                "/T",
+                "/PID",
+                str(process.pid),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                **_subprocess_creation_kwargs(),
+            )
+            await killer.wait()
+    except TimeoutError:
+        if killer is not None:
+            with suppress(OSError):
+                killer.kill()
+    except OSError:
+        # Some Windows installations do not provide taskkill.
+        pass
+
+    if process.returncode is None:
+        try:
+            process.kill()
+        except PermissionError as exc:
+            logger.warning("Cannot stop Windows PID %s: %s", process.pid, exc)
+
+
+async def _terminate_process_tree(
+    process: asyncio.subprocess.Process,
+    *,
+    grace: float = 1.0,
+) -> None:
+    """Stop a subprocess and everything it started.
+
+    On POSIX the process leads its own process group, so the whole group
+    gets ``SIGTERM``, then ``SIGKILL`` after ``grace`` seconds. On Windows
+    try taskkill while the root is alive, then kill it if still running.
+
+    Args:
+        process (`asyncio.subprocess.Process`):
+            The process to stop.
+        grace (`float`, defaults to ``1.0``):
+            Seconds between ``SIGTERM`` and ``SIGKILL``, or the Windows
+            taskkill timeout.
+    """
+
+    async def drain(stream: asyncio.StreamReader | None) -> None:
+        """Discard shutdown output without buffering it in memory."""
+        if stream is not None:
+            while await stream.read(64 * 1024):
+                pass
+
+    try:
+        if os.name == "nt":
+            await _kill_windows_tree(process, grace)
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+
+    # communicate() was cancelled. Keep reading both pipes so a full
+    # buffer cannot block the child or prevent wait() from completing.
+    finished = asyncio.gather(
+        process.wait(),
+        drain(process.stdout),
+        drain(process.stderr),
+    )
+    if os.name != "nt":
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace
+        await asyncio.wait([finished], timeout=grace)
+        # Children with redirected output can outlive both the shell
+        # and its pipes. Give them the remainder of the same grace period.
+        try:
+            while (remaining := deadline - loop.time()) > 0:
+                os.killpg(process.pid, 0)
+                await asyncio.sleep(min(0.05, remaining))
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    # A process outside the group may still hold a pipe open.
+    try:
+        await asyncio.wait_for(finished, timeout=1.0)
+    except asyncio.TimeoutError:
+        pass
+
+
 class LocalBackend(BackendBase):
     """Host-local :class:`BackendBase` implementation.
 
@@ -1090,6 +1198,10 @@ class LocalBackend(BackendBase):
         kwargs = _subprocess_creation_kwargs()
         if cwd is not None:
             kwargs["cwd"] = cwd
+        if os.name != "nt":
+            # Its own session, so a timeout or a cancel also stops what the
+            # command started
+            kwargs["start_new_session"] = True
 
         try:
             process = await asyncio.create_subprocess_exec(
@@ -1124,9 +1236,19 @@ class LocalBackend(BackendBase):
                 timeout=timeout,
             )
         except asyncio.TimeoutError:
-            process.kill()
-            await process.communicate()
+            cleanup = asyncio.create_task(_terminate_process_tree(process))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                # Finish reaping the process before propagating cancellation.
+                await asyncio.shield(cleanup)
+                raise
             return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
+        except BaseException:
+            # Cancelled (the reply was stopped) or failed: don't leave the
+            # command running
+            await asyncio.shield(_terminate_process_tree(process))
+            raise
 
         return ExecResult(
             exit_code=process.returncode or 0,

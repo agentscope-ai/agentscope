@@ -223,6 +223,7 @@ def _make_agent(
     return SimpleNamespace(
         name=name,
         state=SimpleNamespace(
+            _schedule_policy_id=None,
             session_id=session_id,
             reply_id=reply_id,
             context=context,

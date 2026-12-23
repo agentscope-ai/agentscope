@@ -4,7 +4,7 @@ import inspect
 from typing import Any, Dict, TYPE_CHECKING
 from urllib.parse import urlparse
 
-from ...message import Msg, ToolCallBlock
+from ...message import HintBlock, Msg, TextBlock, ToolCallBlock
 
 from ._attributes import (
     SpanAttributes,
@@ -305,36 +305,26 @@ def _get_llm_output_messages(
 
     Returns:
         `list[dict[str, Any]]`:
-            List containing a single formatted message dictionary with role,
-            parts, and finish_reason. Returns the original response if it's
-            not a ChatResponse instance, or an error message format if
-            conversion fails.
+            A formatted assistant message, or an empty list when no
+            response content can be recorded.
     """
-    try:
-        if not isinstance(chat_response, ChatResponse):
-            return [
-                {
-                    "role": "assistant",
-                    "parts": [
-                        {
-                            "type": "text",
-                            "content": str(chat_response),
-                        },
-                    ],
-                    "finish_reason": "unknown",
-                },
-            ]
+    if not isinstance(chat_response, ChatResponse):
+        return []
 
+    try:
         parts = []
         for block in chat_response.content:
+            if isinstance(block, TextBlock) and not block.text:
+                continue
             part = _convert_block_to_part(block)
             if part:
                 parts.append(part)
 
     except Exception:
-        parts = [{"type": "text", "content": "<error processing response>"}]
-        if finish_reason is not None:
-            finish_reason = "error"
+        return []
+
+    if not parts:
+        return []
 
     output_message = {"role": "assistant", "parts": parts}
     if finish_reason is not None:
@@ -422,7 +412,9 @@ def _get_agent_messages(
 ) -> list[dict[str, Any]]:
     """Convert AgentScope message(s) to standardized parts format.
 
-    Transforms Msg objects into OpenTelemetry GenAI format.
+    Transforms Msg objects into OpenTelemetry GenAI format. AgentScope stores
+    tool results inside assistant messages; split them into tool-role
+    messages without reordering their content.
 
     Args:
         msg (`Msg | list[Msg]`):
@@ -431,8 +423,8 @@ def _get_agent_messages(
 
     Returns:
         `list[dict[str, Any]]`:
-            List of formatted message dictionaries with role, parts, name,
-            and finish_reason.
+            Messages with role and parts. Non-tool messages also retain
+            the original sender and legacy finish reason.
     """
     try:
         if isinstance(msg, Msg):
@@ -440,18 +432,33 @@ def _get_agent_messages(
 
         formatted_msgs = []
         for m in msg:
-            parts = []
+            current_role = None
+            parts: list[dict[str, Any]] = []
             for block in m.get_content_blocks():
+                if isinstance(block, HintBlock):
+                    if current_role == "tool":
+                        current_role = None
+                    continue
+                if (
+                    m.role == "assistant"
+                    and isinstance(block, TextBlock)
+                    and not block.text
+                ):
+                    continue
                 part = _convert_block_to_part(block)
-                if part:
-                    parts.append(part)
-            formatted_msg = {
-                "role": m.role,
-                "parts": parts,
-                "name": m.name,
-                "finish_reason": "stop",
-            }
-            formatted_msgs.append(formatted_msg)
+                if part is None:
+                    continue
+                role = (
+                    "tool" if part["type"] == "tool_call_response" else m.role
+                )
+                if current_role != role:
+                    current_role = role
+                    parts = []
+                    message: dict[str, Any] = {"role": role, "parts": parts}
+                    if role != "tool":
+                        message.update(name=m.name, finish_reason="stop")
+                    formatted_msgs.append(message)
+                parts.append(part)
 
         return formatted_msgs
     except Exception:
@@ -513,9 +520,10 @@ def _get_agent_request_attributes(
     if inputs is not None:
         if isinstance(inputs, (Msg, list)):
             input_messages = _get_agent_messages(inputs)
-            attributes[
-                SpanAttributes.GEN_AI_INPUT_MESSAGES
-            ] = _serialize_to_str(input_messages)
+            if input_messages:
+                attributes[
+                    SpanAttributes.GEN_AI_INPUT_MESSAGES
+                ] = _serialize_to_str(input_messages)
         elif isinstance(inputs, UserConfirmResultEvent):
             attributes[
                 SpanAttributes.AGENTSCOPE_INCOMING_EVENT_TYPE
@@ -560,12 +568,14 @@ def _get_agent_response_attributes(
         `Dict[str, str]`:
             OpenTelemetry GenAI response attributes including output messages.
     """
-    attributes = {
+    output_messages = _get_agent_messages(agent_response)
+    if not output_messages:
+        return {}
+    return {
         SpanAttributes.GEN_AI_OUTPUT_MESSAGES: _serialize_to_str(
-            _get_agent_messages(agent_response),
+            output_messages,
         ),
     }
-    return attributes
 
 
 def _get_tool_request_attributes(
