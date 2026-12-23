@@ -55,7 +55,9 @@ class BashCwdTest(IsolatedAsyncioTestCase):
         """The constructor-level cwd should be used for each command."""
         process = MagicMock()
         process.returncode = 0
-        process.communicate = AsyncMock(return_value=(b"ok\n", b""))
+        process.stdout.read = AsyncMock(side_effect=[b"ok\n", b""])
+        process.stderr.read = AsyncMock(return_value=b"")
+        process.wait = AsyncMock(return_value=0)
 
         create_process = AsyncMock(return_value=process)
         with patch(
@@ -1393,17 +1395,29 @@ class BashToolTest(IsolatedAsyncioTestCase):
         "sleep command not available on Windows",
     )
     async def test_command_timeout(self) -> None:
-        """Test command timeout."""
-        chunks = []
-        async for chunk in await self.bash_tool(
-            command="sleep 10",
-            timeout=100,  # 100ms timeout
+        """A timeout reports what the command printed before it."""
+        printing = "echo 'test_pay FAILED'; echo 'KeyError' >&2; sleep 10"
+        for command, output in (
+            ("sleep 10", ""),
+            (
+                printing,
+                "\n\nStdout:\ntest_pay FAILED\n\nStderr:\nKeyError",
+            ),
         ):
-            chunks.append(chunk)
+            with self.subTest(command=command):
+                chunks = []
+                async for chunk in await self.bash_tool(
+                    command=command,
+                    timeout=500,
+                ):
+                    chunks.append(chunk)
 
-        self.assertEqual(len(chunks), 1)
-        self.assertEqual(chunks[0].state, "error")
-        self.assertIn("timed out", chunks[0].content[0].text.lower())
+                self.assertEqual(len(chunks), 1)
+                self.assertEqual(chunks[0].state, "error")
+                self.assertEqual(
+                    chunks[0].content[0].text,
+                    f"Command timed out after 500ms: {command}{output}",
+                )
 
     async def test_invalid_timeout_rejected(self) -> None:
         """Reject nonpositive timeouts without calling the backend."""

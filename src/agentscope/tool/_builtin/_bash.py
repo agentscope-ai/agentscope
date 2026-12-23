@@ -779,9 +779,16 @@ easier to review tool calls and give permission.
             # Check for timeout (backend returns exit_code=-1,
             # stderr=b"timed out")
             if result.exit_code == -1 and result.stderr == b"timed out":
-                error_msg = (
-                    f"Command timed out after {timeout_ms}ms: {command}"
-                )
+                error_msg = _format_command_failure(
+                    command,
+                    stdout,
+                    result.timeout_stderr.decode(
+                        "utf-8",
+                        errors="replace",
+                    ).replace("\r\n", "\n"),
+                    self.max_output_chars,
+                    reason=f"Command timed out after {timeout_ms}ms",
+                ).removesuffix("\n")
                 yield ToolChunk(
                     content=[TextBlock(text=error_msg)],
                     state=ToolResultState.ERROR,
