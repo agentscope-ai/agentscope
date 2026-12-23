@@ -113,8 +113,20 @@ class FileEmbeddingCache(EmbeddingCacheBase):
                 np.save(temp_file, embeddings)
                 if mode is not None:
                     os.fchmod(fd, mode)
-            os.replace(temp_path, path_file)
-            temp_path = None
+            if overwrite:
+                os.replace(temp_path, path_file)
+                temp_path = None
+            else:
+                # Another writer may have published after the early check.
+                # Only Windows rename refuses an existing destination.
+                try:
+                    if os.name == "nt":
+                        os.rename(temp_path, path_file)
+                        temp_path = None
+                    else:
+                        os.link(temp_path, path_file)
+                except FileExistsError:
+                    return
         finally:
             if temp_path is not None:
                 os.remove(temp_path)
