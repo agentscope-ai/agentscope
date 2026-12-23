@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from .._base import ChatModelBase
 from .._content_block import (
     _enum_name,
+    _normalize_openai_compatible_content_error,
     _openai_compatible_response_block_error,
 )
 from .._model_response import ChatResponse, FinishedReason
@@ -232,6 +233,18 @@ class ZhipuChatModel(ChatModelBase):
         import openai
 
         return (openai.BadRequestError,)
+
+    def _normalize_exception(self, error: Exception) -> Exception:
+        """Normalize explicit Zhipu content-filter errors."""
+        if not self.raise_on_content_filter:
+            return error
+        normalized = _normalize_openai_compatible_content_error(
+            error,
+            provider="zhipu",
+            blocked_codes={"1301"},
+            phase=ContentBlockedPhase.UNKNOWN,
+        )
+        return normalized or error
 
     def _accepts_reasoning_effort(self) -> bool:
         """Whether the configured model accepts ``reasoning_effort``."""
