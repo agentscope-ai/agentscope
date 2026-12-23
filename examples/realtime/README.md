@@ -96,6 +96,64 @@ showing the call and its arguments; pick an answer with the arrow keys and
 `Enter`. Audio keeps flowing while the card is up, and the agent gives up on
 an unanswered one after five minutes.
 
+## Voice control with Playwright MCP
+
+[playwright_mcp.py](playwright_mcp.py) lets you control an isolated Chrome
+window by voice. The terminal shows the transcript and tool calls.
+
+In addition to the [prerequisites](#prerequisites), install Google Chrome
+and Node.js with `npx` on a desktop with a graphical display. Set
+`DASHSCOPE_API_KEY` for `qwen3.8-omni-flash-realtime`. On the first run,
+`npx` downloads `@playwright/mcp@0.0.88`.
+
+> **Browser actions run without confirmation.** DashScope receives your
+> audio, page text and URLs. Use public information only. Stop if a site
+> asks you to sign in, complete a verification step or authorize a payment.
+
+### Browse the web
+
+```bash
+python examples/realtime/playwright_mcp.py
+```
+
+Chrome opens Google. Try speaking one command at a time.
+
+| Action | Example voice command |
+| --- | --- |
+| Search | "Search for AgentScope." |
+| Navigate | "Open example.com." |
+| Open a new tab | "Open example.com in a new tab." |
+| List tabs | "List the open tabs." |
+| Switch tabs | "Switch to the first tab." |
+| Close a tab | "Close the second tab." |
+| Go back | "Go back to the previous page." |
+| Use the keyboard | "Press the left, up and right arrow keys in order." |
+
+The agent can group 2–12 presses of the arrow keys, Page Up or Page Down
+in one call. Interrupting stops the remaining presses. A key already sent
+can still take effect.
+
+For key presses and back navigation, the model can set `silent=true`.
+The tool then sets `realtime_end_reply` so a single successful call can
+end the turn without a spoken reply. The model can also describe an action
+it skipped. Check the tool log and the page before repeating a command.
+
+### Practice on a local page
+
+```bash
+python examples/realtime/playwright_mcp.py --local
+```
+
+This mode limits Chrome to the [practice page](playwright/index.html).
+The agent can only read page snapshots and click elements. Voice processing
+still uses DashScope.
+
+1. Say "Click Turn page." Check that **Page 2** shows **No selection**.
+2. Say "Click the Target button and read the selected number aloud."
+   Compare the spoken number with the one on the page.
+
+In either mode, press `Ctrl-Q` to close the terminal UI and its browser.
+
 ## Tips
 
 - **Use headphones.** With speakers, the microphone picks up the agent's own
