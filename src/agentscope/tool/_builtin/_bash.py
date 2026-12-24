@@ -477,6 +477,63 @@ easier to review tool calls and give permission.
             for subcommand in self._bash_parser.split_into_subcommands(command)
         ]
 
+    @staticmethod
+    def _normalize_command_for_rules(raw: str) -> str:
+        """Reduce a subcommand to the program bash will actually execute.
+
+        Permission rules describe programs (e.g. ``cp:*``), while the raw
+        subcommand may carry leading ``VAR=value`` assignments, shell
+        ``command``/``builtin`` wrappers, or git global options. Normalizing
+        only for rule matching closes those bypasses without changing what is
+        executed.
+        """
+        text = raw.strip()
+        env_assignment = re.compile(
+            r"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^ \t]*)[ \t]+)+"
+        )
+        wrapper = re.compile(r"^(?:command|builtin)(?:[ \t]+|$)")
+        while True:
+            matched = env_assignment.match(text)
+            if matched:
+                text = text[matched.end() :].lstrip()
+                continue
+            matched = wrapper.match(text)
+            if matched:
+                text = text[matched.end() :].lstrip()
+                continue
+            break
+        parts = text.split()
+        if parts and parts[0] == "git" and len(parts) > 1:
+            idx = 1
+            git_value_opts = {
+                "-C",
+                "-c",
+                "--git-dir",
+                "--work-tree",
+                "--namespace",
+                "--super-prefix",
+                "--exec-path",
+            }
+            git_inline_opts = (
+                "--git-dir=",
+                "--work-tree=",
+                "--namespace=",
+                "--super-prefix=",
+                "--exec-path=",
+            )
+            while idx < len(parts):
+                opt = parts[idx]
+                if opt in git_value_opts:
+                    idx += 2
+                elif opt.startswith(git_inline_opts):
+                    idx += 1
+                elif opt.startswith("-") and not opt.startswith("--") and len(opt) > 1:
+                    idx += 1
+                else:
+                    break
+            text = " ".join([parts[0], *parts[idx:]])
+        return text
+
     async def match_rule(
         self,
         rule_content: str | None,
@@ -508,7 +565,7 @@ easier to review tool calls and give permission.
         if rule_content is None:
             return True
 
-        command = tool_input.get("command", "")
+        command = self._normalize_command_for_rules(tool_input.get("command", ""))
 
         # Check if pattern is a prefix pattern (ends with :*)
         if rule_content.endswith(":*"):

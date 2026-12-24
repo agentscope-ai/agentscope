@@ -3202,3 +3202,14 @@ class BashParserCompoundSedTest(unittest.TestCase):
                         self.dangerous_files,
                     ),
                 )
+
+
+class BashRuleNormalizationTest(IsolatedAsyncioTestCase):
+    async def test_deny_rules_match_env_assignments_wrappers_and_git_options(self) -> None:
+        bash = Bash()
+        for rule, command in [
+            ("cp:*", "X=1 cp /tmp/a /tmp/b"),
+            ("cp:*", "command cp a b"),
+            ("git:*", "git -C /tmp commit -m x"),
+        ]:
+            self.assertTrue(await bash.match_rule(rule, {"command": command}))
