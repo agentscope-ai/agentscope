@@ -62,6 +62,63 @@ def _worker(directory: Path, key: bytes, count: Any, ready: Any) -> None:
 class OAuthStorageTest(TestCase):
     """Use only temporary files and simulated keyring backends."""
 
+    def test_replace_failure(self) -> None:
+        """Bound retries, preserve the old snapshot and remove the temp."""
+        for code, attempts in ((5, 5), (32, 5), (87, 1), (None, 1)):
+            with self.subTest(code=code), TemporaryDirectory() as directory:
+                path = Path(directory) / "profile"
+                _storage._replace(path, b"old")
+                error = PermissionError("cannot replace")
+                if code is not None:
+                    error.winerror = code
+                with (
+                    patch.object(os, "replace", side_effect=error) as replace,
+                    self.assertRaises(PermissionError) as caught,
+                ):
+                    _storage._replace(path, b"new")
+                self.assertIs(caught.exception, error)
+                self.assertEqual(
+                    (
+                        replace.call_count,
+                        path.read_bytes(),
+                        list(path.parent.iterdir()),
+                    ),
+                    (attempts, b"old", [path]),
+                )
+
+    def test_windows_profile_checks(self) -> None:
+        """Check the profile only while holding its Windows file lock."""
+        private = _storage._private
+        checks = []
+
+        def inspect_path(path: Path) -> None:
+            if path == store._path:
+                checks.append(store._lock.is_locked)
+            private(path)
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(
+                _storage,
+                "user_config_path",
+                return_value=Path(directory),
+            ),
+            patch.object(
+                _storage,
+                "_key",
+                return_value=Fernet.generate_key(),
+            ),
+            patch.object(_storage, "sys", platform="win32"),
+        ):
+            store = _storage.storage("work", create=True)
+            with store.locked() as record:
+                store.save(record)
+            with patch.object(_storage, "_private", inspect_path):
+                self.assertIs(_storage.storage("work"), store)
+                self.assertEqual(store.read(), record)
+        self.assertTrue(checks)
+        self.assertTrue(all(checks), checks)
+
     @skipUnless(os.name == "posix", "POSIX file permissions")
     def test_explicit_file_backend(self) -> None:
         """Reject unsafe key permissions and symbolic links."""
@@ -294,7 +351,11 @@ class OAuthCredentialTest(IsolatedAsyncioTestCase):
         with patch.object(httpx, "post", return_value=response) as post:
             tokens = await asyncio.gather(
                 *(credential._access_token() for _ in range(8)),
+                return_exceptions=True,
             )
+        for token in tokens:
+            if isinstance(token, BaseException):
+                raise token
         self.assertEqual(tokens, ["new"] * 8)
         post.assert_called_once_with(
             _auth.ISSUER + "/api/accounts/oauth/token",
@@ -310,6 +371,31 @@ class OAuthCredentialTest(IsolatedAsyncioTestCase):
             self.store.read()["tokens"]["refresh"],
             "next",
         )
+
+    def test_refresh_retries_only_replace(self) -> None:
+        """Retry publication of both snapshots without rotating twice."""
+        self.seed(expires_in=5)
+        replace = os.replace
+        attempted = []
+
+        def publish(tmp: Path, path: Path) -> None:
+            attempted.append(tmp)
+            if len(attempted) in (1, 3):
+                error = PermissionError("busy")
+                error.winerror = 5 if len(attempted) == 1 else 32
+                raise error
+            replace(tmp, path)
+
+        response = _token(access_token="new", refresh_token="next")
+        with (
+            patch.object(os, "replace", publish),
+            patch.object(httpx, "post", return_value=response) as post,
+        ):
+            self.assertEqual(_session.access_token("work"), "new")
+        post.assert_called_once()
+        self.assertEqual(len(attempted), 4)
+        self.assertEqual(attempted[::2], attempted[1::2])
+        self.assertEqual(self.store.read()["tokens"]["refresh"], "next")
 
     def test_cross_process_refresh(self) -> None:
         """Two fresh interpreters must not reuse the same refresh token."""
