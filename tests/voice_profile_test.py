@@ -73,7 +73,7 @@ class _DemoVoiceCloningClient(VoiceCloningClientBase):
 
         name: str
 
-    async def create_voice(
+    async def create_voice(  # pylint: disable=unused-argument
         self,
         audio: bytes | None = None,
         *,
@@ -701,7 +701,9 @@ class TestMiniMaxSharedPresets(IsolatedAsyncioTestCase):
             "male-qn-qingse",
             "English_Graceful_Lady",
         ]
-        for card in MiniMaxTTSModel.list_models():
+        cards = MiniMaxTTSModel.list_models()
+        self.assertTrue(cards)
+        for card in cards:
             for user in ("owner", "viewer"):
                 for voice in voices:
                     with self.subTest(model=card.name, user=user, voice=voice):
@@ -745,7 +747,9 @@ class TestMiniMaxSharedPresets(IsolatedAsyncioTestCase):
                 "api_key": "test",
             },
         )
-        for card in MiniMaxTTSModel.list_models():
+        cards = MiniMaxTTSModel.list_models()
+        self.assertTrue(cards)
+        for card in cards:
             with self.subTest(model=card.name):
                 config = TTSModelConfig(
                     type="minimax_credential",
@@ -1366,7 +1370,7 @@ class TestOpenAIVoiceRequestConfig(IsolatedAsyncioTestCase):
                         },
                     )
                     with (
-                        patch.dict("os.environ", environment, clear=True),
+                        patch("os.environ", environment),
                         patch(
                             "agentscope.tts._voice_utils.httpx.AsyncClient",
                         ) as client,

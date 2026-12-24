@@ -29,7 +29,7 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             model="MiniMax-M3",
             stream=False,
         )
-        response = MagicMock(id="msg-1", content=[])
+        response = MagicMock(id="msg-1", content=[], stop_reason="end_turn")
         response.usage = MagicMock(input_tokens=1, output_tokens=1)
         model.client = MagicMock()
         mock_create = AsyncMock(return_value=response)
@@ -64,13 +64,18 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             model="MiniMax-M3",
             stream=False,
         )
-        response = MagicMock(id="msg-1", content=[])
+        response = MagicMock(id="msg-1", content=[], stop_reason="end_turn")
+        response.model = "MiniMax-M3-001"
         response.usage = MagicMock(input_tokens=1, output_tokens=1)
         model.client = MagicMock()
         model.client.messages.create = AsyncMock(return_value=response)
         msgs = [Msg(name="user", content=[TextBlock(text="Hi")], role="user")]
 
-        await model(msgs)
+        result = await model(msgs)
+        self.assertEqual(
+            (result.model_name, result.provider, result.response_model),
+            ("MiniMax-M3", "minimax", "MiniMax-M3-001"),
+        )
         model.parameters.thinking_enable = True
         await model(msgs)
 
@@ -251,6 +256,19 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
     def test_model_cards(self) -> None:
         """The MiniMax model cards carry the documented limits."""
         cards = sorted(MiniMaxChatModel.list_models(), key=lambda _: _.name)
+        always_thinking = {
+            "MiniMax-M3.1-Flash": 524288,
+            "MiniMax-M4": 262144,
+            "MiniMax-M4-Highspeed": 262144,
+        }
+        self.assertEqual(
+            [
+                card.name
+                for card in cards
+                if "thinking_enable" not in card.parameter_schema["properties"]
+            ],
+            list(always_thinking),
+        )
 
         self.assertListEqual(
             [
@@ -291,6 +309,26 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
                         "video/x-matroska",
                     ],
                 },
+                *[
+                    {
+                        "name": name,
+                        "context_size": 1000000,
+                        "output_size": limit,
+                        "input_types": [
+                            "text/plain",
+                            "application/x-thinking",
+                            "image/jpeg",
+                            "image/png",
+                            "image/gif",
+                            "image/webp",
+                            "video/mp4",
+                            "video/x-msvideo",
+                            "video/quicktime",
+                            "video/x-matroska",
+                        ],
+                    }
+                    for name, limit in always_thinking.items()
+                ],
             ],
         )
 
