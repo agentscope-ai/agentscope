@@ -887,7 +887,9 @@ class TestDockerWorkspaceListSkillsUnit(unittest.IsolatedAsyncioTestCase):
                 side_effect=AssertionError("should not call backend.list_dir"),
             )
             backend.read_file = AsyncMock(
-                side_effect=AssertionError("should not call backend.read_file"),
+                side_effect=AssertionError(
+                    "should not call backend.read_file",
+                ),
             )
             ws._backend = backend
             ws._equip_partition = AsyncMock(
