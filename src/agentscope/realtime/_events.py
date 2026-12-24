@@ -126,6 +126,9 @@ class DelegationCreatedEvent(ModelEvent):
     response_id: str | None = None
     offset_ms: int = 0
     summary: str = ""
+    context: str = ""
+    context_complete: bool = False
+    """A complete snapshot with user text can replace local captions."""
 
 
 class DelegationCancelledEvent(ModelEvent):

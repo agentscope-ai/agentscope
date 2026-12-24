@@ -483,6 +483,7 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
                 target="client",
                 offset_ms=15,
                 summary="inventory",
+                context="Generated supplement: umbrella",
             ),
         )
         for key in ("event_id", "delegation_id"):
@@ -583,6 +584,101 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_task_context(self) -> None:
+        """Use complete snapshots without overwriting the local captions."""
+        await self.agent.connect()
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta="Check umbrellas",
+                start_ms=0,
+                end_ms=10,
+            ),
+        )
+        snapshot = {
+            "summary": "West store",
+            "messages": [
+                {"role": "assistant", "content": "Which item?"},
+                {"role": "user", "content": "Raincoats, not umbrellas"},
+            ],
+        }
+        evidence = (
+            "Generated context summary: West store\n"
+            "Voice assistant: Which item?\nUser: Raincoats, not umbrellas"
+        )
+        supplement = {"summary": "Change item", "context": snapshot}
+        partial = (
+            "Local captions:\nUser: Check umbrellas\nPartial task context:\n"
+        )
+        cases: list[tuple[dict, str]] = [
+            ({}, "User: Check umbrellas"),
+            (
+                {"context": {"summary": "West store", "messages": []}},
+                f"{partial}Generated context summary: West store",
+            ),
+            ({"context": snapshot}, evidence),
+            (
+                {"supplements": [supplement]},
+                f"Generated supplement: Change item\n{evidence}",
+            ),
+            (
+                {"context": {**snapshot, "truncated": True}},
+                partial + evidence,
+            ),
+            (
+                {
+                    "context": {**snapshot, "incomplete": True},
+                    "supplements": [{"summary": "Change item"}],
+                },
+                f"{partial}{evidence}\nGenerated supplement: Change item",
+            ),
+        ]
+        for index, (fields, expected) in enumerate(cases):
+            with self.subTest(fields=fields):
+                response = ChatResponse(
+                    content=[TextBlock(text="Done")],
+                    is_last=True,
+                )
+                self.chat.set_responses([response])
+                frame = {
+                    **self.frame,
+                    "event_id": f"event-{index}",
+                    "delegation_id": str(index),
+                    "summary": "Check stock",
+                    **fields,
+                }
+                event = self.model._parse(frame)
+                assert isinstance(event, DelegationCreatedEvent)
+                await self.agent._on_model_event(event)
+                prompt = self.agent._delegations[str(index)].prompt
+                await self._settle()
+                self.assertEqual(
+                    prompt.metadata,
+                    {"authorization_source": "generated"},
+                )
+                text = prompt.get_text_content() or ""
+                self.assertIn("clarification", text)
+                self.assertEqual(
+                    text.split("Generated task summary: Check stock\n")[-1],
+                    expected,
+                )
+                replay = {**frame, "event_id": f"replay-{index}"}
+                self.assertIsNone(self.model._parse(replay))
+                self.assertEqual(self.chat.cnt, 1)
+        self.assertEqual(self.agent._live_transcript[-1][1], "Check umbrellas")
+
+        # Do not turn a clipped correction into a new tool instruction.
+        with patch(
+            "agentscope.agent._realtime._agent._HISTORY_MAX_TEXT_CHARS",
+            32,
+        ):
+            event = self.model._parse({**self.frame, "context": snapshot})
+            assert isinstance(event, DelegationCreatedEvent)
+            await self.agent._on_model_event(event)
+            await self._settle()
+        self.assertIn("restate", self.ws.sent[-1]["content"])
+        self.assertEqual(self.chat.cnt, 1)
 
     async def test_tool_approval_and_replays(self) -> None:
         """Replays cannot cause a second execution after approval."""

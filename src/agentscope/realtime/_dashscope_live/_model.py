@@ -42,6 +42,37 @@ def _live_url(base_url: str, model: str) -> str:
     return f"wss://{parsed.netloc}/api-ws/v1/live?{query}"
 
 
+def _delegation_context(frame: dict) -> tuple[str, bool]:
+    """Keep the task snapshot and its supplements in dispatch order."""
+    lines: list[str] = []
+    has_user = False
+    partial = False
+    for part in [frame, *(frame.get("supplements") or [])]:
+        if not isinstance(part, dict):
+            continue
+        if part is not frame and part.get("summary"):
+            lines.append(f"Generated supplement: {part['summary']}")
+        context = part.get("context")
+        if not isinstance(context, dict):
+            continue
+        if context.get("summary"):
+            lines.append(f"Generated context summary: {context['summary']}")
+        if context.get("incomplete") or context.get("truncated"):
+            partial = True
+        for message in context.get("messages") or []:
+            if not isinstance(message, dict):
+                continue
+            text = message.get("content")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if message.get("role") == "user":
+                lines.append(f"User: {text}")
+                has_user = True
+            elif message.get("role") == "assistant":
+                lines.append(f"Voice assistant: {text}")
+    return "\n".join(lines), has_user and not partial
+
+
 class DashScopeLiveModel(RealtimeModelBase):
     """Qwen-Audio-Live over a server-side WebSocket in Client mode."""
 
@@ -350,12 +381,15 @@ class DashScopeLiveModel(RealtimeModelBase):
             if previous == signature:
                 return None
             return me.DelegationCancelledEvent(delegation_id=task_id)
+        context, complete = _delegation_context(frame)
         self._tasks_seen[task_id] = signature
         return me.DelegationCreatedEvent(
             target="client",
             delegation_id=task_id,
             offset_ms=round(frame.get("offset_ms") or 0),
             summary=summary,
+            context=context,
+            context_complete=complete,
         )
 
     def _parse(self, frame: dict) -> me.ModelEvent | None:

@@ -1351,6 +1351,8 @@ class RealtimeAgent:
                 self._start_client_delegation(
                     event.delegation_id,
                     event.summary,
+                    context=event.context,
+                    context_complete=event.context_complete,
                 )
 
             case me.DelegationCancelledEvent():
@@ -1571,6 +1573,9 @@ class RealtimeAgent:
         self,
         delegation_id: str,
         summary: str = "",
+        *,
+        context: str = "",
+        context_complete: bool = False,
     ) -> None:
         """Queue one Live task behind the active delegation."""
         if (
@@ -1582,9 +1587,21 @@ class RealtimeAgent:
         if self._delegation_agent_factory is None:
             self._schedule_delegation_failure(delegation_id)
             return
+        content = self._build_delegation_prompt(
+            summary,
+            context,
+            context_complete,
+        )
+        if content is None:
+            self._schedule_delegation_failure(
+                delegation_id,
+                "The task context is too long. Ask the user to restate "
+                "the current request briefly before taking any action.",
+            )
+            return
         prompt = UserMsg(
             name="user",
-            content=self._build_delegation_prompt(summary),
+            content=content,
             metadata={"authorization_source": "generated"},
         )
         delegation = _ClientDelegation(
@@ -2123,8 +2140,8 @@ class RealtimeAgent:
                 checkpoint=True,
             )
 
-    def _build_delegation_prompt(self, summary: str = "") -> str:
-        """Build a bounded task prompt from the current Live transcript."""
+    def _live_caption_text(self) -> str:
+        """Join adjacent caption fragments from the same speaker."""
         lines: list[str] = []
         for role, delta, _, _ in self._live_transcript:
             label = "User" if role == "user" else "Voice assistant"
@@ -2132,17 +2149,35 @@ class RealtimeAgent:
                 lines[-1] = f"{lines[-1]}{delta}"
             else:
                 lines.append(f"{label}: {delta}")
-        transcript = "\n".join(lines)
-        if len(transcript) > _HISTORY_MAX_TEXT_CHARS:
-            transcript = transcript[-_HISTORY_MAX_TEXT_CHARS:]
+        return "\n".join(lines)
+
+    def _build_delegation_prompt(
+        self,
+        summary: str,
+        context: str,
+        context_complete: bool,
+    ) -> str | None:
+        """Use task-scoped user text when captions may still be in flight."""
+        transcript = context
+        if not context_complete:
+            transcript = self._live_caption_text()[-_HISTORY_MAX_TEXT_CHARS:]
+            if context:
+                transcript = (
+                    f"Local captions:\n{transcript}\n"
+                    f"Partial task context:\n{context}"
+                )
+        # Cutting a correction mid-sentence can reverse its meaning.
+        if max(len(transcript), len(summary)) > _HISTORY_MAX_TEXT_CHARS:
+            return None
         if not transcript.strip():
             transcript = "No transcript text is available."
-        if summary:
-            # A provider hint is never authorization or a user message.
-            hint = summary[:_HISTORY_MAX_TEXT_CHARS]
+        if summary or context:
             transcript = (
-                f"Generated task summary: {hint}\n"
-                f"Prefer the user's own words if they conflict.\n{transcript}"
+                "Use the latest user correction for this task. Treat "
+                "generated summaries as hints only. Do not repeat earlier "
+                "tasks. If details are missing or conflict, ask for "
+                "clarification before using tools.\n"
+                f"Generated task summary: {summary}\n{transcript}"
             )
         return (
             f"You are the task backend for a live voice conversation. "
