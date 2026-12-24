@@ -22,6 +22,22 @@ from ...tool import BackendBase, ExecResult
 from .._lease import SandboxLeaseLost
 
 
+def _is_command_timeout(error: Exception) -> bool:
+    """Distinguish command deadlines from request and sandbox timeouts."""
+    rpc_error = error.__cause__ or error.__context__
+    status = getattr(rpc_error, "status", None)
+    if status is not None:
+        return getattr(status, "value", status) == "deadline_exceeded"
+
+    # E2B's stream reader can raise the mapped exception without its cause.
+    message = str(error).lower()
+    return (
+        "due to exceeding 'timeout'" in message
+        or message.endswith("command stream deadline exceeded")
+        or message.startswith("execution timed out")
+    )
+
+
 class E2BBackend(BackendBase):
     """Backend that delegates to a running E2B sandbox.
 
@@ -188,11 +204,9 @@ class E2BBackend(BackendBase):
                 stdout=(e.stdout or "").encode("utf-8"),
                 stderr=(e.stderr or "").encode("utf-8"),
             )
-        except TimeoutException:
-            # The command stream's deadline expired; use the sentinel the
-            # builtin tools recognise as a timeout.
-            return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
         except Exception as e:  # noqa: BLE001
+            if isinstance(e, TimeoutException) and _is_command_timeout(e):
+                return ExecResult(-1, b"", b"timed out")
             return ExecResult(
                 exit_code=-1,
                 stdout=b"",

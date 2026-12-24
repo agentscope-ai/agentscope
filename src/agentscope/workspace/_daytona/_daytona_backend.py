@@ -116,23 +116,13 @@ class DaytonaBackend(BackendBase):
                 stdout=res.result.encode("utf-8"),
                 stderr=b"",
             )
-        except DaytonaError as e:
-            # An expired ``timeout`` reaches us as the daemon's
-            # PROCESS_EXECUTION_TIMEOUT error; the builtin tools key off
-            # the sentinel rather than the exception text. Classifying by
-            # the error code keeps this working when the SDK is mocked.
-            if getattr(e, "code", None) == "PROCESS_EXECUTION_TIMEOUT":
-                return ExecResult(
-                    exit_code=-1,
-                    stdout=b"",
-                    stderr=b"timed out",
-                )
-            return ExecResult(
-                exit_code=-1,
-                stdout=b"",
-                stderr=str(e).encode("utf-8"),
-            )
         except Exception as e:  # noqa: BLE001
+            # Daytona SDK versions expose the daemon code under either name.
+            if isinstance(e, DaytonaError) and "PROCESS_EXECUTION_TIMEOUT" in (
+                getattr(e, "code", None),
+                getattr(e, "error_code", None),
+            ):
+                return ExecResult(-1, b"", b"timed out")
             return ExecResult(
                 exit_code=-1,
                 stdout=b"",

@@ -6,10 +6,8 @@ Validates that the three backend primitives (``exec_shell``,
 ``read_file``, ``write_file``) and the inherited shell-based filesystem
 helpers behave correctly inside a real E2B cloud sandbox.
 
-The whole module is skipped unless the ``E2B_API_KEY`` environment
-variable is set, because every test requires a live E2B sandbox.  CI
-runs without E2B credentials are therefore unaffected; when a key *is*
-present the tests exercise the real ``commands.run`` / ``files.*`` APIs.
+Only the live tests require ``E2B_API_KEY``. Unit tests exercise SDK
+error handling without connecting to a sandbox.
 
 A live sandbox is obtained by initializing an :class:`E2BWorkspace` and
 reusing its already-wired :class:`E2BBackend` (``ws._backend``), which
@@ -18,6 +16,9 @@ avoids duplicating the sandbox bring-up logic here.
 
 import os
 import unittest
+from importlib.util import find_spec
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from sandbox_test_support import CheckoutWheelTestCase
 
@@ -25,6 +26,56 @@ from agentscope.tool import ExecResult
 from agentscope.workspace import E2BWorkspace
 from agentscope.workspace import E2BBackend
 from agentscope.workspace._e2b._constants import SANDBOX_WORKDIR
+
+
+@unittest.skipUnless(find_spec("e2b"), "e2b SDK is not installed")
+class TestE2BBackendUnit(unittest.IsolatedAsyncioTestCase):
+    """Test E2B error handling without a live sandbox."""
+
+    async def test_e2b_command_timeout_uses_sentinel(self) -> None:
+        """Only explicit command deadlines match the builtin contract."""
+        from e2b import TimeoutException
+
+        commands = SimpleNamespace(run=AsyncMock())
+        backend = E2BBackend(SimpleNamespace(commands=commands), "/home/user")
+        for message, stderr in (
+            ("Timeout: command stream deadline exceeded", b"timed out"),
+            ("Execution timed out", b"timed out"),
+            ("Unknown timeout", b"Unknown timeout"),
+        ):
+            with self.subTest(message=message):
+                commands.run.side_effect = TimeoutException(message)
+                result = await backend.exec_shell(["pwd"], timeout=1)
+                self.assertEqual(
+                    result,
+                    ExecResult(exit_code=-1, stdout=b"", stderr=stderr),
+                )
+
+    async def test_e2b_rpc_timeouts(self) -> None:
+        """Preserve diagnostics for request and sandbox failures."""
+        from e2b import TimeoutException
+        from e2b.envd.rpc import Code, ConnectException, handle_rpc_exception
+
+        commands = SimpleNamespace(run=AsyncMock())
+        backend = E2BBackend(SimpleNamespace(commands=commands), "/home/user")
+        statuses = (Code.deadline_exceeded, Code.canceled, Code.unavailable)
+        for status in statuses:
+            rpc_error = ConnectException(status, "RPC")
+            chained = TimeoutException("RPC failure")
+            chained.__context__ = rpc_error
+            for error in (handle_rpc_exception(rpc_error), chained):
+                with self.subTest(status=status, error=error):
+                    commands.run.side_effect = error
+                    result = await backend.exec_shell(["pwd"], timeout=1)
+                    stderr = (
+                        b"timed out"
+                        if status == Code.deadline_exceeded
+                        else str(error).encode("utf-8")
+                    )
+                    self.assertEqual(
+                        result,
+                        ExecResult(exit_code=-1, stdout=b"", stderr=stderr),
+                    )
 
 
 # ── E2B availability check ─────────────────────────────────────────
