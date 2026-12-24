@@ -14,8 +14,8 @@ from pydantic import BaseModel, Field
 from ._state import SOPPhase, SOPStepRunState, VerificationResult
 from ..event import (
     AgentEvent,
-    CustomEvent,
     ExternalExecutionResultEvent,
+    ReplyEndEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
@@ -336,43 +336,56 @@ class SOPStep(SOPStepBase):
         state: SOPStepRunState,
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
         """Forward the entire batch of requests before parking the step."""
-        resuming = isinstance(
+        reply_id = None
+        if isinstance(
             inputs,
             (UserConfirmResultEvent, ExternalExecutionResultEvent),
-        )
-        pending: list[Msg | CustomEvent] = []
+        ):
+            reply_id = inputs.reply_id
+        pending: list[AgentEvent | Msg] = []
         async for event in agent.reply_stream(
             inputs=inputs,
             structured_schema=schema,
             yield_final_msg=True,
         ):
-            if pending:
-                # Middleware notifications can follow the waiting message.
-                # Keep their order if the message turns out to be progress.
-                if isinstance(event, CustomEvent):
-                    pending.append(event)
-                    continue
-                for item in pending:
-                    yield item
-                pending.clear()
             if isinstance(
                 event,
                 (RequireUserConfirmEvent, RequireExternalExecutionEvent),
             ):
+                reply_id = event.reply_id
                 state.phase = SOPPhase.AWAITING
-            elif isinstance(event, Msg) and event.role == "assistant":
+            elif (
+                isinstance(event, ReplyEndEvent) and event.reply_id == reply_id
+            ):
+                # A participant may end its reply without a final Msg.
+                reply_id = None
+                state.phase = SOPPhase.RUNNING
+            elif pending and not isinstance(event, Msg):
+                # Middleware events alone cannot distinguish progress from
+                # a waiting message. Keep them in order until we know.
+                pending.append(event)
+                continue
+
+            if pending:
+                for item in pending:
+                    yield item
+                pending.clear()
+
+            if isinstance(event, Msg) and event.role == "assistant":
                 if event.finished_reason is not None:
+                    reply_id = None
                     state.phase = SOPPhase.RUNNING
-                elif resuming or state.phase is SOPPhase.AWAITING:
-                    # Partial answers do not reissue outstanding requests.
-                    state.phase = SOPPhase.AWAITING
+                elif reply_id is not None:
                     pending.append(event)
                     continue
             yield event
 
-        # Omit the waiting message, but deliver trailing notifications.
-        for item in pending[1:]:
-            yield item
+        if pending:
+            # A partial answer leaves the reply open without reissuing
+            # requests. Omit only the waiting message.
+            state.phase = SOPPhase.AWAITING
+            for item in pending[1:]:
+                yield item
 
     def _brief(
         self,

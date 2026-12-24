@@ -16,6 +16,8 @@ from agentscope.event import (
     ConfirmResult,
     CustomEvent,
     ExternalExecutionResultEvent,
+    HintBlockEvent,
+    ReplyEndEvent,
     RequireExternalExecutionEvent,
     UserInterruptEvent,
     RequireUserConfirmEvent,
@@ -78,6 +80,29 @@ def _answer() -> UserConfirmResultEvent:
         reply_id="reply-1",
         confirm_results=[ConfirmResult(confirmed=True, tool_call=call)],
     )
+
+
+def _attempt_events(phase: SOPPhase, *events: Any) -> list[dict]:
+    """Expected stream for one invocation of step A's first attempt."""
+    boundary = {
+        "type": "CUSTOM",
+        "id": AnyString(),
+        "created_at": AnyString(),
+        "metadata": {},
+    }
+    return [
+        {
+            **boundary,
+            "name": "SOP_STEP_STARTED",
+            "value": {"step": "A", "attempt": 1},
+        },
+        *(event.model_dump() for event in events),
+        {
+            **boundary,
+            "name": "SOP_STEP_ENDED",
+            "value": {"step": "A", "phase": phase.value},
+        },
+    ]
 
 
 class _NoteState(SOPStepRunState):
@@ -505,6 +530,53 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
         self.assertEqual(len(executor.asked), 1)
         self.assertEqual(len(verifier.asked), 2)
 
+    async def test_resumed_reply_can_end_without_a_final_message(self) -> None:
+        """A terminal event settles the attempt after a progress message."""
+        confirm = _park()
+        progress = AssistantMsg(name="ex", content="Still working")
+        end = ReplyEndEvent(
+            session_id="session",
+            reply_id=confirm.reply_id,
+            finished_reason=ReplyFinishedReason.EXCEED_MAX_ITERS,
+        )
+        executor = _Scripted("ex", [[confirm], [progress, end]])
+        step = SOPStep("A", "do a", executor, max_attempts=1)
+        engine = SOPEngine(SOP("demo", [step]))
+        request = UserMsg("user", "go")
+        inputs = [request.model_dump()]
+        await self._drive(engine, request)
+
+        expected = _attempt_events(SOPPhase.FAILED, progress, end)
+        events = await self._drive(engine, _answer())
+        self.assertEqual([e.model_dump() for e in events], expected)
+        self.assertEqual(
+            engine.state.model_dump(),
+            {
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "inputs": inputs,
+                "phase": SOPPhase.FAILED,
+                "steps": [
+                    {
+                        "phase": SOPPhase.FAILED,
+                        "given": inputs,
+                        "submission": None,
+                        "verifications": [
+                            {
+                                "passed": False,
+                                "message": (
+                                    "Your turn ended without a structured "
+                                    "output, so nothing was handed on."
+                                ),
+                                "verifier": "sop",
+                                "created_at": AnyString(),
+                            },
+                        ],
+                    },
+                ],
+            },
+        )
+
     async def test_parallel_requests_can_be_answered_separately(self) -> None:
         """A partial answer parks the same attempt on the unanswered call."""
         self.maxDiff = None
@@ -521,21 +593,13 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
         )
 
         cleanup = CustomEvent(name="tts_error", value={"stage": "cleanup"})
+        hint = HintBlockEvent(
+            reply_id=confirm.reply_id,
+            block_id="hint",
+            hint="More context",
+        )
+        other_end = ReplyEndEvent(session_id="session", reply_id="other")
         update = CustomEvent(name="state_updated", value={})
-        boundary = {
-            "type": "CUSTOM",
-            "id": AnyString(),
-            "created_at": AnyString(),
-            "metadata": {},
-        }
-        started = {
-            **boundary,
-            "name": "SOP_STEP_STARTED",
-            "value": {"step": "A", "attempt": 1},
-        }
-        ended = {**boundary, "name": "SOP_STEP_ENDED"}
-        awaiting = {**ended, "value": {"step": "A", "phase": "awaiting"}}
-        completed = {**ended, "value": {"step": "A", "phase": "completed"}}
         submission = [
             {
                 "type": "text",
@@ -545,7 +609,8 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                 "finished_at": None,
             },
         ]
-        for role, tail in product(("executor", "verifier"), ([], [cleanup])):
+        tails = ([], [cleanup], [hint], [cleanup, hint, other_end])
+        for role, tail in product(("executor", "verifier"), tails):
             with self.subTest(role=role, tail=tail):
                 handover = _finished("ex", {"handover": "did A"})
                 verdict = _finished("ve", {"passed": True})
@@ -554,7 +619,7 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                 participant = _Scripted(
                     role,
                     [
-                        [confirm, progress, external, waiting],
+                        [confirm, progress, external, waiting, *tail],
                         [progress, update, waiting, *tail],
                         [
                             progress,
@@ -595,15 +660,13 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                     "submission": submission if role == "verifier" else None,
                     "verifications": [],
                 }
-                progress_msg = progress.model_dump()
-                notifications = [event.model_dump() for event in tail]
-                expected = [
-                    started,
-                    confirm.model_dump(),
-                    progress_msg,
-                    external.model_dump(),
-                    awaiting,
-                ]
+                expected = _attempt_events(
+                    SOPPhase.AWAITING,
+                    confirm,
+                    progress,
+                    external,
+                    *tail,
+                )
                 events = await self._drive(engine, request)
                 self.assertEqual([e.model_dump() for e in events], expected)
                 checkpoint = engine.state.model_dump()
@@ -612,22 +675,19 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                     {**run, "phase": SOPPhase.AWAITING, "steps": [parked]},
                 )
 
-                expected = [
-                    started,
-                    progress_msg,
-                    update.model_dump(),
-                    *notifications,
-                    awaiting,
-                ]
+                expected = _attempt_events(
+                    SOPPhase.AWAITING,
+                    progress,
+                    update,
+                    *tail,
+                )
                 events = await self._drive(engine, result)
                 self.assertEqual([e.model_dump() for e in events], expected)
                 self.assertEqual(engine.state.model_dump(), checkpoint)
 
+                expected = _attempt_events(SOPPhase.COMPLETED, progress, *tail)
                 events = await self._drive(engine, answer)
-                self.assertEqual(
-                    [e.model_dump() for e in events],
-                    [started, progress_msg, *notifications, completed],
-                )
+                self.assertEqual([e.model_dump() for e in events], expected)
                 finished = {
                     "phase": SOPPhase.COMPLETED,
                     "given": inputs,
