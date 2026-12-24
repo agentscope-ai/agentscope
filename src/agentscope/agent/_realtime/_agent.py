@@ -1679,6 +1679,12 @@ class RealtimeAgent:
             # pylint: disable-next=protected-access
             engine = agent._engine
             engine.context_provider = current_policy
+            engine.delegation_active = lambda: (
+                not self.model.session_terminal
+                and not self._closing
+                and delegation.generation == self._connection_generation
+                and not delegation.expiring
+            )
             engine.rule_context_provider = (
                 lambda: self.state.permission_context
             )

@@ -14,7 +14,13 @@ from agentscope.app._service._webrtc_audio_transport import (
     WebRTCAudioTransport,
 )
 from agentscope.credential import DashScopeCredential
-from agentscope.event import ConfirmResult, UserConfirmResultEvent
+from agentscope.event import (
+    ConfirmResult,
+    RequireExternalExecutionEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+    UserConfirmResultEvent,
+)
 from agentscope.message import TextBlock, ToolCallBlock
 from agentscope.model import ChatResponse
 from agentscope.realtime import (
@@ -501,12 +507,14 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
             self.calls.append(value)
             return value
 
+        self.tool = FunctionTool(write)
+
         def factory(state: AgentState) -> Agent:
             return Agent(
                 "Friday",
                 "Be brief.",
                 self.chat,
-                toolkit=Toolkit(tools=[FunctionTool(write)]),
+                toolkit=Toolkit(tools=[self.tool]),
                 state=state,
             )
 
@@ -805,6 +813,31 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
             await self._hangup_during_playout()
         await self._settle()
         self.assertEqual(self.calls, [])
+
+    async def test_hangup_before_tool_execution(self) -> None:
+        """Revoke a confirmed write after START but before invocation."""
+        await self._assert_hangup_at_dispatch()
+
+    async def test_hangup_before_external_execution(self) -> None:
+        """Do not hand off an approved external call after hangup."""
+        self.tool.is_external_tool = True
+        await self._assert_hangup_at_dispatch()
+
+    async def _assert_hangup_at_dispatch(self) -> None:
+        approval = await self._park()
+        backend = self.agent._delegations["D"].agent
+        assert backend is not None
+        events = []
+        async for event in backend.reply_stream(approval):
+            if isinstance(event, ToolResultStartEvent):
+                events.append("start")
+                await self._hangup_during_playout()
+                self.assertEqual(self.calls, [])
+            elif isinstance(event, RequireExternalExecutionEvent):
+                events.append("external")
+            elif isinstance(event, ToolResultEndEvent):
+                events.append(event.state)
+        self.assertEqual((events, self.calls), (["start", "denied"], []))
 
     async def test_hangup_during_playout(self) -> None:
         """A blocked audio sink cannot hide a hangup from audio or text."""
