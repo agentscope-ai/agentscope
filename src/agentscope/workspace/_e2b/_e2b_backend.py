@@ -23,18 +23,16 @@ from .._lease import SandboxLeaseLost
 
 
 def _is_command_timeout(error: Exception) -> bool:
-    """Distinguish command deadlines from request and sandbox timeouts."""
-    rpc_error = error.__cause__ or error.__context__
-    status = getattr(rpc_error, "status", None)
-    if status is not None:
-        return getattr(status, "value", status) == "deadline_exceeded"
-
-    # E2B's stream reader can raise the mapped exception without its cause.
-    message = str(error).lower()
-    return (
-        "due to exceeding 'timeout'" in message
-        or message.endswith("command stream deadline exceeded")
-        or message.startswith("execution timed out")
+    """Only recognize explicit command deadlines in E2B timeout errors."""
+    # HTTP 504 shares the RPC deadline code and SDK timeout hint.
+    if getattr(error, "status_code", None) is not None:
+        return False
+    message = str(error).lower().removeprefix("timeout: ")
+    return message in (
+        "command stream deadline exceeded",
+        "execution timed out",
+    ) or message.startswith(
+        "execution timed out — the 'timeout' option",
     )
 
 

@@ -41,6 +41,11 @@ class TestE2BBackendUnit(unittest.IsolatedAsyncioTestCase):
         for message, stderr in (
             ("Timeout: command stream deadline exceeded", b"timed out"),
             ("Execution timed out", b"timed out"),
+            (
+                "Execution timed out — the 'timeout' option can be used "
+                "to increase this timeout",
+                b"timed out",
+            ),
             ("Unknown timeout", b"Unknown timeout"),
         ):
             with self.subTest(message=message):
@@ -51,31 +56,49 @@ class TestE2BBackendUnit(unittest.IsolatedAsyncioTestCase):
                     ExecResult(exit_code=-1, stdout=b"", stderr=stderr),
                 )
 
-    async def test_e2b_rpc_timeouts(self) -> None:
-        """Preserve diagnostics for request and sandbox failures."""
+    async def test_e2b_rpc_timeouts_keep_diagnostics(self) -> None:
+        """HTTP 504 and command deadlines share the same RPC status."""
         from e2b import TimeoutException
-        from e2b.envd.rpc import Code, ConnectException, handle_rpc_exception
+
+        class RpcDeadline(Exception):
+            """Model the old SDK's chained status without private imports."""
+
+            status = "deadline_exceeded"
 
         commands = SimpleNamespace(run=AsyncMock())
         backend = E2BBackend(SimpleNamespace(commands=commands), "/home/user")
-        statuses = (Code.deadline_exceeded, Code.canceled, Code.unavailable)
-        for status in statuses:
-            rpc_error = ConnectException(status, "RPC")
-            chained = TimeoutException("RPC failure")
-            chained.__context__ = rpc_error
-            for error in (handle_rpc_exception(rpc_error), chained):
-                with self.subTest(status=status, error=error):
-                    commands.run.side_effect = error
-                    result = await backend.exec_shell(["pwd"], timeout=1)
-                    stderr = (
-                        b"timed out"
-                        if status == Code.deadline_exceeded
-                        else str(error).encode("utf-8")
-                    )
-                    self.assertEqual(
-                        result,
-                        ExecResult(exit_code=-1, stdout=b"", stderr=stderr),
-                    )
+        hint = "This error is likely due to exceeding 'timeout'"
+        for message in (
+            f"HTTP 504: {hint}",
+            f"Gateway Timeout: {hint} or 'request_timeout'.",
+            f"Request timed out: {hint}",
+            "The request was cancelled by the server or a proxy",
+            "Sandbox unavailable",
+        ):
+            with self.subTest(message=message):
+                error = TimeoutException(message)
+                commands.run.side_effect = error
+                result = await backend.exec_shell(["pwd"], timeout=120)
+                self.assertEqual(
+                    result,
+                    ExecResult(-1, b"", message.encode("utf-8")),
+                )
+
+        error = TimeoutException("RPC deadline exceeded")
+        error.__context__ = RpcDeadline()
+        commands.run.side_effect = error
+        self.assertEqual(
+            await backend.exec_shell(["pwd"], timeout=120),
+            ExecResult(-1, b"", b"RPC deadline exceeded"),
+        )
+
+        error = TimeoutException("Execution timed out")
+        error.status_code = 504
+        commands.run.side_effect = error
+        self.assertEqual(
+            await backend.exec_shell(["pwd"], timeout=120),
+            ExecResult(-1, b"", b"Execution timed out"),
+        )
 
 
 # ── E2B availability check ─────────────────────────────────────────
