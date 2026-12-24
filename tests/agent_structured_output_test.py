@@ -4,7 +4,7 @@ from copy import deepcopy
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
@@ -32,6 +32,26 @@ class WeatherReportWithUnit(BaseModel):
 
     city: str
     unit: str = "celsius"
+
+
+class WeatherStation(BaseModel):
+    """A nested model whose field is exposed by an alias."""
+
+    station_id: str = Field(alias="stationId")
+
+
+class WeatherReading(BaseModel):
+    """A listed model whose field is exposed by an alias."""
+
+    sensor_id: str = Field(alias="sensorId")
+
+
+class AliasedWeatherReport(BaseModel):
+    """The structured output schema whose fields are exposed by aliases."""
+
+    city_name: str = Field(alias="cityName")
+    station: WeatherStation
+    readings: list[WeatherReading]
 
 
 class MockConfirmTool(ToolBase):
@@ -643,6 +663,95 @@ class AgentStructuredOutputTest(IsolatedAsyncioTestCase):
         self.assertDictEqual(
             res.structured_output,
             {"city": "Hangzhou", "note": "sunny", "unit": "celsius"},
+        )
+
+    async def test_aliased_fields_survive_state_round_trip(self) -> None:
+        """A reloaded reply emits Python field names like the live reply."""
+        self.agent.toolkit = Toolkit(tools=[MockConfirmTool()])
+        self.model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="confirm_call_1",
+                            name="mock_confirm_tool",
+                            input='{"input": "test"}',
+                        ),
+                    ],
+                    is_last=True,
+                ),
+            ],
+        )
+        res = await self.agent.reply(
+            UserMsg(name="user", content="Weather in Hangzhou?"),
+            structured_schema=AliasedWeatherReport,
+        )
+        self.assertIsNone(res.finished_reason)
+
+        restored_state = AgentState.model_validate_json(
+            self.agent.state.model_dump_json(),
+        )
+
+        model = MockModel()
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="structured_call_1",
+                            name="GenerateStructuredOutput",
+                            input=(
+                                '{"cityName": "Hangzhou", '
+                                '"station": {"stationId": "HZ-01"}, '
+                                '"readings": [{"sensorId": "s1"}]}'
+                            ),
+                        ),
+                    ],
+                    is_last=True,
+                ),
+            ],
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a helpful assistant.",
+            model=model,
+            toolkit=Toolkit(tools=[MockConfirmTool()]),
+            state=restored_state,
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        res = await agent.reply(
+            UserConfirmResultEvent(
+                reply_id=restored_state.reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        request_id=agent.state.confirmation_request(
+                            "Friday",
+                            "confirm_call_1",
+                        ),
+                        confirmed=True,
+                        tool_call=agent.state.get_awaiting_tool_calls(
+                            agent.name,
+                        )[0],
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(res.finished_reason, "completed")
+        self.assertDictEqual(
+            res.structured_output,
+            {
+                "city_name": "Hangzhou",
+                "station": {"station_id": "HZ-01"},
+                "readings": [{"sensor_id": "s1"}],
+            },
+        )
+        self.assertDictEqual(
+            restored_state.reply_context.structured_field_aliases,
+            {
+                "cityName": "city_name",
+                "station.stationId": "station.station_id",
+                "readings[].sensorId": "readings[].sensor_id",
+            },
         )
 
     async def test_schema_ignored_on_resume(self) -> None:

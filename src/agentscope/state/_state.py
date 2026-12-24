@@ -1,9 +1,19 @@
 # -*- coding: utf-8 -*-
 """The agent state class."""
-from collections.abc import Awaitable, Callable, Iterator
+import types
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from enum import Enum
-from typing import Any, Literal, Type, TYPE_CHECKING
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    Type,
+    TYPE_CHECKING,
+    Union,
+    get_args,
+    get_origin,
+)
 
 from pydantic import (
     BaseModel,
@@ -264,6 +274,85 @@ class ToolApproval(BaseModel):
     """Dispatched metadata contract. An empty schema accepts any metadata."""
 
 
+def _collect_structured_aliases(
+    model: Type[BaseModel],
+    schema_path: str = "",
+    output_path: str = "",
+    aliases: dict[str, str] | None = None,
+    seen: frozenset[Type[BaseModel]] = frozenset(),
+) -> dict[str, str]:
+    """Map aliased schema property paths to their Python field paths.
+
+    Paths join keys with dots and mark each list nesting level with ``[]``.
+    """
+    aliases = {} if aliases is None else aliases
+    if model in seen:
+        return aliases
+    seen = seen | {model}
+    for name, field in model.model_fields.items():
+        alias = field.alias if isinstance(field.alias, str) else name
+        schema_child = f"{schema_path}.{alias}" if schema_path else alias
+        output_child = f"{output_path}.{name}" if output_path else name
+        if alias != name:
+            aliases[schema_child] = output_child
+        _collect_nested_structured_aliases(
+            field.annotation,
+            schema_child,
+            output_child,
+            aliases,
+            seen,
+        )
+    return aliases
+
+
+def _collect_nested_structured_aliases(
+    annotation: Any,
+    schema_path: str,
+    output_path: str,
+    aliases: dict[str, str],
+    seen: frozenset[Type[BaseModel]],
+) -> None:
+    """Collect aliases from nested models and lists of models."""
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        _collect_structured_aliases(
+            annotation,
+            schema_path,
+            output_path,
+            aliases,
+            seen,
+        )
+        return
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Annotated and args:
+        _collect_nested_structured_aliases(
+            args[0],
+            schema_path,
+            output_path,
+            aliases,
+            seen,
+        )
+    elif origin in (Union, types.UnionType):
+        for arg in args:
+            if arg is not type(None):
+                _collect_nested_structured_aliases(
+                    arg,
+                    schema_path,
+                    output_path,
+                    aliases,
+                    seen,
+                )
+    elif origin in (list, set, frozenset, Sequence):
+        for arg in args:
+            _collect_nested_structured_aliases(
+                arg,
+                f"{schema_path}[]",
+                f"{output_path}[]",
+                aliases,
+                seen,
+            )
+
+
 class ReplyContext(BaseModel):
     """The context of the current agent reply."""
 
@@ -283,6 +372,24 @@ class ReplyContext(BaseModel):
     structured_schema: Type[BaseModel] | dict | None = None
     """The reply's structured output requirement, a pydantic model class in
     process and serialized as its JSON schema dict."""
+
+    structured_field_aliases: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
+    """Aliased schema property paths mapped to Python field paths, so a
+    reloaded reply writes structured output with the same field names."""
+
+    @model_validator(mode="after")
+    def _remember_structured_field_aliases(self) -> "ReplyContext":
+        """Record aliases when the structured schema is a model class."""
+        if isinstance(self.structured_schema, type) and not (
+            self.structured_field_aliases
+        ):
+            self.structured_field_aliases = _collect_structured_aliases(
+                self.structured_schema,
+            )
+        return self
 
     @field_serializer("structured_schema")
     def _serialize_structured_schema(
