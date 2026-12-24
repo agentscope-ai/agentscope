@@ -36,6 +36,12 @@ if TYPE_CHECKING:
 _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_RANGE_MARKERS = {
+    _W_NS + "bookmarkStart",
+    _W_NS + "bookmarkEnd",
+    _W_NS + "commentRangeStart",
+    _W_NS + "commentRangeEnd",
+}
 _ROW_TAG = _W_NS + "tr"
 _ROW_DELETION = _W_NS + "trPr/" + _W_NS + "del"
 # Text boxes are read by their outer paragraph. A row deletion lives in
@@ -523,6 +529,61 @@ def _body_elements(body: Any) -> Iterator[Any]:
             yield element
 
 
+def _has_visible_drawing(element: Any) -> bool:
+    """Check whether a paragraph triggers the image extraction pass."""
+    return bool(
+        element.xpath(
+            "(.//w:drawing | .//w:pict)"
+            "[not(ancestor::w:del or ancestor::w:moveFrom)]",
+        ),
+    )
+
+
+def _merge_deleted_paragraph_marks(
+    elements: Iterator[Any],
+    *,
+    include_image: bool,
+) -> Iterator[Any]:
+    """Join body paragraphs before trimming their boundary whitespace.
+
+    Accumulate runs in the first paragraph and keep the last paragraph's
+    properties. A table or an image section ends the current text block.
+    """
+    from docx.oxml import CT_P
+
+    pending = None
+    for element in elements:
+        if not isinstance(element, CT_P):
+            # Range markers can sit between paragraphs without a break.
+            if pending is not None and element.tag not in _RANGE_MARKERS:
+                yield pending
+                pending = None
+            yield element
+            continue
+
+        # Inspect only the new paragraph, even in a long chain of edits.
+        join_next = (
+            element.pPr is not None
+            and element.xpath("./w:pPr/w:rPr/w:del")
+            and not (include_image and _has_visible_drawing(element))
+        )
+        if pending is not None:
+            pending.remove(pending.pPr)
+            if element.pPr is not None:
+                pending.insert(0, element.pPr)
+            pending.extend(list(element))
+            element = pending
+
+        if join_next:
+            pending = element
+        else:
+            yield element
+            pending = None
+
+    if pending is not None:
+        yield pending
+
+
 class WordParser(ParserBase):
     """Parser for Word ``.docx`` files.
 
@@ -649,7 +710,10 @@ class WordParser(ParserBase):
             )
             text_buffer.clear()
 
-        for element in _body_elements(doc.element.body):
+        for element in _merge_deleted_paragraph_marks(
+            _body_elements(doc.element.body),
+            include_image=self.include_image,
+        ):
             if isinstance(element, CT_P):
                 para = Paragraph(element, doc)
 
@@ -661,10 +725,7 @@ class WordParser(ParserBase):
                     # only spaces, or a run holding only <w:br/>/<w:cr/>.
                     text_buffer.append("")
 
-                if self.include_image and element.xpath(
-                    "(.//w:drawing | .//w:pict)"
-                    "[not(ancestor::w:del or ancestor::w:moveFrom)]",
-                ):
+                if self.include_image and _has_visible_drawing(element):
                     flush_text()
                     for block in _extract_image_blocks(para, filename):
                         sections.append(
