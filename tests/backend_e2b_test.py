@@ -98,6 +98,32 @@ class TestE2BBackendUnit(unittest.IsolatedAsyncioTestCase):
                             ExecResult(-1, b"", b"timed out"),
                         )
 
+    async def test_started_command_deadline_on_coarse_clock(self) -> None:
+        """Allow one clock tick of early delivery for a running command."""
+        from e2b import TimeoutException
+
+        loop = asyncio.get_running_loop()
+        tick = 1 / 64
+        handle = SimpleNamespace(wait=AsyncMock())
+        commands = SimpleNamespace(run=AsyncMock(return_value=handle))
+        backend = E2BBackend(SimpleNamespace(commands=commands), "/home/user")
+        for elapsed, status, stderr in (
+            (19 * tick, None, b"timed out"),
+            (18 * tick, None, b"Request timed out"),
+            (19 * tick, 504, b"Request timed out"),
+        ):
+            with self.subTest(elapsed=elapsed, status=status):
+                error = TimeoutException("Request timed out")
+                error.status_code = status
+                handle.wait.side_effect = error
+                with (
+                    patch("time.get_clock_info") as clock_info,
+                    patch.object(loop, "time", side_effect=(0.0, elapsed)),
+                ):
+                    clock_info.return_value.resolution = tick
+                    result = await backend.exec_shell(["pwd"], timeout=0.3)
+                self.assertEqual(result, ExecResult(-1, b"", stderr))
+
     async def test_e2b_command_timeout_uses_sentinel(self) -> None:
         """Only explicit command deadlines match the builtin contract."""
         from e2b import TimeoutException
