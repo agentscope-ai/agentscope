@@ -187,7 +187,7 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
                 SessionClosedEvent(
                     session_id="live",
                     reason="close_requested",
-                    terminal=True,
+                    terminal=False,
                     usage_seconds=12.5,
                 ),
             ],
@@ -818,6 +818,37 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
         self.assertEqual((self.connect.await_count, other.sent), (1, []))
         with self.assertRaises(StopAsyncIteration):
             await stream
+        self.assertEqual(self.agent._backlog, [])
+
+    async def test_reconnect_after_playout_error(self) -> None:
+        """A local close ACK must not discard the next microphone frame."""
+        other = _Socket()
+        other.frames.put_nowait(_READY)
+        self.connect.side_effect = [self.ws, other]
+        transport = WebRTCAudioTransport(16000, 24000)
+        self.addAsyncCleanup(transport.close)
+        self.agent._transport = transport
+        await self.agent.connect()
+        with (
+            patch.object(transport, "send_audio", side_effect=OSError()),
+            self.assertLogs("as", level="ERROR"),
+        ):
+            self.ws.frames.put_nowait(
+                {"type": "session.output_audio.delta", "delta": "AQI="},
+            )
+            async with asyncio.timeout(2):
+                while self.agent._connected:
+                    await asyncio.sleep(0)
+
+        await self.agent._on_audio(AudioFrame(pcm=bytes([1, 2])))
+        self.assertEqual(
+            [frame["type"] for frame in self.ws.sent],
+            ["session.update", "session.close"],
+        )
+        self.assertEqual(
+            [(frame["type"], frame.get("audio")) for frame in other.sent],
+            [("session.update", None), ("session.input_audio.append", "AQI=")],
+        )
         self.assertEqual(self.agent._backlog, [])
 
     async def test_hangup_during_reconnect(self) -> None:

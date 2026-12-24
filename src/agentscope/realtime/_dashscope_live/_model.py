@@ -394,11 +394,9 @@ class DashScopeLiveModel(RealtimeModelBase):
             self._update_usage(frame)
             self.usage_finalized = True
             reason = frame.get("reason", "")
-            # The agent may still be playing audio ahead of this event.
-            self.session_terminal = reason in (
-                "close_requested",
-                "remote_hangup",
-                "content",
+            # Reconnect closes the old socket too. Its ACK is local.
+            self.session_terminal = reason in ("remote_hangup", "content") or (
+                reason == "close_requested" and not self._closing
             )
             return me.SessionClosedEvent(
                 session_id=self._session_id,
