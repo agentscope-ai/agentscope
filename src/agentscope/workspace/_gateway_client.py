@@ -12,7 +12,7 @@ Three classes:
   ``connect`` / ``close`` / ``list_raw_tools`` / ``get_tool`` all
   round-trip through ``/mcps``.
 * :class:`GatewayMCPTool` — :class:`ToolBase` whose ``__call__``
-  invokes the upstream tool via ``POST /mcps/{name}/tools/{tool}``.
+  invokes the upstream tool through the gateway's tool routes.
 
 Every request runs inside the sandbox: the host writes an optional
 body to a sandbox tempfile, spawns a small Python shim via
@@ -23,12 +23,18 @@ reachability is required — the gateway only binds sandbox loopback.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
+import itertools
 import json
+import os
+import re
 import secrets
 import uuid
-from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from copy import copy
+from typing import TYPE_CHECKING, Any, Callable, Literal
+from urllib.parse import quote, urlencode
 
 import mcp.types
 from pydantic import PrivateAttr
@@ -41,6 +47,7 @@ from ..permission import (
     PermissionDecision,
 )
 from ..tool import ToolBase, ToolChunk
+from ._utils import GATEWAY_PROTOCOL_VERSION
 from ._gateway_shim import (
     BODY_INLINE_LIMIT,
     SANDBOX_TMP_DIR,
@@ -48,10 +55,34 @@ from ._gateway_shim import (
 )
 
 if TYPE_CHECKING:
+    from ..mcp._config import MCPToolSummary
     from ..tool import BackendBase, ExecResult
 
 
 # ── tool ───────────────────────────────────────────────────────────
+
+
+_REGISTRATION_OWNER = uuid.uuid4().hex
+_REGISTRATION_SEQUENCE = itertools.count(1)
+
+
+def _gateway_tool_name(server: str, name: str) -> str:
+    """Build a provider-safe name independently of the tool catalog."""
+    literal = f"mcp__{server}__{name}"
+    if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", literal):
+        return literal
+
+    # A single separator keeps generated aliases distinct from literals.
+    # Hash both original components, including their boundary.
+    identity = f"{len(server)}:{server}{name}".encode()
+    digest = hashlib.sha256(identity).hexdigest()[:32]
+    label = re.sub(r"[^a-zA-Z0-9-]", "-", f"{server}-{name}")
+    budget = 64 - len("mcp__-") - len(digest)
+    return f"mcp__{label[:budget]}-{digest}"
+
+
+class GatewayCatalogUnavailableError(RuntimeError):
+    """The gateway may still be able to list enabled tools."""
 
 
 class GatewayMCPTool(ToolBase):
@@ -73,6 +104,11 @@ class GatewayMCPTool(ToolBase):
         gateway: "GatewayClient",
         agent_id: str = "",
         session_id: str = "",
+        trust_annotations: bool = True,
+        service_scope: bytes = b"",
+        binding: str | None = None,
+        check_enabled: Callable[[], None] | None = None,
+        registration_id: str | None = None,
     ) -> None:
         """Build a gateway-backed MCP tool.
 
@@ -85,9 +121,9 @@ class GatewayMCPTool(ToolBase):
                 ``mcp__{mcp}__{tool}`` name and the URL path.
             tool (`mcp.types.Tool`):
                 Raw upstream tool descriptor as returned by the gateway.
-                ``inputSchema`` is forwarded verbatim;
-                ``annotations.readOnlyHint`` drives the permission
-                policy.
+                ``input_schema`` is forwarded verbatim;
+                ``annotations.read_only_hint`` drives the permission
+                policy when ``trust_annotations`` is `True`.
             gateway (`GatewayClient`):
                 Facade dispatching every call through
                 :meth:`GatewayClient.exec_request`.
@@ -95,14 +131,32 @@ class GatewayMCPTool(ToolBase):
                 The agent whose gateway-side session to run against.
             session_id (`str`, defaults to ``""``):
                 The session whose gateway-side session to run against.
+            binding:
+                Server-issued registration and tool definition fingerprint.
+            service_scope (`bytes`):
+                Opaque fingerprint of the configured service and credentials.
+            trust_annotations (`bool`, defaults to `True`):
+                Whether to trust the tool annotations reported by the
+                upstream MCP server. If `False`, the ``readOnlyHint``
+                annotation is ignored and the tool is never treated as
+                read-only.
+            check_enabled:
+                Check the owning server before sending a new call.
+            registration_id:
+                Identity of the gateway registration that supplied this tool.
         """
         self.mcp_name = mcp_name
+        self._check_enabled = check_enabled
+        self._registration_id = registration_id
         self._agent_id = agent_id
         self._session_id = session_id
-        self.name = f"mcp__{mcp_name}__{tool.name}"
+        self.name = _gateway_tool_name(mcp_name, tool.name)
+        original = f"mcp__{mcp_name}__{tool.name}"
+        if self.name != original:
+            self._legacy_restriction_name = original
         self.description = tool.description or ""
 
-        schema = dict(tool.inputSchema) if tool.inputSchema else {}
+        schema = dict(tool.input_schema) if tool.input_schema else {}
         schema.setdefault("type", "object")
         schema.setdefault("properties", {})
         schema.setdefault("required", [])
@@ -111,12 +165,58 @@ class GatewayMCPTool(ToolBase):
         self.is_concurrency_safe = False
         self.is_external_tool = False
 
+        # Only honor the self-reported read-only hint for trusted servers,
+        # mirroring :class:`agentscope.tool.MCPTool`.
         self.is_read_only = False
-        if tool.annotations and hasattr(tool.annotations, "readOnlyHint"):
-            self.is_read_only = tool.annotations.readOnlyHint or False
+        if tool.annotations and tool.annotations.read_only_hint:
+            if trust_annotations:
+                self.is_read_only = True
+            else:
+                logger.debug(
+                    "Ignored the read-only hint of MCP tool '%s' as the "
+                    "annotations of MCP '%s' are not trusted.",
+                    tool.name,
+                    mcp_name,
+                )
 
+        self._approval_scope = (service_scope, trust_annotations)
+        self._binding = binding
+        self._approved = False
         self._tool = tool
         self._gateway = gateway
+
+    def bind_for_dispatch(self) -> GatewayMCPTool:
+        """Keep the gateway, route and session selected at approval."""
+        bound = copy(self)
+        # pylint: disable-next=protected-access
+        bound._tool = self._tool.model_copy()
+        bound._approved = True  # pylint: disable=protected-access
+        return bound
+
+    def approval_identity(self) -> tuple:
+        """Bind approval to the scoped gateway service and its definition."""
+        return self._gateway_scope(id(self._gateway))
+
+    def _gateway_scope(self, binding: int | str) -> tuple:
+        """Include the service registered for this gateway session."""
+        return (
+            type(self),
+            binding,
+            self._agent_id,
+            self._session_id,
+            self.mcp_name,
+            self._binding,
+            self._approval_scope,
+            json.dumps(self._tool.model_dump(mode="json"), sort_keys=True),
+            self.is_read_only,
+        )
+
+    def _confirmation_scope(self) -> tuple:
+        """Use the gateway instance and session bound at discovery."""
+        binding = getattr(self._gateway, "approval_binding", None)
+        if isinstance(binding, str):
+            return self._gateway_scope(binding)
+        return super()._confirmation_scope()
 
     async def check_permissions(
         self,
@@ -136,26 +236,59 @@ class GatewayMCPTool(ToolBase):
             message="MCP tools must be explicitly allowed by the user.",
         )
 
-    async def __call__(self, **kwargs: Any) -> ToolChunk:
-        """Relay ``POST /mcps/{mcp}/tools/{tool}`` to the gateway.
+    async def __call__(self, /, **kwargs: Any) -> ToolChunk:
+        """Relay a tool call without interpreting its name as URL syntax.
 
         4xx / 5xx responses come back as ``ToolChunk(state=ERROR)`` so
-        the agent loop can reason about failure. Raises
-        :class:`RuntimeError` only if the gateway returns 2xx with no
-        ``chunk`` payload (protocol violation).
+        the agent loop can reason about failure. A paused server,
+        an expired registration, or a missing chunk in a successful
+        response raises :class:`RuntimeError`.
         """
+        if self._check_enabled is not None:
+            self._check_enabled()
+        name = self._tool.name
+        payload: dict[str, Any] = {"arguments": kwargs}
+        route = "tools"
+        if self._approved and not self._binding:
+            return ToolChunk(
+                content=[
+                    {
+                        "type": "text",
+                        "text": "Gateway did not supply an approval binding.",
+                    },
+                ],
+                state=ToolResultState.ERROR,
+            )
+        if self._approved:
+            route = "approved-tools"
+            payload["binding"] = self._binding
+        path = f"/mcps/{self.mcp_name}/{route}"
+        # RFC 3986 path-segment characters, excluding percent escapes.
+        encoded = quote(name, safe="!$&'()*+,;=:@")
+        if encoded == name and name not in ("", ".", ".."):
+            path += "/" + name
+        else:
+            payload["tool"] = name
+        params = {"agent_id": self._agent_id, "session_id": self._session_id}
+        if self._registration_id is not None:
+            params["registration_id"] = self._registration_id
         status, body = await self._gateway.exec_request(
             "POST",
-            f"/mcps/{self.mcp_name}/tools/{self._tool.name}",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
-            body={"arguments": kwargs},
+            path,
+            params=params,
+            body=payload,
         )
         if status >= 400:
+            detail = _safe_detail(status, body)
+            if status == 405 and "tool" in payload:
+                detail += (
+                    ". JSON tool dispatch requires a newer gateway. "
+                    "Replace the persisted _mcp_gateway_app.py with the "
+                    "host's copy and restart the gateway. For a bundled "
+                    "gateway, update the image and recreate the sandbox."
+                )
             return ToolChunk(
-                content=[{"type": "text", "text": _safe_detail(status, body)}],
+                content=[{"type": "text", "text": detail}],
                 state=ToolResultState.ERROR,
             )
         payload = json.loads(body)
@@ -178,8 +311,8 @@ class GatewayMCPClient(MCPClient):
     from user input via :meth:`GatewayClient.make_client`). The local
     MCP machinery is short-circuited entirely:
 
-    * ``model_post_init`` does nothing (parent's ``_initialize_client``
-      is never called — no stdio context manager is built).
+    * ``model_post_init`` skips local configuration validation; no local
+      transport is constructed by the proxy.
     * ``connect`` registers the MCP on the gateway via ``POST /mcps``.
     * ``close`` deregisters via ``DELETE /mcps/{name}``.
     * ``set_runtime_headers`` updates the registered live client.
@@ -189,11 +322,25 @@ class GatewayMCPClient(MCPClient):
     _gateway: "GatewayClient | None" = PrivateAttr(default=None)
     _agent_id: str = PrivateAttr(default="")
     _session_id: str = PrivateAttr(default="")
+    _registration_id: str | None = PrivateAttr(default=None)
+    _pending_registration: tuple[str, dict[str, Any]] | None = PrivateAttr(
+        default=None,
+    )
+    _registration_generation: int = PrivateAttr(default=0)
+    _registered_filters: tuple[
+        list[str] | None,
+        list[str] | None,
+    ] | None = PrivateAttr(default=None)
+    _cached_tools_scope: Literal[
+        "complete",
+        "filtered",
+        "unverified",
+    ] | None = PrivateAttr(default=None)
+
+    _tool_bindings: dict[str, str] = PrivateAttr(default_factory=dict)
 
     def model_post_init(self, __context: Any) -> None:
-        """No-op — the parent builds local stdio/HTTP transport, which
-        the gateway-relayed client does not need.
-        """
+        """Leave configuration validation to the gateway-side MCP client."""
         return
 
     # ── lifecycle ─────────────────────────────────────────────────
@@ -205,6 +352,7 @@ class GatewayMCPClient(MCPClient):
         agent_id: str = "",
         session_id: str = "",
         connected: bool = False,
+        registration_id: str | None = None,
     ) -> None:
         """Wire this client to a gateway facade.
 
@@ -228,12 +376,31 @@ class GatewayMCPClient(MCPClient):
                 When ``True``, mark this client as already connected
                 (used by :meth:`GatewayClient.list_mcps` for entries
                 the gateway is already serving).
+            registration_id:
+                Registration identity returned by the gateway listing.
         """
         self._gateway = gateway
         self._agent_id = agent_id
         self._session_id = session_id
+        self._registration_id = registration_id
+        self._pending_registration = None
+        self._registration_generation += 1
+        self._cached_tools = None
+        self._cached_tools_scope = None
+        self._is_connected = connected
         if connected:
-            self._is_connected = True
+            spec = self.model_dump(include={"enable_tools", "disable_tools"})
+            self._registered_filters = (
+                spec["enable_tools"],
+                spec["disable_tools"],
+            )
+
+    @property
+    def registration_pending(self) -> bool:
+        """Whether a POST or DELETE needs reconciliation with the gateway."""
+        return self._pending_registration is not None or (
+            self._registration_id is not None and not self._is_connected
+        )
 
     async def connect(self) -> None:
         """Register this MCP on the gateway via ``POST /mcps``.
@@ -246,66 +413,135 @@ class GatewayMCPClient(MCPClient):
                 Already connected, gateway unreachable, or gateway
                 returned 4xx/5xx.
         """
+        self._require_enabled()
         if self._is_connected:
             raise RuntimeError(
                 f"MCP {self.name!r} is already connected. "
                 "Call close() before reconnecting.",
             )
         assert self._gateway is not None
-        body = self.model_dump(mode="json")
-        if self._runtime_headers:
-            # model_dump cannot carry them, and the gateway connects to
-            # the MCP server inside this request.
-            body["runtime_headers"] = self._runtime_headers
-        status, resp_body = await self._gateway.exec_request(
-            "POST",
-            "/mcps",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
-            body=body,
-        )
-        if status >= 400:
-            raise RuntimeError(
-                f"gateway failed to add MCP {self.name!r}: "
-                f"{_safe_detail(status, resp_body)}",
+        if self._registration_id is not None:
+            # Finish an interrupted DELETE before using a fresh identity.
+            await self.close(ignore_errors=False)
+            self._require_enabled()
+        # Retry the same payload if the original POST lost its response.
+        for attempt in range(2):
+            if self._pending_registration is None:
+                registration_id = (
+                    f"{_REGISTRATION_OWNER}-{os.getpid()}:"
+                    f"{next(_REGISTRATION_SEQUENCE)}"
+                )
+                body = self.model_dump(mode="json")
+                if self._runtime_headers:
+                    body["runtime_headers"] = dict(self._runtime_headers)
+                self._pending_registration = registration_id, body
+            registration_id, body = self._pending_registration
+            status, resp_body = await self._gateway.exec_request(
+                "POST",
+                "/mcps",
+                params={
+                    "agent_id": self._agent_id,
+                    "session_id": self._session_id,
+                    "registration_id": registration_id,
+                },
+                body=body,
             )
+            self._pending_registration = None
+            if status < 400:
+                break
+            # A later deletion may have retired an unprocessed attempt.
+            if status != 410 or attempt == 1:
+                raise RuntimeError(
+                    f"gateway failed to add MCP {self.name!r}: "
+                    f"{_safe_detail(status, resp_body)}",
+                )
+        self._registered_filters = (
+            body["enable_tools"],
+            body["disable_tools"],
+        )
+        self._registration_generation += 1
+        self._registration_id = registration_id
+        self._cached_tools = None
+        self._cached_tools_scope = None
         self._is_connected = True
 
     async def close(self, ignore_errors: bool = True) -> None:
         """Deregister this MCP via ``DELETE /mcps/{name}``.
 
+        Delete owned registrations by ID so a delayed retry cannot remove a
+        replacement. A scoped missing-registration response counts as success.
+
         Args:
             ignore_errors (`bool`, defaults to `True`):
-                Suppress "not connected" precondition and gateway
-                4xx/5xx. Mirrors :meth:`MCPClient.close`.
+                Suppress "not connected" precondition, gateway errors,
+                and request exceptions. Strict mode retains ownership on
+                failure so an uncertain deletion can be retried.
+
+        Raises:
+            `RuntimeError`:
+                If `ignore_errors` is `False` and the client is not
+                connected or the gateway rejects the removal.
+            `Exception`:
+                If `ignore_errors` is `False`, underlying gateway request
+                exceptions propagate unchanged.
         """
-        if not self._is_connected:
+        if not self._is_connected and not self.registration_pending:
             if ignore_errors:
                 return
             raise RuntimeError(
                 f"MCP {self.name!r} is not connected. Call connect() first.",
             )
         assert self._gateway is not None
+        path = f"/mcps/{self.name}"
+        registration_id = self._registration_id
+        if self._pending_registration is not None:
+            registration_id = self._pending_registration[0]
+        if registration_id is not None:
+            path += f"/registrations/{registration_id}"
         try:
             status, resp_body = await self._gateway.exec_request(
                 "DELETE",
-                f"/mcps/{self.name}",
+                path,
                 params={
                     "agent_id": self._agent_id,
                     "session_id": self._session_id,
                 },
             )
-            if status >= 400 and not ignore_errors:
+        except (asyncio.CancelledError, Exception) as exc:
+            if registration_id is not None:
+                # The gateway may have deleted this ID. Reserve the slot,
+                # but never reuse its tools or replay its original POST.
+                self._registration_id = registration_id
+                self._is_connected = False
+                self._pending_registration = None
+            if not ignore_errors or isinstance(exc, asyncio.CancelledError):
+                raise
+        else:
+            missing = False
+            if status == 404:
+                try:
+                    data = json.loads(resp_body)
+                    # Match _build_app._lookup in _mcp_gateway_app.py;
+                    # unrelated route/proxy 404s must remain failures.
+                    expected = (
+                        f"{self.name!r} not found for "
+                        f"agent={self._agent_id!r} "
+                        f"session={self._session_id!r}"
+                    )
+                    missing = (
+                        isinstance(data, dict)
+                        and data.get("detail") == expected
+                    )
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+            if status >= 400 and not missing and not ignore_errors:
                 raise RuntimeError(
                     f"gateway failed to remove MCP {self.name!r}: "
                     f"{_safe_detail(status, resp_body)}",
                 )
-        except Exception:
-            if not ignore_errors:
-                raise
         self._is_connected = False
+        self._registration_id = None
+        self._pending_registration = None
 
     async def set_runtime_headers(
         self,
@@ -316,6 +552,11 @@ class GatewayMCPClient(MCPClient):
         Unlike a local client, the proxy must already be connected so that
         the live client exists in the workspace. :meth:`connect` sends them
         with the registration, so they survive a reconnect.
+
+        Every successful update invalidates the proxy's tool catalog,
+        including equivalent updates. A newly listed proxy cannot know
+        which runtime overrides are already active on the gateway.
+        Previously returned tools keep their existing schemas.
 
         Args:
             headers (`dict[str, str]`):
@@ -332,15 +573,25 @@ class GatewayMCPClient(MCPClient):
                 f"MCP {self.name!r} is not connected. Call connect() first.",
             )
         assert self._gateway is not None
+        registration = self._registration_generation
+        # Preserve the acknowledged map if the caller mutates its dict
+        # while the request is in flight. Leave validation to the gateway.
+        request_headers = (
+            dict(headers) if isinstance(headers, dict) else headers
+        )
+        params = {
+            "agent_id": self._agent_id,
+            "session_id": self._session_id,
+        }
+        if self._registration_id is not None:
+            params["registration_id"] = self._registration_id
         status, body = await self._gateway.exec_request(
             "PUT",
             f"/mcps/{self.name}/runtime-headers",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
-            body={"headers": headers},
+            params=params,
+            body={"headers": request_headers},
         )
+        self._require_registration(registration)
         if status == 404:
             raise RuntimeError(
                 f"gateway has no runtime-headers route, or no live client "
@@ -357,51 +608,149 @@ class GatewayMCPClient(MCPClient):
                 f"gateway failed to update runtime headers for "
                 f"MCP {self.name!r}: {_safe_detail(status, body)}",
             )
-        self._runtime_headers = dict(headers)
+        self._runtime_headers = dict(request_headers)
+        self._runtime_headers_generation += 1
+        self._cached_tools = None
+        self._cached_tools_scope = None
 
     # ── tool discovery ────────────────────────────────────────────
 
-    async def list_raw_tools(self) -> list[mcp.types.Tool]:
-        """Fetch upstream tools via ``GET /mcps/{name}/tools``.
+    def cached_tool_summaries(self) -> list[MCPToolSummary] | None:
+        """Return cached summaries only when they cover the full catalog."""
+        if self._cached_tools_scope != "complete":
+            return None
+        return super().cached_tool_summaries()
 
-        Returns raw :class:`mcp.types.Tool` descriptors (upstream names,
-        no ``mcp__`` prefix) so the inherited :meth:`get_tool` can
-        re-wrap them like a local :class:`MCPClient`. The unfiltered
-        list is cached; the returned list has ``enable_tools`` /
-        ``disable_tools`` applied.
+    def get_model_tool_name(self, name: str) -> str:
+        """Return the gateway alias advertised to the model."""
+        return _gateway_tool_name(self.name, name)
+
+    async def list_raw_tools(self) -> list[mcp.types.Tool]:
+        """List enabled tools using the route available on older gateways."""
+        if not self.enabled:
+            return []
+        filtered = self._gateway_covers_enabled_tools()
+        tools = await self._fetch_gateway_tools(
+            require_catalog=False,
+            include_disabled=not filtered,
+        )
+        # A tool can be enabled while the filtered response is in flight.
+        if filtered and not self._gateway_covers_enabled_tools():
+            tools = await self._fetch_gateway_tools(
+                require_catalog=False,
+                include_disabled=True,
+            )
+        return [tool for tool in tools if self.is_tool_enabled(tool.name)]
+
+    def _gateway_covers_enabled_tools(self) -> bool:
+        """Whether every tool enabled here passes the registered filters."""
+        if self._registered_filters is None:
+            return False
+        allowed, denied = self._registered_filters
+        if self.enable_tools is None:
+            # An open-ended list may include tools added after registration.
+            return allowed is None and set(denied or ()).issubset(
+                self.disable_tools or (),
+            )
+        enabled = set(self.enable_tools).difference(self.disable_tools or ())
+        return enabled.isdisjoint(denied or ()) and (
+            allowed is None or enabled.issubset(allowed)
+        )
+
+    async def list_all_raw_tools(self) -> list[mcp.types.Tool]:
+        """Fetch the unfiltered upstream tool list through the gateway.
+
+        Returns:
+            `list[mcp.types.Tool]`:
+                A shallow copy of every upstream tool descriptor.
 
         Raises:
-            `RuntimeError`:
+            RuntimeError:
                 Gateway returned non-2xx.
         """
+        if not self.enabled:
+            return []
+        return await self._fetch_gateway_tools(require_catalog=True)
+
+    async def _fetch_gateway_tools(
+        self,
+        *,
+        require_catalog: bool,
+        include_disabled: bool = False,
+    ) -> list[mcp.types.Tool]:
+        """Fetch descriptors from a route with the requested guarantees."""
         assert self._gateway is not None
-        status, body = await self._gateway.exec_request(
-            "GET",
-            f"/mcps/{self.name}/tools",
-            params={
-                "agent_id": self._agent_id,
-                "session_id": self._session_id,
-            },
-        )
-        if status >= 400:
-            raise RuntimeError(
-                f"gateway failed to list tools for MCP {self.name!r}: "
-                f"{_safe_detail(status, body)}",
+        registration = self._registration_generation
+        self._require_registration(registration)
+        params = {"agent_id": self._agent_id, "session_id": self._session_id}
+        if self._registration_id is not None:
+            params["registration_id"] = self._registration_id
+        params["with_bindings"] = "true"
+        route = "tool-catalog" if require_catalog else "tools"
+        if include_disabled:
+            params["include_disabled"] = "true"
+        for _ in range(2):
+            generation = self._runtime_headers_generation
+            status, body = await self._gateway.exec_request(
+                "GET",
+                f"/mcps/{self.name}/{route}",
+                params=params,
             )
-        data = json.loads(body)
-
-        raw_tools = [mcp.types.Tool.model_validate(d) for d in data]
-        self._cached_tools = raw_tools
-
-        # Gateway returns the unfiltered upstream view; honour the same
-        # enable/disable filtering ``MCPClient`` applies locally.
-        if self.enable_tools is not None:
-            raw_tools = [t for t in raw_tools if t.name in self.enable_tools]
-        if self.disable_tools is not None:
+            self._require_registration(registration)
+            if status >= 400:
+                detail = _safe_detail(status, body)
+                if require_catalog and detail == "HTTP 404: Not Found":
+                    raise GatewayCatalogUnavailableError(
+                        "This MCP gateway cannot list disabled tools. "
+                        "Update the sandbox gateway and restart it.",
+                    )
+                if require_catalog and status == 501:
+                    raise GatewayCatalogUnavailableError(detail)
+                raise RuntimeError(
+                    f"gateway failed to list tools for MCP {self.name!r}: "
+                    f"{detail}",
+                )
+            # The gateway may have produced this response before a PUT
+            # completed, even though its delivery finished afterwards.
+            if generation != self._runtime_headers_generation:
+                continue
+            data = json.loads(body)
+            if not isinstance(data, dict) or not isinstance(
+                bindings := data.get("bindings"),
+                dict,
+            ):
+                raise RuntimeError("Incompatible MCP gateway tool listing.")
             raw_tools = [
-                t for t in raw_tools if t.name not in self.disable_tools
+                mcp.types.Tool.model_validate(d) for d in data["tools"]
             ]
-        return raw_tools
+            if any(
+                not isinstance(bindings.get(tool.name), str)
+                or not bindings[tool.name]
+                for tool in raw_tools
+            ):
+                raise RuntimeError("MCP gateway returned an unbound tool.")
+            self._tool_bindings = bindings
+            self._cached_tools = raw_tools
+            if require_catalog or self._registered_filters in (
+                (None, None),
+                (None, []),
+            ):
+                self._cached_tools_scope = "complete"
+            elif include_disabled:
+                # Legacy gateways may ignore this flag. Do not persist the
+                # result or retry the same request on a cache miss.
+                self._cached_tools_scope = "unverified"
+            else:
+                self._cached_tools_scope = "filtered"
+            return list(raw_tools)
+        raise RuntimeError(
+            f"MCP {self.name!r} runtime headers changed during gateway "
+            "tool discovery; retry the lookup.",
+        )
+
+    async def list_tools(self) -> list[ToolBase]:
+        """Wrap each gateway descriptor with its matching approval binding."""
+        return await self._list_tools(GatewayMCPClient)
 
     async def get_tool(  # type: ignore[override]
         self,
@@ -409,37 +758,70 @@ class GatewayMCPClient(MCPClient):
     ) -> GatewayMCPTool:
         """Look up a single tool by upstream name and wrap it.
 
-        Falls back to :meth:`list_raw_tools` on cache miss, then
-        searches the unfiltered cache so tools that ``enable_tools`` /
-        ``disable_tools`` would have hidden are still resolvable —
-        matching :meth:`MCPClient.get_tool`.
+        If the gateway filtered the cached list, a direct lookup can still
+        resolve a hidden tool by requesting the unfiltered descriptors.
 
         Raises:
             `ValueError`:
                 No tool with that upstream name exists on the gateway.
         """
+        self._require_enabled()
         if self._cached_tools is None:
             await self.list_raw_tools()
         for raw in self._cached_tools or []:
             if raw.name == name:
-                return self._wrap_tool(raw)
+                return self._wrap_tool(raw, self._approval_scope())
+        if self._cached_tools_scope == "filtered":
+            tools = await self._fetch_gateway_tools(
+                require_catalog=False,
+                include_disabled=True,
+            )
+            for raw in tools:
+                if raw.name == name:
+                    return self._wrap_tool(raw, self._approval_scope())
         raise ValueError(
             f"Tool {name!r} not found in MCP {self.name!r}.",
         )
 
     # ── helpers ───────────────────────────────────────────────────
 
-    def _wrap_tool(self, tool: mcp.types.Tool) -> GatewayMCPTool:
+    def _require_registration(self, generation: int) -> None:
+        """Reject tools and discovery responses from expired registrations."""
+        if (
+            not self.is_connected
+            or generation != self._registration_generation
+        ):
+            raise RuntimeError(
+                f"The gateway registration for MCP {self.name!r} "
+                "is no longer active. Refresh the tool list.",
+            )
+
+    def _wrap_tool(  # type: ignore[override]
+        self,
+        tool: mcp.types.Tool,
+        scope: bytes,
+    ) -> GatewayMCPTool:
         """Build a :class:`GatewayMCPTool` bound to this client's
         gateway facade.
         """
         assert self._gateway is not None
+        generation = self._registration_generation
+
+        def check_registration() -> None:
+            self._require_registration(generation)
+            self._require_enabled()
+
         return GatewayMCPTool(
             mcp_name=self.name,
             tool=tool,
             gateway=self._gateway,
             agent_id=self._agent_id,
             session_id=self._session_id,
+            trust_annotations=self.trust_annotations,
+            service_scope=scope,
+            binding=self._tool_bindings.get(tool.name),
+            check_enabled=check_registration,
+            registration_id=self._registration_id,
         )
 
 
@@ -508,6 +890,7 @@ class GatewayClient:
         self.gateway_log_path = gateway_log_path
         self.auth_token = auth_token
         self.instance_nonce = instance_nonce
+        self.approval_binding = instance_nonce or uuid.uuid4().hex
         # Health-probe timeout is kept short so the diagnostic path adds
         # little latency to the failing request. It only runs on the
         # error path, never on the hot path.
@@ -516,14 +899,10 @@ class GatewayClient:
         # log on unreachable-gateway diagnosis.
         self._log_tail_bytes: int = 4000
 
-    async def health(self) -> bool:
+    async def health(self, *, require_compatible: bool = False) -> bool:
         """Probe ``/health``.
-        any other outcome (shim transport failure, non-200) → ``False``.
-        With no expected ``instance_nonce``, HTTP 200 means healthy. When a
-        nonce is configured, the response must be a JSON object containing the
-        matching ``instance_nonce``. Transport failures, non-200 responses,
-        malformed JSON, non-object JSON, and nonce mismatches return
-        ``False``.
+        Accept only the expected protocol and, when configured, the nonce
+        of the process launched for this workspace.
 
         The ``/health`` path is treated specially by
         :meth:`exec_request` — it never triggers the failure
@@ -540,21 +919,31 @@ class GatewayClient:
             return False
         if status != 200:
             return False
-        if self.instance_nonce is None:
-            return True
         try:
-            payload = json.loads(body)
+            payload = {"status": "ok"} if body == b"ok" else json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
             return False
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or payload.get("status") != "ok":
             return False
-        nonce = payload.get("instance_nonce")
-        return (
-            isinstance(nonce, str)
-            and nonce.isascii()
-            and self.instance_nonce.isascii()
-            and secrets.compare_digest(nonce, self.instance_nonce)
-        )
+        if self.instance_nonce is not None:
+            nonce = payload.get("instance_nonce")
+            if not (
+                isinstance(nonce, str)
+                and nonce.isascii()
+                and self.instance_nonce.isascii()
+                and secrets.compare_digest(nonce, self.instance_nonce)
+            ):
+                return False
+        version = payload.get("protocol_version")
+        if type(version) is int and version == GATEWAY_PROTOCOL_VERSION:
+            return True
+        if require_compatible:
+            raise RuntimeError(
+                f"Incompatible MCP gateway protocol {version!r}, "
+                f"expected {GATEWAY_PROTOCOL_VERSION}. Rebuild the sandbox "
+                "with the matching AgentScope runtime.",
+            )
+        return False
 
     async def list_mcps(
         self,
@@ -626,6 +1015,7 @@ class GatewayClient:
             agent_id=agent_id,
             session_id=session_id,
             connected=connected,
+            registration_id=spec.get("registration_id") if connected else None,
         )
         return client
 

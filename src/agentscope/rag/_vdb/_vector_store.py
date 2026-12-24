@@ -17,12 +17,43 @@ Lifecycle is managed via the async context manager protocol
 (``__aenter__`` / ``__aexit__``), which the app lifespan calls
 automatically.
 """
+import asyncio
 from abc import ABC, abstractmethod
-from typing import Any, Self
+from contextlib import AbstractContextManager, nullcontext
+from functools import partial
+from typing import Any, Awaitable, Callable, Self
 
 from pydantic import BaseModel, Field
 
 from .._document import Chunk
+from ..._logging import logger
+
+
+async def _rollback_collection(
+    name: str,
+    rollback: Callable[[], Awaitable[None]],
+) -> None:
+    """Finish cleanup before propagating any further cancellation."""
+
+    async def cleanup() -> None:
+        try:
+            await rollback()
+        except Exception:
+            logger.exception("Failed to roll back collection %r", name)
+
+    task = asyncio.create_task(cleanup())
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    if cancellation is not None:
+        raise cancellation
+
+
+class InvalidChunkLayoutError(ValueError):
+    """A complete scan found chunks that cannot be paged as a prefix."""
 
 
 class VectorRecord(BaseModel):
@@ -142,6 +173,45 @@ class VectorStoreBase(ABC):
     # Collection management
     # ------------------------------------------------------------------
 
+    async def ensure_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Prepare the collection for document operations and vector search."""
+        await self.ensure_document_collection(name, dimensions)
+        await self.ensure_search_index(name, dimensions)
+
+    async def ensure_document_collection(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+    ) -> None:
+        """Prepare a collection, resolving dimensions only for creation."""
+        if not await self.has_collection(name):
+            size = dimensions() if callable(dimensions) else dimensions
+            await self.create_collection(name, dimensions=size)
+
+    async def allocate_document_collection(
+        self,
+        name: str,
+        dimensions: int,
+    ) -> Callable[[], Awaitable[None]]:
+        """Allocate a fresh KB collection and return its rollback operation."""
+        if await self.has_collection(name):
+            raise ValueError(f"Collection {name!r} already exists.")
+        await self.create_collection(name, dimensions=dimensions)
+        return partial(self.delete_collection, name)
+
+    async def ensure_search_index(
+        self,
+        name: str,
+        dimensions: int | Callable[[], int],
+        *,
+        wait: bool = True,
+    ) -> None:
+        """Submit a missing search index and optionally wait for readiness."""
+
     @abstractmethod
     async def create_collection(
         self,
@@ -202,11 +272,84 @@ class VectorStoreBase(ABC):
                 :class:`Chunk` and its embedding vector).
         """
 
+    async def finalize_document_upload(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        chunk_count: int,
+    ) -> int:
+        """Return the stored count after a successful document write.
+
+        By default each input produces one stored chunk. Stores that change
+        the layout must write dense zero-based indices and correct totals,
+        and override this method to report the actual count. The worker
+        never renumbers chunks or rewrites custom keys.
+        """
+        del collection, document_id, metadata_filter
+        return chunk_count
+
+    async def _document_positions(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> list[tuple[int, int]] | None:
+        """Return (index, total) pairs, or None for summary-only stores."""
+
+    async def count_document_chunks(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> int:
+        """Read a failed write without renumbering or rewriting any rows."""
+        positions = await self._document_positions(
+            collection,
+            document_id,
+            metadata_filter,
+        )
+        if positions is not None:
+            # A contiguous prefix is pageable even after a partial write.
+            count = len(positions)
+            total = positions[0][1] if positions else 0
+            positions.sort()
+            if total < count or any(
+                old != index or declared != total
+                for index, (old, declared) in enumerate(positions)
+            ):
+                raise InvalidChunkLayoutError(
+                    "Incomplete chunk layout after a write.",
+                )
+            return count
+
+        # Third-party stores need not implement optional chunk pagination.
+        summaries = await self.list_documents(
+            collection,
+            metadata_filter=metadata_filter,
+        )
+        return sum(
+            item.chunk_count
+            for item in summaries
+            if item.document_id == document_id
+        )
+
+    async def prepare_for_replacement(self, collection: str) -> None:
+        """Make earlier writes visible to deletion in this collection.
+
+        The target collection may not exist on its first use. Stores whose
+        deletions already see pending writes need no preparation.
+        """
+
+    async def refresh_search(self, collection: str) -> None:
+        """Flush deferred search updates on backends with explicit refresh."""
+
     @abstractmethod
     async def delete(
         self,
         collection: str,
         document_id: str,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> None:
         """Delete all records belonging to one source document.
 
@@ -221,11 +364,24 @@ class VectorStoreBase(ABC):
             document_id (`str`):
                 The source document ID whose records should be
                 removed.
+            metadata_filter (`dict[str, Any] | None`, optional):
+                Restrict deletion to records whose chunk metadata matches
+                every ``key == value`` pair in addition to the document ID.
+                ``None`` or an empty dict deletes all records of the
+                document. Backends must not ignore a non-empty filter.
         """
 
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
+
+    def prepared_search_batch(
+        self,
+        collection: str,
+    ) -> AbstractContextManager[None]:
+        """Use the index readiness check already made for this query batch."""
+        del collection
+        return nullcontext()
 
     @abstractmethod
     async def search(
@@ -356,4 +512,36 @@ class VectorStoreBase(ABC):
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not implement list_chunks().",
+        )
+
+
+def _reject_none_metadata_values(
+    store: str,
+    metadata_filter: dict[str, Any] | None,
+) -> None:
+    """Raise for ``None`` values in a metadata filter.
+
+    Only some backends can tell an explicitly null metadata field from a
+    missing key. Stores that cannot call this so that a ``None`` value
+    fails clearly instead of raising a backend error or silently matching
+    records that lack the key, which would widen a scoping filter.
+
+    Args:
+        store (`str`):
+            The store class name, used in the error message.
+        metadata_filter (`dict[str, Any] | None`):
+            The flat ``{key: value}`` filter to check.
+
+    Raises:
+        `ValueError`:
+            If any filter value is ``None``.
+    """
+    null_keys = [
+        key for key, value in (metadata_filter or {}).items() if value is None
+    ]
+    if null_keys:
+        raise ValueError(
+            f"{store} does not support None values in metadata_filter "
+            f"(keys: {', '.join(map(repr, null_keys))}): the backend cannot "
+            "tell an explicitly null field from a missing key.",
         )

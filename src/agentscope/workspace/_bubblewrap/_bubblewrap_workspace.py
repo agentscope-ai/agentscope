@@ -20,6 +20,7 @@ from ...mcp import MCPClient
 from .._gateway_client import GatewayClient
 from .._sandboxed_base import SandboxedWorkspaceBase
 from .._utils import (
+    UV_VERSION,
     _GATEWAY_BASE_REQUIREMENTS,
     _read_gateway_script_bytes,
     _read_glob_helper_bytes,
@@ -451,11 +452,11 @@ class BubblewrapWorkspace(SandboxedWorkspaceBase):
                 and self._gateway_process.returncode is not None
             ):
                 return False
-            if await self._gateway.health():
+            if await self._gateway.health(require_compatible=True):
                 return True
             await asyncio.sleep(delay)
             delay = min(delay * 1.5, 1.0)
-        return await self._gateway.health()
+        return await self._gateway.health(require_compatible=True)
 
     @staticmethod
     def _allocate_gateway_port() -> int:
@@ -556,7 +557,7 @@ class BubblewrapWorkspace(SandboxedWorkspaceBase):
             "curl -LsSf --retry 5 --retry-delay 2 --retry-all-errors "
             "--connect-timeout 15 --max-time 60 --retry-max-time 180 "
             '-o "$tmp_installer" '
-            "https://astral.sh/uv/install.sh; "
+            f"https://astral.sh/uv/{UV_VERSION}/install.sh; "
             f"env UV_INSTALL_DIR={quoted_bin_dir} "
             'INSTALLER_NO_MODIFY_PATH=1 sh "$tmp_installer"; '
             'rm -f "$tmp_installer"; '
