@@ -52,7 +52,7 @@ class DelegationContext:
         "clarification",
         "restatement",
     ] | None = "task"
-    _disputed: tuple[str, str] | None = None
+    _disputed: set[str] = field(default_factory=set)
     _batch: tuple[str, ...] = ()
     pending: bool = False
     overflow: bool = False
@@ -120,7 +120,6 @@ class DelegationContext:
                         users,
                         audio,
                         accepted,
-                        require_input,
                         event.offset_ms,
                         trim_history=require_input and bool(text),
                     ),
@@ -146,25 +145,48 @@ class DelegationContext:
                 if title_id != self._title or restored:
                     lines.append(_Line("Task", title))
 
-        # A partial quote can omit a negation. Keep the original turn
-        # across deliveries, even after the shared cursor advances.
-        if self._disputed:
-            # A generated rewrite can still describe the rejected action.
-            # Keep only user evidence or an exact echo of the new turn.
-            lines = [line for line in lines if line.label == "user"]
-            if not lines and matches_title:
-                lines.append(_Line("Task", title))
-            incomplete = incomplete or not lines
-        elif (
+        # Without a frame offset, the evidence still dates the correction.
+        offset = event.offset_ms
+        if offset is None:
+            ends = [t[1] for t in fragments.values() if t is not None]
+            ends.extend(end for _, end in accepted.values() if end is not None)
+            offset = max(ends, default=None)
+
+        # A partial quote can omit a negation. Remember disputed wording
+        # for the life of this task, even after the user has clarified it.
+        conflict = (
             self.waiting_for == "task"
+            and not self._disputed
             and not accepted
             and title
             and not matches_title
             and title.casefold() in spoken
-        ):
-            self._disputed = (speech, title)
-            self.offset_ms = event.offset_ms
-            return False
+        )
+        if conflict:
+            self._disputed.add(_digest(spoken))
+            self.offset_ms = offset
+        resolving = bool(self._disputed) and not self._batch
+        if resolving:
+            self._disputed.update(
+                _digest(line.text.casefold())
+                for line in lines
+                if line.label in ("Task", "Update", "Context")
+                and line.text.casefold() != spoken
+            )
+            if conflict:
+                return False
+            lines = [line for line in lines if line.label == "user"]
+            if not lines and matches_title:
+                lines.append(_Line("Task", title))
+            incomplete = incomplete or not lines
+        elif self._disputed:
+            lines = [
+                line
+                for line in lines
+                if line.label == "user"
+                or (line.label == "Task" and matches_title)
+                or _digest(line.text.casefold()) not in self._disputed
+            ]
         incomplete = incomplete or not users
         terms = [line for line in lines if not line.background]
         if not terms:
@@ -194,8 +216,8 @@ class DelegationContext:
             # before the user can restate the request.
             return not awaiting_restatement
 
-        if event.offset_ms is not None:
-            self.offset_ms = max(self.offset_ms or 0, event.offset_ms)
+        if offset is not None:
+            self.offset_ms = max(self.offset_ms or 0, offset)
         if matches_title and (
             not users
             or any(
@@ -222,16 +244,13 @@ class DelegationContext:
         self._batch = batch
         self._title = title_id or self._title
         # A replay must not restore the title discarded on clarification.
-        self._last_term = (
-            title_id if self._disputed else _digest(terms[-1].text)
-        )
-        self._disputed = None
+        self._last_term = title_id if resolving else _digest(terms[-1].text)
         self._users = users
         self._summaries = summaries
         if speech and incomplete:
             history.setdefault(
                 _digest(speech),
-                (len(history), event.offset_ms),
+                (len(history), offset),
             )
         return True
 
@@ -242,7 +261,6 @@ class DelegationContext:
         users: set[str],
         audio: set[tuple[int, int]],
         accepted: dict[str, tuple[str, int | None]],
-        require_input: bool,
         until: int | None,
         *,
         trim_history: bool,
@@ -266,17 +284,12 @@ class DelegationContext:
                 end = None
             if end is not None and until is not None and end > until:
                 continue
-            # Only the most recent user turn can claim a speech interval.
-            latest = None
             digest = _digest(text)
-            users.add(digest)
             item_id = _text(item.get("item_id"))
             key = f"item:{item_id}" if item_id else digest
             prior = self._messages.get(key)
             if key in accepted:
                 prior = accepted[key][0]
-            if item_id and prior == digest:
-                continue
             # Match by ID first. Text bridges snapshots where either
             # source lacks an ID, never two distinct identified turns.
             fallback = digest if item_id else f"text:{digest}"
@@ -284,6 +297,26 @@ class DelegationContext:
                 key,
                 history.get(fallback, (len(history), None)),
             )
+            # Filter before recording snapshot membership. Otherwise an
+            # old item can hide a genuine later repetition of the same text.
+            fresh = False
+            if end is not None and self.offset_ms is not None:
+                fresh = end > self.offset_ms
+                if not fresh and not prior:
+                    continue
+                if prior and last is not None and end < last:
+                    continue
+            if (
+                not fresh
+                and self._disputed
+                and _digest(text.casefold()) in self._disputed
+            ):
+                continue
+            # Only the most recent user turn can claim a speech interval.
+            latest = None
+            users.add(digest)
+            if item_id and prior == digest:
+                continue
             # A later timestamp distinguishes repeated speech only when
             # there is no stable ID linking it to a previous turn.
             newer = (
@@ -294,25 +327,7 @@ class DelegationContext:
             )
             if not item_id and digest in self._users and not newer:
                 continue
-            # Starting a task must not turn old messages into revisions.
-            if not prior:
-                if seen < self.history_start and not newer:
-                    continue
-                if (
-                    require_input
-                    and end is not None
-                    and self.offset_ms is not None
-                    and end <= self.offset_ms
-                ):
-                    continue
-            if (
-                self._disputed
-                and (end is None or self.offset_ms is None)
-                and any(
-                    text.casefold() == original.casefold()
-                    for original in self._disputed
-                )
-            ):
+            if not prior and seen < self.history_start and not newer:
                 continue
             accepted[key] = (digest, end)
             latest = (len(lines), item.get("audio_start_ms"), end)

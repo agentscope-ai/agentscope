@@ -1701,7 +1701,13 @@ class RealtimeAgent:
         details: DelegationContext,
         event: me.DelegationCreatedEvent,
     ) -> bool:
-        """Revisions can predate a later task's delivery."""
+        """Compare revisions only within the same delegation."""
+        if (
+            details.offset_ms is not None
+            and event.offset_ms is not None
+            and event.offset_ms < details.offset_ms
+        ):
+            return False
         require_input = details.waiting_for is not None
         since = self._claimed_transcript if require_input else details.cursor
         transcript, cursor, fragments = self._delegation_transcript(

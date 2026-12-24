@@ -1585,6 +1585,171 @@ class LiveTranscriptOwnershipTest(_LiveAgentCase):
         await self._release_backends(2)
 
 
+class LiveRevisionOrderTest(_LiveAgentCase):
+    """A delayed delivery must not undo a more recent correction."""
+
+    async def _say(self, text: str, end: int) -> None:
+        await self.agent._on_model_event(
+            TimelineTranscriptDeltaEvent(
+                role="user",
+                delta=text,
+                start_ms=end - 3,
+                end_ms=end,
+            ),
+        )
+
+    async def _clarify(self, *, queued: bool = False) -> None:
+        if queued:
+            await self._deliver("block", "A", "Order tools", offset_ms=2)
+        await self._say("Do not buy a hat", 11)
+        await self._deliver("1", summary="Buy a hat", offset_ms=12)
+        if not queued:
+            await self._settle()
+            self.ask.assert_awaited_once()
+        await self._deliver("rewrite", summary="Purchase a hat", offset_ms=13)
+        self.assertTrue(self.agent._delegations["D"].needs_input)
+        await self._say("Only check stock", 24)
+        await self._deliver("2", summary="Only check stock", offset_ms=25)
+        if not queued:
+            await asyncio.wait_for(self.backends[0].started.wait(), 2)
+
+    async def _check_inputs(self, *expected: str, count: int = 1) -> None:
+        await self._release_backends(count)
+        self.assertEqual(
+            [
+                m.get_text_content().split("updates\n")[-1]
+                for m in self.backends[-1].inputs
+            ],
+            list(expected),
+        )
+
+    async def test_replay_while_queued(self) -> None:
+        """A delayed title cannot join the first backend prompt."""
+        await self._clarify(queued=True)
+        await self._deliver("3", summary="Buy a hat", offset_ms=12)
+        await self._check_inputs("Task: Only check stock", count=2)
+
+    async def test_replay_while_running(self) -> None:
+        """A delayed title cannot start a second invocation."""
+        await self._clarify()
+        await self._deliver("3", summary="Buy a hat", offset_ms=12)
+        await self._check_inputs("Task: Only check stock")
+
+    async def test_disputed_replays_without_new_user_input(self) -> None:
+        """Changing the envelope cannot reinstate rejected wording."""
+        await self._clarify()
+        await self._deliver("equal", summary="BUY A HAT", offset_ms=25)
+        await self._deliver("untimed", summary="Buy a hat")
+        await self._deliver("newer", summary="Purchase a hat", offset_ms=30)
+        await self._deliver(
+            "supplement",
+            supplements=[{"summary": "Buy a hat"}],
+        )
+        await self._deliver("context", context={"summary": "Buy a hat"})
+        await self._deliver(
+            "snapshot",
+            context={"messages": [{"role": "user", "content": "Buy a hat"}]},
+        )
+        await self._check_inputs("Task: Only check stock")
+
+    async def test_mixed_snapshot_after_clarification(self) -> None:
+        """Only the new user turn survives a mixed snapshot."""
+        await self._clarify()
+        old = {"role": "user", "content": "Buy a hat", "audio_end_ms": 10}
+        new = {
+            "role": "user",
+            "content": "Check stock in West",
+            "audio_end_ms": 28,
+        }
+        await self._deliver(
+            "3",
+            summary="Buy a hat",
+            context={"messages": [old, new]},
+            offset_ms=30,
+        )
+        await self._check_inputs(
+            "Task: Only check stock",
+            "user: Check stock in West",
+        )
+
+    async def test_user_can_change_their_mind(self) -> None:
+        """A genuine new request supersedes the earlier correction."""
+        await self._clarify()
+        await self._say("Buy a hat", 29)
+        await self._deliver("3", summary="Buy a hat", offset_ms=30)
+        await self._check_inputs("Task: Only check stock", "Task: Buy a hat")
+
+    async def test_fresh_snapshot_can_repeat_disputed_text(self) -> None:
+        """The same words in a newer user turn remain valid."""
+        await self._clarify()
+        old = {"role": "user", "content": "Buy a hat", "audio_end_ms": 10}
+        new = {"role": "user", "content": "West", "audio_end_ms": 28}
+        await self._deliver(
+            "3",
+            context={"messages": [old, new]},
+            offset_ms=30,
+        )
+        item = {**old, "audio_end_ms": 36}
+        await self._deliver("4", context={"messages": [item]}, offset_ms=37)
+        await self._check_inputs(
+            "Task: Only check stock",
+            "user: West\nuser: Buy a hat",
+        )
+
+    async def test_reused_item_cannot_move_back_in_time(self) -> None:
+        """An older edit of the same item cannot undo a clarification."""
+        await self._say("Do not buy a hat", 11)
+        await self._deliver("1", summary="Buy a hat", offset_ms=12)
+        await self._settle()
+        answer = {
+            "role": "user",
+            "item_id": "u1",
+            "content": "Only check stock",
+            "audio_end_ms": 24,
+        }
+        await self._deliver("2", context={"messages": [answer]}, offset_ms=25)
+        await asyncio.wait_for(self.backends[0].started.wait(), 2)
+        old = {**answer, "content": "Buy a hat", "audio_end_ms": 10}
+        await self._deliver("3", context={"messages": [old]}, offset_ms=30)
+        edit = {**answer, "content": "Only check stock in West"}
+        await self._deliver("4", context={"messages": [edit]}, offset_ms=31)
+        await self._check_inputs(
+            "user: Only check stock",
+            "user: Only check stock in West",
+        )
+
+    async def test_untimed_frame_uses_the_answer_time(self) -> None:
+        """The answer remains a lower bound without a frame offset."""
+        await self._say("Do not buy a hat", 11)
+        await self._deliver("1", summary="Buy a hat", offset_ms=12)
+        await self._settle()
+        await self._say("Only check stock", 24)
+        await self._deliver("2", summary="Only check stock")
+        await asyncio.wait_for(self.backends[0].started.wait(), 2)
+        old = {"role": "user", "content": "Buy a hat", "audio_end_ms": 19}
+        await self._deliver("3", context={"messages": [old]}, offset_ms=30)
+        await self._check_inputs("Task: Only check stock")
+
+    async def test_regular_task_rejects_old_revisions(self) -> None:
+        """Filter by task time even without an earlier dispute."""
+        await self._deliver("1", summary="Check stock", offset_ms=25)
+        await asyncio.wait_for(self.backends[0].started.wait(), 2)
+        await self._deliver("2", summary="Buy a hat", offset_ms=12)
+        await self._deliver(
+            "3",
+            supplements=[{"summary": "Red"}],
+            offset_ms=15,
+        )
+        old = {"role": "user", "content": "Buy a hat", "audio_end_ms": 10}
+        await self._deliver("4", context={"messages": [old]}, offset_ms=30)
+        await self._deliver(
+            "5",
+            supplements=[{"summary": "West"}],
+            offset_ms=25,
+        )
+        await self._check_inputs("Task: Check stock", "Update: West")
+
+
 class LiveEvidenceTest(_LiveAgentCase):
     """Verify task ownership, timing and complete prompt delivery."""
 
