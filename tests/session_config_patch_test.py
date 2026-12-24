@@ -63,8 +63,8 @@ from agentscope.state._state import ReadCacheEntry
 HEADERS = {"X-User-ID": "alice"}
 
 
-class SessionConfigPatchTest(IsolatedAsyncioTestCase):
-    """Exercise the PATCH endpoint against a fakeredis-backed app."""
+class _SessionConfigTestCase(IsolatedAsyncioTestCase):
+    """Provide a fakeredis-backed app and a seeded session."""
 
     def setUp(self) -> None:
         """Start an app and seed one agent with one session."""
@@ -167,6 +167,10 @@ class SessionConfigPatchTest(IsolatedAsyncioTestCase):
             params={"agent_id": self.agent_id},
             json=body,
         )
+
+
+class SessionConfigPatchTest(_SessionConfigTestCase):
+    """Exercise session configuration writes and state isolation."""
 
     def test_config_only_patch_does_not_write_state(self) -> None:
         """A rename leaves ``state`` entirely out of the storage call."""
