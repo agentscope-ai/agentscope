@@ -1778,10 +1778,20 @@ class RealtimeAgent:
         content: str,
         generation: int,
     ) -> None:
-        """Send results only to the Live connection that requested them."""
+        """Report a result once without changing the task outcome."""
         if self._closing or generation != self._connection_generation:
             return
-        await self.model.send_delegation_result(delegation_id, content)
+        try:
+            await self.model.send_delegation_result(delegation_id, content)
+        except Exception as exc:  # noqa: BLE001
+            # The provider may have received the result even if its ACK
+            # was lost. Never send a second message asking for a retry.
+            logger.warning(
+                "RealtimeAgent: result delivery unconfirmed for "
+                "delegation %s (%s)",
+                delegation_id,
+                type(exc).__name__,
+            )
 
     @staticmethod
     def _delegation_result(final: Msg | None) -> str:
@@ -1805,7 +1815,7 @@ class RealtimeAgent:
         ),
         result_override: str | None = None,
     ) -> None:
-        """Run a chat agent and return its verified result to GPT-Live."""
+        """Run a chat agent and report its outcome to the Live session."""
         if delegation.generation != self._connection_generation:
             return
         async with self._delegation_lock:
@@ -1990,13 +2000,6 @@ class RealtimeAgent:
                     self._finish_client_delegation(delegation.delegation_id)
                     return
                 content = result_override or self._delegation_result(final)
-                delegation.expiring = True
-                await self._send_delegation_result(
-                    delegation.delegation_id,
-                    content,
-                    delegation.generation,
-                )
-                self._finish_client_delegation(delegation.delegation_id)
             except Exception as exc:  # noqa: BLE001
                 logger.exception(
                     "RealtimeAgent: client delegation %s failed",
@@ -2059,21 +2062,18 @@ class RealtimeAgent:
                         )
                     self._schedule_delegation_timeout(delegation)
                     return
-                if self._closing:
-                    self._finish_client_delegation(delegation.delegation_id)
-                    return
-                try:
-                    await self._send_delegation_result(
-                        delegation.delegation_id,
-                        "The delegated task failed. "
-                        "Ask the user to try again.",
-                        delegation.generation,
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "RealtimeAgent: failed to report delegation failure",
-                    )
-                self._finish_client_delegation(delegation.delegation_id)
+                content = (
+                    "The task ended with an error. "
+                    "Verify completed actions before proceeding."
+                )
+
+            delegation.expiring = True
+            await self._send_delegation_result(
+                delegation.delegation_id,
+                content,
+                delegation.generation,
+            )
+            self._finish_client_delegation(delegation.delegation_id)
 
     def _checkpoint_delegation_tool_result(
         self,

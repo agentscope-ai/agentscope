@@ -596,6 +596,77 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_late_receipt_after_tool_execution(self) -> None:
+        """A late ACK cannot reverse a write or confirm the next task."""
+        approval = await self._park()
+        self.chat.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ("Done", "In stock")
+            ],
+        )
+        event = self.model._parse(
+            {
+                **self.frame,
+                "event_id": "queued",
+                "delegation_id": "B",
+                "summary": "Check stock",
+            },
+        )
+        assert event is not None
+        await self.agent._on_model_event(event)
+        self.ws.ack_tasks = False
+        self.model.parameters.ack_timeout_s = 0.05
+        with self.assertLogs("as", level="WARNING"):
+            await self.agent.send(approval)
+            async with asyncio.timeout(2):
+                while len(self.ws.sent) < 2:
+                    await asyncio.sleep(0)
+                self.model.parameters.ack_timeout_s = 2
+                while len(self.ws.sent) < 3:
+                    await asyncio.sleep(0)
+            first, second = self.ws.sent[1:]
+            self.assertEqual(second["delegation_id"], "B")
+            ack = {"type": "session.commentary.appended"}
+            self.model._parse({**ack, "client_event_id": first["event_id"]})
+            self.assertEqual(list(self.model._receipts), [second["event_id"]])
+            self.ws.frames.put_nowait(
+                {**ack, "client_event_id": second["event_id"]},
+            )
+            await self._settle()
+        self.assertEqual(
+            [(f["delegation_id"], f["content"]) for f in self.ws.sent[1:]],
+            [("D", "Done"), ("B", "In stock")],
+        )
+        self.assertEqual(self.calls, ["one"])
+        self.assertEqual(self.agent._delegations, {})
+        self.assertEqual(self.agent._delegated_tool_calls, {})
+        self.assertEqual(self.model._receipts, {})
+
+    async def test_rejected_result_after_tool_execution(self) -> None:
+        """A rejected commentary must not trigger another commentary."""
+        approval = await self._park()
+        self.ws.ack_tasks = False
+        with self.assertLogs("as", level="WARNING"):
+            await self.agent.send(approval)
+            async with asyncio.timeout(2):
+                while len(self.ws.sent) < 2:
+                    await asyncio.sleep(0)
+            self.ws.ack_tasks = True
+            self.ws.frames.put_nowait(
+                {
+                    "type": "error",
+                    "error": {"event_id": self.ws.sent[1]["event_id"]},
+                },
+            )
+            await self._settle()
+        self.assertEqual(
+            [(f["delegation_id"], f["content"]) for f in self.ws.sent[1:]],
+            [("D", "Done")],
+        )
+        self.assertEqual(self.calls, ["one"])
+        self.assertEqual(self.agent._delegations, {})
+
     async def test_captions_and_revision_during_generation(self) -> None:
         """A slow chat turn must not block captions or cancellation."""
         started = asyncio.Event()
