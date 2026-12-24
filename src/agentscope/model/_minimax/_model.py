@@ -13,7 +13,7 @@ from ...formatter import FormatterBase, MiniMaxChatFormatter
 class MiniMaxChatModel(AnthropicChatModel):
     """Chat model for MiniMax's Anthropic-compatible API."""
 
-    _content_block_provider = "minimax"
+    _provider = "minimax"
 
     type: Literal["minimax_chat"] = "minimax_chat"
     """The type of the chat model."""

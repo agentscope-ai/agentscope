@@ -56,6 +56,7 @@ from agentscope.message import (
 from agentscope.realtime import (
     AudioFrame,
     DashScopeAudioRealtimeModel,
+    DashScopeLiveModel,
     GeminiRealtimeModel,
     OpenAILiveModel,
     RealtimeModelBase,
@@ -671,6 +672,35 @@ class WebRTCAudioTransportTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_resampling_keeps_queued_items_separate(self) -> None:
+        """Two 10 ms chunks fill one frame and leave the next item silent."""
+        chunk = np.full(240, 12_345, dtype="<i2").tobytes()
+        await self.transport.send_audio(chunk, "item-1")
+        await self.transport.send_audio(chunk, "item-1")
+        await self.transport.send_audio(bytes(2 * len(chunk)), "item-2")
+
+        frames = []
+        for _ in range(2):
+            frame = await self.transport.output_track.recv()
+            nonzero = np.count_nonzero(frame.to_ndarray())
+            item_id = self.transport.playout().item_id
+            frames.append((item_id, frame.pts, nonzero))
+        self.assertEqual(frames, [("item-1", 0, 960), ("item-2", 960, 0)])
+
+    async def test_resampling_does_not_replay_a_drained_item(self) -> None:
+        """A new item must not bring back the tail of a drained item."""
+        pcm = np.full(480, 12_345, dtype="<i2").tobytes()
+        await self.transport.send_audio(pcm, "item-1")
+        await self.transport.output_track.recv()
+
+        await self.transport.send_audio(bytes(len(pcm)), "item-2")
+        frame = await self.transport.output_track.recv()
+        nonzero = np.count_nonzero(frame.to_ndarray())
+        self.assertEqual(
+            (self.transport.playout().item_id, nonzero),
+            ("item-2", 0),
+        )
+
     async def test_audio_duration_discards_completed_item_counts(self) -> None:
         """Only the current sequential output item keeps byte counts."""
         pcm = np.full((2_400,), 2_000, dtype="<i2").tobytes()
@@ -792,6 +822,40 @@ class WebRTCAudioTransportTest(unittest.IsolatedAsyncioTestCase):
                     "first_played_at": None,
                 },
             },
+        )
+
+    async def test_live_config_selects_session_chat(self) -> None:
+        """Select the duplex adapter from a persisted workspace config."""
+        access = AsyncMock()
+        access.resolve_credential.return_value = CredentialRecord(
+            user_id="alice",
+            data={
+                "type": "dashscope_credential",
+                "id": "credential-1",
+                "name": "DashScope",
+                "api_key": "secret",
+                "base_url": "https://demo.cn-beijing.maas.aliyuncs.com",
+            },
+        )
+        model = await get_realtime_model(
+            "alice",
+            RealtimeModelConfig(
+                type="dashscope_live",
+                credential_id="credential-1",
+                model="qwen-audio-3.1-live",
+                parameters={"voice": "zhixia"},
+            ),
+            access,
+        )
+        self.assertIsInstance(model, DashScopeLiveModel)
+        self.assertEqual(
+            (
+                model.card.delegation_backend,
+                model.parameters.voice,
+                model.input_sample_rate,
+                model.output_sample_rate,
+            ),
+            ("session_chat", "zhixia", 16000, 24000),
         )
 
     async def test_realtime_config_resolves_the_matching_adapter(self) -> None:
@@ -1019,7 +1083,7 @@ class RealtimeOfferTest(unittest.IsolatedAsyncioTestCase):
                         "status": 409,
                         "detail": (
                             "Complete the pending Chat confirmation or "
-                            "external execution before starting GPT Live."
+                            "external execution before starting Live."
                         ),
                         "negotiation_calls": 0,
                         "connections": {},
@@ -1426,6 +1490,11 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 {
                     "method": "acquire_lock",
                     "key": MessageBusKeys.session_lock("session-1"),
+                    "ttl_secs": MessageBusKeys.SESSION_RUN_TTL_SECS,
+                },
+                {
+                    "method": "acquire_lock",
+                    "key": MessageBusKeys.session_execution_lock("session-1"),
                     "ttl_secs": MessageBusKeys.SESSION_RUN_TTL_SECS,
                 },
                 {"method": "agent_factory"},
@@ -2028,6 +2097,11 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 {
                     "method": "acquire_lock",
                     "key": MessageBusKeys.session_lock("session-1"),
+                    "ttl_secs": MessageBusKeys.SESSION_RUN_TTL_SECS,
+                },
+                {
+                    "method": "acquire_lock",
+                    "key": MessageBusKeys.session_execution_lock("session-1"),
                     "ttl_secs": MessageBusKeys.SESSION_RUN_TTL_SECS,
                 },
                 {"method": "agent_factory"},

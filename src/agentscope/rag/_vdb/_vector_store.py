@@ -52,6 +52,10 @@ async def _rollback_collection(
         raise cancellation
 
 
+class InvalidChunkLayoutError(ValueError):
+    """A complete scan found chunks that cannot be paged as a prefix."""
+
+
 class VectorRecord(BaseModel):
     """A single record to insert into a vector store collection.
 
@@ -267,6 +271,78 @@ class VectorStoreBase(ABC):
                 The records to insert (each carrying a
                 :class:`Chunk` and its embedding vector).
         """
+
+    async def finalize_document_upload(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+        chunk_count: int,
+    ) -> int:
+        """Return the stored count after a successful document write.
+
+        By default each input produces one stored chunk. Stores that change
+        the layout must write dense zero-based indices and correct totals,
+        and override this method to report the actual count. The worker
+        never renumbers chunks or rewrites custom keys.
+        """
+        del collection, document_id, metadata_filter
+        return chunk_count
+
+    async def _document_positions(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> list[tuple[int, int]] | None:
+        """Return (index, total) pairs, or None for summary-only stores."""
+
+    async def count_document_chunks(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> int:
+        """Read a failed write without renumbering or rewriting any rows."""
+        positions = await self._document_positions(
+            collection,
+            document_id,
+            metadata_filter,
+        )
+        if positions is not None:
+            # A contiguous prefix is pageable even after a partial write.
+            count = len(positions)
+            total = positions[0][1] if positions else 0
+            positions.sort()
+            if total < count or any(
+                old != index or declared != total
+                for index, (old, declared) in enumerate(positions)
+            ):
+                raise InvalidChunkLayoutError(
+                    "Incomplete chunk layout after a write.",
+                )
+            return count
+
+        # Third-party stores need not implement optional chunk pagination.
+        summaries = await self.list_documents(
+            collection,
+            metadata_filter=metadata_filter,
+        )
+        return sum(
+            item.chunk_count
+            for item in summaries
+            if item.document_id == document_id
+        )
+
+    async def prepare_for_replacement(self, collection: str) -> None:
+        """Make earlier writes visible to deletion in this collection.
+
+        The target collection may not exist on its first use. Stores whose
+        deletions already see pending writes need no preparation.
+        """
+
+    async def refresh_search(self, collection: str) -> None:
+        """Flush deferred search updates on backends with explicit refresh."""
 
     @abstractmethod
     async def delete(

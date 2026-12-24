@@ -24,6 +24,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from typing import Callable, Self
+from weakref import WeakValueDictionary
 
 from ._base import (
     MessageBus,
@@ -60,6 +61,11 @@ class InMemoryMessageBus(
     numeric prefix (as :meth:`log_read` does internally).
     """
 
+    supports_queue_deduplication = True
+
+    # An uncontended asyncio.Lock is acquired without suspending.
+    _available_lock_timeout_secs = 0.0
+
     def __init__(self) -> None:
         """Initialise empty in-memory stores."""
         # Global auto-increment counter for entry ids.
@@ -80,7 +86,10 @@ class InMemoryMessageBus(
         ] = defaultdict(set)
 
         # Mode E — locks: key -> asyncio.Lock
-        self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._locks: WeakValueDictionary[
+            str,
+            asyncio.Lock,
+        ] = WeakValueDictionary()
         # Track which key is currently held so is_locked() works.
         # key -> monotonic expiry deadline; ``acquire_lock`` has no
         # lease, so it stores infinity.
@@ -179,6 +188,54 @@ class InMemoryMessageBus(
         if ttl_secs is not None:
             self._queue_expires_at[key] = now + ttl_secs
         return entry_id
+
+    async def queue_push_consuming(
+        self,
+        key: str,
+        payload: dict,
+        source_key: str,
+        entry_ids: list[str],
+    ) -> bool:
+        """Prepare both mutations before committing without yielding."""
+        now = time.monotonic()
+        self._drop_expired_queue(source_key, now)
+        self._drop_expired_queue(key, now)
+        source = self._queues.get(source_key, [])
+        selected = set(entry_ids)
+        positions = [
+            index
+            for index, (entry_id, _) in enumerate(source)
+            if entry_id in selected
+        ]
+        if not positions or len(positions) != len(entry_ids):
+            return False
+        entry = self._next_id(), deepcopy(payload)
+        self._queues[key].append(entry)
+        for index in reversed(positions):
+            del source[index]
+        return True
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Check and append in one event-loop turn, without a paged read."""
+        self._drop_expired_queue(key, time.monotonic())
+
+        def identity(payload: dict) -> tuple:
+            return tuple(payload.get(field) for field in identity_fields)
+
+        seen = {identity(row) for _, row in self._queues.get(key, [])}
+        added = 0
+        for payload in payloads:
+            item = identity(payload)
+            if item not in seen:
+                self._queues[key].append((self._next_id(), deepcopy(payload)))
+                seen.add(item)
+                added += 1
+        return added
 
     async def queue_drain(
         self,
@@ -574,7 +631,8 @@ class InMemoryMessageBus(
         Yields:
             `None`: while the lock is held.
         """
-        lock = self._locks[key]
+        # Holders and waiters keep their lock alive until the last exit.
+        lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
             self._lock_holders[key] = math.inf
             try:

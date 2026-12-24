@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from utils import AnyValue
 
 from agentscope.embedding import (
@@ -395,6 +395,47 @@ class GeminiTextCallTest(IsolatedAsyncioTestCase):
         )
         await model(["hello"])
         model.client.aio.models.embed_content.assert_awaited_once()
+
+    async def test_retry_on_transient_error(self) -> None:
+        """Retry transient Gemini errors and return the successful batch."""
+        model = self._make_text_model()
+        model.retry_delay = 0.0
+        model.client = MagicMock()
+        for error in (
+            errors.ClientError(408, {}),
+            errors.ClientError(429, {}),
+            errors.ServerError(503, {}),
+        ):
+            with self.subTest(code=error.code):
+                embed = AsyncMock(
+                    side_effect=[
+                        error,
+                        MagicMock(embeddings=[MagicMock(values=[0.1, 0.2])]),
+                    ],
+                )
+                model.client.aio.models.embed_content = embed
+
+                result = await model(["hello"])
+
+                self.assertEqual(result.embeddings, [[0.1, 0.2]])
+                self.assertEqual(embed.await_count, 2)
+
+    async def test_permanent_client_errors_fail_immediately(self) -> None:
+        """Propagate invalid requests and credentials on the first call."""
+        model = self._make_text_model()
+        model.retry_delay = 0.0
+        model.client = MagicMock()
+        for code in (400, 401, 403, 404):
+            with self.subTest(code=code):
+                error = errors.ClientError(code, {})
+                embed = AsyncMock(side_effect=error)
+                model.client.aio.models.embed_content = embed
+
+                with self.assertRaises(errors.ClientError) as caught:
+                    await model(["hello"])
+
+                self.assertIs(caught.exception, error)
+                embed.assert_awaited_once()
 
     async def test_text_rejects_datablock(self) -> None:
         """Text mode rejects DataBlock inputs."""

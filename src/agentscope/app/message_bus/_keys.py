@@ -13,6 +13,7 @@ Add new business keys here as needed. As legacy keys are migrated off
 ``MessageBus``, they should move into this class as well.
 """
 
+import json
 from typing import Final
 
 
@@ -174,9 +175,63 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
         return cls._SESSION_LOCK.format(sid=session_id)
 
     @classmethod
+    def session_execution_lock(cls, session_id: str) -> str:
+        """Lease held only by a chat or realtime execution."""
+        return f"agentscope:session:executing:{session_id}"
+
+    @classmethod
+    def session_interrupts(cls, session_id: str) -> str:
+        """Pending stop requests keyed by the parked reply ID."""
+        return f"agentscope:session:interrupts:{session_id}"
+
+    @classmethod
     def session_config_lock(cls, session_id: str) -> str:
         """Serialize partial updates to the same session configuration."""
         return f"agentscope:session:config:lock:{session_id}"
+
+    # ------------------------------------------------------------------
+    # Knowledge-base mutation lock
+    # ------------------------------------------------------------------
+
+    _KNOWLEDGE_BASE_MUTATION_LOCK = (
+        "agentscope:knowledge_base:mutation_lock:{uid}:{kbid}"
+    )
+
+    @classmethod
+    def knowledge_base_mutation_lock(
+        cls,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> str:
+        """Per-knowledge-base lock for configuration and documents."""
+        return cls._KNOWLEDGE_BASE_MUTATION_LOCK.format(
+            uid=user_id,
+            kbid=knowledge_base_id,
+        )
+
+    @classmethod
+    def knowledge_document_write_lock(
+        cls,
+        user_id: str,
+        kb_id: str,
+        document_id: str,
+    ) -> str:
+        """Serialize replacements of one document across workers."""
+        scope = json.dumps(
+            [user_id, kb_id, document_id],
+            separators=(",", ":"),
+        )
+        return f"agentscope:knowledge_document:write_lock:{scope}"
+
+    @classmethod
+    def knowledge_vector_write_guard(cls, doc_lock: str) -> str:
+        """Track issued writes independently of the document lease."""
+        return f"{doc_lock}:inflight"
+
+    @classmethod
+    def knowledge_vector_writes(cls, user_id: str, kb_id: str) -> str:
+        """Map active processing leases to documents entering vector writes."""
+        return f"{cls.knowledge_base_mutation_lock(user_id, kb_id)}:writes"
 
     # ------------------------------------------------------------------
     # SOP run lock
@@ -575,6 +630,11 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     # ------------------------------------------------------------------
 
     _SCHEDULE_LIFECYCLE = "agentscope:schedule:lifecycle"
+
+    @classmethod
+    def schedule_lock(cls, schedule_id: str) -> str:
+        """Serialize changes to the same schedule across API processes."""
+        return f"agentscope:schedule:lock:{schedule_id}"
 
     @classmethod
     def schedule_lifecycle(cls) -> str:
