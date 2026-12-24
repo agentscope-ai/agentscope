@@ -357,8 +357,12 @@ class RealtimeAgent:
     async def connect(self) -> None:
         """Open the model session. Safe to call again after the provider
         closed it; a no-op while connected."""
-        if self._connected:
-            return
+        await self._connect(automatic=False)
+
+    async def _connect(self, *, automatic: bool) -> bool:
+        """Only an explicit connect can start over after a hangup."""
+        if self._connected and not self.model.session_terminal:
+            return True
         if self._connection_generation:
             async with self._barge_lock:
                 self._reset_user_turns()
@@ -368,6 +372,11 @@ class RealtimeAgent:
                 # A new Live session cannot accept old delegation IDs.
                 # Close and persist its tasks before opening the new socket.
                 await self._disconnect()
+                # The reader can receive a hangup during teardown.
+                if self.model.session_terminal:
+                    self._backlog.clear()
+                    if automatic:
+                        return False
         self._closing = False
         self._connection_generation += 1
 
@@ -464,12 +473,16 @@ class RealtimeAgent:
                 name="rt-downlink",
             )
             self._downlink.add_done_callback(self._on_downlink_done)
+        return True
 
     async def close(self) -> None:
         """Cancel everything in flight and close the model session."""
         if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
             self._backlog.clear()
-            if self._uplink is not None:
+            if (
+                self._uplink is not None
+                and self._uplink is not asyncio.current_task()
+            ):
                 self._uplink.cancel()
         await self._disconnect()
 
@@ -535,7 +548,7 @@ class RealtimeAgent:
         if now < self._retry_at:
             return False
         try:
-            await self.connect()
+            return await self._connect(automatic=True)
         except Exception as exc:  # noqa: BLE001
             self._retry_at = now + self._backoff
             self._backoff = min(self._backoff * 2, 30.0)
@@ -545,7 +558,6 @@ class RealtimeAgent:
                 self._backoff,
             )
             return False
-        return True
 
     async def _ensure_connected(self) -> bool:
         """Re-establish the session and hand it the audio kept while it
@@ -553,6 +565,9 @@ class RealtimeAgent:
 
         The one way back to a live session, whichever input asks for it.
         """
+        if self.model.session_terminal:
+            self._backlog.clear()
+            return False
         if (
             self._closing
             and self.model.interaction_mode is InteractionMode.FULL_DUPLEX
@@ -827,6 +842,9 @@ class RealtimeAgent:
             async for frame in transport.incoming():
                 if isinstance(frame, AudioFrame):
                     await self._on_audio(frame)
+                    if self.model.session_terminal:
+                        await self.close()
+                        return
                 elif isinstance(frame, ImageFrame):
                     if (
                         self._connected
@@ -925,6 +943,8 @@ class RealtimeAgent:
             # may not have noticed yet. Keep the frame and reconnect on
             # the next one — this is the idle-timeout path, not an error.
             self._mark_disconnected()
+            if self.model.session_terminal:
+                return
             self._backlog.append(frame.pcm)
             logger.info(
                 "RealtimeAgent: model session closed (%s); keep talking "

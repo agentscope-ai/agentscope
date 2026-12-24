@@ -18,6 +18,7 @@ from agentscope.event import ConfirmResult, UserConfirmResultEvent
 from agentscope.message import TextBlock, ToolCallBlock
 from agentscope.model import ChatResponse
 from agentscope.realtime import (
+    AudioFrame,
     DashScopeLiveModel,
     DelegationCreatedEvent,
     ModelDisconnectedError,
@@ -759,6 +760,84 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.agent._delegations, {})
         self.assertEqual(self.connect.await_count, 1)
+
+    async def test_hangup_during_playout(self) -> None:
+        """A blocked audio sink cannot hide a hangup from audio or text."""
+        transport = WebRTCAudioTransport(16000, 24000)
+        self.addAsyncCleanup(transport.close)
+        self.agent._transport = transport
+        playing = asyncio.Event()
+
+        async def hold(_pcm: bytes, _item_id: str) -> None:
+            playing.set()
+            await asyncio.Event().wait()
+
+        other = _Socket()
+        other.frames.put_nowait(_READY)
+        self.connect.side_effect = [self.ws, other]
+        with patch.object(transport, "send_audio", side_effect=hold):
+            await self.agent.connect()
+            self.ws.frames.put_nowait(
+                {"type": "session.output_audio.delta", "delta": "AQI="},
+            )
+            await asyncio.wait_for(playing.wait(), 2)
+            self.ws.frames.put_nowait({**_CLOSED, "reason": "remote_hangup"})
+            assert self.model._reader is not None
+            await asyncio.wait_for(self.model._reader, 2)
+            await self.agent._on_audio(AudioFrame(pcm=bytes(640)))
+            with self.assertRaises(ModelDisconnectedError):
+                await self.agent.send("late")
+        self.assertEqual(self.agent._backlog, [])
+        self.assertEqual((self.connect.await_count, other.sent), (1, []))
+
+        await self.agent.connect()
+        await self.agent.send("new session")
+        self.assertEqual(
+            [frame["type"] for frame in other.sent],
+            ["session.update", "session.item.create"],
+        )
+
+    async def test_hangup_and_audio_in_one_loop_turn(self) -> None:
+        """Two queued frames cannot replace a session that just ended."""
+        other = _Socket()
+        other.frames.put_nowait(_READY)
+        self.connect.side_effect = [self.ws, other]
+        transport = WebRTCAudioTransport(16000, 24000)
+        self.addAsyncCleanup(transport.close)
+        await self.agent.connect()
+        stream = asyncio.create_task(anext(self.agent.reply_stream(transport)))
+        async with asyncio.timeout(2):
+            while self.agent._uplink is None:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            self.ws.frames.put_nowait({**_CLOSED, "reason": "remote_hangup"})
+            for _ in range(2):
+                transport._enqueue_incoming(AudioFrame(pcm=bytes(640)))
+            while not stream.done() and not other.sent:
+                await asyncio.sleep(0)
+        self.assertEqual((self.connect.await_count, other.sent), (1, []))
+        with self.assertRaises(StopAsyncIteration):
+            await stream
+        self.assertEqual(self.agent._backlog, [])
+
+    async def test_hangup_during_reconnect(self) -> None:
+        """Closing the old socket can reveal a terminal provider event."""
+        other = _Socket()
+        other.frames.put_nowait(_READY)
+        self.connect.side_effect = [self.ws, other]
+        await self.agent.connect()
+        self.agent._mark_disconnected()
+        self.ws.ack_close = False
+        reconnect = asyncio.create_task(
+            self.agent._forward_audio(bytes(640), None),
+        )
+        async with asyncio.timeout(2):
+            while self.ws.sent[-1]["type"] != "session.close":
+                await asyncio.sleep(0)
+            self.ws.frames.put_nowait({**_CLOSED, "reason": "remote_hangup"})
+            await reconnect
+        self.assertEqual((self.connect.await_count, other.sent), (1, []))
+        self.assertEqual(self.agent._backlog, [])
 
     async def test_playout_after_interrupt_and_text(self) -> None:
         """A new playout segment must survive the WebRTC clear filter."""

@@ -122,6 +122,7 @@ class DashScopeLiveModel(RealtimeModelBase):
         if kwargs.get("turn_detection_disabled"):
             raise ValueError("Qwen Audio Live requires duplex detection.")
         await self.close()
+        self.session_terminal = False
         self._closing = False
         self._queue = asyncio.Queue()
         self._ready = asyncio.Event()
@@ -393,11 +394,16 @@ class DashScopeLiveModel(RealtimeModelBase):
             self._update_usage(frame)
             self.usage_finalized = True
             reason = frame.get("reason", "")
-            stop = reason in ("close_requested", "remote_hangup", "content")
+            # The agent may still be playing audio ahead of this event.
+            self.session_terminal = reason in (
+                "close_requested",
+                "remote_hangup",
+                "content",
+            )
             return me.SessionClosedEvent(
                 session_id=self._session_id,
                 reason=reason,
-                terminal=stop,
+                terminal=self.session_terminal,
                 usage_seconds=self.usage_seconds,
             )
         if kind == "session.updated" and not self._session_id:
