@@ -10,9 +10,11 @@ from ._dashscope import (
     DashScopeAudioRealtimeModel,
     DashScopeRealtimeModel,
 )
+from ._dashscope_live import DashScopeLiveModel
 from ._events import (
     AudioDeltaEvent,
     DelegatedResponseEvent,
+    DelegationCancelledEvent,
     DelegationCreatedEvent,
     InputTranscriptionEvent,
     InputTranscriptionFailedEvent,
@@ -40,6 +42,7 @@ from ._transport import (
     AudioFrame,
     ControlFrame,
     ControlFrameType,
+    ImageFrame,
     LocalAudioTransport,
     TransportBase,
     TransportFrame,
@@ -53,6 +56,7 @@ __all__ = [
     "InteractionMode",
     "DashScopeRealtimeModel",
     "DashScopeAudioRealtimeModel",
+    "DashScopeLiveModel",
     "GeminiRealtimeModel",
     "OpenAIRealtimeModel",
     "OpenAILiveModel",
@@ -66,6 +70,7 @@ __all__ = [
     "AudioFrame",
     "ControlFrame",
     "ControlFrameType",
+    "ImageFrame",
     "PlayoutPosition",
     # Turn taking
     "VADBase",
@@ -85,6 +90,7 @@ __all__ = [
     "TimelineAudioDeltaEvent",
     "TranscriptDeltaEvent",
     "TimelineTranscriptDeltaEvent",
+    "DelegationCancelledEvent",
     "DelegationCreatedEvent",
     "DelegatedResponseEvent",
     "ToolCallEvent",

@@ -4,13 +4,22 @@ import asyncio
 import inspect
 import json
 from abc import abstractmethod
-from copy import deepcopy
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
+from contextvars import ContextVar
+from copy import copy, deepcopy
 from pathlib import Path
 from typing import Type, Any, AsyncGenerator
 
 import jsonschema
 from pydantic import BaseModel, ValidationError as PydanticValidationError
 
+from ._continuation import (
+    _CONTINUATION_LIMIT,
+    _CONTINUE_PROMPT,
+    _append_continuation,
+    _requires_single_response,
+)
 from ._model_response import StructuredResponse, ChatResponse, FinishedReason
 from ._model_card import ModelCard
 from ._utils import _StreamAccumulator
@@ -19,28 +28,108 @@ from .._utils._common import _json_loads_with_repair
 from ..credential import CredentialBase
 from ..exception import (
     ContentBlockedError,
+    ModelGenerationError,
     StructuredOutputError,
     ToolJSONDecodeError,
 )
+from ..exception._model import _IncompleteStructuredOutputError
 from ..message import (
     Msg,
     TextBlock,
     UserMsg,
+    AssistantMsg,
     ToolCallBlock,
     ThinkingBlock,
     ToolResultBlock,
     DataBlock,
     HintBlock,
 )
+from ..message._base import _join_text_blocks
 from ..tool import ToolChoice
 
 _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
 
 
+def _skip_model_retry(
+    error: Exception,
+    retryable: tuple[Type[Exception], ...],
+) -> bool:
+    """Generation failures require an exact opt-in to the model retry budget.
+
+    Broad SDK exception types must not replay a generation.
+    """
+    return (
+        isinstance(error, ModelGenerationError)
+        and type(error) not in retryable
+    )
+
+
+class _StructuredOutputInput:
+    """Source messages and the corresponding native structured request."""
+
+    def __init__(
+        self,
+        messages: list[Msg],
+        structured_model: Type[BaseModel] | dict,
+    ) -> None:
+        self.messages = messages
+        self.structured_model = deepcopy(structured_model)
+        func_name = "generate_structured_output"
+        if isinstance(self.structured_model, dict):
+            input_schema = self.structured_model
+        else:
+            input_schema = self.structured_model.model_json_schema()
+
+        instruction = (
+            "<system-reminder>Now you **MUST** call the tool named "
+            f"'{func_name}' to generate the structured output required "
+            "by the user. DON'T do anything else.</system-reminder>"
+        )
+
+        copied_messages = deepcopy(messages)
+        if copied_messages[-1].role == "user":
+            copied_messages[-1].content = copied_messages[
+                -1
+            ].get_content_blocks() + [TextBlock(text=instruction)]
+        else:
+            copied_messages.append(
+                UserMsg(name="user", content=[TextBlock(text=instruction)]),
+            )
+
+        self.api_messages = copied_messages
+        self.tools: list[dict[str, Any]] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": func_name,
+                    "description": "Call this function to generate "
+                    "structured output required by "
+                    "the user.",
+                    "parameters": input_schema,
+                },
+            },
+        ]
+
+
+_PrepareInput = Callable[
+    [list[Msg], Type[BaseModel] | dict],
+    Awaitable[_StructuredOutputInput],
+]
+_structured_input_preparer: ContextVar[
+    tuple["ChatModelBase", _PrepareInput] | None
+] = ContextVar("structured_input_preparer", default=None)
+
+
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
     """Repair incomplete tool arguments in a final model response."""
-    for block in response.content:
+    if not response.is_last or (
+        response.finished_reason != FinishedReason.COMPLETED
+    ):
+        # Keep incomplete calls verbatim for diagnostics.
+        return response
+    original = response.content
+    for index, block in enumerate(original):
         if not isinstance(block, ToolCallBlock):
             continue
 
@@ -55,7 +144,11 @@ def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
             parsed = _json_loads_with_repair(block.input)
         except ToolJSONDecodeError:
             continue
-        block.input = json.dumps(parsed, ensure_ascii=False)
+        if response.content is original:
+            response.content = original.copy()
+        response.content[index] = block.model_copy(
+            update={"input": json.dumps(parsed, ensure_ascii=False)},
+        )
 
     return response
 
@@ -70,8 +163,14 @@ class ChatModelBase:
     credential: CredentialBase
     """The API credential."""
 
+    allow_agent_recovery: bool = True
+    """Whether the agent may retry or fall back after using this model."""
+
     model: str
     """The model name."""
+
+    _provider: str | None = None
+    """Provider identifier used for response attribution."""
 
     stream: bool
     """The enable stream output for the LLM output."""
@@ -81,6 +180,11 @@ class ChatModelBase:
 
     retry_delay: float
     """Seconds to sleep between retry attempts."""
+
+    _include_prefix_reasoning = False
+
+    max_continuations: int = 0
+    """Maximum extra AgentScope turns for length-truncated text."""
 
     context_size: int
     """The model context size that will be used in the context compression."""
@@ -96,6 +200,8 @@ class ChatModelBase:
         context_size: int = 32768,
         raise_on_refusal: bool = False,
         raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the chat model base.
 
@@ -116,6 +222,8 @@ class ChatModelBase:
                 Seconds to sleep between retry attempts.
             context_size (`int`, defaults to `32768`):
                 The model context size used for context compression.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra AgentScope turns for length-truncated text.
             raise_on_refusal (`bool`, defaults to `False`):
                 Whether a provider's explicit refusal signal should raise a
                 ``ContentBlockedError`` instead of remaining normal output.
@@ -128,7 +236,7 @@ class ChatModelBase:
         Content-block exceptions do not use this model's SDK retry budget.
         Before a result or stream is returned, Agent may retry OUTPUT blocks
         within ``ModelConfig.max_retries`` if no output was emitted and no
-        review is required. After a stream is returned, consumption errors
+        review is required. After a stream is returned, content-block errors
         are surfaced without Agent retries or fallback-model switching,
         even before the first chunk. This boundary depends on when the error
         occurs, not just whether ``stream`` is enabled.
@@ -137,6 +245,9 @@ class ChatModelBase:
         self.model = model
         self.parameters = parameters
         self.stream = stream
+        self.max_continuations = _CONTINUATION_LIMIT.validate_python(
+            max_continuations,
+        )
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self.context_size = context_size
@@ -234,11 +345,13 @@ class ChatModelBase:
         # Load each YAML file and create ModelCard
         model_class_type = getattr(cls, "type", "")
         model_cards = []
+        continuation_schema = _CONTINUATION_LIMIT.json_schema()
         for yaml_file in yaml_files:
             try:
                 card = ModelCard.from_yaml(
                     yaml_path=str(yaml_file),
                     parameter_class=cls.Parameters,
+                    max_continuations_schema=continuation_schema,
                 )
                 card.model_class = model_class_type
                 model_cards.append(card)
@@ -253,11 +366,207 @@ class ChatModelBase:
 
         return model_cards
 
+    # pylint: disable-next=unused-argument
+    def _native_prefix(self, kwargs: dict) -> dict | None:
+        """Return native assistant fields, or None for a follow-up turn."""
+        return None
+
+    def _should_skip_continuation(self, kwargs: dict) -> bool:
+        """Check request options that require a single model response."""
+        return _requires_single_response(
+            kwargs,
+            getattr(self, "extra_body", None),
+        )
+
     async def __call__(
         self,
         messages: list[Msg],
         tools: list[dict] | None = None,
         tool_choice: ToolChoice | None = None,
+        *,
+        _skip_text_continuation: bool = False,
+        **kwargs: Any,
+    ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+        """Return one logical response, continuing length-limited text."""
+        call = self._call_with_retries
+        limit = self.max_continuations
+        response = await call(messages, tools, tool_choice, **kwargs)
+        if (
+            not limit
+            or _skip_text_continuation
+            or (
+                isinstance(response, ChatResponse)
+                and response.finished_reason != FinishedReason.LENGTH
+            )
+            or self._should_skip_continuation(kwargs)
+        ):
+            return response
+
+        async def segments() -> AsyncGenerator[ChatResponse, None]:
+            current = response
+            history = messages
+            options = kwargs
+            combined: ChatResponse | None = None
+            last_text: TextBlock | None = None
+            thinking = ""
+            emitted = False
+            for attempt in range(limit + 1):
+                first_block_id: str | None = None
+                first_text_id: str | None = None
+
+                def align(chunk: ChatResponse) -> None:
+                    # Join only adjacent text blocks across the boundary.
+                    nonlocal first_block_id, first_text_id
+                    if combined is None:
+                        return
+                    chunk.id = combined.id
+                    if not chunk.content:
+                        return
+                    first_block_id = first_block_id or chunk.content[0].id
+                    original = chunk.content
+                    for index, block in enumerate(original):
+                        if not isinstance(block, TextBlock):
+                            continue
+                        first_text_id = first_text_id or block.id
+                        update: dict[str, str | bool]
+                        if last_text and block.id == first_block_id:
+                            update = {"id": last_text.id}
+                        elif block.id == first_text_id:
+                            update = {"continues_text": True}
+                        else:
+                            continue
+                        if chunk.content is original:
+                            chunk.content = original.copy()
+                        chunk.content[index] = block.model_copy(update=update)
+
+                partial = None
+                try:
+                    if combined is not None:
+                        partial = _StreamAccumulator()
+                        current = await call(
+                            history,
+                            tools,
+                            tool_choice,
+                            _accumulator=partial,
+                            **options,
+                        )
+                    if isinstance(current, ChatResponse):
+                        part = current
+                    else:
+                        part = None
+                        async with aclosing(current):
+                            async for chunk in current:
+                                if chunk.is_last:
+                                    part = chunk
+                                else:
+                                    align(chunk)
+                                    emitted = True
+                                    yield chunk
+                        if part is None:
+                            raise RuntimeError("Missing final model response.")
+                except ContentBlockedError as error:
+                    error.partial_output |= emitted
+                    raise
+                except Exception as error:
+                    if isinstance(error, ModelGenerationError) and (
+                        not error.fallback_allowed
+                    ):
+                        error.partial_output |= emitted
+                        raise
+                    if combined is None or partial is None:
+                        raise
+                    logger.warning(
+                        "Continuation failed for model %s: %s",
+                        self.model,
+                        error,
+                    )
+                    part = partial.build()
+                    if part.finished_reason != FinishedReason.CONTENT_FILTER:
+                        part.finished_reason = FinishedReason.LENGTH
+                    if part.content or part.usage:
+                        align(part)
+                        _append_continuation(combined, part)
+                    else:
+                        combined.finished_reason = part.finished_reason
+                    yield combined
+                    return
+
+                assert part is not None
+                align(part)
+                can_continue = (
+                    part.finished_reason == FinishedReason.LENGTH
+                    and attempt < limit
+                    and any(
+                        isinstance(b, TextBlock) and b.text
+                        for b in part.content
+                    )
+                    and all(
+                        isinstance(b, (TextBlock, ThinkingBlock))
+                        for b in part.content
+                    )
+                )
+                if combined is None:
+                    combined = part
+                else:
+                    _append_continuation(combined, part)
+                if not can_continue:
+                    yield combined
+                    return
+
+                tail = combined.content[-1]
+                last_text = tail if isinstance(tail, TextBlock) else None
+
+                prefix = _join_text_blocks(combined.content)
+                # Adapters override the default with provider fields.
+                # pylint: disable-next=assignment-from-none
+                native = self._native_prefix(kwargs)
+                if native is None:
+                    options = kwargs
+                    history = [
+                        *messages,
+                        AssistantMsg("assistant", prefix),
+                        UserMsg("user", _CONTINUE_PROMPT),
+                    ]
+                else:
+                    history = messages
+                    message = {
+                        "role": "assistant",
+                        "content": prefix,
+                        **native,
+                    }
+                    if self._include_prefix_reasoning:
+                        latest = "".join(
+                            b.thinking
+                            for b in part.content
+                            if isinstance(b, ThinkingBlock)
+                        )
+                        thinking = latest or thinking
+                        if thinking:
+                            message["reasoning_content"] = thinking
+                    options = {**kwargs, "_continuation": message}
+
+        stream = segments()
+        if not isinstance(response, ChatResponse):
+            return stream
+        async with aclosing(stream):
+            return await anext(stream)
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Return the name sent to the provider.
+
+        Adapters that accept model overrides should resolve them using
+        the same precedence as their SDK request parameters.
+        """
+        del kwargs
+        return self.model
+
+    async def _call_with_retries(
+        self,
+        messages: list[Msg],
+        tools: list[dict] | None = None,
+        tool_choice: ToolChoice | None = None,
+        *,
+        _accumulator: _StreamAccumulator | None = None,
         **kwargs: Any,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Call the model with retry logic.
@@ -273,17 +582,23 @@ class ChatModelBase:
                 The tools available to the model.
             tool_choice (`ToolChoice | None`, optional):
                 The tool choice mode or function name.
+            _accumulator (`_StreamAccumulator | None`, optional):
+                Holds the received deltas if a continuation stream fails.
             **kwargs:
                 Additional keyword arguments passed to the underlying API.
         """
 
+        configured_model = self.model
+        model_name = self._request_model_name(kwargs)
+        provider = self._provider
         retryable = self._get_retryable_exceptions()
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
-            # The accumulated chat response
             try:
+                if attempt:
+                    await asyncio.sleep(self.retry_delay)
                 res = await self._call_api(
-                    self.model,
+                    configured_model,
                     messages=messages,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -294,10 +609,14 @@ class ChatModelBase:
                 return ChatResponse(
                     content=[],
                     is_last=True,
+                    model_name=model_name,
+                    provider=provider,
                     finished_reason=FinishedReason.INTERRUPTED,
                 )
 
             except Exception as e:
+                if _skip_model_retry(e, retryable):
+                    raise
                 normalized_error = self._normalize_exception(e)
                 if not isinstance(normalized_error, retryable):
                     if normalized_error is not e:
@@ -313,7 +632,6 @@ class ChatModelBase:
                         str(normalized_error),
                         self.retry_delay,
                     )
-                    await asyncio.sleep(self.retry_delay)
                 else:
                     logger.warning(
                         "All %d attempt(s) failed for model %s.",
@@ -332,17 +650,24 @@ class ChatModelBase:
         # Consume the model calling result
         # =====================================================================
         if isinstance(res, ChatResponse):
+            # Adapters may reuse a cached response across requests.
+            res = copy(res)
+            res.model_name = res.model_name or model_name
+            res.provider = res.provider or provider
             return _repair_tool_call_arguments(res)
 
         async def _stream() -> AsyncGenerator[ChatResponse, None]:
             """The wrapper around model calling."""
             # For backward compatibility
             yield_acc_res = True
-            acc_res = _StreamAccumulator()
+            acc_res = _accumulator or _StreamAccumulator()
+            acc_res.model_name = model_name
+            acc_res.provider = provider
             emitted = False
             try:
                 async for chunk in res:
-                    if not chunk.is_last:
+                    is_last = chunk.is_last
+                    if not is_last:
                         acc_res.append_chat_response(chunk)
                         acc_res.id = chunk.id
                         # Empty-content deltas are "carrier" chunks used
@@ -355,17 +680,29 @@ class ChatModelBase:
                         # deltas.
                         if not chunk.content:
                             continue
-                    else:
+                    chunk = copy(chunk)
+                    if is_last:
                         yield_acc_res = False
                         _repair_tool_call_arguments(chunk)
+                    chunk.model_name = (
+                        chunk.get("model_name") or acc_res.model_name
+                    )
+                    chunk.provider = chunk.get("provider") or acc_res.provider
+                    chunk.response_model = (
+                        chunk.get("response_model") or acc_res.response_model
+                    )
                     emitted = True
                     yield chunk
             except asyncio.CancelledError:
-                acc_res.finished_reason = FinishedReason.INTERRUPTED
+                if acc_res.finished_reason != FinishedReason.CONTENT_FILTER:
+                    acc_res.finished_reason = FinishedReason.INTERRUPTED
                 yield_acc_res = True
             except Exception as e:
                 normalized_error = self._normalize_exception(e)
-                if isinstance(normalized_error, ContentBlockedError):
+                if isinstance(
+                    normalized_error,
+                    (ContentBlockedError, ModelGenerationError),
+                ):
                     normalized_error.partial_output |= emitted
                 if normalized_error is not e:
                     raise normalized_error from e
@@ -642,7 +979,11 @@ class ChatModelBase:
                             name,
                         )
                     return result
+                except _IncompleteStructuredOutputError:
+                    raise
                 except Exception as e:  # pylint: disable=broad-except
+                    if _skip_model_retry(e, retryable):
+                        raise
                     # CancelledError / KeyboardInterrupt derive from
                     # BaseException and are not caught here, so they
                     # propagate as expected.
@@ -723,73 +1064,68 @@ class ChatModelBase:
             **kwargs (`Any`):
                 Additional keyword arguments forwarded to ``_call_api``.
         """
-        func_name = "generate_structured_output"
-        if isinstance(structured_model, dict):
-            input_schema = structured_model
+        preparer = _structured_input_preparer.get()
+        token = None
+        if preparer is not None and preparer[0] is self:
+            request = await preparer[1](messages, structured_model)
+            # Isolate nested provider calls, including streamed responses.
+            token = _structured_input_preparer.set(None)
         else:
-            input_schema = structured_model.model_json_schema()
+            request = _StructuredOutputInput(messages, structured_model)
 
-        instruction = (
-            "<system-reminder>Now you **MUST** call the tool named "
-            f"'{func_name}' to generate the structured output required "
-            "by the user. DON'T do anything else.</system-reminder>"
-        )
-
-        copied_messages = deepcopy(messages)
-        # Insert instruction to ensure llm is correctly guided
-        if copied_messages[-1].role == "user":
-            # Insert a user message to the last
-            copied_messages[-1].content = copied_messages[
-                -1
-            ].get_content_blocks() + [TextBlock(text=instruction)]
-        else:
-            copied_messages.append(
-                UserMsg(name="user", content=[TextBlock(text=instruction)]),
+        try:
+            return await self._send_structured_output(
+                model_name,
+                request,
+                tool_choice,
+                **kwargs,
             )
+        finally:
+            if token is not None:
+                _structured_input_preparer.reset(token)
 
+    async def _send_structured_output(
+        self,
+        model_name: str,
+        request: _StructuredOutputInput,
+        tool_choice: ToolChoice | None,
+        /,
+        **kwargs: Any,
+    ) -> StructuredResponse:
+        """Send the prepared input and validate the provider response."""
+        structured_model = request.structured_model
+        function = request.tools[0]["function"]
         res = await self._call_api(
             model_name=model_name,
-            messages=copied_messages,
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": func_name,
-                        "description": "Call this function to generate "
-                        "structured output required by "
-                        "the user.",
-                        "parameters": input_schema,
-                    },
-                },
-            ],
+            messages=request.api_messages,
+            tools=request.tools,
             tool_choice=tool_choice,
             **kwargs,
         )
 
-        completed_response: ChatResponse | None = None
-        if self.stream:
-            # ``_call_api`` yields raw incremental chunks whose ``is_last``
-            # is always ``False``; subclasses rely on the ``__call__``
-            # wrapper to accumulate them and emit a final ``is_last=True``
-            # chunk. Since this method calls ``_call_api`` directly (to
-            # avoid duplicating the retry logic in ``__call__``), we must
-            # replicate that accumulation here, otherwise the stream may
-            # end without ever producing an ``is_last=True`` chunk.
-            acc_res = _StreamAccumulator()
-
-            async for chunk in res:
-                if chunk.is_last:
-                    completed_response = chunk
-                    break
-                acc_res.append_chat_response(chunk)
-                acc_res.id = chunk.id
-
-            if completed_response is None:
-                completed_response = acc_res.build()
-        else:
+        if res is None:
+            raise StructuredOutputError(
+                f"Failed to get a response from model {model_name}.",
+            )
+        if isinstance(res, ChatResponse):
             completed_response = res
-
-        if completed_response is None or not completed_response.content:
+        else:
+            completed_response = await _StreamAccumulator.collect(res)
+        if completed_response.finished_reason == FinishedReason.INTERRUPTED:
+            raise asyncio.CancelledError()
+        if completed_response.finished_reason == FinishedReason.LENGTH:
+            raise StructuredOutputError(
+                f"Structured output from model {model_name} reached "
+                "the output token limit.",
+            )
+        if not completed_response.is_last or (
+            completed_response.finished_reason != FinishedReason.COMPLETED
+        ):
+            raise _IncompleteStructuredOutputError(
+                f"Incomplete structured output from model {model_name}: "
+                f"{completed_response.finished_reason}.",
+            )
+        if not completed_response.content:
             raise StructuredOutputError(
                 f"Failed to get the completed response from model "
                 f"{model_name}.",
@@ -798,10 +1134,10 @@ class ChatModelBase:
         structured_output: dict[str, Any] | None = None
         try:
             for _ in completed_response.content:
-                if isinstance(_, ToolCallBlock) and _.name == func_name:
+                if isinstance(_, ToolCallBlock) and _.name == function["name"]:
                     structured_output = _json_loads_with_repair(
                         _.input,
-                        input_schema,
+                        function["parameters"],
                     )
                     break
 

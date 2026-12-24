@@ -39,8 +39,10 @@ dependencies = [
     "opentelemetry-semantic-conventions>=0.60b0",
     "python-socketio",
     "rich",
+    "markdown-it-py>=2.2.0",
     "shortuuid",
     "python-frontmatter",
+    "PyYAML",
     "jinja2",
     "aiofiles",
     "tree_sitter",
@@ -56,11 +58,21 @@ dependencies = [
 # ------------ Model APIs ------------
 model-gemini = ["google-genai>=3.3.0"]
 model-ollama = ["ollama>=0.5.4"]
+model-openai-oauth = [
+    "openai>=2.33.0",
+    "PyJWT[crypto]>=2.12.1",
+    "cryptography>=46",
+    "keyring>=25",
+    "filelock>=3.20",
+    "platformdirs>=4",
+    "aiohttp>=3.13",
+]
 model-xai = ["xai-sdk"]
 classifier-jev = ["typesafe-sdk>=0.7"]
 models = [
     "agentscope[model-gemini]",
     "agentscope[model-ollama]",
+    "agentscope[model-openai-oauth]",
     "agentscope[model-xai]",
 ]
 classifiers = ["agentscope[classifier-jev]"]
@@ -115,6 +127,7 @@ tools = [
 ]
 # ------------ Realtime voice ------------
 realtime = [
+    "pillow",
     "websockets>=14",
 ]
 realtime-local = ["sounddevice"]
@@ -216,8 +229,9 @@ dev = [
     # (aioboto3 comes via full→storage-s3), boto3 seeds/verifies buckets.
     "moto[server,s3]",
     "boto3",
-    # RAG parser tests — used to generate PDF fixtures in-memory
+    # RAG parser tests — generate PDF and XLS fixtures in memory
     "reportlab",
+    "xlwt",
 ]
 
 [project.urls]

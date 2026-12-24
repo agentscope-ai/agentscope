@@ -2,12 +2,13 @@
 """The SOP storage classes: a procedure's description, and its runs.
 A live :class:`~agentscope.sop.SOP` holds agents, so only this is stored."""
 from enum import StrEnum
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from ._base import _RecordBase
 from ._channel import SessionSettings
+from ....permission._context import migrate_stored_permissions
 from ....sop import SOPRunState
 
 
@@ -149,13 +150,30 @@ class SOPData(BaseModel):
     )
 
 
+def _migrate_permissions(data: Any) -> Any:
+    """Migrate saved procedures and their in-progress run snapshots."""
+    settings = data.get("session_settings") if isinstance(data, dict) else None
+    if not isinstance(settings, dict):
+        return data
+    return {
+        **data,
+        "session_settings": {
+            name: migrate_stored_permissions(value)
+            for name, value in settings.items()
+        },
+    }
+
+
+_StoredSOP = Annotated[SOPData, BeforeValidator(_migrate_permissions)]
+
+
 class SOPRecord(_RecordBase):
     """A stored procedure."""
 
     user_id: str
     """The user id."""
 
-    data: SOPData
+    data: _StoredSOP
     """The procedure."""
 
 
@@ -169,7 +187,7 @@ class SOPRunRecord(_RecordBase):
     """The :class:`SOPRecord` this run came from. Frozen, since backends
     index runs under it."""
 
-    definition: SOPData
+    definition: _StoredSOP
     """A copy of the procedure at start, so editing it cannot strand
     the run."""
 

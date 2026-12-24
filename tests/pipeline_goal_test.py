@@ -3,9 +3,9 @@
 # pylint: disable=too-many-public-methods
 import asyncio
 import json
-from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -18,6 +18,7 @@ from agentscope.event import (
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
+    UserInterruptEvent,
 )
 from agentscope.message import (
     Base64Source,
@@ -32,6 +33,7 @@ from agentscope.message import (
 from agentscope.model import ChatResponse
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.pipeline import GoalPipeline
+from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
 from agentscope.types import ReplyFinishedReason
 
@@ -86,7 +88,7 @@ def _instruction(name: str, *blocks: str | dict) -> dict:
             for block in blocks
         ],
         "id": AnyString(),
-        "metadata": {},
+        "metadata": {"authorization_source": "generated"},
         "created_at": AnyString(),
         "finished_at": AnyString(),
         "usage": None,
@@ -130,12 +132,8 @@ class StubAgent:
         """Initialize the stub with one script entry per call."""
         self.name = name
         self.script = script
-        self.state = SimpleNamespace(
-            reply_id=f"{name}-reply",
-            context=[],
-            summary="",
-            has_awaiting_tool_calls=lambda name: False,
-        )
+        self.state = AgentState()
+        self.state.reply_id = f"{name}-reply"
         self.received: list[Any] = []
         self.conversation_before_calls: list[tuple[list[Any], Any]] = []
 
@@ -169,6 +167,54 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
     async def _run(self, pipe: GoalPipeline, inputs: Any) -> list:
         """Drain one pipeline run into what it yielded."""
         return [chunk async for chunk in pipe.reply_stream(inputs)]
+
+    async def test_close_awaits_active_participant_cleanup(self) -> None:
+        """Explicit close drains executor, verifier, and interrupt streams."""
+        for path in ("executor", "verifier", "interrupt"):
+            with self.subTest(path=path):
+                executor = StubAgent("executor", [[_report()]])
+                verifier = StubAgent("verifier", [[_verdict("pass")]])
+                participant = verifier if path == "verifier" else executor
+                inputs = (
+                    UserInterruptEvent(reply_id=participant.state.reply_id)
+                    if path == "interrupt"
+                    else self.query
+                )
+                cleanup_finished = asyncio.Event()
+                marker = ReplyStartEvent(
+                    session_id="session",
+                    reply_id=participant.state.reply_id,
+                    name=participant.name,
+                )
+
+                async def _participant_stream(
+                    event: ReplyStartEvent = marker,
+                    finished: asyncio.Event = cleanup_finished,
+                ) -> AsyncGenerator[ReplyStartEvent, None]:
+                    try:
+                        yield event
+                    finally:
+                        await asyncio.sleep(0)
+                        finished.set()
+
+                inner = _participant_stream()
+                outer = GoalPipeline(executor, verifier).reply_stream(inputs)
+                try:
+                    with patch.object(
+                        participant,
+                        "reply_stream",
+                        return_value=inner,
+                    ):
+                        async for event in outer:
+                            if event is marker:
+                                break
+                        else:
+                            self.fail("Participant event was not forwarded")
+                        await outer.aclose()
+                        self.assertTrue(cleanup_finished.is_set())
+                finally:
+                    await outer.aclose()
+                    await inner.aclose()
 
     async def test_passes_on_first_round(self) -> None:
         """A passing verdict ends the run, and the verifier is told both
@@ -528,7 +574,11 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         answer = UserConfirmResultEvent(
             reply_id="executor-reply",
             confirm_results=[
-                ConfirmResult(confirmed=True, tool_call=request.tool_calls[0]),
+                ConfirmResult(
+                    request_id=request.id,
+                    confirmed=True,
+                    tool_call=request.tool_calls[0],
+                ),
             ],
         )
         await self._run(pipe, answer)
@@ -603,7 +653,10 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
                 UserConfirmResultEvent(
                     reply_id="verifier-reply",
                     confirm_results=[
-                        ConfirmResult(confirmed=True, tool_call=tool_call),
+                        ConfirmResult(
+                            confirmed=True,
+                            tool_call=tool_call,
+                        ),
                     ],
                 ),
             ),
@@ -756,7 +809,14 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         confirm = UserConfirmResultEvent(
             reply_id=verifier.state.reply_id,
             confirm_results=[
-                ConfirmResult(confirmed=True, tool_call=parked_call),
+                ConfirmResult(
+                    request_id=verifier.state.confirmation_request(
+                        None,
+                        parked_call.id,
+                    ),
+                    confirmed=True,
+                    tool_call=parked_call,
+                ),
             ],
         )
         events = await self._run(pipe, confirm)
@@ -836,6 +896,96 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         self.assertEqual([call.name for call in calls], names)
         return pipe, model, calls
 
+    async def test_rejected_goal_preserves_parked_executor(self) -> None:
+        """Resuming the last attempt must verify the original goal once."""
+
+        async def check() -> str:
+            """Request a result from the caller."""
+            return "checked"
+
+        tool = FunctionTool(
+            check,
+            name="check",
+            permission=PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message="Allowed",
+            ),
+        )
+        tool.is_external_tool = True
+        model = MockModel(context_size=100_000)
+
+        def report(call_id: str) -> ChatResponse:
+            """Return a valid report for one execution attempt."""
+            return ChatResponse(
+                content=[
+                    ToolCallBlock(
+                        id=call_id,
+                        name="GenerateStructuredOutput",
+                        input='{"report":"crawler built"}',
+                    ),
+                ],
+                is_last=True,
+            )
+
+        model.set_responses(
+            [
+                report("first"),
+                ChatResponse(
+                    content=[ToolCallBlock(id="c", name="check", input="{}")],
+                    is_last=True,
+                ),
+                report("second"),
+                report("extra"),
+            ],
+        )
+        executor = Agent(
+            name="executor",
+            system_prompt="Work on the goal.",
+            model=model,
+            toolkit=Toolkit(tools=[tool]),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        verifier = StubAgent("verifier", [[_verdict("fail", "Retry")]])
+        pipe = GoalPipeline(executor, verifier, max_iters=2)
+        await self._run(pipe, self.query)
+        reply_id = executor.state.reply_id
+        with self.assertRaises(ValueError):
+            await self._run(pipe, UserMsg("user", "Replacement goal"))
+
+        await self._run(
+            pipe,
+            ExternalExecutionResultEvent(
+                reply_id=reply_id,
+                execution_results=[
+                    ToolResultBlock(
+                        id="c",
+                        name="check",
+                        output="ok",
+                        state=ToolResultState.SUCCESS,
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(
+            verifier.received[1].get_text_content(),
+            verifier.received[0].get_text_content(),
+        )
+        self.assertEqual(len(verifier.received), 2)
+        self.assertEqual(model.cnt, 3)
+
+    async def test_rejected_goal_skips_executor_while_verifier_waits(
+        self,
+    ) -> None:
+        """Reject a replacement before any new executor work starts."""
+        pipe, _, calls = await self._park_verifier(["check"])
+        with self.assertRaises(ValueError):
+            await self._run(pipe, [UserMsg("user", "Replacement goal")])
+        self.assertEqual(len(pipe.executor.received), 1)
+        self.assertEqual(
+            pipe.verifier.state.get_awaiting_tool_calls("verifier"),
+            calls,
+        )
+
     async def test_interrupt_after_approval_ends_verification(self) -> None:
         """Forward the interruption without starting another reply."""
         pipe, model, calls = await self._park_verifier(["check"])
@@ -845,7 +995,14 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
             UserConfirmResultEvent(
                 reply_id=pipe.verifier.state.reply_id,
                 confirm_results=[
-                    ConfirmResult(confirmed=True, tool_call=calls[0]),
+                    ConfirmResult(
+                        request_id=pipe.verifier.state.confirmation_request(
+                            None,
+                            calls[0].id,
+                        ),
+                        confirmed=True,
+                        tool_call=calls[0],
+                    ),
                 ],
             ),
         )
@@ -910,7 +1067,14 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
                         event = UserConfirmResultEvent(
                             reply_id=reply_id,
                             confirm_results=[
-                                ConfirmResult(confirmed=True, tool_call=call),
+                                ConfirmResult(
+                                    request_id=state.confirmation_request(
+                                        None,
+                                        call.id,
+                                    ),
+                                    confirmed=True,
+                                    tool_call=call,
+                                ),
                             ],
                         )
                     await self._run(pipe, event)

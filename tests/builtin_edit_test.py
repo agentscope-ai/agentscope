@@ -328,7 +328,10 @@ class EditToolTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
-                engine.add_rule(first.suggested_rules[0])
+                engine.add_confirmed_rules(
+                    self.edit_tool,
+                    first.suggested_rules or [],
+                )
                 approved = await engine.check_permission(
                     self.edit_tool,
                     tool_input,
