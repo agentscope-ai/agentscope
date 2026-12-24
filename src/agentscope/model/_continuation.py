@@ -5,7 +5,7 @@ from typing import Annotated
 
 from pydantic import Field, TypeAdapter
 
-from ._model_response import ChatResponse, FinishedReason
+from ._model_response import ChatResponse, FinishedReason, _MIXED_MODEL_USAGE
 
 _CONTINUE_PROMPT = (
     "Continue your previous answer exactly where it stopped. "
@@ -81,6 +81,15 @@ def _append_continuation(
         return
 
     previous = combined.usage
+    # Once the total includes a different model, later segments cannot
+    # restore a single owner. Keep the final response identity separate.
+    if previous is not None and (
+        combined.model_name != part.model_name
+        or combined.provider != part.provider
+        or combined.response_model != part.response_model
+    ):
+        combined.metadata = {**combined.metadata, _MIXED_MODEL_USAGE: True}
+
     # The first segment can share a cached response's content. Appending
     # mutates matching blocks and extends the list with new ones.
     incoming = {block.id for block in part.content}

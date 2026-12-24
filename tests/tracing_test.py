@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+import httpx
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import StatusCode
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -28,6 +29,7 @@ from agentscope.credential import (
 from agentscope.event import (
     ConfirmResult,
     ExternalExecutionResultEvent,
+    ModelCallEndEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
@@ -789,6 +791,197 @@ class TracingTest(IsolatedAsyncioTestCase):
             "chat",
             "chat span gen_ai.operation.name should equal chat",
         )
+
+    async def test_overridden_chat_span(self) -> None:
+        """Use the wire alias and report the provider's version separately."""
+        sent = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            sent.append(body["model"])
+            stream = body["stream"]
+            message_key = "delta" if stream else "message"
+            data = {
+                "id": "resp",
+                "model": "actual-v1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        message_key: {
+                            "role": "assistant",
+                            "content": "ok",
+                        },
+                    },
+                ],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+            }
+            if stream:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n",
+                )
+            return httpx.Response(200, json=data)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ) as client:
+            for stream in (False, True):
+                self.exporter.clear()
+                model = OpenAIChatModel(
+                    model="configured",
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url="https://api.deepseek.com/v1",
+                    ),
+                    client_kwargs={"http_client": client},
+                    extra_body={"model": "actual"},
+                    stream=stream,
+                )
+                request_attrs = _get_llm_request_attributes(
+                    model,
+                    {"model": "alias", "extra_body": {"model": "per-call"}},
+                )
+                self.assertEqual(
+                    request_attrs["gen_ai.request.model"],
+                    "per-call",
+                )
+                agent = Agent(
+                    name="test",
+                    system_prompt="",
+                    model=model,
+                    middlewares=[TracingMiddleware()],
+                )
+                await agent.reply(UserMsg("u", "hello"))
+                (span,) = self._spans_by_name("chat")
+                attrs = span.attributes
+                self.assertEqual(
+                    (
+                        sent[-1],
+                        span.name,
+                        attrs.get("gen_ai.request.model"),
+                        attrs.get("gen_ai.response.model"),
+                        attrs.get("gen_ai.provider.name"),
+                        attrs.get("gen_ai.usage.input_tokens"),
+                        attrs.get("gen_ai.usage.output_tokens"),
+                    ),
+                    (
+                        "actual",
+                        "chat actual",
+                        "actual",
+                        "actual-v1",
+                        "deepseek",
+                        11,
+                        7,
+                    ),
+                )
+
+    async def test_routed_chat_span(self) -> None:
+        """A downstream handler may replace the requested model."""
+        response = _make_text_response("ok")
+        response.response_model = "routed-v1"
+        routed = MockModel(model="routed")
+        for stream in (False, True):
+            self.exporter.clear()
+            routed.set_responses([[response]] if stream else [response])
+            result = await TracingMiddleware().on_model_call(
+                self.agent,
+                {"current_model": self.model},
+                lambda **_: routed([]),
+            )
+            if stream:
+                async for _ in result:
+                    pass
+            (span,) = self._spans_by_name("chat")
+            self.assertEqual(
+                (
+                    span.name,
+                    span.attributes.get("gen_ai.request.model"),
+                    span.attributes.get("gen_ai.response.model"),
+                ),
+                ("chat routed", "routed", "routed-v1"),
+            )
+
+    async def test_continuation_usage_attribution(self) -> None:
+        """Do not charge a single model for a mixed logical call."""
+        for stream in (False, True):
+            for name, provider, revision, expected in (
+                ("A", "first", "a-v1", "A"),
+                ("B", "second", "b-v1", None),
+                ("A", "second", "a-v1", None),
+                ("A", "first", "a-v2", None),
+            ):
+                with self.subTest(
+                    stream=stream,
+                    name=name,
+                    provider=provider,
+                    revision=revision,
+                ):
+                    self.exporter.clear()
+                    first = ChatResponse(
+                        [TextBlock(text="A")],
+                        not stream,
+                        finished_reason=FinishedReason.LENGTH,
+                        model_name="A",
+                        provider="first",
+                        response_model="a-v1",
+                        usage=ChatUsage(
+                            100,
+                            20,
+                            0.1,
+                            cache_creation_input_tokens=3,
+                            cache_input_tokens=4,
+                        ),
+                    )
+                    second = ChatResponse(
+                        [TextBlock(text="B")],
+                        not stream,
+                        model_name=name,
+                        provider=provider,
+                        response_model=revision,
+                        usage=ChatUsage(10, 2, 0.1, 1, 2),
+                    )
+                    self.model.max_continuations = 1
+                    self.model.set_responses(
+                        [[first], [second]] if stream else [first, second],
+                    )
+                    events = [
+                        e
+                        async for e in self.agent.reply_stream(
+                            UserMsg("u", "hi"),
+                        )
+                        if isinstance(e, ModelCallEndEvent)
+                    ]
+                    (end,) = events
+                    (span,) = self._spans_by_name("chat")
+                    attrs = span.attributes
+                    self.assertEqual(
+                        (
+                            end.model_name,
+                            end.input_tokens,
+                            end.output_tokens,
+                            end.cache_creation_input_tokens,
+                            end.cache_input_tokens,
+                            span.name,
+                            attrs.get("gen_ai.request.model"),
+                            attrs.get("gen_ai.response.model"),
+                            attrs.get("gen_ai.usage.input_tokens"),
+                            attrs.get("gen_ai.usage.output_tokens"),
+                        ),
+                        (
+                            expected,
+                            110,
+                            22,
+                            4,
+                            6,
+                            "chat A" if expected else "chat",
+                            expected,
+                            revision if expected else None,
+                            110,
+                            22,
+                        ),
+                    )
 
     async def test_chat_span_has_input_messages(self) -> None:
         """Chat spans carry messages observed at the tracing middleware
@@ -1606,7 +1799,12 @@ class TracingTest(IsolatedAsyncioTestCase):
             ),
         )
         await self._cancel_started_task(task, started)
-        self._assert_cancelled_span("chat")
+        span = self._assert_cancelled_span("chat")
+        self.assertEqual(
+            span.attributes.get("gen_ai.request.model"),
+            self.model.model,
+        )
+        self.assertNotIn("gen_ai.response.model", span.attributes)
 
     async def test_real_exception_still_marks_span_error(self) -> None:
         """Reply and model streams report failures after the first chunk."""

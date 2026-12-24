@@ -163,8 +163,9 @@ class ModelCallEndEvent(EventBase):
     )
     """The finished reason of this model call."""
     model_name: str | None = None
-    """The requested name of the model that produced the final response.
-    Routing or fallback can make this differ from the start event."""
+    """The requested model name after routing or fallback. It is absent
+    when the model is unknown or the accumulated usage cannot be attributed
+    to the final model alone."""
 
 
 class TextBlockStartEvent(EventBase):

@@ -226,7 +226,10 @@ def _get_llm_request_attributes(
         SpanAttributes.GEN_AI_OPERATION_NAME: OperationNameValues.CHAT,
         SpanAttributes.GEN_AI_PROVIDER_NAME: _get_provider_name(instance),
         # conditionally required attributes
-        SpanAttributes.GEN_AI_REQUEST_MODEL: instance.model,
+        # pylint: disable-next=protected-access
+        SpanAttributes.GEN_AI_REQUEST_MODEL: instance._request_model_name(
+            kwargs,
+        ),
         # recommended attributes
         SpanAttributes.GEN_AI_REQUEST_TEMPERATURE: kwargs.get("temperature"),
         # ``or`` would drop a falsy-but-valid value such as ``p=0``
@@ -372,6 +375,14 @@ def _get_llm_response_attributes(
             "unknown_id",
         ),
     }
+    if (
+        isinstance(chat_response, ChatResponse)
+        and chat_response.response_model
+        and not chat_response.has_mixed_model_usage
+    ):
+        attributes[
+            SpanAttributes.GEN_AI_RESPONSE_MODEL
+        ] = chat_response.response_model
     finish_reason = _get_chat_response_finish_reason(chat_response)
     if finish_reason is not None:
         attributes[

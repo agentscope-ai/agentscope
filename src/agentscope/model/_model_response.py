@@ -17,6 +17,8 @@ from ..message import (
 )
 from ..types import JSONSerializableObject
 
+_MIXED_MODEL_USAGE = "agentscope.mixed_model_usage"
+
 
 class FinishedReason(StrEnum):
     """The finished reason of the model response."""
@@ -80,6 +82,11 @@ class ChatResponse(DictMixin):
 
     response_model: str | None = field(default_factory=lambda: None)
     """The model or version reported by the provider, if supplied."""
+
+    @property
+    def has_mixed_model_usage(self) -> bool:
+        """Whether cumulative usage cannot be assigned to the final model."""
+        return self.metadata.get(_MIXED_MODEL_USAGE) is True
 
     def __post_init__(self) -> None:
         """A filtered message can contain unfinished tool arguments."""

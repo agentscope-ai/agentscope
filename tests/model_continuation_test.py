@@ -132,6 +132,47 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                         (name, provider, None),
                     )
 
+    async def test_usage_across_continuations(self) -> None:
+        """Preserve the final alias even when totals have no single owner."""
+        for names, reported, mixed in (
+            ("AB", (True, False), True),
+            ("AB", (False, True), False),
+            ("ABB", (True, True, True), True),
+            ("ABA", (True, True, True), True),
+        ):
+            with self.subTest(names=names, reported=reported):
+                parts = [
+                    ChatResponse(
+                        [TextBlock(text=name)],
+                        True,
+                        model_name=name,
+                        usage=ChatUsage(10, 2, 0.1) if used else None,
+                        finished_reason=FinishedReason.LENGTH,
+                        metadata={"source": "cache"},
+                    )
+                    for name, used in zip(names, reported)
+                ]
+                parts[-1].finished_reason = FinishedReason.COMPLETED
+                model = MockModel(mock_chat_responses=parts)
+                model.max_continuations = len(parts) - 1
+                result = await model([])
+                self.assertEqual(
+                    (
+                        result.model_name,
+                        result.has_mixed_model_usage,
+                        result.usage.input_tokens,
+                        result.usage.output_tokens,
+                        parts[0].metadata,
+                    ),
+                    (
+                        names[-1],
+                        mixed,
+                        10 * sum(reported),
+                        2 * sum(reported),
+                        {"source": "cache"},
+                    ),
+                )
+
     async def test_failed_continuation_identity(self) -> None:
         """An empty failed attempt cannot replace the previous identity."""
         model = MockModel()

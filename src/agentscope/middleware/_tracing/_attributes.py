@@ -56,6 +56,9 @@ class SpanAttributes:
     GEN_AI_RESPONSE_ID = GenAIAttributes.GEN_AI_RESPONSE_ID
     """The gen ai response ID."""
 
+    GEN_AI_RESPONSE_MODEL = GenAIAttributes.GEN_AI_RESPONSE_MODEL
+    """The model or version reported by the provider."""
+
     GEN_AI_RESPONSE_FINISH_REASONS = (
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
     )
