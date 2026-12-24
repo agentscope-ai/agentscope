@@ -139,6 +139,24 @@ def _approved_arguments(
     return result
 
 
+def _separate_mcp_items(tool: ToolBase, chunk: ToolChunk) -> ToolChunk:
+    """Separate complete items for both events and accumulation."""
+    if not tool.is_mcp or len(chunk.content) < 2:
+        return chunk
+
+    content = chunk.content.copy()
+    for index, block in enumerate(content):
+        if (
+            index > 0
+            and isinstance(block, TextBlock)
+            and isinstance(content[index - 1], TextBlock)
+        ):
+            content[index] = block.model_copy(
+                update={"text": f"\n{block.text}"},
+            )
+    return chunk.model_copy(update={"content": content})
+
+
 def _describe_tool_error(error: Exception) -> str:
     """Hide lazy item errors raised inside a tool or its output stream."""
 
@@ -512,14 +530,18 @@ class Toolkit:
                 # pylint: disable-next=protected-access
                 res = await tool_func._call_from_json(kwargs)
 
-            if isinstance(res, ToolChunk):
-                yield res
-                tool_response.append_chunk(res)
+            if isinstance(res, (ToolChunk, Generator)):
+                items = (res,) if isinstance(res, ToolChunk) else res
+                for item in items:
+                    chunk = _separate_mcp_items(tool_func, item)
+                    yield chunk
+                    tool_response.append_chunk(chunk)
 
             # If return an async generator
             elif isinstance(res, AsyncGenerator):
                 buffered: list[ToolChunk] = []
-                async for chunk in res:
+                async for item in res:
+                    chunk = _separate_mcp_items(tool_func, item)
                     if before_call is not None and permitted is None:
                         # Middleware may stream before reaching the tool.
                         buffered.append(chunk)
@@ -540,12 +562,6 @@ class Toolkit:
                 for early in buffered:
                     yield early
                     tool_response.append_chunk(early)
-
-            # If return a sync generator
-            elif isinstance(res, Generator):
-                for chunk in res:
-                    yield chunk
-                    tool_response.append_chunk(chunk)
 
             else:
                 raise DeveloperOrientedException(
