@@ -815,6 +815,43 @@ class WordParserTest(IsolatedAsyncioTestCase):
                     _expected_word_sections(expected),
                 )
 
+    async def test_paragraph_marks_across_range_markers(self) -> None:
+        """Body-level bookmarks and comments do not create line breaks."""
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        # Place the start, the end, or both between the two paragraphs.
+        for kind in ("bookmark", "commentRange"):
+            for start_at, end_at in ((1, 3), (0, 2), (1, 2)):
+                with self.subTest(kind=kind, start=start_at, end=end_at):
+                    doc = Document()
+                    first = doc.add_paragraph("foo")
+                    doc.add_paragraph("bar")
+                    start = OxmlElement(f"w:{kind}Start")
+                    end = OxmlElement(f"w:{kind}End")
+                    start.set(qn("w:id"), "2")
+                    end.set(qn("w:id"), "2")
+                    if kind == "bookmark":
+                        start.set(qn("w:name"), "target")
+                    doc.element.body.insert(start_at, start)
+                    doc.element.body.insert(end_at, end)
+
+                    original = _document_bytes(doc)
+                    _delete_paragraph_mark(first)
+                    for data, expected in (
+                        (original, "foo\nbar"),
+                        (_document_bytes(doc), "foobar"),
+                    ):
+                        sections = await WordParser().parse(
+                            data,
+                            "demo.docx",
+                        )
+                        self.assertEqual(
+                            [section.model_dump() for section in sections],
+                            _expected_word_sections(expected),
+                        )
+
     async def test_deleted_paragraph_mark_before_table(self) -> None:
         """A table ends a pending paragraph join."""
         from docx import Document

@@ -36,6 +36,12 @@ if TYPE_CHECKING:
 _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_RANGE_MARKERS = {
+    _W_NS + "bookmarkStart",
+    _W_NS + "bookmarkEnd",
+    _W_NS + "commentRangeStart",
+    _W_NS + "commentRangeEnd",
+}
 _ROW_TAG = _W_NS + "tr"
 _ROW_DELETION = _W_NS + "trPr/" + _W_NS + "del"
 # Text boxes are read by their outer paragraph. A row deletion lives in
@@ -548,7 +554,8 @@ def _merge_deleted_paragraph_marks(
     pending = None
     for element in elements:
         if not isinstance(element, CT_P):
-            if pending is not None:
+            # Range markers can sit between paragraphs without a break.
+            if pending is not None and element.tag not in _RANGE_MARKERS:
                 yield pending
                 pending = None
             yield element
