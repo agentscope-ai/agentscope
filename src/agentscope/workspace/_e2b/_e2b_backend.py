@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import posixpath
 import shlex
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -127,7 +128,11 @@ class E2BBackend(BackendBase):
         try:
             return await handle.wait()
         except (TimeoutException, ReadTimeout) as exc:
-            if loop.time() < deadline or getattr(exc, "status_code", None):
+            if getattr(exc, "status_code", None) is not None:
+                raise
+            # asyncio timers can fire up to one clock tick early.
+            tick = time.get_clock_info("monotonic").resolution
+            if loop.time() + tick < deadline:
                 raise
             raise _CommandTimeout from exc
 

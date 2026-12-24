@@ -51,12 +51,12 @@ from .._service import (
     SessionStatus,
     SessionProjection,
     SubagentHitlProjector,
+    validate_chat_model_config,
     validate_tts_model_config,
 )
 from ..storage import (
     ASRModelConfig,
     PipelineVoiceConfig,
-    ChatModelConfig,
     RealtimeModelConfig,
     SessionKnowledgeConfig,
     TTSModelConfig,
@@ -84,10 +84,10 @@ async def _validate_pipeline_voice(
 ) -> None:
     """Validate independent voice credentials without enabling chat TTS."""
     if config is not None:
-        await _ensure_credential_exists(
-            access,
+        await validate_chat_model_config(
             user_id,
             config.chat_model_config,
+            access,
         )
         await _ensure_credential_exists(
             access,
@@ -175,13 +175,7 @@ session_router = APIRouter(
 async def _ensure_credential_exists(
     access: ResourceAccessService,
     user_id: str,
-    config: (
-        ASRModelConfig
-        | ChatModelConfig
-        | RealtimeModelConfig
-        | TTSModelConfig
-        | None
-    ),
+    config: ASRModelConfig | RealtimeModelConfig | TTSModelConfig | None,
 ) -> None:
     """Validate that the credential referenced by ``config`` is visible to
     the given user (own or shared). No-op when ``config`` is ``None``.
@@ -189,7 +183,7 @@ async def _ensure_credential_exists(
     Args:
         access (`ResourceAccessService`): Injected access service.
         user_id (`str`): The authenticated user ID.
-        config (`ASRModelConfig | ChatModelConfig | RealtimeModelConfig | \
+        config (`ASRModelConfig | RealtimeModelConfig | \
             TTSModelConfig | None`): Model config to validate. Pass ``None`` \
             to skip the check.
 
@@ -268,11 +262,15 @@ async def _validate_session_config(
     storage: StorageBase,
 ) -> None:
     """Validate the model and knowledge base references in a request."""
-    await _ensure_credential_exists(access, user_id, body.chat_model_config)
-    await _ensure_credential_exists(
+    await validate_chat_model_config(
+        user_id,
+        body.chat_model_config,
         access,
+    )
+    await validate_chat_model_config(
         user_id,
         body.fallback_chat_model_config,
+        access,
     )
     await validate_tts_model_config(
         user_id,

@@ -44,7 +44,11 @@ from agentscope.app.storage import (
     VoiceProfileRecord,
 )
 from agentscope.app.workspace_manager import LocalWorkspaceManager
-from agentscope.credential import OpenAICredential
+from agentscope.credential import (
+    DeepSeekCredential,
+    OpenAICredential,
+    TypeSafeCredential,
+)
 from agentscope.permission import (
     PermissionContext,
     PermissionMode,
@@ -169,8 +173,86 @@ class _SessionConfigTestCase(IsolatedAsyncioTestCase):
         )
 
 
+class SessionChatModelConfigTest(_SessionConfigTestCase):
+    """Check chat model settings on both session write endpoints."""
+
+    def _write_statuses(self, body: dict) -> tuple[int, int]:
+        created = self.client.post(
+            "/sessions/",
+            headers=HEADERS,
+            json={"agent_id": self.agent_id, **body},
+        )
+        return created.status_code, self._patch(body).status_code
+
+    def test_classifier_credential_rejected(self) -> None:
+        """A visible classifier credential cannot serve a chat model."""
+        classifier_id = self.portal.call(
+            self.storage.upsert_credential,
+            "alice",
+            TypeSafeCredential(api_key="test"),
+        )
+        for model_class in ("", "openai_chat"):
+            with self.subTest(model_class=model_class):
+                config = {
+                    "type": "typesafe_credential",
+                    "credential_id": classifier_id,
+                    "model": "custom",
+                    "model_class": model_class,
+                    "parameters": {},
+                }
+                self.assertEqual(
+                    self._write_statuses({"chat_model_config": config}),
+                    (400, 400),
+                )
+        self.assertEqual(self.recorded_states, [])
+
+    def test_chat_settings_checked_before_session_write(self) -> None:
+        """Reject invalid chat settings without changing the saved session."""
+        chat_id = self.portal.call(
+            self.storage.upsert_credential,
+            "alice",
+            DeepSeekCredential(api_key="test"),
+        )
+        chat = {
+            "type": "deepseek_credential",
+            "credential_id": chat_id,
+            "model": "deepseek-v4-flash",
+            "parameters": {"max_continuations": 2},
+        }
+        self.assertEqual(
+            self._write_statuses({"chat_model_config": chat}),
+            (201, 200),
+        )
+        self.recorded_states.clear()
+        invalid = {**chat, "parameters": {"temperature": 99}}
+        for body, status in (
+            ({"chat_model_config": invalid}, 400),
+            ({"fallback_chat_model_config": invalid}, 400),
+            ({"pipeline_voice_config": {"chat_model_config": invalid}}, 400),
+            ({"chat_model_config": {**chat, "credential_id": "missing"}}, 404),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self._write_statuses(body), (status, status))
+        for limit in (-1, True, "2", None):
+            with self.subTest(limit=limit):
+                params = {"max_continuations": limit}
+                body = {"chat_model_config": {**chat, "parameters": params}}
+                self.assertEqual(self._write_statuses(body), (400, 400))
+        self.assertEqual(self.recorded_states, [])
+        record = self.portal.call(
+            self.storage.get_session,
+            "alice",
+            self.agent_id,
+            self.session_id,
+        )
+        self.assertEqual(
+            record.config.chat_model_config.model_dump(),
+            {**chat, "model_class": ""},
+        )
+
+
 class SessionConfigPatchTest(_SessionConfigTestCase):
-    """Exercise session configuration writes and state isolation."""
+    """Exercise the PATCH endpoint against a fakeredis-backed app."""
 
     def test_config_only_patch_does_not_write_state(self) -> None:
         """A rename leaves ``state`` entirely out of the storage call."""
