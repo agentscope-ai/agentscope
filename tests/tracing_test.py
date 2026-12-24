@@ -4,7 +4,8 @@ import asyncio
 import json
 import os
 import sys
-from typing import Any
+from itertools import product
+from typing import Any, AsyncGenerator, Callable
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -70,7 +71,7 @@ from agentscope.permission import (
     PermissionBehavior,
 )
 from agentscope.tool import Toolkit, ToolBase, ToolChunk, ToolResponse
-from agentscope.middleware import TracingMiddleware
+from agentscope.middleware import MiddlewareBase, TracingMiddleware
 
 
 # ---------------------------------------------------------------------------
@@ -999,7 +1000,7 @@ class TracingTest(IsolatedAsyncioTestCase):
                 )
 
     async def test_routed_chat_span(self) -> None:
-        """A downstream handler may replace the requested model."""
+        """Attribute usage independently of alias and middleware order."""
         original = OpenAIChatModel(
             model="original",
             credential=OpenAICredential(
@@ -1007,30 +1008,53 @@ class TracingTest(IsolatedAsyncioTestCase):
                 base_url="https://api.openai.com/v1",
             ),
         )
+        self.addAsyncCleanup(original.client.close)
+        routed = MockModel()
+
+        class Route(MiddlewareBase):
+            """Route the call through the agent's middleware chain."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable,
+            ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+                """Select the target even if its alias is unchanged."""
+                return await next_handler(current_model=routed)
+
         response = _make_text_response("ok")
         response.response_model = "routed-v1"
-        routed = MockModel()
         for name, provider, expected in (
             ("routed", "anthropic", "anthropic"),
             ("custom-route", None, "unknown"),
-            ("original", None, "openai"),
+            ("original", None, "unknown"),
+            ("original", "anthropic", "anthropic"),
         ):
             response.provider = provider
             routed.model = name
-            for stream in (False, True):
-                with self.subTest(name=name, stream=stream):
+            for stream, trace_first in product((False, True), repeat=2):
+                with self.subTest(
+                    name=name,
+                    provider=provider,
+                    stream=stream,
+                    trace_first=trace_first,
+                ):
                     self.exporter.clear()
                     routed.set_responses(
                         [[response]] if stream else [response],
                     )
-                    result = await TracingMiddleware().on_model_call(
-                        self.agent,
-                        {"current_model": original},
-                        lambda **_: routed([]),
+                    chain = [TracingMiddleware(), Route()]
+                    if not trace_first:
+                        chain.reverse()
+                    agent = Agent(
+                        name="test",
+                        system_prompt="",
+                        model=original,
+                        middlewares=chain,
                     )
-                    if stream:
-                        async for _ in result:
-                            pass
+                    await agent.reply(UserMsg("u", "hi"))
+                    self.assertEqual(routed.cnt, 1)
                     (span,) = self._spans_by_name("chat")
                     attrs = span.attributes
                     self.assertEqual(
