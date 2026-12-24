@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from ..deps import (
     get_current_user_id,
+    get_resource_access_service,
     get_sop_service,
     get_storage,
 )
@@ -21,7 +22,11 @@ from ._schema import (
     SubmitVerdictRequest,
     UpdateSOPRequest,
 )
-from .._service import SOPService
+from .._service import (
+    ResourceAccessService,
+    SOPService,
+    validate_chat_model_config,
+)
 from ..storage import (
     ChatModelConfig,
     SOPData,
@@ -122,6 +127,7 @@ async def create_sop(
     body: CreateSOPRequest,
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
+    access: ResourceAccessService = Depends(get_resource_access_service),
 ) -> CreateSOPResponse:
     """Store a new procedure.
 
@@ -132,6 +138,8 @@ async def create_sop(
             Injected authenticated user id.
         storage (`StorageBase`):
             Injected storage backend.
+        access (`ResourceAccessService`):
+            Injected resource access service.
 
     Returns:
         `CreateSOPResponse`:
@@ -139,9 +147,11 @@ async def create_sop(
 
     Raises:
         `HTTPException`:
-            422 if a run of it could not open its sessions.
+            422 if a run of it could not open its sessions; 404 if a
+            model credential is not visible; 400 if a model class or its
+            parameters are invalid.
     """
-    _reject_unconfigured_sessions(body.data)
+    await _reject_unconfigured_sessions(body.data, user_id, access)
     record = SOPRecord(user_id=user_id, data=body.data)
     await storage.upsert_sop(user_id, record)
     return CreateSOPResponse(sop_id=record.id)
@@ -335,6 +345,7 @@ async def update_sop(
     body: UpdateSOPRequest,
     user_id: str = Depends(get_current_user_id),
     storage: StorageBase = Depends(get_storage),
+    access: ResourceAccessService = Depends(get_resource_access_service),
 ) -> SOPRecord:
     """Rewrite a procedure; runs keep the copy they started with.
 
@@ -347,6 +358,8 @@ async def update_sop(
             Injected authenticated user id.
         storage (`StorageBase`):
             Injected storage backend.
+        access (`ResourceAccessService`):
+            Injected resource access service.
 
     Returns:
         `SOPRecord`:
@@ -354,10 +367,12 @@ async def update_sop(
 
     Raises:
         `HTTPException`:
-            422 if a run of it could not open its sessions.
+            422 if a run of it could not open its sessions; 404 if a
+            model credential is not visible; 400 if a model class or its
+            parameters are invalid.
     """
     record = await _require_sop(storage, user_id, sop_id)
-    _reject_unconfigured_sessions(body.data)
+    await _reject_unconfigured_sessions(body.data, user_id, access)
     record.data = body.data
     return await storage.upsert_sop(user_id, record)
 
@@ -428,11 +443,18 @@ async def start_sop_run(
     return run
 
 
-def _reject_unconfigured_sessions(data: SOPData) -> None:
+async def _reject_unconfigured_sessions(
+    data: SOPData,
+    user_id: str,
+    access: ResourceAccessService,
+) -> None:
     """Refuse a procedure a run could not open its sessions from.
 
-    Not a model validator, so stored runs still load if model configs
-    change shape."""
+    Shape errors are rejected while it is still an edit, and each model
+    config is validated against the credential it names so a run fails
+    on a real model error, not on a stale procedure. Not a model
+    validator, so stored runs still load if model configs change shape.
+    """
     try:
         agents = _session_agents(data.steps)
         missing = sorted(set(agents) - set(data.session_settings))
@@ -441,14 +463,21 @@ def _reject_unconfigured_sessions(data: SOPData) -> None:
                 f"These conversations are used but never configured: "
                 f"{', '.join(missing)}.",
             )
+        configs: list[ChatModelConfig] = []
         for settings in data.session_settings.values():
-            ChatModelConfig.model_validate(settings.chat_model_config)
+            configs.append(
+                ChatModelConfig.model_validate(settings.chat_model_config),
+            )
             if settings.fallback_chat_model_config:
-                ChatModelConfig.model_validate(
-                    settings.fallback_chat_model_config,
+                configs.append(
+                    ChatModelConfig.model_validate(
+                        settings.fallback_chat_model_config,
+                    ),
                 )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+    for config in configs:
+        await validate_chat_model_config(user_id, config, access)

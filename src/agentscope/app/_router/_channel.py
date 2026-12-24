@@ -16,6 +16,7 @@
     GET    /channels/{id}/chat_ids      Known chats (for routing config)
 """
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import ValidationError
 
 from ..channel import (
     ChannelError,
@@ -28,6 +29,8 @@ from .._service import (
     ChannelService,
     CredentialBindingError,
     CredentialBindingService,
+    ResourceAccessService,
+    validate_chat_model_config,
 )
 from .._service._credential_binding import BindingView
 from ..deps import (
@@ -36,9 +39,15 @@ from ..deps import (
     get_channel_service,
     get_channel_type_registry,
     get_current_user_id,
+    get_resource_access_service,
     get_storage,
 )
-from ..storage import ChannelRecord, StorageBase
+from ..storage import (
+    ChannelRecord,
+    ChatModelConfig,
+    SessionSettings,
+    StorageBase,
+)
 from ._schema import (
     ChannelActionResponse,
     ChannelChatId,
@@ -116,6 +125,38 @@ async def _owned(
     return record
 
 
+async def _validate_session_models(
+    session: SessionSettings,
+    user_id: str,
+    access: ResourceAccessService,
+) -> None:
+    """Validate the chat model configs a derived session will use.
+
+    Session settings keep raw dicts so stored records survive model
+    config changes; validate their shape and the referenced credentials
+    at write time so an unusable channel is rejected here instead of
+    failing on its first inbound message.
+
+    Raises:
+        `HTTPException`: 422 when a config is malformed; 400 when the
+            credential does not support the model class or the
+            parameters are invalid; 404 when the credential is not
+            visible to ``user_id``.
+    """
+    configs = [session.chat_model_config]
+    if session.fallback_chat_model_config:
+        configs.append(session.fallback_chat_model_config)
+    for raw in configs:
+        try:
+            config = ChatModelConfig.model_validate(raw)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid chat model config: {exc}",
+            ) from exc
+        await validate_chat_model_config(user_id, config, access)
+
+
 @channel_router.get("/types")
 async def list_channel_types(
     registry: ChannelTypeRegistry = Depends(get_channel_type_registry),
@@ -144,8 +185,10 @@ async def create_channel(
         get_credential_binding_service,
     ),
     user_id: str = Depends(get_current_user_id),
+    access: ResourceAccessService = Depends(get_resource_access_service),
 ) -> ChannelResponse:
     """Create a channel, from a completed binding or from the body."""
+    await _validate_session_models(body.session, user_id, access)
     credentials = body.credentials
     if body.credential_binding_id:
         try:
@@ -249,9 +292,12 @@ async def update_channel(
     service: ChannelService = Depends(get_channel_service),
     registry: ChannelTypeRegistry = Depends(get_channel_type_registry),
     user_id: str = Depends(get_current_user_id),
+    access: ResourceAccessService = Depends(get_resource_access_service),
 ) -> ChannelResponse:
     """Update routing / session / config / enabled."""
     await _owned(channel_id, user_id, storage)
+    if body.session is not None:
+        await _validate_session_models(body.session, user_id, access)
     updates = body.model_dump(exclude_unset=True)
     if body.session is not None:
         updates["session"] = body.session

@@ -7,18 +7,29 @@ The service then raises a 404 ``ChannelError`` for the second request
 (#4114); the routes convert it the same way ``update_channel`` does,
 instead of letting it surface as an unhandled 500.
 """
+from datetime import datetime
 from types import SimpleNamespace
+from typing import Any
 from unittest import TestCase
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from agentscope.app._router._channel import channel_router
 from agentscope.app.channel._errors import ChannelError
 from agentscope.app.deps import (
     get_channel_service,
+    get_channel_type_registry,
+    get_credential_binding_service,
     get_current_user_id,
+    get_resource_access_service,
     get_storage,
+)
+from agentscope.app.storage import (
+    ChannelBinding,
+    ChannelRecord,
+    RoutingConfig,
+    SessionSettings,
 )
 
 _USER = "u1"
@@ -56,6 +67,87 @@ class _QuietService:
         """Accept the state change."""
 
 
+_CHAT_MODEL = {
+    "type": "deepseek",
+    "credential_id": "cred-1",
+    "model": "deepseek-chat",
+    "parameters": {},
+}
+
+
+class _ChatAccess:
+    """Resolve the one chat-capable credential a channel may name."""
+
+    async def resolve_credential(
+        self,
+        user_id: str,
+        credential_id: str,
+    ) -> SimpleNamespace:
+        """Resolve ``cred-1``, or answer 404."""
+        _ = user_id
+        if credential_id != "cred-1":
+            raise HTTPException(
+                404,
+                f"Credential {credential_id!r} not found.",
+            )
+        return SimpleNamespace(
+            data={"type": "deepseek_credential", "api_key": "test"},
+        )
+
+
+class _Registry:
+    """Registry stub answering a fixed bot id for response projection."""
+
+    def extract_platform_bot_id(
+        self,
+        channel_type: str,
+        credentials: dict,
+    ) -> str:
+        """Return a fixed display-only bot id."""
+        _ = channel_type, credentials
+        return "bot-1"
+
+
+def _record() -> ChannelRecord:
+    """Build the minimal channel record the routes project."""
+    now = datetime.now()
+    return ChannelRecord(
+        id="c1",
+        channel_type="fake",
+        user_id=_USER,
+        credentials={"bot_id": "bot-1"},
+        routing=RoutingConfig(
+            bindings=[ChannelBinding(match_value="*", agent_id="a")],
+        ),
+        session=SessionSettings(chat_model_config={"type": "x"}),
+        created_at=now,
+        updated_at=now,
+    )
+
+
+class _RecordingService:
+    """Service stub that records any write that reaches it."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def create(self, **kwargs: Any) -> ChannelRecord:
+        """Record the create and return a minimal record."""
+        self.calls.append("create")
+        _ = kwargs
+        return _record()
+
+    async def update(
+        self,
+        channel_id: str,
+        updates: dict,
+    ) -> ChannelRecord:
+        """Record the update and return a minimal record."""
+        self.calls.append("update")
+        _ = channel_id, updates
+        return _record()
+
+
 def _client(service: object) -> TestClient:
     """Build an app around the channel router and the given service."""
     app = FastAPI()
@@ -63,6 +155,9 @@ def _client(service: object) -> TestClient:
     app.dependency_overrides[get_storage] = _OwnedStorage
     app.dependency_overrides[get_channel_service] = lambda: service
     app.dependency_overrides[get_current_user_id] = lambda: _USER
+    app.dependency_overrides[get_channel_type_registry] = _Registry
+    app.dependency_overrides[get_credential_binding_service] = lambda: None
+    app.dependency_overrides[get_resource_access_service] = _ChatAccess
     return TestClient(app)
 
 
@@ -93,3 +188,119 @@ class LostRaceTest(TestCase):
 
         self.assertEqual(response.status_code, 204)
         self.assertEqual(response.content, b"")
+
+
+class ChannelModelConfigTest(TestCase):
+    """Channel writes validate their derived-session model config."""
+
+    def _post(
+        self,
+        service: _RecordingService,
+        config: dict,
+    ) -> Any:
+        """POST a channel whose session uses ``config``."""
+        return _client(service).post(
+            "/channels/",
+            json={
+                "channel_type": "fake",
+                "credentials": {"bot_id": "bot-1"},
+                "routing": {
+                    "bindings": [
+                        {"match_value": "*", "agent_id": "a"},
+                    ],
+                },
+                "session": {"chat_model_config": config},
+            },
+        )
+
+    def _patch(
+        self,
+        service: _RecordingService,
+        session: dict,
+    ) -> Any:
+        """PATCH a channel's session settings."""
+        return _client(service).patch(
+            "/channels/c1",
+            json={"session": session},
+        )
+
+    def test_create_rejects_unusable_chat_model_config(self) -> None:
+        """Bad configs are refused before the service writes."""
+        cases: list[tuple[dict[str, Any], int]] = [
+            ({"type": "deepseek"}, 422),
+            (
+                {
+                    "type": "deepseek",
+                    "credential_id": "missing",
+                    "model": "deepseek-chat",
+                    "parameters": {},
+                },
+                404,
+            ),
+            (
+                {
+                    "type": "deepseek",
+                    "credential_id": "cred-1",
+                    "model": "deepseek-chat",
+                    "model_class": "openai_chat",
+                    "parameters": {},
+                },
+                400,
+            ),
+            (
+                {
+                    "type": "deepseek",
+                    "credential_id": "cred-1",
+                    "model": "deepseek-chat",
+                    "parameters": {"temperature": 99},
+                },
+                400,
+            ),
+        ]
+        for config, expected in cases:
+            with self.subTest(config=config):
+                service = _RecordingService()
+                response = self._post(service, config)
+                self.assertEqual(
+                    response.status_code,
+                    expected,
+                    response.text,
+                )
+                self.assertEqual(service.calls, [])
+
+    def test_patch_rejects_unusable_chat_model_config(self) -> None:
+        """Bad session patches are refused before the service writes."""
+        cases: list[tuple[dict[str, Any], int]] = [
+            ({"chat_model_config": {"type": "deepseek"}}, 422),
+            (
+                {
+                    "chat_model_config": _CHAT_MODEL,
+                    "fallback_chat_model_config": {
+                        "type": "deepseek",
+                        "credential_id": "missing",
+                        "model": "deepseek-chat",
+                        "parameters": {},
+                    },
+                },
+                404,
+            ),
+            (
+                {
+                    "chat_model_config": {
+                        **_CHAT_MODEL,
+                        "parameters": {"temperature": 99},
+                    },
+                },
+                400,
+            ),
+        ]
+        for session, expected in cases:
+            with self.subTest(session=session):
+                service = _RecordingService()
+                response = self._patch(service, session)
+                self.assertEqual(
+                    response.status_code,
+                    expected,
+                    response.text,
+                )
+                self.assertEqual(service.calls, [])
