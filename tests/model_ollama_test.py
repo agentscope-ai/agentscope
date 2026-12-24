@@ -58,6 +58,8 @@ def _mock_completion(
 
     resp = MagicMock()
     resp.message = msg
+    resp.done = True
+    resp.done_reason = "stop"
     resp.prompt_eval_count = 10
     resp.eval_count = 5
     resp.id = None
@@ -68,6 +70,7 @@ def _make_stream_chunk(
     content: str = "",
     thinking: str | None = None,
     tool_calls: list | None = None,
+    done: bool = False,
 ) -> MagicMock:
     """Build a single mock Ollama streaming chunk."""
     msg = MagicMock()
@@ -89,6 +92,8 @@ def _make_stream_chunk(
     chunk.message = msg
     chunk.prompt_eval_count = 10
     chunk.eval_count = 5
+    chunk.done = done
+    chunk.done_reason = "stop" if done else None
     chunk.id = None
     return chunk
 
@@ -140,6 +145,25 @@ class TestOllamaNonStream(IsolatedAsyncioTestCase):
                 True,
                 [TextBlock.model_construct(id=A, created_at=A, text="Hello!")],
             ),
+        )
+
+    async def test_length_finish_reason(self) -> None:
+        """Expose truncation in both response modes."""
+        response = _mock_completion(content="Partial")
+        response.done = True
+        response.done_reason = "length"
+        self.mock_client.chat = AsyncMock(return_value=response)
+        complete = await self.model([])
+        self.model.stream = True
+        self.mock_client.chat.return_value = _MockAsyncStream([response])
+        stream = await self.model([])
+        finals = [c async for c in stream if c.is_last]
+        self.assertEqual(
+            [
+                (c.content[0].text, c.finished_reason)
+                for c in [complete, *finals]
+            ],
+            [("Partial", "length"), ("Partial", "length")],
         )
 
     async def test_tool_call_response(self) -> None:
@@ -216,11 +240,32 @@ class TestOllamaStream(IsolatedAsyncioTestCase):
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
 
+    async def test_early_length_is_not_lost(self) -> None:
+        """Never dispatch a truncated tool even if a later frame says stop."""
+        for final_reason in (None, "stop"):
+            first = _make_stream_chunk(
+                tool_calls=[{"name": "record", "args": {"value": "Paris"}}],
+            )
+            first.done_reason = "length"
+            last = _make_stream_chunk(done=True)
+            last.done_reason = final_reason
+            self.mock_client.chat = AsyncMock(
+                return_value=_MockAsyncStream([first, last]),
+            )
+            with self.subTest(final_reason=final_reason):
+                agent = Agent(name="test", system_prompt="", model=self.model)
+                reply = await agent.reply(UserMsg("user", "test"))
+                self.assertEqual(
+                    (reply.finished_reason, reply.content),
+                    ("length", []),
+                )
+                self.mock_client.chat.assert_awaited_once()
+
     async def test_stream_text(self) -> None:
         """Stream text yields deltas then full content."""
         chunks = [
             _make_stream_chunk(content="Hi"),
-            _make_stream_chunk(content=" there"),
+            _make_stream_chunk(content=" there", done=True),
         ]
         self.mock_client.chat = AsyncMock(
             return_value=_MockAsyncStream(chunks),
@@ -264,7 +309,7 @@ class TestOllamaStream(IsolatedAsyncioTestCase):
         content."""
         chunks = [
             _make_stream_chunk(thinking="Think step"),
-            _make_stream_chunk(content="Result"),
+            _make_stream_chunk(content="Result", done=True),
         ]
         self.mock_client.chat = AsyncMock(
             return_value=_MockAsyncStream(chunks),
@@ -322,6 +367,7 @@ class TestOllamaStream(IsolatedAsyncioTestCase):
                 tool_calls=[
                     {"name": "search", "args": {"q": "hello"}},
                 ],
+                done=True,
             ),
         ]
         self.mock_client.chat = AsyncMock(

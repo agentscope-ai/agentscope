@@ -78,6 +78,32 @@ class WorkspaceManagerBase(ABC):
         # this the next request would read an empty session list and
         # bind a second workspace to the same pair.
         self._reserved: dict[tuple[str, str], str] = {}
+        self._delete_locks: WeakValueDictionary[
+            tuple[str, str],
+            asyncio.Lock,
+        ] = WeakValueDictionary()
+        self._pending_purges: dict[tuple[str, str], dict[str, str]] = {}
+
+    @asynccontextmanager
+    async def agent_deletion_bindings(
+        self,
+        user_id: str,
+        agent_id: str,
+    ) -> AsyncIterator[dict[str, str]]:
+        """Serialize deletes and retain unpurged bindings across retries.
+
+        Services sharing this manager collect workspace IDs and their
+        session IDs here before deleting sessions, then clear them after
+        the agent's skill partitions have been purged.
+        """
+        key = (user_id, agent_id)
+        async with self._delete_locks.setdefault(key, asyncio.Lock()):
+            bindings = self._pending_purges.pop(key, {})
+            try:
+                yield bindings
+            finally:
+                if bindings:
+                    self._pending_purges[key] = bindings
 
     def bind_storage(self, storage: "StorageBase") -> None:
         """Hand the manager the backend holding workspace bindings.
@@ -288,8 +314,9 @@ class WorkspaceManagerBase(ABC):
         failures are logged and swallowed so the original initialization
         error keeps propagating.
 
-        Providers whose ``close`` only pauses — OpenSandbox and Daytona —
-        override this to delete newly created remote instances outright.
+        Providers whose ``close`` only pauses — E2B, OpenSandbox, and
+        Daytona — override this to delete newly created remote instances
+        outright.
 
         Args:
             workspace (`WorkspaceBase`):

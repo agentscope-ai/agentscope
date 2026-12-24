@@ -2,17 +2,22 @@
 """The Anthropic chat model implementation."""
 import json
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
 from pydantic import BaseModel, Field
 
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from ..._utils._common import _generate_id
 from ...credential import AnthropicCredential
-from ...exception import ContentBlockedError, ContentBlockedPhase
+from ...exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ...formatter import FormatterBase, AnthropicChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -56,6 +61,57 @@ def _build_chat_usage(usage: Any, start_datetime: datetime) -> ChatUsage:
         or 0,
         cache_input_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
     )
+
+
+def _record_pause_delta(
+    index: int,
+    delta: Any,
+    fragments: dict[int, list[str]],
+    extras: list[tuple[int, Any]],
+) -> None:
+    """Retain fragment references without keeping full SDK events."""
+    if index not in fragments:
+        return
+    if delta.type == "text_delta":
+        fragments[index].append(delta.text)
+    elif delta.type == "thinking_delta":
+        fragments[index].append(delta.thinking)
+    elif delta.type == "input_json_delta" and delta.partial_json:
+        fragments[index].append(delta.partial_json)
+    elif delta.type in ("signature_delta", "citations_delta"):
+        extras.append((index, delta))
+
+
+def _paused_content(
+    blocks: dict[int, Any],
+    fragments: dict[int, list[str]],
+    extras: list[tuple[int, Any]],
+) -> list[dict]:
+    """Rebuild provider blocks, including server tools absent from chat."""
+    content = {
+        i: block.model_dump(exclude_unset=True) for i, block in blocks.items()
+    }
+    for index, parts in fragments.items():
+        block = content[index]
+        value = "".join(parts)
+        if block["type"] in ("text", "thinking"):
+            key = block["type"]
+            block[key] = block.get(key, "") + value
+        elif value:
+            try:
+                block["input"] = json.loads(value)
+            except json.JSONDecodeError:
+                # Preserve malformed input for diagnosis without repair.
+                block["input"] = value
+    for index, delta in extras:
+        block = content[index]
+        if delta.type == "signature_delta":
+            block["signature"] = delta.signature
+        elif delta.type == "citations_delta":
+            citations = block.get("citations") or []
+            citations.append(delta.citation.model_dump(exclude_unset=True))
+            block["citations"] = citations
+    return [content[i] for i in sorted(content)]
 
 
 class AnthropicChatModel(ChatModelBase):
@@ -148,6 +204,8 @@ class AnthropicChatModel(ChatModelBase):
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
         raise_on_refusal: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the Anthropic chat model.
 
@@ -160,6 +218,8 @@ class AnthropicChatModel(ChatModelBase):
             `None`):
                 The Anthropic API parameters. When ``None``, the default
                 parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -186,6 +246,7 @@ class AnthropicChatModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
             raise_on_refusal=raise_on_refusal,
@@ -373,6 +434,30 @@ class AnthropicChatModel(ChatModelBase):
 
         return parsed_response
 
+    def _finish_reason(
+        self,
+        reason: str | None,
+        request_id: str | None,
+        continuation_content: list[dict] | None = None,
+    ) -> FinishedReason:
+        """Accept only a terminal message, never a paused server turn."""
+        if reason in ("end_turn", "stop_sequence", "tool_use"):
+            return FinishedReason.COMPLETED
+        if reason in ("max_tokens", "model_context_window_exceeded"):
+            return FinishedReason.LENGTH
+        if reason == "refusal":
+            return FinishedReason.CONTENT_FILTER
+        error = ModelGenerationError(
+            f"{self._content_block_provider} generation stopped: {reason}.",
+            provider=self._content_block_provider,
+            reason=reason,
+            request_id=request_id,
+            fallback_allowed=reason != "pause_turn",
+        )
+        if reason == "pause_turn":
+            error.continuation_content = continuation_content
+        raise error
+
     async def _parse_anthropic_completion_response(
         self,
         start_datetime: datetime,
@@ -392,10 +477,15 @@ class AnthropicChatModel(ChatModelBase):
                 A single ``ChatResponse`` with ``is_last=True`` containing
                 the extracted content blocks and usage.
         """
-        if (
-            self.raise_on_refusal
-            and getattr(response, "stop_reason", None) == "refusal"
-        ):
+        stop_reason = getattr(response, "stop_reason", None)
+        reason = self._finish_reason(
+            stop_reason,
+            getattr(response, "id", None),
+            [b.model_dump(exclude_unset=True) for b in response.content]
+            if stop_reason == "pause_turn"
+            else None,
+        )
+        if self.raise_on_refusal and reason == FinishedReason.CONTENT_FILTER:
             stop_details = getattr(response, "stop_details", None)
             explanation = getattr(stop_details, "explanation", None)
             raise ContentBlockedError(
@@ -472,6 +562,7 @@ class AnthropicChatModel(ChatModelBase):
             "content": content_blocks,
             "is_last": True,
             "usage": usage,
+            "finished_reason": reason,
         }
         response_id = getattr(response, "id", None)
         if response_id:
@@ -503,16 +594,24 @@ class AnthropicChatModel(ChatModelBase):
         usage = None
         uncached_input_tokens = 0
         response_id: str = _generate_id()
+        has_response_id = False
         # Keep text and thinking blocks distinct, including their signatures.
         block_id_mapping: dict[int, str] = {}
         # The mapping from index to tool call id
         tool_call_mapping: dict = OrderedDict()
         # The indexes of the tool calls that received argument text
         tool_call_with_input: set[int] = set()
+        # Only join provider content on pause_turn.
+        blocks: dict[int, Any] = {}
+        fragments: dict[int, list[str]] = {}
+        extras: list[tuple[int, Any]] = []
         has_output = False
+        finished = False
 
         async with response as stream:
             async for event in stream:
+                if finished and event.type != "message_delta":
+                    continue
                 delta_res = ChatResponse(
                     content=[],
                     is_last=False,
@@ -523,7 +622,10 @@ class AnthropicChatModel(ChatModelBase):
                     message = event.message
 
                     # Update the response ID if exists
-                    response_id = getattr(message, "id", None) or response_id
+                    upstream_id = getattr(message, "id", None)
+                    if upstream_id:
+                        response_id = upstream_id
+                        has_response_id = True
                     delta_res.id = response_id
 
                     if message.usage:
@@ -532,6 +634,8 @@ class AnthropicChatModel(ChatModelBase):
                         usage = _build_chat_usage(u, start_datetime)
 
                 elif event.type == "content_block_start":
+                    blocks[event.index] = event.content_block
+                    fragments[event.index] = []
                     if event.content_block.type in ("text", "thinking"):
                         block_id_mapping[event.index] = _generate_id()
 
@@ -563,6 +667,7 @@ class AnthropicChatModel(ChatModelBase):
                 elif event.type == "content_block_delta":
                     block_index = event.index
                     delta = event.delta
+                    _record_pause_delta(block_index, delta, fragments, extras)
 
                     # Text block
                     if delta.type == "text_delta":
@@ -616,11 +721,21 @@ class AnthropicChatModel(ChatModelBase):
                     )
 
                 elif event.type == "message_delta":
-                    if (
-                        self.raise_on_refusal
-                        and getattr(event.delta, "stop_reason", None)
-                        == "refusal"
-                    ):
+                    stop_reason = (
+                        None
+                        if finished
+                        else getattr(event.delta, "stop_reason", None)
+                    )
+                    if stop_reason is not None:
+                        delta_res.finished_reason = self._finish_reason(
+                            stop_reason,
+                            response_id if has_response_id else None,
+                            _paused_content(blocks, fragments, extras)
+                            if stop_reason == "pause_turn"
+                            else None,
+                        )
+                        finished = True
+                    if self.raise_on_refusal and stop_reason == "refusal":
                         stop_details = getattr(
                             event.delta,
                             "stop_details",
@@ -649,10 +764,8 @@ class AnthropicChatModel(ChatModelBase):
                         usage = _build_chat_usage(u, start_datetime)
                         # Forward late usage through an empty chunk.
                         delta_res.usage = usage
-                        yield delta_res
 
                     elif event.usage:
-                        usage.output_tokens = event.usage.output_tokens or 0
                         # Update cumulative counts before adding cache tokens.
                         value = getattr(event.usage, "input_tokens", None)
                         if isinstance(value, int):
@@ -660,37 +773,75 @@ class AnthropicChatModel(ChatModelBase):
                                 uncached_input_tokens,
                                 value,
                             )
-                        for source, target in (
-                            (
-                                "cache_creation_input_tokens",
-                                "cache_creation_input_tokens",
-                            ),
-                            ("cache_read_input_tokens", "cache_input_tokens"),
-                        ):
-                            value = getattr(event.usage, source, None)
-                            if isinstance(value, int) and value > getattr(
-                                usage,
-                                target,
-                            ):
-                                setattr(usage, target, value)
-                        usage.input_tokens = (
-                            uncached_input_tokens
-                            + usage.cache_creation_input_tokens
-                            + usage.cache_input_tokens
+                        cache_creation = usage.cache_creation_input_tokens
+                        value = getattr(
+                            event.usage,
+                            "cache_creation_input_tokens",
+                            None,
                         )
-                        # ``usage`` was stamped when ``message_start``
-                        # arrived, i.e. at time-to-first-token. Refresh it
-                        # here so ``time`` spans the whole generation, as
-                        # every other provider (and this model's
-                        # non-streaming path) already does.
-                        usage.time = (
-                            datetime.now() - start_datetime
-                        ).total_seconds()
+                        if isinstance(value, int) and value > cache_creation:
+                            cache_creation = value
 
-                if delta_res.content:
-                    has_output = True
+                        cache_input = usage.cache_input_tokens
+                        value = getattr(
+                            event.usage,
+                            "cache_read_input_tokens",
+                            None,
+                        )
+                        if isinstance(value, int) and value > cache_input:
+                            cache_input = value
+
+                        # Build a fresh ChatUsage so previously yielded chunks
+                        # keep their snapshot intact, and attach it to
+                        # delta_res so empty-content streams forward final
+                        # usage and response_id to the stream accumulator.
+                        usage = ChatUsage(
+                            input_tokens=(
+                                uncached_input_tokens
+                                + cache_creation
+                                + cache_input
+                            ),
+                            output_tokens=event.usage.output_tokens or 0,
+                            time=(
+                                datetime.now() - start_datetime
+                            ).total_seconds(),
+                            cache_creation_input_tokens=cache_creation,
+                            cache_input_tokens=cache_input,
+                            metadata=usage.metadata,
+                        )
+                        delta_res.usage = usage
+
+                    elif (
+                        finished
+                        and stop_reason is not None
+                        and usage is not None
+                    ):
+                        # Keep earlier chunks at their original elapsed time.
+                        elapsed = datetime.now() - start_datetime
+                        usage = replace(usage, time=elapsed.total_seconds())
+                        delta_res.usage = usage
+
+                emit_id_only = (
+                    event.type == "message_delta"
+                    and finished
+                    and not has_output
+                    and has_response_id
+                    and usage is None
+                )
+                if (
+                    delta_res.content
+                    or delta_res.usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                    or emit_id_only
+                ):
+                    has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
+
+        if not finished:
+            raise EOFError(
+                "Anthropic message stream ended without a stop_reason.",
+            )
 
     def _format_tools(
         self,

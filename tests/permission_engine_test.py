@@ -6,15 +6,15 @@ covers rule priority, rule pattern matching (Bash / file glob), dangerous
 path detection, suggestion generation, Bash read-only command analysis,
 and bypass-immune safety checks.
 """
+import asyncio
 import functools
-import ntpath
 import os
 import shutil
 import sys
 import tempfile
 import unittest
-from pathlib import PureWindowsPath
 from typing import Any, Callable, List
+from dataclasses import replace
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
@@ -31,13 +31,47 @@ from agentscope.tool import (
     Bash,
     Write,
     Edit,
+    FunctionTool,
     LocalBackend,
     ToolBase,
+    ToolChunk,
 )
 
 
 class PermissionEngineCompoundBashTest(IsolatedAsyncioTestCase):
     """Exercise compound permissions without running shell commands."""
+
+    async def test_split_once_per_rule_evaluation(self) -> None:
+        """Only matching rules need to enumerate individual operations."""
+        tool = Bash()
+        engine = PermissionEngine(PermissionContext())
+        args = {"command": "git status && git diff"}
+        with patch.object(
+            tool,
+            "get_permission_inputs",
+            wraps=tool.get_permission_inputs,
+        ) as split:
+            await engine.check_permission(tool, args)
+            self.assertEqual(split.call_count, 0)
+            for behavior, pattern in (
+                ("deny", "git push:*"),
+                ("ask", "git add:*"),
+                ("allow", "git:*"),
+            ):
+                engine.add_rule(
+                    PermissionRule(
+                        tool_name=tool.name,
+                        rule_content=pattern,
+                        behavior=behavior,
+                        source="test",
+                    ),
+                )
+            for count in (1, 2):
+                decision = await engine.check_permission(tool, args)
+                self.assertEqual(
+                    (decision.behavior, split.call_count),
+                    (PermissionBehavior.ALLOW, count),
+                )
 
     async def test_parser_failure_requires_confirmation(self) -> None:
         """A parser exception must yield a safety ASK, not raw-prefix ALLOW."""
@@ -92,11 +126,6 @@ class PermissionEngineCompoundBashTest(IsolatedAsyncioTestCase):
                         source="test",
                     ),
                 )
-                expected = (
-                    PermissionBehavior.DENY
-                    if mode == PermissionMode.DONT_ASK
-                    else behavior
-                )
                 for separator in (" && ", " || ", "; ", " | ", "\n", " & "):
                     for commands in (
                         ["git push origin main", "git status"],
@@ -112,7 +141,7 @@ class PermissionEngineCompoundBashTest(IsolatedAsyncioTestCase):
                                 Bash(),
                                 {"command": command},
                             )
-                            self.assertEqual(decision.behavior, expected)
+                            self.assertEqual(decision.behavior, behavior)
 
     async def test_allow_rules_cover_all_operations(self) -> None:
         """Different allow rules may jointly cover a compound invocation."""
@@ -199,13 +228,16 @@ class PermissionEngineCompoundBashTest(IsolatedAsyncioTestCase):
             "git status && git log > .env",
             "git status && for x in a; do git add x; done",
         ):
-            for mode, expected in (
-                (PermissionMode.DEFAULT, PermissionBehavior.ASK),
-                (PermissionMode.DONT_ASK, PermissionBehavior.DENY),
-                (PermissionMode.BYPASS, PermissionBehavior.ALLOW),
+            for options, expected in (
+                ({"mode": PermissionMode.ASK}, PermissionBehavior.ASK),
+                (
+                    {"allow_workspace_edits": True, "interactive": False},
+                    PermissionBehavior.DENY,
+                ),
+                ({"mode": PermissionMode.BYPASS}, PermissionBehavior.ALLOW),
             ):
-                with self.subTest(mode=mode, command=command):
-                    engine = PermissionEngine(PermissionContext(mode=mode))
+                with self.subTest(options=options, command=command):
+                    engine = PermissionEngine(PermissionContext(**options))
                     engine.add_rule(
                         PermissionRule(
                             tool_name="Bash",
@@ -226,7 +258,7 @@ class PermissionEngineRulePriorityTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Set up test fixtures."""
-        self.context = PermissionContext(mode=PermissionMode.DEFAULT)
+        self.context = PermissionContext(mode=PermissionMode.ASK)
         self.engine = PermissionEngine(self.context)
 
     async def test_deny_rule_priority(self) -> None:
@@ -336,7 +368,7 @@ class PermissionEngineBashRuleTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Set up test fixtures."""
-        self.context = PermissionContext(mode=PermissionMode.DEFAULT)
+        self.context = PermissionContext(mode=PermissionMode.ASK)
         self.engine = PermissionEngine(self.context)
 
     async def test_bash_prefix_pattern_matching(self) -> None:
@@ -454,7 +486,7 @@ class PermissionEngineFileRuleTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Set up test fixtures."""
-        self.context = PermissionContext(mode=PermissionMode.DEFAULT)
+        self.context = PermissionContext(mode=PermissionMode.ASK)
         self.engine = PermissionEngine(self.context)
 
     async def test_file_glob_pattern_matching(self) -> None:
@@ -544,8 +576,55 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Set up test fixtures."""
-        self.context = PermissionContext(mode=PermissionMode.DEFAULT)
+        self.context = PermissionContext(mode=PermissionMode.ASK)
         self.engine = PermissionEngine(self.context)
+
+    async def test_file_tools_keep_variable_names_literal(self) -> None:
+        """Permission checks follow the same literal links as file I/O."""
+        with tempfile.TemporaryDirectory() as root:
+            workspace = os.path.join(root, "workspace")
+            outside = os.path.join(root, "outside")
+            sensitive = os.path.join(outside, ".ssh")
+            os.makedirs(workspace)
+            os.makedirs(sensitive)
+            cases = (
+                ("$AS_OUTSIDE", outside, PermissionBehavior.PASSTHROUGH),
+                ("$AS_SENSITIVE", sensitive, PermissionBehavior.ASK),
+            )
+            for name, target, _ in cases:
+                try:
+                    os.symlink(
+                        target,
+                        os.path.join(workspace, name),
+                        target_is_directory=True,
+                    )
+                except OSError as exc:
+                    self.skipTest(f"symlink unavailable: {exc}")
+            context = PermissionContext(allow_workspace_edits=True)
+            with (
+                patch("os.getcwd", return_value=workspace),
+                patch.dict(
+                    os.environ,
+                    {"AS_OUTSIDE": "ordinary", "AS_SENSITIVE": "ordinary"},
+                ),
+            ):
+                for tool in (Write(), Edit()):
+                    for name, _, expected in cases:
+                        with self.subTest(tool=tool.name, path=name):
+                            decision = await tool.check_permissions(
+                                {
+                                    "file_path": os.path.join(
+                                        workspace,
+                                        name,
+                                        "config",
+                                    ),
+                                },
+                                context,
+                            )
+                            self.assertEqual(
+                                (decision.behavior, decision.bypass_immune),
+                                (expected, expected == PermissionBehavior.ASK),
+                            )
 
     async def test_dangerous_file_blocks_write(self) -> None:
         """Test that Write operations on dangerous files require
@@ -601,7 +680,7 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         """Test that dangerous paths require confirmation even in
         ACCEPT_EDITS mode."""
         context = PermissionContext(
-            mode=PermissionMode.ACCEPT_EDITS,
+            allow_workspace_edits=True,
             working_directories={
                 "/home/user": AdditionalWorkingDirectory(
                     path="/home/user",
@@ -684,13 +763,13 @@ class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
             dangerous_directories=["private", "archive "],
         )
         with (
-            patch("agentscope.tool._base.os") as host,
-            patch("agentscope.tool._base.Path", PureWindowsPath),
+            patch.object(backend, "isabs", return_value=True),
+            patch.object(
+                backend,
+                "realpaths",
+                side_effect=lambda paths: paths,
+            ),
         ):
-            host.name = "nt"
-            host.path.expanduser.side_effect = lambda path: path
-            host.path.realpath.side_effect = lambda path: path
-            host.path.basename.side_effect = ntpath.basename
             for os_name, path, protected in (
                 ("nt", r"C:\work\report.txt.", True),
                 ("nt", r"C:\work\private.\notes.txt", True),
@@ -699,8 +778,9 @@ class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
                 ("nt", r"C:\work\archive\notes.txt", False),
                 ("nt", r"\\?\C:\work\report.txt.", False),
                 ("nt", r"\\?\C:\work\report.txt:metadata", True),
-                ("posix", r"C:\work\report.txt:metadata", False),
-                ("posix", r"C:\work\report.txt", True),
+                ("posix", "/work/report.txt:metadata", False),
+                ("posix", "/work/report.txt", True),
+                ("posix", r"/work/notes\report.txt", False),
             ):
                 with self.subTest(backend=os_name, path=path):
                     backend.os_name = os_name
@@ -732,7 +812,7 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
         self.context = PermissionContext(
-            mode=PermissionMode.ACCEPT_EDITS,
+            allow_workspace_edits=True,
             working_directories={
                 self.tmp: AdditionalWorkingDirectory(
                     path=self.tmp,
@@ -790,13 +870,13 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
                 self.assertEqual(decision.behavior, PermissionBehavior.ASK)
                 self.assertTrue(decision.bypass_immune)
 
-        for mode in (PermissionMode.ACCEPT_EDITS, PermissionMode.DONT_ASK):
+        for mode in ("accept_edits", "dont_ask"):
             with self.subTest(mode=mode):
-                self.context.mode = mode
+                self.context.interactive = mode != "dont_ask"
                 decision = await self._check(tool, "private", "a.txt")
                 self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
 
-        self.context.mode = PermissionMode.DONT_ASK
+        self.context.interactive = False
         decision = await self._check(tool, "private ", "a.txt")
         self.assertEqual(decision.behavior, PermissionBehavior.DENY)
 
@@ -807,7 +887,7 @@ class PermissionEngineWindowsDangerousPathTest(IsolatedAsyncioTestCase):
 
     async def test_unattended_alias_is_denied(self) -> None:
         """A sensitive alias requires approval in an unattended session."""
-        self.context.mode = PermissionMode.DONT_ASK
+        self.context.interactive = False
         decision = await self._check(Write(), ".env.")
         self.assertEqual(decision.behavior, PermissionBehavior.DENY)
 
@@ -817,7 +897,7 @@ class PermissionEngineSuggestionTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Set up test fixtures."""
-        self.context = PermissionContext(mode=PermissionMode.DEFAULT)
+        self.context = PermissionContext(mode=PermissionMode.ASK)
         self.engine = PermissionEngine(self.context)
 
     async def test_bash_suggestions(self) -> None:
@@ -878,8 +958,33 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Set up test fixtures."""
-        self.context = PermissionContext(mode=PermissionMode.DEFAULT)
+        self.context = PermissionContext(mode=PermissionMode.ASK)
         self.engine = PermissionEngine(self.context)
+
+    async def test_pwd_is_classified_once(self) -> None:
+        """An unrestricted Bash ALLOW needs only Bash's own classification."""
+        tool = Bash()
+        parser = tool._bash_parser  # pylint: disable=protected-access
+        with (
+            patch.object(
+                parser,
+                "check_injection_risk",
+                wraps=parser.check_injection_risk,
+            ) as risk,
+            patch.object(
+                parser,
+                "is_read_only_command",
+                wraps=parser.is_read_only_command,
+            ) as classify,
+        ):
+            result = await self.engine.check_permission(
+                tool,
+                {"command": "pwd"},
+            )
+        self.assertEqual(
+            (result.behavior, risk.call_count, classify.call_count),
+            (PermissionBehavior.ALLOW, 1, 1),
+        )
 
     async def test_git_status_is_read_only(self) -> None:
         """Test that git status is auto-allowed as read-only."""
@@ -895,11 +1000,11 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
     async def test_search_arguments_follow_permission_mode(self) -> None:
         """Literal search data is safe; unresolved arguments need review."""
         bash = Bash()
-        for mode, unresolved in (
-            (PermissionMode.DEFAULT, PermissionBehavior.ASK),
-            (PermissionMode.EXPLORE, PermissionBehavior.DENY),
+        for options, unresolved in (
+            ({}, PermissionBehavior.ASK),
+            ({"read_only": True}, PermissionBehavior.DENY),
         ):
-            engine = PermissionEngine(PermissionContext(mode=mode))
+            engine = PermissionEngine(PermissionContext(**options))
             for command, expected in (
                 ("rg -- --pre", PermissionBehavior.ALLOW),
                 ("rg --files", PermissionBehavior.ALLOW),
@@ -914,7 +1019,7 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
                 ("rg --pre=cat foo", unresolved),
                 ("tree -ao listing", unresolved),
             ):
-                with self.subTest(mode=mode, command=command):
+                with self.subTest(options=options, command=command):
                     decision = await engine.check_permission(
                         bash,
                         {"command": command},
@@ -963,6 +1068,67 @@ class PermissionEngineReadOnlyTest(IsolatedAsyncioTestCase):
         # Should ask because of dangerous path (safety check is bypass-immune)
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
         self.assertIn("safety", decision.decision_reason.lower())
+
+    async def test_tee_into_dangerous_file_asks(self) -> None:
+        """A ``tee`` write into a protected file must trigger the same
+        bypass-immune ASK as the equivalent ``>`` redirection.
+
+        ``tee`` writes only to its own operands, and ``|`` is not a
+        redirection, so nothing else in the command names a file. If the
+        operands are not extracted, the dangerous-path check is blind to
+        the write and a user allow rule can clear it silently.
+        """
+        for command in (
+            "echo x | tee ~/.bashrc",
+            "echo x | tee -a ~/.zshrc",
+            "echo key | tee -a ~/.ssh/authorized_keys",
+        ):
+            with self.subTest(command=command):
+                decision = await self.engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+                self.assertTrue(decision.bypass_immune)
+
+    async def test_tee_allow_rule_cannot_clear_dangerous_write(self) -> None:
+        """An allow rule covering ``tee`` must not clear the safety ASK."""
+        context = PermissionContext(mode=PermissionMode.ASK)
+        engine = PermissionEngine(context)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="tee:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="user",
+            ),
+        )
+
+        for target, expected in (
+            ("out.txt", (PermissionBehavior.ALLOW, False)),
+            ("~/.bashrc", (PermissionBehavior.ASK, True)),
+        ):
+            with self.subTest(target=target):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": f"tee {target}"},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    expected,
+                )
+
+    async def test_tee_into_ordinary_file_is_unchanged(self) -> None:
+        """A ``tee`` write to an unprotected path keeps the normal flow."""
+        decision = await self.engine.check_permission(
+            Bash(),
+            {"command": "echo x | tee out.txt"},
+        )
+
+        self.assertEqual(
+            (decision.behavior, decision.bypass_immune),
+            (PermissionBehavior.ASK, False),
+        )
 
     async def test_compound_command_all_read_only(self) -> None:
         """Test compound command with all read-only operations."""
@@ -1037,7 +1203,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
 
     async def test_injection_check_not_bypassed_by_allow_rule(self) -> None:
         """Allow rule for ``ls:*`` does not authorize ``ls $(rm -rf /)``."""
-        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        context = PermissionContext(mode=PermissionMode.ASK)
         engine = PermissionEngine(context)
         engine.add_rule(
             PermissionRule(
@@ -1057,7 +1223,7 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
 
     async def test_dangerous_removal_not_bypassed_by_allow_rule(self) -> None:
         """Allow rule for ``rm:*`` does not authorize ``rm -rf /``."""
-        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        context = PermissionContext(mode=PermissionMode.ASK)
         engine = PermissionEngine(context)
         engine.add_rule(
             PermissionRule(
@@ -1078,6 +1244,224 @@ class PermissionEngineSafetyCheckAllowRuleImmuneTest(
             "Dangerous removal operation" in decision.message
             or "dangerous pattern" in decision.message,
         )
+
+    async def test_quoted_dangerous_command_not_bypassed_by_allow_rule(
+        self,
+    ) -> None:
+        """Allow rule for ``chmod:*`` does not authorize ``chmod '777'``.
+
+        Quoting is removed by the shell, so the quoted spelling runs the
+        same command as the unquoted one and must stay bypass-immune.
+        """
+        context = PermissionContext(mode=PermissionMode.ASK)
+        engine = PermissionEngine(context)
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="chmod:*",
+                behavior=PermissionBehavior.ALLOW,
+                source="test",
+            ),
+        )
+
+        decision = await engine.check_permission(
+            Bash(),
+            {"command": "chmod '777' /tmp/x"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertTrue(decision.bypass_immune)
+        self.assertIn("chmod 777", decision.message)
+
+    async def test_literal_operands_respect_allow_rules(self) -> None:
+        """Only the delegated executable and its options can flag a command."""
+        engine = PermissionEngine(PermissionContext())
+        for prefix in ("cp", "env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{prefix}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        for command in (
+            "cp 'chmod' '777'",
+            "env --help",
+            "env --version",
+            "env -v true",
+            "env --debug true",
+            "sudo --version",
+            "sudo -V",
+            "sudo -E true",
+            "sudo --preserve-env true",
+            "sudo --preserve-env=LANG,TERM true",
+            "env -- cp 'chmod' '777'",
+            "env -i -- MODE=test cp 'chmod' '777'",
+            "env -u MODE cp 'chmod' '777'",
+            "env --unset=MODE cp 'chmod' '777'",
+            "env -u dd make",
+            "sudo -n cp 'chmod' '777'",
+            "env -iuMODE sudo -nu root -- cp 'chmod' '777'",
+            "env -- sudo -- cp 'chmod' '777'",
+            "sudo 'rmdir' example",
+            "sudo -- rmdir example",
+            "sudo rm-helper example",
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ALLOW, False),
+                )
+
+    async def test_wrapper_safety_decisions(self) -> None:
+        """Distinguish a known dangerous command from an opaque wrapper."""
+        engine = PermissionEngine(PermissionContext())
+        for wrapper in ("env", "sudo"):
+            engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content=f"{wrapper}:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+        dangerous = "Command contains dangerous pattern: chmod 777"
+        for command, reason in (
+            ("env -v chmod '777' file", dangerous),
+            ("env --debug chmod '777' file", dangerous),
+            ("sudo -E chmod '777' file", dangerous),
+            ("sudo --preserve-env chmod '777' file", dangerous),
+            ("sudo --preserve-env=LANG,TERM chmod '777' file", dangerous),
+            ("env -u MODE chmod '777' file", dangerous),
+            ("sudo -n chmod '777' file", dangerous),
+            (
+                "env --unknown cp 'chmod' '777'",
+                "Cannot determine the command invoked by env",
+            ),
+            ("sudo -u", "Cannot determine the command invoked by sudo"),
+        ):
+            with self.subTest(command=command):
+                decision = await engine.check_permission(
+                    Bash(),
+                    {"command": command},
+                )
+                self.assertEqual(
+                    (
+                        decision.behavior,
+                        decision.bypass_immune,
+                        decision.message,
+                    ),
+                    (
+                        PermissionBehavior.ASK,
+                        True,
+                        f"Permission required: {reason}",
+                    ),
+                )
+
+    async def test_compound_sed_execute_not_auto_allowed_in_edit_modes(
+        self,
+    ) -> None:
+        """A second ``sed`` subcommand cannot evade ``check_sed_constraints``
+        to gain auto-allow in edit/unattended modes or via allow rules."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            safe_file = os.path.join(tmpdir, "safe.txt")
+            cmd = (
+                f"sed 's/a/b/' {safe_file} "
+                f"&& sed '1e touch /tmp/pwned' {safe_file}"
+            )
+            bash = Bash(cwd=tmpdir)
+            working_dirs = {
+                tmpdir: AdditionalWorkingDirectory(
+                    path=tmpdir,
+                    source="test",
+                ),
+            }
+
+            accept_engine = PermissionEngine(
+                PermissionContext(
+                    allow_workspace_edits=True,
+                    working_directories=working_dirs,
+                ),
+            )
+            accept_decision = await accept_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(accept_decision.behavior, PermissionBehavior.ASK)
+            self.assertIn("not in allowlist", accept_decision.message)
+
+            dont_ask_engine = PermissionEngine(
+                PermissionContext(
+                    allow_workspace_edits=True,
+                    interactive=False,
+                    working_directories=working_dirs,
+                ),
+            )
+            dont_ask_decision = await dont_ask_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(
+                dont_ask_decision.behavior,
+                PermissionBehavior.DENY,
+            )
+
+            default_engine = PermissionEngine(
+                PermissionContext(mode=PermissionMode.ASK),
+            )
+            default_engine.add_rule(
+                PermissionRule(
+                    tool_name="Bash",
+                    rule_content="sed:*",
+                    behavior=PermissionBehavior.ALLOW,
+                    source="test",
+                ),
+            )
+            default_decision = await default_engine.check_permission(
+                bash,
+                {"command": cmd},
+            )
+            self.assertEqual(
+                default_decision.behavior,
+                PermissionBehavior.ASK,
+            )
+            self.assertIn("not in allowlist", default_decision.message)
+
+    async def test_literal_sed_operands_in_edit_modes(self) -> None:
+        """Literal operands in workspace commands remain auto-allowed."""
+        with tempfile.TemporaryDirectory() as cwd:
+            working_dirs = {
+                cwd: AdditionalWorkingDirectory(path=cwd, source="test"),
+            }
+            bash = Bash(cwd=cwd)
+            for options in (
+                {"allow_workspace_edits": True},
+                {"allow_workspace_edits": True, "interactive": False},
+            ):
+                engine = PermissionEngine(
+                    PermissionContext(
+                        **options,
+                        working_directories=working_dirs,
+                    ),
+                )
+                for command in (
+                    "sed -n 1p notes.txt && touch sed",
+                    "sed s/foo~/bar/ notes.txt",
+                    "sed s/x/[/ notes.txt",
+                ):
+                    with self.subTest(options=options, command=command):
+                        decision = await engine.check_permission(
+                            bash,
+                            {"command": command},
+                        )
+                        self.assertEqual(
+                            decision.behavior,
+                            PermissionBehavior.ALLOW,
+                        )
 
 
 # ---------------------------------------------------------------------------
@@ -1130,12 +1514,137 @@ class PermissionEngineBypassImmuneFieldTest(IsolatedAsyncioTestCase):
     field), this fully covers the bypass-immune contract.
     """
 
+    async def test_scope_tightens_during_tool_check(self) -> None:
+        """A grant still needs a read-only check when the scope tightens."""
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.BYPASS),
+        )
+        tool = _FakeToolReturningAsk(bypass_immune=False)
+
+        async def grant(
+            _input: dict,
+            context: PermissionContext,
+        ) -> PermissionDecision:
+            context.read_only = True
+            return PermissionDecision(
+                behavior=PermissionBehavior.ALLOW,
+                message="Tool permits the operation",
+            )
+
+        with patch.object(tool, "check_permissions", side_effect=grant):
+            result = await engine.check_permission(tool, {})
+        self.assertEqual(result.behavior, PermissionBehavior.DENY)
+
+    async def test_rule_added_while_read_only_fallback_waits(self) -> None:
+        """An in-flight classification must respect the latest rules."""
+        tool = _FakeToolReturningAsk(bypass_immune=False)
+
+        async def check_rule(behavior: PermissionBehavior) -> None:
+            policy = PermissionContext()
+            engine = PermissionEngine(
+                policy,
+                context_provider=lambda: policy,
+                rule_context_provider=lambda: policy,
+            )
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def classify(_input: dict) -> bool:
+                started.set()
+                await release.wait()
+                return True
+
+            with patch.object(tool, "check_read_only", side_effect=classify):
+                check = asyncio.create_task(engine.check_permission(tool, {}))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    if behavior == PermissionBehavior.DENY:
+                        policy = policy.model_copy(deep=True)
+                    engine.add_rule(
+                        PermissionRule(
+                            tool_name=tool.name,
+                            rule_content=None,
+                            behavior=behavior,
+                            source="test",
+                        ),
+                    )
+                finally:
+                    release.set()
+                decision = await check
+            self.assertEqual(decision.behavior, behavior)
+
+        for behavior in (PermissionBehavior.ASK, PermissionBehavior.DENY):
+            with self.subTest(behavior=behavior):
+                await check_rule(behavior)
+
+    async def test_live_hard_limits_override_grants_after_tool_check(
+        self,
+    ) -> None:
+        """Concurrent restrictions apply to tool, rule, and human grants."""
+        tool = _FakeToolReturningAsk(bypass_immune=False)
+
+        async def check(limit: str, grant: str) -> None:
+            policy = PermissionContext()
+            engine = PermissionEngine(policy, context_provider=lambda: policy)
+            if grant == "rule":
+                engine.add_rule(
+                    PermissionRule(
+                        tool_name=tool.name,
+                        rule_content=None,
+                        behavior=PermissionBehavior.ALLOW,
+                        source="test",
+                    ),
+                )
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def tool_check(*_: object) -> PermissionDecision:
+                started.set()
+                await release.wait()
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ALLOW
+                    if grant == "tool"
+                    else PermissionBehavior.ASK,
+                    bypass_immune=grant == "human",
+                    message="Tool check completed",
+                )
+
+            with patch.object(tool, "check_permissions", new=tool_check):
+                task = asyncio.create_task(
+                    engine.check_permission(
+                        tool,
+                        {},
+                        confirmed=grant == "human",
+                    ),
+                )
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    if limit == "read_only":
+                        policy = policy.model_copy(update={"read_only": True})
+                    else:
+                        engine.add_rule(
+                            PermissionRule(
+                                tool_name=tool.name,
+                                rule_content=None,
+                                behavior=PermissionBehavior.DENY,
+                                source="test",
+                            ),
+                        )
+                finally:
+                    release.set()
+                decision = await task
+            self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+
+        for limit in ("read_only", "deny"):
+            for grant in ("tool", "rule", "human"):
+                with self.subTest(limit=limit, grant=grant):
+                    await check(limit, grant)
+
     async def test_bypass_immune_ask_not_overridden_by_allow_rule(
         self,
     ) -> None:
         """An ASK with ``bypass_immune=True`` survives a matching allow
         rule that would otherwise grant the operation."""
-        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        context = PermissionContext(mode=PermissionMode.ASK)
         engine = PermissionEngine(context)
         engine.add_rule(
             PermissionRule(
@@ -1151,6 +1660,7 @@ class PermissionEngineBypassImmuneFieldTest(IsolatedAsyncioTestCase):
             {},
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+        self.assertEqual(decision.suggested_rules, [])
 
     async def test_non_bypass_immune_ask_overridden_by_allow_rule(
         self,
@@ -1158,21 +1668,18 @@ class PermissionEngineBypassImmuneFieldTest(IsolatedAsyncioTestCase):
         """A regular ASK (``bypass_immune=False``) yields to a matching
         allow rule — proving the field, not the ``decision_reason``
         text, governs immunity."""
-        context = PermissionContext(mode=PermissionMode.DEFAULT)
+        context = PermissionContext(mode=PermissionMode.ASK)
         engine = PermissionEngine(context)
-        engine.add_rule(
-            PermissionRule(
-                tool_name="FakeAskTool",
-                rule_content=None,
-                behavior=PermissionBehavior.ALLOW,
-                source="test",
-            ),
+        tool = _FakeToolReturningAsk(bypass_immune=False)
+        first = await engine.check_permission(tool, {})
+        self.assertEqual(first.behavior, PermissionBehavior.ASK)
+        self.assertEqual(
+            first.suggested_rules,
+            await tool.generate_suggestions({}),
         )
+        engine.add_confirmed_rules(tool, first.suggested_rules or [])
 
-        decision = await engine.check_permission(
-            _FakeToolReturningAsk(bypass_immune=False),
-            {},
-        )
+        decision = await engine.check_permission(tool, {})
         self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
 
     async def test_bypass_mode_ignores_bypass_immune_field(self) -> None:
@@ -1208,7 +1715,10 @@ class PermissionEngineBypassImmuneFieldTest(IsolatedAsyncioTestCase):
         """Under DONT_ASK, even a bypass-immune ASK is converted to
         DENY (issue #3 contract): no user is available to confirm,
         so the only safe action is to refuse."""
-        context = PermissionContext(mode=PermissionMode.DONT_ASK)
+        context = PermissionContext(
+            allow_workspace_edits=True,
+            interactive=False,
+        )
         engine = PermissionEngine(context)
 
         decision = await engine.check_permission(
@@ -1347,7 +1857,7 @@ class PermissionEngineDecoratedHookTest(IsolatedAsyncioTestCase):
     def _engine_with(self, rule: PermissionRule) -> PermissionEngine:
         """Return a default-mode engine that contains ``rule``."""
         engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.DEFAULT),
+            PermissionContext(mode=PermissionMode.ASK),
         )
         engine.add_rule(rule)
         return engine
@@ -1369,7 +1879,7 @@ class PermissionEngineDecoratedHookTest(IsolatedAsyncioTestCase):
             {"command": self._unrelated_command},
         )
         self.assertEqual(unrelated.behavior, PermissionBehavior.ASK)
-        self.assertEqual(unrelated.decision_reason, "Mode: default")
+        self.assertEqual(unrelated.decision_reason, "Mode: ask")
 
         matched = await engine.check_permission(
             tool,
@@ -1402,7 +1912,7 @@ class PermissionEngineDecoratedHookTest(IsolatedAsyncioTestCase):
             {"command": self._unrelated_command},
         )
         self.assertEqual(unrelated.behavior, PermissionBehavior.ASK)
-        self.assertEqual(unrelated.decision_reason, "Mode: default")
+        self.assertEqual(unrelated.decision_reason, "Mode: ask")
 
     async def test_ask_rule_does_not_match_every_command(self) -> None:
         """An ask rule must prompt only for commands that actually match."""
@@ -1428,12 +1938,12 @@ class PermissionEngineDecoratedHookTest(IsolatedAsyncioTestCase):
             {"command": self._unrelated_command},
         )
         self.assertEqual(unrelated.behavior, PermissionBehavior.ASK)
-        self.assertEqual(unrelated.decision_reason, "Mode: default")
+        self.assertEqual(unrelated.decision_reason, "Mode: ask")
 
     async def test_decorated_generate_suggestions_is_awaited(self) -> None:
         """Suggestion hooks wrapped by a sync decorator must return rules."""
         engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.DEFAULT),
+            PermissionContext(mode=PermissionMode.ASK),
         )
         decision = await engine.check_permission(
             _AuditedSuggestionsBash(),
@@ -1454,7 +1964,7 @@ class PermissionEngineSyncHookTest(IsolatedAsyncioTestCase):
     def _engine_with(self, rule: PermissionRule) -> PermissionEngine:
         """Return a default-mode engine that contains ``rule``."""
         engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.DEFAULT),
+            PermissionContext(mode=PermissionMode.ASK),
         )
         engine.add_rule(rule)
         return engine
@@ -1482,7 +1992,7 @@ class PermissionEngineSyncHookTest(IsolatedAsyncioTestCase):
             {"command": "printf hello"},
         )
         self.assertEqual(skipped.behavior, PermissionBehavior.ASK)
-        self.assertEqual(skipped.decision_reason, "Mode: default")
+        self.assertEqual(skipped.decision_reason, "Mode: ask")
 
     async def test_sync_match_rule_deny(self) -> None:
         """A sync ``match_rule`` still denies only the commands it matches."""
@@ -1508,7 +2018,7 @@ class PermissionEngineSyncHookTest(IsolatedAsyncioTestCase):
             {"command": "printf hello"},
         )
         self.assertEqual(skipped.behavior, PermissionBehavior.ASK)
-        self.assertEqual(skipped.decision_reason, "Mode: default")
+        self.assertEqual(skipped.decision_reason, "Mode: ask")
 
     async def test_sync_match_rule_ask(self) -> None:
         """A sync ``match_rule`` asks only for commands it matches."""
@@ -1534,12 +2044,12 @@ class PermissionEngineSyncHookTest(IsolatedAsyncioTestCase):
             {"command": "printf hello"},
         )
         self.assertEqual(skipped.behavior, PermissionBehavior.ASK)
-        self.assertEqual(skipped.decision_reason, "Mode: default")
+        self.assertEqual(skipped.decision_reason, "Mode: ask")
 
     async def test_sync_generate_suggestions(self) -> None:
         """A sync ``generate_suggestions`` override is returned as a list."""
         engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.DEFAULT),
+            PermissionContext(mode=PermissionMode.ASK),
         )
         decision = await engine.check_permission(
             _SyncSuggestTool(),
@@ -1565,4 +2075,199 @@ class PermissionEngineSyncHookTest(IsolatedAsyncioTestCase):
             await engine.check_permission(
                 _NonBoolMatchTool(),
                 {"command": "echo hi"},
+            )
+
+
+# ---------------------------------------------------------------------------
+# read-only fast path vs. the tool's own verdict
+# ---------------------------------------------------------------------------
+
+
+class _ReadOnlyGuardedTool(ToolBase):
+    """A read-only tool that still refuses specific inputs.
+
+    ``is_read_only`` is ``True``, yet ``check_permissions`` returns a
+    configurable verdict — the shape of a tool that is side-effect free in
+    general but must refuse some inputs (e.g. reading a credential file).
+    """
+
+    name = "ReadOnlyGuardedTool"
+    description = "Test-only read-only tool"
+    input_schema = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+    }
+    is_concurrency_safe = True
+    is_read_only = True
+    is_external_tool = False
+    is_state_injected = False
+    is_mcp = False
+
+    def __init__(self, decision: PermissionDecision) -> None:
+        self._decision = decision
+
+    async def check_permissions(
+        self,
+        tool_input: dict,
+        context: PermissionContext,
+    ) -> PermissionDecision:
+        return self._decision
+
+
+class PermissionEngineReadOnlyToolVerdictTest(IsolatedAsyncioTestCase):
+    """The read-only fast path must not bypass the tool's own verdict.
+
+    Auto-allowing read-only invocations before consulting
+    ``tool.check_permissions`` silently dropped a tool's DENY and its
+    bypass-immune safety ASK in every mode.
+    """
+
+    @staticmethod
+    def _deny() -> PermissionDecision:
+        return PermissionDecision(
+            behavior=PermissionBehavior.DENY,
+            message="this input is refused by the tool",
+            decision_reason="tool-level refusal",
+        )
+
+    @staticmethod
+    def _safety_ask() -> PermissionDecision:
+        return PermissionDecision(
+            behavior=PermissionBehavior.ASK,
+            message="dangerous input",
+            decision_reason="tool-level safety check",
+            bypass_immune=True,
+        )
+
+    async def test_read_only_tool_deny_is_honored_in_every_mode(self) -> None:
+        """A DENY from a read-only tool wins in all five modes."""
+        for mode in PermissionMode:
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            decision = await engine.check_permission(
+                _ReadOnlyGuardedTool(self._deny()),
+                {"path": "/secret/key"},
+            )
+            self.assertEqual(
+                decision.behavior,
+                PermissionBehavior.DENY,
+                f"Expected DENY for a refusing read-only tool in {mode.value}",
+            )
+
+    async def test_read_only_tool_safety_ask_is_not_auto_allowed(self) -> None:
+        """A bypass-immune safety ASK from a read-only tool is surfaced.
+
+        BYPASS keeps its documented contract (safety prompts are skipped),
+        every other mode must not silently allow the invocation.
+        """
+        for options, behavior in (
+            ({}, PermissionBehavior.ASK),
+            ({"allow_workspace_edits": True}, PermissionBehavior.ASK),
+            ({"read_only": True}, PermissionBehavior.ASK),
+            (
+                {"allow_workspace_edits": True, "interactive": False},
+                PermissionBehavior.DENY,
+            ),
+            ({"mode": PermissionMode.BYPASS}, PermissionBehavior.ALLOW),
+        ):
+            engine = PermissionEngine(PermissionContext(**options))
+            decision = await engine.check_permission(
+                _ReadOnlyGuardedTool(self._safety_ask()),
+                {"path": "/secret/key"},
+            )
+            self.assertEqual(
+                decision.behavior,
+                behavior,
+                f"Unexpected verdict for a read-only tool's safety ASK "
+                f"in {options}",
+            )
+
+    async def test_shared_safety_ask_omits_suggestions(self) -> None:
+        """Strip even tool-supplied rules without changing shared state."""
+
+        def lookup() -> ToolChunk:
+            """Return a placeholder."""
+            return ToolChunk(content=[])
+
+        for options in (
+            {},
+            {"allow_workspace_edits": True},
+            {"allow_workspace_edits": True, "interactive": False},
+        ):
+            with self.subTest(options=options):
+                engine = PermissionEngine(PermissionContext(**options))
+                shared = self._safety_ask()
+                rule = PermissionRule(
+                    tool_name="alpha",
+                    rule_content=None,
+                    behavior=PermissionBehavior.ALLOW,
+                    source="tool",
+                )
+                shared.suggested_rules = [rule]
+                tools = [
+                    FunctionTool(
+                        lookup,
+                        name=name,
+                        is_read_only=True,
+                        permission=shared,
+                    )
+                    for name in ("alpha", "beta")
+                ]
+                for tool in tools:
+                    with patch.object(tool, "generate_suggestions") as hook:
+                        result = await engine.check_permission(tool, {})
+                    hook.assert_not_called()
+                    self.assertEqual(result.suggested_rules, [])
+                    self.assertEqual(shared.suggested_rules, [rule])
+
+    async def test_read_only_preserves_safety_ask(self) -> None:
+        """Keep the tool's warning without suggesting an ineffective rule."""
+        engine = PermissionEngine(
+            PermissionContext(read_only=True),
+        )
+        for reason in (None, "tool-level safety check"):
+            with self.subTest(reason=reason):
+                ask = self._safety_ask()
+                ask.decision_reason = reason
+                tool = _ReadOnlyGuardedTool(ask)
+                self.assertEqual(
+                    await engine.check_permission(tool, {}),
+                    replace(ask, suggested_rules=[]),
+                )
+
+    async def test_read_only_tool_passthrough_still_auto_allows(self) -> None:
+        """A read-only tool with nothing to say is still auto-allowed."""
+        for mode in PermissionMode:
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            decision = await engine.check_permission(
+                _ReadOnlyGuardedTool(
+                    PermissionDecision(
+                        behavior=PermissionBehavior.PASSTHROUGH,
+                        message="nothing to add",
+                    ),
+                ),
+                {"path": "/tmp/file.txt"},
+            )
+            self.assertEqual(
+                decision.behavior,
+                PermissionBehavior.ALLOW,
+                f"Expected ALLOW for a read-only tool in {mode.value}",
+            )
+
+    async def test_read_only_tool_non_safety_ask_does_not_block(self) -> None:
+        """A regular (overridable) ASK does not defeat the fast path."""
+        for mode in PermissionMode:
+            engine = PermissionEngine(PermissionContext(mode=mode))
+            decision = await engine.check_permission(
+                _ReadOnlyGuardedTool(
+                    PermissionDecision(
+                        behavior=PermissionBehavior.ASK,
+                        message="would like confirmation",
+                    ),
+                ),
+                {"path": "/tmp/file.txt"},
+            )
+            self.assertEqual(
+                decision.behavior,
+                PermissionBehavior.ALLOW,
+                f"Expected ALLOW for a read-only tool in {mode.value}",
             )

@@ -4,6 +4,7 @@
 
 import base64
 import shutil
+import subprocess
 import sys
 import unittest
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -67,13 +68,9 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
             ExecResult(0, b"ok\r\n", b""),
         ]
         tool = PowerShell(cwd="workspace", backend=backend)
-
-        chunks = [
-            chunk
-            async for chunk in await tool(
-                command="Get-Location",
-            )
-        ]
+        tail = "\nGet-Location"
+        command = "#".ljust(4400 - len(tail), "'") + tail
+        chunks = [chunk async for chunk in await tool(command=command)]
 
         argv = backend.exec_shell.await_args_list[1].args[0]
         self.assertEqual(
@@ -86,16 +83,11 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
                 "-EncodedCommand",
             ],
         )
-        decoded_command = base64.b64decode(argv[-1]).decode("utf-16-le")
-        encoded_user_command = base64.b64encode(
-            "Get-Location".encode("utf-16-le"),
-        ).decode("ascii")
-        self.assertIn("[Console]::OutputEncoding", decoded_command)
-        self.assertIn(
-            f"FromBase64String('{encoded_user_command}')",
-            decoded_command,
-        )
-        self.assertIn("[ScriptBlock]::Create", decoded_command)
+        wrapper = base64.b64decode(argv[-1]).decode("utf-16-le")
+        self.assertIn("[Console]::OutputEncoding", wrapper)
+        self.assertIn(tail, wrapper)
+        command_line = subprocess.list2cmdline(argv) + "\0"
+        self.assertLessEqual(len(command_line.encode("utf-16-le")) // 2, 32767)
         self.assertEqual(
             backend.exec_shell.await_args_list[1].kwargs,
             {"cwd": "workspace", "timeout": 120.0},
@@ -371,26 +363,31 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
         self.assertEqual(output, "x" * 30000)
 
     async def test_success_includes_stderr(self) -> None:
-        """Preserve stderr even when the command exits successfully."""
+        """Keep native stderr and omit PowerShell progress records."""
         backend = AsyncMock()
-        backend.exec_shell.return_value = ExecResult(
-            0,
-            b"output",
-            b"warning",
-        )
         tool = PowerShell(backend=backend)
-
-        chunks = [
-            chunk
-            async for chunk in await tool(
-                command="native-command",
-            )
-        ]
-
-        self.assertEqual(
-            chunks[0].content[0].text,
-            "output\nwarning",
+        progress = (
+            b'#< CLIXML\r\n<Objs Version="1.1.0.1" '
+            b'xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+            b'<Obj S="progress" RefId="0"><MS><PR N="Record">'
+            b"<AV>Preparing modules for first use.</AV></PR></MS></Obj></Objs>"
         )
+        for stderr, expected in (
+            (b"warning", "output\nwarning"),
+            (progress, "output"),
+            (b"warning\r\n" + progress, "output\nwarning\n"),
+        ):
+            with self.subTest(stderr=stderr):
+                backend.exec_shell.return_value = ExecResult(
+                    0,
+                    b"output",
+                    stderr,
+                )
+                result = await tool(command="native-command")
+                self.assertEqual(
+                    [(c.state, c.content[0].text) async for c in result],
+                    [("running", expected)],
+                )
 
     async def test_error_output_is_truncated(self) -> None:
         """Apply the output limit to failed commands as well."""
@@ -586,6 +583,116 @@ class PowerShellWindowsIntegrationTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(chunks[0].state, "running")
         self.assertEqual(chunks[0].content[0].text.strip(), "2")
+
+
+@unittest.skipUnless(
+    sys.platform == "win32" or shutil.which("pwsh"),
+    "PowerShell is required",
+)
+class PowerShellExitStatusTest(IsolatedAsyncioTestCase):
+    """Exercise installed shells."""
+
+    shells = [
+        shell for shell in ("pwsh", "powershell.exe") if shutil.which(shell)
+    ]
+
+    async def test_failed_last_statement_is_an_error(self) -> None:
+        """Match native ``-Command`` semantics."""
+        native_failure = f'& "{sys.executable}" -c "import sys; sys.exit(3)"'
+        cases = [
+            (native_failure, "error"),
+            ("Get-Item ./agentscope-missing-path", "error"),
+            (f"param()\n{native_failure}", "error"),
+            (f"return {native_failure}", "error"),
+            ("return Get-Item ./agentscope-missing-path", "error"),
+            (f"end {{ {native_failure} }}", "error"),
+            (f"{native_failure}\nexit 0", "running"),
+            ("exit 3", "error"),
+            ("return 'done'", "running"),
+            (f"{native_failure}\nWrite-Output done", "running"),
+            ("end { Write-Output done }", "running"),
+        ]
+        for shell in self.shells:
+            tool = PowerShell()
+            tool._executable = shell
+            for command, state in cases:
+                with self.subTest(shell=shell, command=command):
+                    result = await tool(command=command)
+                    self.assertEqual(
+                        [chunk.state async for chunk in result],
+                        [state],
+                    )
+
+            command = "Write-Output before\n$a ="
+            result = await tool(command=command)
+            (chunk,) = [item async for item in result]
+            self.assertEqual(chunk.state, "error")
+            stderr = chunk.content[0].text.split("\nStderr:\n", 1)[1]
+            self.assertIn("$a =", stderr)
+            self.assertRegex(stderr, r"\b2[^\d\r\n]+5\b")
+            self.assertNotIn("& $AgentScopeBlock", stderr)
+            self.assertNotIn("$pipeline", stderr)
+
+    async def test_long_quoted_script(self) -> None:
+        """Preserve literal text in a 4,400-character script."""
+        value = "O'Brien ‘left’ ‚low‛ `$ __COMMAND__"
+        tail = "\r\nWrite-Output @'\r\n" + value + "\r\n'@"
+        command = "#".ljust(4400 - len(tail), "'") + tail
+        for shell in self.shells:
+            tool = PowerShell()
+            tool._executable = shell
+            result = await tool(command=command)
+            self.assertEqual(
+                [(c.state, c.content[0].text) async for c in result],
+                [("running", value + "\n")],
+            )
+
+    async def test_terminating_error_points_to_user_script(self) -> None:
+        """Keep the failing statement's location in stderr."""
+        command = "$ErrorActionPreference = 'Stop'\n[int]::Parse('bad')"
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                tool = PowerShell()
+                tool._executable = shell
+                result = await tool(command=command)
+                (chunk,) = [item async for item in result]
+                self.assertEqual(chunk.state, "error")
+                stderr = chunk.content[0].text.split("\nStderr:\n", 1)[1]
+                self.assertRegex(
+                    stderr,
+                    r"\b2\b[^\n]*(?:\n\+ *)?\[int\]::Parse\('bad'\)",
+                )
+
+    async def test_profile_matches_native_shell(self) -> None:
+        """Expose the same profile paths as a native -NoProfile session."""
+        command = (
+            "@([string]$PROFILE, $PROFILE.AllUsersAllHosts, "
+            "$PROFILE.AllUsersCurrentHost, $PROFILE.CurrentUserAllHosts, "
+            "$PROFILE.CurrentUserCurrentHost, (Test-Path $PROFILE)) "
+            "| ConvertTo-Json -Compress"
+        )
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                backend = LocalBackend()
+                native = await backend.exec_shell(
+                    [
+                        shell,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "[Console]::OutputEncoding = "
+                        "[Text.UTF8Encoding]::new($false)\n" + command,
+                    ],
+                )
+                self.assertEqual(native.exit_code, 0)
+                tool = PowerShell(backend=backend)
+                tool._executable = shell
+                result = await tool(command=command)
+                (chunk,) = [item async for item in result]
+                self.assertEqual(
+                    (chunk.state, chunk.content[0].text.strip()),
+                    ("running", native.stdout.decode("utf-8").strip()),
+                )
 
 
 class PowerShellExecutableResolutionTest(IsolatedAsyncioTestCase):

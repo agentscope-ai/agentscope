@@ -33,6 +33,8 @@ from agentscope.event import (
     UserConfirmResultEvent,
 )
 from agentscope.message import (
+    AssistantMsg,
+    HintBlock,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -42,6 +44,7 @@ from agentscope.message import (
 from agentscope.middleware._tracing import _trace
 from agentscope.middleware._tracing._attributes import SpanAttributes
 from agentscope.middleware._tracing._extractor import (
+    _get_agent_messages,
     _get_provider_name,
     _get_llm_request_attributes,
     _get_llm_response_attributes,
@@ -95,9 +98,12 @@ class WeatherTool(ToolBase):
             message="always allowed",
         )
 
-    async def execute(self, city: str) -> str:
+    async def call(self, city: str) -> ToolChunk:
         """Stub weather tool for tracing tests."""
-        return f"{city}: sunny, 25°C."
+        return ToolChunk(
+            content=[TextBlock(text=f"{city}: sunny, 25°C.")],
+            state=ToolResultState.SUCCESS,
+        )
 
 
 class HitlWeatherTool(ToolBase):
@@ -194,6 +200,122 @@ class TracingSerializationTest(TestCase):
 class TracingExtractorTest(TestCase):
     """Tests for tracing attribute extraction helpers."""
 
+    def test_messages_split_mixed_tool_history_in_order(self) -> None:
+        """Tool results must not be attributed to the assistant."""
+        first_call = ToolCallBlock(id="call-1", name="lookup", input="{}")
+        second_call = ToolCallBlock(id="call-2", name="lookup", input="{}")
+        assistant = AssistantMsg(
+            name="test-agent",
+            content=[
+                TextBlock(text="I'll look those up."),
+                first_call,
+                second_call,
+                ToolResultBlock(id="call-2", name="lookup", output="second"),
+                ToolResultBlock(id="call-1", name="lookup", output="first"),
+                TextBlock(text="Done."),
+            ],
+        )
+        messages = _get_agent_messages(assistant)
+        self.assertEqual(
+            [message["role"] for message in messages],
+            ["assistant", "tool", "assistant"],
+        )
+        self.assertEqual(set(messages[1]), {"role", "parts"})
+        self.assertEqual(
+            [part["id"] for part in messages[0]["parts"][1:]],
+            ["call-1", "call-2"],
+        )
+        self.assertEqual(
+            messages[1]["parts"],
+            [
+                {
+                    "type": "tool_call_response",
+                    "id": "call-2",
+                    "response": "second",
+                },
+                {
+                    "type": "tool_call_response",
+                    "id": "call-1",
+                    "response": "first",
+                },
+            ],
+        )
+        self.assertEqual(
+            messages[2]["parts"],
+            [{"type": "text", "content": "Done."}],
+        )
+        self.assertEqual(len(assistant.get_content_blocks()), 6)
+        self.assertEqual(assistant.role, "assistant")
+
+    def test_hint_separates_tool_results(self) -> None:
+        """A hint ends a tool message without exposing the hint itself."""
+        assistant = AssistantMsg(
+            name="test-agent",
+            content=[
+                ToolResultBlock(id="call-1", name="lookup", output="first"),
+                HintBlock(hint="Check another source."),
+                ToolResultBlock(id="call-2", name="lookup", output="second"),
+            ],
+        )
+        self.assertEqual(
+            _get_agent_messages(assistant),
+            [
+                {
+                    "role": "tool",
+                    "parts": [
+                        {
+                            "type": "tool_call_response",
+                            "id": call_id,
+                            "response": response,
+                        },
+                    ],
+                }
+                for call_id, response in (
+                    ("call-1", "first"),
+                    ("call-2", "second"),
+                )
+            ],
+        )
+
+    def test_messages_skip_empty_assistant_placeholder(self) -> None:
+        """An in-progress placeholder is not a message in the trace."""
+        messages = _get_agent_messages(
+            [
+                AssistantMsg(name="test-agent", content=[]),
+                AssistantMsg(name="test-agent", content=""),
+                UserMsg(name="user", content="Hello."),
+            ],
+        )
+        self.assertEqual([message["role"] for message in messages], ["user"])
+
+    def test_empty_model_output_does_not_create_a_message(self) -> None:
+        """An interrupted response without content only has metadata."""
+        response = ChatResponse(
+            content=[TextBlock(text="")],
+            is_last=True,
+            finished_reason=FinishedReason.INTERRUPTED,
+        )
+        attrs = _get_llm_response_attributes(response)
+        self.assertNotIn(SpanAttributes.GEN_AI_OUTPUT_MESSAGES, attrs)
+        self.assertEqual(
+            attrs[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
+            '["interrupted"]',
+        )
+        self.assertNotIn(
+            SpanAttributes.GEN_AI_OUTPUT_MESSAGES,
+            _get_llm_response_attributes(None),
+        )
+
+    def test_partial_tool_output_has_no_finish_reason(self) -> None:
+        """A tool delta is not evidence that the model stopped to call it."""
+        response = _make_tool_call_response("partial-call", "Nanjing")
+        response.is_last = False
+        attrs = _get_llm_response_attributes(response)
+        self.assertNotIn(SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS, attrs)
+        output = json.loads(attrs[SpanAttributes.GEN_AI_OUTPUT_MESSAGES])
+        self.assertNotIn("finish_reason", output[0])
+        self.assertEqual(output[0]["parts"][0]["id"], "partial-call")
+
     def test_volcengine_provider_name_from_model_class(self) -> None:
         """Volcengine models should use the Volcengine provider name."""
         model = VolcengineChatModel(
@@ -213,6 +335,36 @@ class TracingExtractorTest(TestCase):
         )
 
         self.assertEqual(_get_provider_name(model), "minimax")
+
+    def test_minimax_provider_name_from_openai_base_url(self) -> None:
+        """MiniMax OpenAI-compatible endpoints map to MiniMax with host
+        boundaries."""
+        cases = [
+            ("https://api.minimax.io/v1", "minimax"),
+            ("https://minimax.io/v1", "minimax"),
+            ("https://API.MINIMAX.IO:443/v1", "minimax"),
+            ("https://minimax.io.example.org/v1", "openai"),
+            ("https://notminimax.io/v1", "openai"),
+            ("https://example.org/minimax.io/v1", "openai"),
+            ("https://minimax.io@example.org/v1", "openai"),
+            ("https://api.minimax.cn/v1", "minimax"),
+            ("https://minimax.cn/v1", "minimax"),
+            ("https://notminimax.cn/v1", "openai"),
+            ("https://api.minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com.example.org/v1", "openai"),
+            ("https://notminimaxi.com/v1", "openai"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                model = OpenAIChatModel(
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url=base_url,
+                    ),
+                    model="MiniMax-M2.7",
+                )
+                self.assertEqual(_get_provider_name(model), expected)
 
     def test_volcengine_provider_name_from_openai_base_url(self) -> None:
         """Ark's OpenAI-compatible endpoint should map to Volcengine."""
@@ -300,25 +452,22 @@ class TracingExtractorTest(TestCase):
         self,
     ) -> None:
         """LLM response tracing should preserve ChatResponse finish reason."""
-        response = ChatResponse(
-            content=[TextBlock(text="partial answer")],
-            is_last=True,
-            finished_reason=FinishedReason.INTERRUPTED,
-        )
-
-        attributes = _get_llm_response_attributes(response)
-        output_messages = json.loads(
-            attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES],
-        )
-
-        self.assertEqual(
-            attributes[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
-            '["interrupted"]',
-        )
-        self.assertEqual(
-            output_messages[0]["finish_reason"],
-            "interrupted",
-        )
+        for reason in (FinishedReason.INTERRUPTED, FinishedReason.LENGTH):
+            with self.subTest(reason=reason):
+                response = _make_tool_call_response("partial-call", "Nanjing")
+                response.finished_reason = reason
+                attributes = _get_llm_response_attributes(response)
+                output_messages = json.loads(
+                    attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES],
+                )
+                self.assertEqual(
+                    attributes[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
+                    json.dumps([reason.value]),
+                )
+                self.assertEqual(
+                    output_messages[0]["finish_reason"],
+                    reason.value,
+                )
 
 
 def _make_tool_call_response(tool_id: str, city: str) -> ChatResponse:
@@ -523,6 +672,100 @@ class TracingTest(IsolatedAsyncioTestCase):
     # -----------------------------------------------------------------------
     # Tests: chat (LLM) span
     # -----------------------------------------------------------------------
+
+    def test_exported_finish_reasons_without_content(self) -> None:
+        """The SDK must retain the finish reason even without a message."""
+        tracer = otel_trace.get_tracer(__name__)
+        for reason in (
+            FinishedReason.INTERRUPTED,
+            FinishedReason.LENGTH,
+            FinishedReason.CONTENT_FILTER,
+        ):
+            with self.subTest(reason=reason):
+                response = ChatResponse(
+                    content=[],
+                    is_last=True,
+                    finished_reason=reason,
+                    id="empty",
+                )
+                with tracer.start_as_current_span("chat") as span:
+                    span.set_attributes(_get_llm_response_attributes(response))
+                exported = self.exporter.get_finished_spans()[-1]
+                self.assertEqual(
+                    dict(exported.attributes),
+                    {
+                        "gen_ai.response.id": "empty",
+                        "gen_ai.response.finish_reasons": json.dumps(
+                            [reason.value],
+                        ),
+                    },
+                )
+
+    async def test_chat_span_attributes_link_tool_result(self) -> None:
+        """Each tool round appends messages without rewriting earlier ones."""
+        self.agent.injection_config = InjectionConfig(
+            inject_runtime_state=False,
+        )
+        self.model.set_responses(
+            [
+                _make_tool_call_response("weather-1", "Nanjing"),
+                _make_tool_call_response("weather-2", "Wuhan"),
+                _make_text_response("Both results."),
+            ],
+        )
+        await self.agent.reply(UserMsg(name="user", content="Weather?"))
+        chats = sorted(
+            self._spans_by_name("chat "),
+            key=lambda span: span.start_time,
+        )
+        tools = {
+            span.attributes["gen_ai.tool.call.id"]: span
+            for span in self._spans_by_name("execute_tool ")
+        }
+        self.assertEqual(set(tools), {"weather-1", "weather-2"})
+        self.assertEqual(
+            [
+                span.attributes["gen_ai.response.finish_reasons"]
+                for span in chats
+            ],
+            ['["stop"]'] * 3,
+        )
+        history = [
+            json.loads(span.attributes["gen_ai.input.messages"])
+            for span in chats
+        ]
+        for i, call_id in enumerate(("weather-1", "weather-2")):
+            with self.subTest(call_id=call_id):
+                tool = tools[call_id]
+                call = json.loads(
+                    chats[i].attributes["gen_ai.output.messages"],
+                )[0]
+                self.assertEqual(call["finish_reason"], "stop")
+                self.assertEqual(call["parts"][0]["id"], call_id)
+                self.assertEqual(
+                    json.loads(
+                        tool.attributes["gen_ai.tool.call.result"],
+                    )["state"],
+                    "success",
+                )
+                self.assertEqual(history[i + 1][: len(history[i])], history[i])
+                assistant, result = history[i + 1][len(history[i]) :]
+                self.assertEqual(
+                    assistant,
+                    {
+                        "role": "assistant",
+                        "parts": call["parts"],
+                        "name": "test-agent",
+                        "finish_reason": "stop",
+                    },
+                )
+                self.assertEqual(result["role"], "tool")
+                self.assertEqual(result["parts"][0]["id"], call_id)
+                self.assertEqual(chats[i].parent.span_id, tool.parent.span_id)
+                self.assertEqual(
+                    chats[i + 1].parent.span_id,
+                    tool.parent.span_id,
+                )
 
     async def test_chat_span_has_model_and_provider(self) -> None:
         """chat span must carry gen_ai.request.model and
@@ -768,6 +1011,7 @@ class TracingTest(IsolatedAsyncioTestCase):
             reply_id=require_confirm_event.reply_id,
             confirm_results=[
                 ConfirmResult(
+                    request_id=require_confirm_event.id,
                     confirmed=True,
                     tool_call=require_confirm_event.tool_calls[0],
                 ),
@@ -829,6 +1073,7 @@ class TracingTest(IsolatedAsyncioTestCase):
             reply_id=require_confirm_event.reply_id,
             confirm_results=[
                 ConfirmResult(
+                    request_id=require_confirm_event.id,
                     confirmed=True,
                     tool_call=require_confirm_event.tool_calls[0],
                 ),

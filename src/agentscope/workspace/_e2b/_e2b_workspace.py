@@ -164,6 +164,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
 
         # ── runtime state (E2B-only) ────────────────────────────
         self._sandbox: Any = None  # e2b.AsyncSandbox
+        self._sandbox_created = False
         self._backend: E2BBackend | None = None
         validate_renew_interval(timeout_seconds, renew_interval_seconds)
         self.renew_interval_seconds = (
@@ -293,6 +294,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
                     else:
                         logger.warning("E2BWorkspace: pause failed: %s", e)
             self._sandbox = None
+            self._sandbox_created = False
             self._lease_expires_at = None
             self._next_renew_at = None
             self._lease_lost = False
@@ -325,8 +327,16 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         "not yet routable" errors — typical on a paused sandbox that
         has just been auto-resumed via ``connect``.
         """
-        from e2b import AsyncSandbox
+        try:
+            from e2b import AsyncSandbox
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "E2BWorkspace requires e2b. "
+                'Install it with: pip install "agentscope[workspace-e2b]"',
+            ) from error
 
+        # Only resources created by this attempt may be deleted on failure.
+        self._sandbox_created = False
         existing = await self._find_existing_sandbox()
 
         api_opts = self._api_opts()
@@ -352,6 +362,7 @@ class E2BWorkspace(SandboxedWorkspaceBase):
                 create_kwargs["envs"] = self.env
 
             self._sandbox = await AsyncSandbox.create(**create_kwargs)
+            self._sandbox_created = True
 
         self._note_lease_granted(requested_at)
         await self._wait_until_running()

@@ -23,6 +23,18 @@ export interface InputResult {
 	reply_id: string | null;
 }
 
+export interface MessageWindow {
+	messages: Msg[];
+	before: string | null;
+	after: string | null;
+}
+
+export interface SessionSearchResult {
+	session_id: string;
+	name: string;
+	message: { message_id: string; prefix: string; match: string; suffix: string } | null;
+}
+
 /**
  * Sessions this tab created and has not opened yet.
  *
@@ -64,6 +76,8 @@ export const sessionApi = {
 			options,
 		),
 	list: (agentId: string) => client.get<SessionListResponse>('/sessions/', { agent_id: agentId }),
+	search: (agentId: string, q: string, options: ApiRequestOptions) =>
+		client.get<SessionSearchResult[]>('/sessions/search', { agent_id: agentId, q }, options),
 
 	create: async (body: CreateSessionRequest) => {
 		const res = await client.post<CreateSessionResponse>('/sessions/', body);
@@ -112,6 +126,24 @@ export const sessionApi = {
 			null,
 			{ agent_id: agentId, ...(replyId !== undefined && { reply_id: replyId }) },
 			options,
+		),
+
+	messageWindow: (
+		sessionId: string,
+		agentId: string,
+		anchor: string,
+		direction: 'around' | 'older' | 'newer',
+		signal: AbortSignal,
+	) =>
+		client.get<MessageWindow>(
+			`/sessions/${encodeURIComponent(sessionId)}/messages/window`,
+			{
+				agent_id: agentId,
+				anchor,
+				...(direction === 'older' && { newer: '0' }),
+				...(direction === 'newer' && { older: '0' }),
+			},
+			{ signal, silent: true },
 		),
 
 	messages: (

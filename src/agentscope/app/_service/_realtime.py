@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """Runtime assembly for browser realtime agents."""
 
+import asyncio
 import inspect
 from contextlib import AsyncExitStack
-from typing import Literal
+from typing import Any, Literal
 
 from ..._logging import logger
 from ...agent import Agent, ModelConfig, RealtimeAgent
 from ...middleware import MiddlewareBase, RAGMiddleware
-from ...permission import AdditionalWorkingDirectory
+from ...permission import AdditionalWorkingDirectory, PermissionReview
+from ...permission.reviewer import ChatPermissionReviewer
 from ...rag import KnowledgeBase
 from ...realtime import RealtimeModelBase
 from ...state import AgentState
@@ -24,9 +26,11 @@ from ..channel import ChannelBase, ChannelClients, ChatKind
 from ..message_bus import MessageBus
 from ..middleware import StateChangeMiddleware
 from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
-from ..storage import ChannelOrigin, SessionRecord, StorageBase
+from ..rag.knowledge_base_manager._base import _get_ready_knowledge
+from ..storage import ChannelOrigin, SessionRecord, StorageBase, TeamRecord
 from ..workspace_manager import WorkspaceManagerBase
 from ._access import ResourceAccessService
+from ._session_permissions import refresh_session_permissions
 from ._model import get_model
 from ._toolkit import get_toolkit
 
@@ -157,6 +161,11 @@ class RealtimeService:
         if session is None:
             raise RuntimeError(f"Session {session_id!r} no longer exists.")
 
+        team = await refresh_session_permissions(
+            self._storage,
+            user_id,
+            session,
+        )
         card = getattr(model, "card", None)
         uses_session_chat = (
             getattr(card, "delegation_backend", "none") == "session_chat"
@@ -192,7 +201,7 @@ class RealtimeService:
                 source="session",
             )
 
-        team_role = await self._resolve_team_role(user_id, session)
+        team_role = self._resolve_team_role(session, team)
         channel_origin = (
             session.origin
             if isinstance(session.origin, ChannelOrigin)
@@ -256,6 +265,7 @@ class RealtimeService:
             chat_kind,
         )
         delegation_agent_factory = None
+        chat_model = None
         if uses_session_chat:
             chat_config = session.config.chat_model_config
             if chat_config is None:
@@ -290,6 +300,40 @@ class RealtimeService:
 
             delegation_agent_factory = _create_delegation_agent
 
+        chat_reviewer = (
+            ChatPermissionReviewer(chat_model)
+            if chat_model is not None
+            else None
+        )
+        reviewer_lock = asyncio.Lock()
+
+        async def _review_permission(
+            request: dict[str, Any],
+        ) -> PermissionReview:
+            """Load once on demand, under the engine's review deadline."""
+            nonlocal chat_reviewer
+            async with reviewer_lock:
+                if chat_reviewer is None:
+                    current_session = await self._storage.get_session(
+                        user_id,
+                        agent_id,
+                        session_id,
+                    )
+                    chat_config = (
+                        current_session.config.chat_model_config
+                        if current_session is not None
+                        else None
+                    )
+                    if chat_config is None:
+                        raise ValueError("No chat model configured for review")
+                    review_model = await get_model(
+                        user_id,
+                        chat_config,
+                        self._access,
+                    )
+                    chat_reviewer = ChatPermissionReviewer(review_model)
+            return await chat_reviewer(request)
+
         return RealtimeAgent(
             name=agent_record.data.name,
             system_prompt=system_prompt,
@@ -297,6 +341,8 @@ class RealtimeService:
             toolkit=toolkit,
             state=session.state,
             delegation_agent_factory=delegation_agent_factory,
+            permission_reviewer=_review_permission,
+            workspace_instructions=workspace.get_instructions,
         )
 
     async def _build_delegation_middlewares(
@@ -338,7 +384,8 @@ class RealtimeService:
                     user_id,
                     knowledge_id,
                 )
-                knowledge = await self._knowledge_base_manager.get_knowledge(
+                knowledge = await _get_ready_knowledge(
+                    self._knowledge_base_manager,
                     record.user_id,
                     knowledge_id,
                 )
@@ -355,6 +402,7 @@ class RealtimeService:
             middlewares.append(
                 RAGMiddleware(
                     knowledge_bases=knowledges,
+                    existing_collections_only=True,
                     parameters=RAGMiddleware.Parameters(
                         **(config.parameters or {}),
                     ),
@@ -362,15 +410,14 @@ class RealtimeService:
             )
         return middlewares
 
-    async def _resolve_team_role(
-        self,
-        user_id: str,
+    @staticmethod
+    def _resolve_team_role(
         session: SessionRecord,
+        team: TeamRecord | None,
     ) -> Literal["leader", "worker"] | None:
         """Resolve the toolkit's team role from the current team record."""
         if session.team_id is None:
             return None
-        team = await self._storage.get_team(user_id, session.team_id)
         if team is None:
             logger.warning(
                 "Session %r points at missing team %r; assembling realtime "

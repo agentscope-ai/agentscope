@@ -6,10 +6,12 @@ whichever one parked, and spends the attempt budget. It decides from
 each step's :class:`~._state.SOPStepRunState` alone, never from how the
 step reached it.
 """
+from contextlib import ExitStack
 from itertools import zip_longest
 from typing import AsyncGenerator
 
-from ._schema import SOP
+from ._schema import SOP, SOPStep
+from ..state import AgentState
 from ._state import SOPPhase, SOPRunState
 from ..event import (
     AgentEvent,
@@ -112,6 +114,12 @@ class SOPEngine:
                 continue
             if record.phase is SOPPhase.FAILED:
                 return
+            # A parked reply may still need an interrupt to close it.
+            if not interrupting and record.attempts_exhausted(
+                step.max_attempts,
+            ):
+                record.phase = SOPPhase.FAILED
+                return
 
             while True:
                 # The answer goes to the step that parked; a fresh
@@ -125,15 +133,27 @@ class SOPEngine:
                         "attempt": len(record.verifications) + 1,
                     },
                 )
-                async for event in step.reply_stream(
-                    inputs if resuming else record.given,
-                    record,
-                ):
-                    yield event
+                with ExitStack() as scopes:
+                    if isinstance(step, SOPStep):
+                        source = AgentState(context=self.state.inputs)
+                        for actor in (step.executor, step.verifier):
+                            actor_state = getattr(actor, "state", None)
+                            if isinstance(actor_state, AgentState):
+                                scopes.enter_context(
+                                    actor_state.assignment_scope(
+                                        source,
+                                        f"sop:{self.state.id}",
+                                    ),
+                                )
+                    async for event in step.reply_stream(
+                        inputs if resuming else record.given,
+                        record,
+                    ):
+                        yield event
                 if (
                     not interrupting
                     and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
-                    and len(record.verifications) >= step.max_attempts
+                    and record.attempts_exhausted(step.max_attempts)
                 ):
                     # Settle the attempt before consumers can checkpoint it.
                     record.phase = SOPPhase.FAILED
@@ -174,5 +194,6 @@ class SOPEngine:
                     *(self.state.steps[index - 1].submission or []),
                     TextBlock(text="</handover>"),
                 ],
+                metadata={"authorization_source": "generated"},
             ),
         ]
