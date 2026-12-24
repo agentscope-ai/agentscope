@@ -898,6 +898,32 @@ class WordParserTest(IsolatedAsyncioTestCase):
                         ],
                     )
 
+    async def test_wide_rows_keep_all_cells_in_markdown(self) -> None:
+        """Keep data cells beyond a short or empty header."""
+        from docx import Document
+
+        for width, header in ((1, "| H |  |"), (0, "|  |  |")):
+            with self.subTest(header_width=width):
+                doc = Document()
+                table = doc.add_table(rows=2, cols=2)
+                table.cell(0, 0).text = "H"
+                table.cell(1, 0).text = "a"
+                table.cell(1, 1).text = "b"
+                row = table.rows[0]._tr  # pylint: disable=protected-access
+                for cell in row.tc_lst[width:]:
+                    row.remove(cell)
+
+                sections = await WordParser(separate_table=True).parse(
+                    _document_bytes(doc),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(
+                        f"{header}\n| --- | --- |\n| a | b |\n",
+                    ),
+                )
+
     async def test_table_cell_keeps_interior_blank_paragraphs(self) -> None:
         """A missing price must not shift the next price up a line."""
         from docx import Document
