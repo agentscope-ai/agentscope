@@ -16,6 +16,7 @@ from typing import (
 )
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     Field,
     PrivateAttr,
@@ -274,6 +275,20 @@ class ToolApproval(BaseModel):
     """Dispatched metadata contract. An empty schema accepts any metadata."""
 
 
+def _structured_field_schema_name(name: str, field: Any) -> str:
+    """Return the property name Pydantic emits for a field in its schema."""
+    alias = field.validation_alias
+    if isinstance(alias, str):
+        return alias
+    if isinstance(alias, AliasChoices):
+        for path in alias.convert_to_aliases():
+            if len(path) == 1 and isinstance(path[0], str):
+                return path[0]
+    if alias is None and isinstance(field.alias, str):
+        return field.alias
+    return name
+
+
 def _collect_structured_aliases(
     model: Type[BaseModel],
     schema_path: str = "",
@@ -290,7 +305,7 @@ def _collect_structured_aliases(
         return aliases
     seen = seen | {model}
     for name, field in model.model_fields.items():
-        alias = field.alias if isinstance(field.alias, str) else name
+        alias = _structured_field_schema_name(name, field)
         schema_child = f"{schema_path}.{alias}" if schema_path else alias
         output_child = f"{output_path}.{name}" if output_path else name
         if alias != name:

@@ -4,7 +4,7 @@ from copy import deepcopy
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
@@ -35,9 +35,10 @@ class WeatherReportWithUnit(BaseModel):
 
 
 class WeatherStation(BaseModel):
-    """A nested model whose field is exposed by an alias."""
+    """A nested model whose fields are exposed by aliases."""
 
     station_id: str = Field(alias="stationId")
+    sensor_code: str = Field(validation_alias="sensorCode")
 
 
 class WeatherReading(BaseModel):
@@ -50,6 +51,9 @@ class AliasedWeatherReport(BaseModel):
     """The structured output schema whose fields are exposed by aliases."""
 
     city_name: str = Field(alias="cityName")
+    region_code: str = Field(
+        validation_alias=AliasChoices("regionCode", "region"),
+    )
     station: WeatherStation
     readings: list[WeatherReading]
 
@@ -702,7 +706,9 @@ class AgentStructuredOutputTest(IsolatedAsyncioTestCase):
                             name="GenerateStructuredOutput",
                             input=(
                                 '{"cityName": "Hangzhou", '
-                                '"station": {"stationId": "HZ-01"}, '
+                                '"regionCode": "ZJ", '
+                                '"station": {"stationId": "HZ-01", '
+                                '"sensorCode": "S-9"}, '
                                 '"readings": [{"sensorId": "s1"}]}'
                             ),
                         ),
@@ -741,7 +747,8 @@ class AgentStructuredOutputTest(IsolatedAsyncioTestCase):
             res.structured_output,
             {
                 "city_name": "Hangzhou",
-                "station": {"station_id": "HZ-01"},
+                "region_code": "ZJ",
+                "station": {"station_id": "HZ-01", "sensor_code": "S-9"},
                 "readings": [{"sensor_id": "s1"}],
             },
         )
@@ -749,7 +756,9 @@ class AgentStructuredOutputTest(IsolatedAsyncioTestCase):
             restored_state.reply_context.structured_field_aliases,
             {
                 "cityName": "city_name",
+                "regionCode": "region_code",
                 "station.stationId": "station.station_id",
+                "station.sensorCode": "station.sensor_code",
                 "readings[].sensorId": "readings[].sensor_id",
             },
         )
