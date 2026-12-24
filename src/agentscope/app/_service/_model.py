@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Model service: builds a ChatModelBase from stored credential + config."""
+import asyncio
 from typing import Type
 
 from fastapi import HTTPException, status
@@ -129,7 +130,7 @@ async def validate_chat_model_config(
             detail=str(exc),
         ) from exc
 
-    card = _find_model_card(model_cls, config.model)
+    card = await asyncio.to_thread(_find_model_card, model_cls, config.model)
     try:
         _chat_parameters(model_cls, card, config)
     except ValueError as exc:
@@ -184,7 +185,7 @@ async def get_model(
     credential = CredentialFactory.from_dict(credential_record.data)
     model_cls = _resolve_chat_model_class(credential, config)
 
-    card = _find_model_card(model_cls, config.model)
+    card = await asyncio.to_thread(_find_model_card, model_cls, config.model)
     parameters, continuation = _chat_parameters(model_cls, card, config)
     model = model_cls(
         credential=credential,

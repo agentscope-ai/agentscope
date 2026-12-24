@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Unit tests for :func:`get_model` — the chat model factory."""
+from threading import get_ident
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -599,6 +600,24 @@ def _chat_config(parameters: dict, **kwargs: object) -> ChatModelConfig:
 
 class ValidateChatModelConfigTest(IsolatedAsyncioTestCase):
     """Write-time validation of chat model parameters."""
+
+    async def test_card_lookup_runs_off_event_loop(self) -> None:
+        """Both session validation and model construction offload card I/O."""
+        loop_thread = get_ident()
+        on_loop = []
+
+        def list_models() -> list[ModelCard]:
+            on_loop.append(get_ident() == loop_thread)
+            return []
+
+        config = _chat_config({})
+        access = _chat_access()
+        with patch.object(DeepSeekChatModel, "list_models", list_models):
+            await validate_chat_model_config("user-1", config, access)
+            model = await get_model("user-1", config, access)
+            self.addAsyncCleanup(model.client.close)
+
+        self.assertEqual(on_loop, [False, False])
 
     async def test_valid_parameters_pass(self) -> None:
         """In-range parameters are accepted without building a model."""
