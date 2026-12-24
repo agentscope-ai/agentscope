@@ -687,6 +687,102 @@ class TestDashScopeFormatter(IsolatedAsyncioTestCase):
             res,
         )
 
+    async def test_chat_formatter_parallel_tool_results_keep_media_after_tools(
+        self,
+    ) -> None:
+        """Keep sibling tool results adjacent when one returns an image."""
+        fmt = DashScopeChatFormatter()
+        calls = [
+            ToolCallBlock(id="shot", name="screenshot", input="{}"),
+            ToolCallBlock(id="title", name="get_title", input="{}"),
+        ]
+        screenshot = ToolResultBlock(
+            id="shot",
+            name="screenshot",
+            output=[
+                TextBlock(text="Screenshot taken."),
+                DataBlock(
+                    id=_FIXED_ID,
+                    source=URLSource(
+                        url=self.image_url,
+                        media_type="image/png",
+                    ),
+                ),
+            ],
+            state=ToolResultState.SUCCESS,
+        )
+        title = ToolResultBlock(
+            id="title",
+            name="get_title",
+            output="Example Domain",
+            state=ToolResultState.SUCCESS,
+        )
+        expected = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": "{}"},
+                    }
+                    for call in calls
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "shot",
+                "content": (
+                    "Screenshot taken.\n"
+                    "<system-reminder>A(n) image file is returned and will "
+                    "be presented to you with the identifier "
+                    f"[{_FIXED_ID}].</system-reminder>"
+                ),
+                "name": "screenshot",
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "title",
+                "content": "Example Domain",
+                "name": "get_title",
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "<system-reminder>The multimodal data "
+                        "and their identifiers are listed as follows:",
+                    },
+                    {
+                        "type": "text",
+                        "text": f"- {_FIXED_ID} (image file): ",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": self.image_url},
+                    },
+                    {"type": "text", "text": "</system-reminder>"},
+                ],
+            },
+        ]
+
+        for case, groups in (
+            ("same message", [[screenshot, title]]),
+            ("split messages", [[screenshot], [title]]),
+            (
+                "ignored thinking between results",
+                [[screenshot, ThinkingBlock(thinking="draft"), title]],
+            ),
+        ):
+            with self.subTest(case=case):
+                messages = [
+                    AssistantMsg(name="assistant", content=blocks)
+                    for blocks in [calls, *groups]
+                ]
+                self.assertEqual(expected, await fmt.format(messages))
+
     async def test_chat_formatter_thinking_dropped_without_flag(self) -> None:
         """ThinkingBlock is silently dropped when application/x-thinking is
         absent from input_types."""

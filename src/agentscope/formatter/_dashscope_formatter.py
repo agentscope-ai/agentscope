@@ -295,6 +295,14 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         formatted_msgs: list[dict] = []
+        pending_media: list[dict] = []
+
+        def append_non_tool_message(message: dict) -> None:
+            """Flush promoted tool media before the next visible message."""
+            formatted_msgs.extend(pending_media)
+            pending_media.clear()
+            formatted_msgs.append(message)
+
         i = 0
         while i < len(msgs):
             msg = msgs[i]
@@ -302,14 +310,7 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
             tool_calls = []
             thinking_parts: list[str] = []
 
-            # Hold the promoted media until this turn's tool messages are out.
-            pending_media: list[dict] = []
-
             for block in msg.get_content_blocks():
-                if pending_media and not isinstance(block, ToolResultBlock):
-                    formatted_msgs.extend(pending_media)
-                    pending_media = []
-
                 if isinstance(block, TextBlock):
                     content_blocks.append({"type": "text", "text": block.text})
 
@@ -332,13 +333,13 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                             msg_openai["reasoning_content"] = "\n".join(
                                 thinking_parts,
                             )
-                        formatted_msgs.append(msg_openai)
+                        append_non_tool_message(msg_openai)
                         content_blocks = []
                         tool_calls = []
                         thinking_parts = []
 
                     if isinstance(block.hint, str):
-                        formatted_msgs.append(
+                        append_non_tool_message(
                             {
                                 "role": "user",
                                 "content": [
@@ -362,7 +363,7 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                                 if formatted_sub:
                                     hint_parts.append(formatted_sub)
                         if hint_parts:
-                            formatted_msgs.append(
+                            append_non_tool_message(
                                 {"role": "user", "content": hint_parts},
                             )
 
@@ -394,7 +395,7 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                             msg_flush["reasoning_content"] = "\n".join(
                                 thinking_parts,
                             )
-                        formatted_msgs.append(msg_flush)
+                        append_non_tool_message(msg_flush)
                         content_blocks = []
                         tool_calls = []
                         thinking_parts = []
@@ -442,8 +443,6 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                         type(block),
                     )
 
-            formatted_msgs.extend(pending_media)
-
             msg_dashscope: dict[str, Any] = {
                 "role": msg.role,
                 "content": content_blocks or None,
@@ -460,10 +459,11 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                 or msg_dashscope.get("tool_calls")
                 or msg_dashscope.get("reasoning_content")
             ):
-                formatted_msgs.append(msg_dashscope)
+                append_non_tool_message(msg_dashscope)
 
             i += 1
 
+        formatted_msgs.extend(pending_media)
         return formatted_msgs
 
 
