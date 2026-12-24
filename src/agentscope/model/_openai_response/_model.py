@@ -7,7 +7,12 @@ from typing import Literal, Any, AsyncGenerator, List, TYPE_CHECKING, Type
 from pydantic import BaseModel, Field
 
 from . import _oauth
-from .._utils import _StreamAccumulator
+from .._utils import (
+    _openai_provider,
+    _response_model,
+    _sdk_model_name,
+    _StreamAccumulator,
+)
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import (
@@ -235,6 +240,8 @@ class OpenAIResponseModel(ChatModelBase):
     that expose chain-of-thought reasoning (e.g. ``o3``, ``o4-mini``).
     """
 
+    _provider = "openai"
+
     class Parameters(BaseModel):
         """The parameters for the OpenAI Response API model."""
 
@@ -364,6 +371,8 @@ class OpenAIResponseModel(ChatModelBase):
                 base_url=credential.base_url,
                 **self.client_kwargs,
             )
+            if self._provider == "openai":
+                self._provider = _openai_provider(str(self.client.base_url))
 
     def _should_skip_continuation(self, kwargs: dict) -> bool:
         """Avoid replaying history into a server-managed conversation."""
@@ -412,6 +421,10 @@ class OpenAIResponseModel(ChatModelBase):
             )
             return normalized
         return error
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs)
 
     async def _call_api(
         self,
@@ -656,6 +669,7 @@ class OpenAIResponseModel(ChatModelBase):
                     )
 
                 delta_res = ChatResponse(
+                    response_model=_response_model(snapshot),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -813,7 +827,7 @@ class OpenAIResponseModel(ChatModelBase):
                                     )
 
                 # A terminal event may carry only the response id.
-                if delta_res.content or finished:
+                if delta_res.content or delta_res.response_model or finished:
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
@@ -936,6 +950,7 @@ class OpenAIResponseModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(response),
             "finished_reason": finish_reason,
             "content": content_blocks,
             "is_last": True,

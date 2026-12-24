@@ -2008,6 +2008,11 @@ class Agent:
         usage = completed_response.usage
         yield ModelCallEndEvent(
             reply_id=self.state.reply_id,
+            model_name=(
+                None
+                if completed_response.has_mixed_model_usage
+                else completed_response.model_name
+            ),
             input_tokens=usage.input_tokens if usage else 0,
             output_tokens=usage.output_tokens if usage else 0,
             cache_input_tokens=(usage.cache_input_tokens or 0) if usage else 0,

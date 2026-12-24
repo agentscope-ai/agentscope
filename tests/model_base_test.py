@@ -120,7 +120,76 @@ def _expected(
         "usage": usage,
         "finished_reason": finished_reason,
         "metadata": {},
+        "model_name": "mock-model",
+        "provider": None,
+        "response_model": None,
     }
+
+
+class ModelIdentityTest(IsolatedAsyncioTestCase):
+    """Attribute responses without leaking state between requests."""
+
+    async def test_unknown_adapter_uses_configured_name(self) -> None:
+        """Do not assume arbitrary SDK options override the model."""
+        model = MockModel(mock_chat_responses=[ChatResponse([], True)])
+        result = await model([], model="ignored", extra_body={"model": "x"})
+        self.assertEqual(result.model_name, "mock-model")
+
+    async def test_cached_tool_arguments(self) -> None:
+        """Repair a tool call without modifying the adapter's snapshot."""
+        raw = '{"city":"Beijing"'
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                cached = ChatResponse(
+                    [ToolCallBlock(id="t", name="lookup", input=raw)],
+                    True,
+                )
+                model = MockModel()
+                model.set_responses([[cached] if stream else cached])
+                result = await model([])
+                if stream:
+                    result = [chunk async for chunk in result][-1]
+                self.assertEqual(
+                    (
+                        cached.content[0].input,
+                        json.loads(result.content[0].input),
+                    ),
+                    (raw, {"city": "Beijing"}),
+                )
+
+    async def test_shared_response(self) -> None:
+        """Keep model names local to each call for a cached response."""
+        shared = ChatResponse([], True)
+        model = MockModel(mock_chat_responses=[shared])
+        other = MockModel(model="other", mock_chat_responses=[shared])
+        first = await model([])
+        second = await other([])
+        self.assertEqual(
+            (first.model_name, second.model_name, shared.model_name),
+            ("mock-model", "other", None),
+        )
+
+    async def test_stream_identity(self) -> None:
+        """Honor adapter overrides for explicit and accumulated finals."""
+        model = MockModel()
+        for tail in ([], [ChatResponse([], True)]):
+            carrier = ChatResponse(
+                [],
+                False,
+                model_name="alias",
+                provider="custom",
+                response_model="revision",
+            )
+            delta = ChatResponse([TextBlock(text="ok")], False)
+            model.set_responses([[carrier, delta, *tail]])
+            stream = await model([])
+            self.assertEqual(
+                [
+                    (c.model_name, c.provider, c.response_model)
+                    async for c in stream
+                ],
+                [("alias", "custom", "revision")] * 2,
+            )
 
 
 class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
@@ -128,8 +197,8 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
 
     Covers the four scenarios that ``__call__`` must handle:
 
-    1. Non-stream success — the underlying ``ChatResponse`` is returned
-       verbatim.
+    1. Non-stream success — the response retains its original content
+       and receives the identity of the model that produced it.
     2. Non-stream ``CancelledError`` raised from inside ``_call_api`` —
        converted to a ``ChatResponse`` with
        ``finished_reason=INTERRUPTED``.
@@ -151,8 +220,7 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
     # 1) non-stream success
     # ------------------------------------------------------------------
     async def test_non_stream_success(self) -> None:
-        """Non-stream ``_call_api`` returns a ``ChatResponse``; the base
-        class must return it unchanged."""
+        """Preserve the model content while attaching the request name."""
         response = ChatResponse(
             content=[TextBlock(text="hello", id="t1")],
             is_last=True,

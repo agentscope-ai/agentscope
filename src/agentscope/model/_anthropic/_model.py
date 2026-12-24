@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _response_model, _sdk_model_name
 from ..._utils._common import _generate_id
 from ...credential import AnthropicCredential
 from ...exception import (
@@ -117,7 +118,7 @@ def _paused_content(
 class AnthropicChatModel(ChatModelBase):
     """The Anthropic chat model."""
 
-    _content_block_provider = "anthropic"
+    _provider = "anthropic"
 
     type: Literal["anthropic_chat"] = "anthropic_chat"
     """The type of the chat model."""
@@ -340,6 +341,10 @@ class AnthropicChatModel(ChatModelBase):
             return {"effort": self.parameters.reasoning_effort}
         return None
 
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs)
+
     async def _call_api(
         self,
         model_name: str,
@@ -448,8 +453,8 @@ class AnthropicChatModel(ChatModelBase):
         if reason == "refusal":
             return FinishedReason.CONTENT_FILTER
         error = ModelGenerationError(
-            f"{self._content_block_provider} generation stopped: {reason}.",
-            provider=self._content_block_provider,
+            f"{self._provider} generation stopped: {reason}.",
+            provider=self._provider,
             reason=reason,
             request_id=request_id,
             fallback_allowed=reason != "pause_turn",
@@ -489,10 +494,9 @@ class AnthropicChatModel(ChatModelBase):
             stop_details = getattr(response, "stop_details", None)
             explanation = getattr(stop_details, "explanation", None)
             raise ContentBlockedError(
-                explanation
-                or f"{self._content_block_provider} refused the response.",
+                explanation or f"{self._provider} refused the response.",
                 phase=ContentBlockedPhase.OUTPUT,
-                provider=self._content_block_provider,
+                provider=self._provider,
                 original_code="refusal",
                 request_id=getattr(response, "id", None),
             )
@@ -559,6 +563,7 @@ class AnthropicChatModel(ChatModelBase):
             usage = _build_chat_usage(response.usage, start_datetime)
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(response),
             "content": content_blocks,
             "is_last": True,
             "usage": usage,
@@ -620,6 +625,7 @@ class AnthropicChatModel(ChatModelBase):
 
                 if event.type == "message_start":
                     message = event.message
+                    delta_res.response_model = _response_model(message)
 
                     # Update the response ID if exists
                     upstream_id = getattr(message, "id", None)
@@ -748,10 +754,9 @@ class AnthropicChatModel(ChatModelBase):
                         )
                         raise ContentBlockedError(
                             explanation
-                            or f"{self._content_block_provider} refused "
-                            f"the response.",
+                            or f"{self._provider} refused the response.",
                             phase=ContentBlockedPhase.OUTPUT,
-                            provider=self._content_block_provider,
+                            provider=self._provider,
                             original_code="refusal",
                             request_id=response_id,
                             partial_output=has_output,
@@ -831,6 +836,7 @@ class AnthropicChatModel(ChatModelBase):
                 if (
                     delta_res.content
                     or delta_res.usage
+                    or delta_res.response_model
                     or delta_res.finished_reason != FinishedReason.COMPLETED
                     or emit_id_only
                 ):

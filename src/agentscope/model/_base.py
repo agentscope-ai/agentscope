@@ -7,7 +7,7 @@ from abc import abstractmethod
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from contextvars import ContextVar
-from copy import deepcopy
+from copy import copy, deepcopy
 from pathlib import Path
 from typing import Type, Any, AsyncGenerator
 
@@ -128,7 +128,8 @@ def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
     ):
         # Keep incomplete calls verbatim for diagnostics.
         return response
-    for block in response.content:
+    original = response.content
+    for index, block in enumerate(original):
         if not isinstance(block, ToolCallBlock):
             continue
 
@@ -143,7 +144,11 @@ def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
             parsed = _json_loads_with_repair(block.input)
         except ToolJSONDecodeError:
             continue
-        block.input = json.dumps(parsed, ensure_ascii=False)
+        if response.content is original:
+            response.content = original.copy()
+        response.content[index] = block.model_copy(
+            update={"input": json.dumps(parsed, ensure_ascii=False)},
+        )
 
     return response
 
@@ -163,6 +168,9 @@ class ChatModelBase:
 
     model: str
     """The model name."""
+
+    _provider: str | None = None
+    """Provider identifier used for response attribution."""
 
     stream: bool
     """The enable stream output for the LLM output."""
@@ -415,14 +423,21 @@ class ChatModelBase:
                     if not chunk.content:
                         return
                     first_block_id = first_block_id or chunk.content[0].id
-                    for block in chunk.content:
+                    original = chunk.content
+                    for index, block in enumerate(original):
                         if not isinstance(block, TextBlock):
                             continue
                         first_text_id = first_text_id or block.id
+                        update: dict[str, str | bool]
                         if last_text and block.id == first_block_id:
-                            block.id = last_text.id
+                            update = {"id": last_text.id}
                         elif block.id == first_text_id:
-                            block.continues_text = True
+                            update = {"continues_text": True}
+                        else:
+                            continue
+                        if chunk.content is original:
+                            chunk.content = original.copy()
+                        chunk.content[index] = block.model_copy(update=update)
 
                 partial = None
                 try:
@@ -468,8 +483,11 @@ class ChatModelBase:
                     part = partial.build()
                     if part.finished_reason != FinishedReason.CONTENT_FILTER:
                         part.finished_reason = FinishedReason.LENGTH
-                    align(part)
-                    _append_continuation(combined, part)
+                    if part.content or part.usage:
+                        align(part)
+                        _append_continuation(combined, part)
+                    else:
+                        combined.finished_reason = part.finished_reason
                     yield combined
                     return
 
@@ -533,6 +551,15 @@ class ChatModelBase:
         async with aclosing(stream):
             return await anext(stream)
 
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Return the name sent to the provider.
+
+        Adapters that accept model overrides should resolve them using
+        the same precedence as their SDK request parameters.
+        """
+        del kwargs
+        return self.model
+
     async def _call_with_retries(
         self,
         messages: list[Msg],
@@ -561,6 +588,9 @@ class ChatModelBase:
                 Additional keyword arguments passed to the underlying API.
         """
 
+        configured_model = self.model
+        model_name = self._request_model_name(kwargs)
+        provider = self._provider
         retryable = self._get_retryable_exceptions()
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -568,7 +598,7 @@ class ChatModelBase:
                 if attempt:
                     await asyncio.sleep(self.retry_delay)
                 res = await self._call_api(
-                    self.model,
+                    configured_model,
                     messages=messages,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -579,6 +609,8 @@ class ChatModelBase:
                 return ChatResponse(
                     content=[],
                     is_last=True,
+                    model_name=model_name,
+                    provider=provider,
                     finished_reason=FinishedReason.INTERRUPTED,
                 )
 
@@ -618,6 +650,10 @@ class ChatModelBase:
         # Consume the model calling result
         # =====================================================================
         if isinstance(res, ChatResponse):
+            # Adapters may reuse a cached response across requests.
+            res = copy(res)
+            res.model_name = res.model_name or model_name
+            res.provider = res.provider or provider
             return _repair_tool_call_arguments(res)
 
         async def _stream() -> AsyncGenerator[ChatResponse, None]:
@@ -625,10 +661,13 @@ class ChatModelBase:
             # For backward compatibility
             yield_acc_res = True
             acc_res = _accumulator or _StreamAccumulator()
+            acc_res.model_name = model_name
+            acc_res.provider = provider
             emitted = False
             try:
                 async for chunk in res:
-                    if not chunk.is_last:
+                    is_last = chunk.is_last
+                    if not is_last:
                         acc_res.append_chat_response(chunk)
                         acc_res.id = chunk.id
                         # Empty-content deltas are "carrier" chunks used
@@ -641,9 +680,17 @@ class ChatModelBase:
                         # deltas.
                         if not chunk.content:
                             continue
-                    else:
+                    chunk = copy(chunk)
+                    if is_last:
                         yield_acc_res = False
                         _repair_tool_call_arguments(chunk)
+                    chunk.model_name = (
+                        chunk.get("model_name") or acc_res.model_name
+                    )
+                    chunk.provider = chunk.get("provider") or acc_res.provider
+                    chunk.response_model = (
+                        chunk.get("response_model") or acc_res.response_model
+                    )
                     emitted = True
                     yield chunk
             except asyncio.CancelledError:

@@ -113,6 +113,8 @@ class _Reply:
     """The agent's reply this response belongs to, as seen in events and
     context. A reply spans every response up to the next user turn, so
     one that calls tools has several responses."""
+    model_name: str
+    """Snapshot of the model name when this response started."""
     text_block_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     audio_block_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     text_started: bool = False
@@ -1375,7 +1377,11 @@ class RealtimeAgent:
         if current is not None:
             return current
         reply_id = f"live:{role}:{uuid.uuid4().hex}"
-        reply = _Reply(item_id=reply_id, reply_id=reply_id)
+        reply = _Reply(
+            item_id=reply_id,
+            reply_id=reply_id,
+            model_name=self.model.model,
+        )
         self._live_replies[role] = reply
         self._live_message_ids.add(reply_id)
         self._emit(
@@ -1390,7 +1396,7 @@ class RealtimeAgent:
             self._emit(
                 ModelCallStartEvent(
                     reply_id=reply_id,
-                    model_name=self.model.model,
+                    model_name=reply.model_name,
                 ),
             )
         return reply
@@ -1552,6 +1558,7 @@ class RealtimeAgent:
             self._emit(
                 ModelCallEndEvent(
                     reply_id=reply.reply_id,
+                    model_name=reply.model_name,
                     input_tokens=0,
                     output_tokens=0,
                 ),
@@ -2659,14 +2666,18 @@ class RealtimeAgent:
                     name=self.name,
                 ),
             )
-        self._reply = _Reply(item_id=item_id, reply_id=self._reply_id)
+        self._reply = _Reply(
+            item_id=item_id,
+            reply_id=self._reply_id,
+            model_name=self.model.model,
+        )
         self._reply_item_ids.add(item_id)
         if work := self._background_tools.get(self._reply_id):
             work.model_done = False
         self._emit(
             ModelCallStartEvent(
                 reply_id=self._reply_id,
-                model_name=self.model.model,
+                model_name=self._reply.model_name,
             ),
         )
         return self._reply
@@ -2717,6 +2728,7 @@ class RealtimeAgent:
         self._emit(
             ModelCallEndEvent(
                 reply_id=reply.reply_id,
+                model_name=reply.model_name,
                 input_tokens=self._metrics.input_tokens,
                 output_tokens=self._metrics.output_tokens,
             ),

@@ -14,6 +14,7 @@ from utils import MockModel
 from agentscope.agent import Agent, ModelConfig
 from agentscope.event import (
     ModelCallEndEvent,
+    ModelCallStartEvent,
     ReplyEndEvent,
     TextBlockDeltaEvent,
     ToolCallEndEvent,
@@ -228,7 +229,8 @@ class CompletionTest(IsolatedAsyncioTestCase):
     @staticmethod
     def _recovery_agent() -> tuple[Agent, MockModel, MockModel]:
         """Allow one retry per model and one fallback."""
-        primary, backup = MockModel(), MockModel()
+        primary = MockModel(model="primary")
+        backup = MockModel(model="backup")
         agent = Agent(
             name="test",
             system_prompt="",
@@ -256,10 +258,12 @@ class CompletionTest(IsolatedAsyncioTestCase):
             usage=ChatUsage(input_tokens=11, output_tokens=7, time=0.1),
         )
         expected = deepcopy(response)
+        expected.model_name = "backup"
         backup.set_responses([response])
         stream = await agent._call_model(messages=[], tools=[])
         assert not isinstance(stream, ChatResponse)
         delta = await anext(stream)
+        self.assertEqual(delta.model_name, "backup")
         self.assertEqual(
             (delta.is_last, delta.usage, delta.content, delta.metadata),
             (False, None, expected.content, expected.metadata),
@@ -283,7 +287,8 @@ class CompletionTest(IsolatedAsyncioTestCase):
             calls.append("lookup")
             yield ToolChunk(content=[TextBlock(text="found")])
 
-        primary, backup = MockModel(), MockModel()
+        primary = MockModel(model="primary")
+        backup = MockModel(model="backup")
         failure = ModelGenerationError(
             "Failed",
             provider="mock",
@@ -310,7 +315,7 @@ class CompletionTest(IsolatedAsyncioTestCase):
             (type(e), e.tool_call_id) for e in events if isinstance(e, kinds)
         ]
         tokens = [
-            (e.input_tokens, e.output_tokens)
+            (e.model_name, e.input_tokens, e.output_tokens)
             for e in events
             if isinstance(e, ModelCallEndEvent)
         ]
@@ -326,7 +331,7 @@ class CompletionTest(IsolatedAsyncioTestCase):
                 (2, 1),
                 ["lookup"],
                 [(kind, "t") for kind in kinds],
-                [(11, 7), (0, 0)],
+                [("backup", 11, 7), ("primary", 0, 0)],
                 Usage(input_tokens=11, output_tokens=7),
             ),
         )
@@ -433,6 +438,40 @@ class CompletionTest(IsolatedAsyncioTestCase):
                 (FinishedReason.INTERRUPTED, True, 2, 0),
             )
 
+    async def test_middleware_model_identity(self) -> None:
+        """Attribute the result to the model selected by on_model_call."""
+        routed = MockModel(model="routed")
+        routed.set_responses(
+            [ChatResponse(content=[TextBlock(text="ok")], is_last=True)],
+        )
+
+        class Route(MiddlewareBase):
+            """Switch models after the start event."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable,
+            ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+                """Forward this attempt to the routed model."""
+                return await next_handler(current_model=routed)
+
+        agent = Agent(
+            name="test",
+            system_prompt="",
+            model=MockModel(model="primary"),
+            middlewares=[Route()],
+        )
+        self.assertEqual(
+            [
+                (type(e), e.model_name)
+                async for e in agent.reply_stream(UserMsg("u", "hi"))
+                if isinstance(e, (ModelCallStartEvent, ModelCallEndEvent))
+            ],
+            [(ModelCallStartEvent, "primary"), (ModelCallEndEvent, "routed")],
+        )
+
     async def test_stream_generation_recovery(self) -> None:
         """Share the attempt budget across setup and first-chunk failures."""
         error = ModelGenerationError(
@@ -451,6 +490,7 @@ class CompletionTest(IsolatedAsyncioTestCase):
         whole = ChatResponse(content=delta.content, is_last=True)
         for attempts, backup, counts in (
             ([[carrier, error], [delta]], [], (2, 0)),
+            ([switch], [whole], (1, 1)),
             ([[error], error], [[error], [delta]], (2, 2)),
             ([error, [error]], [whole], (2, 1)),
             ([[switch]], [whole], (1, 1)),
@@ -463,6 +503,18 @@ class CompletionTest(IsolatedAsyncioTestCase):
                     event
                     async for event in agent.reply_stream(UserMsg("u", "hi"))
                 ]
+                kinds = (ModelCallStartEvent, ModelCallEndEvent)
+                self.assertEqual(
+                    [
+                        (type(e), e.model_name)
+                        for e in events
+                        if isinstance(e, kinds)
+                    ],
+                    [
+                        (ModelCallStartEvent, "primary"),
+                        (ModelCallEndEvent, "backup" if backup else "primary"),
+                    ],
+                )
                 self.assertEqual(
                     (
                         (primary.cnt, fallback.cnt),
@@ -498,7 +550,11 @@ class CompletionTest(IsolatedAsyncioTestCase):
                 partial_output=partial,
             )
             agent, primary, backup = self._recovery_agent()
-            delta = ChatResponse(content=chunks, is_last=False)
+            delta = ChatResponse(
+                content=chunks,
+                is_last=False,
+                model_name="primary",
+            )
             primary.set_responses([[delta, error]])
             with self.subTest(reason=reason, partial=partial, chunks=chunks):
                 stream = await agent._call_model(messages=[], tools=[])
@@ -546,7 +602,11 @@ class CompletionTest(IsolatedAsyncioTestCase):
 
     async def test_generation_recovery(self) -> None:
         """Respect both recovery permissions and already delivered output."""
-        success = ChatResponse(content=[], is_last=True)
+        success = ChatResponse(
+            content=[],
+            is_last=True,
+            model_name="mock-model",
+        )
         for retry, fallback, partial, counts in (
             (True, True, False, (2, 1)),
             (True, False, False, (2, 0)),
