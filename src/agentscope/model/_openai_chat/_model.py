@@ -202,8 +202,6 @@ class OpenAIChatModel(ChatModelBase):
             raise_on_refusal=raise_on_refusal,
         )
         self.formatter = formatter or OpenAIChatFormatter()
-        if self._provider == "openai" and credential.base_url:
-            self._provider = _openai_provider(credential.base_url)
         self.client_kwargs = client_kwargs or {}
         self.extra_body = dict(extra_body) if extra_body is not None else None
 
@@ -215,6 +213,8 @@ class OpenAIChatModel(ChatModelBase):
             base_url=self.credential.base_url,
             **self.client_kwargs,
         )
+        if self._provider == "openai":
+            self._provider = _openai_provider(str(self.client.base_url))
 
     @classmethod
     def _get_retryable_exceptions(cls) -> tuple[Type[Exception], ...]:

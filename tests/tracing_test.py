@@ -2,6 +2,7 @@
 """Unit tests for the tracing module using an in-memory OTel exporter."""
 import asyncio
 import json
+import os
 import sys
 from typing import Any
 from unittest import TestCase
@@ -339,6 +340,39 @@ class TracingExtractorTest(TestCase):
         )
 
         self.assertEqual(_get_provider_name(model), "minimax")
+
+    @patch.dict(os.environ, OPENAI_BASE_URL="https://api.deepseek.com/v1")
+    def test_openai_endpoint_provider(self) -> None:
+        """Resolve providers using the same endpoint precedence as the SDK."""
+
+        class CustomChatModel(OpenAIChatModel):
+            """A compatible adapter with an explicit provider."""
+
+            _provider = "custom"
+
+        for adapter in (OpenAIChatModel, OpenAIResponseModel, CustomChatModel):
+            for url, host, provider in (
+                (None, "api.deepseek.com", "deepseek"),
+                ("https://api.minimax.io/v1", "api.minimax.io", "minimax"),
+            ):
+                with self.subTest(adapter=adapter.__name__, url=url):
+                    model = adapter(
+                        credential=OpenAICredential(
+                            api_key="test",
+                            base_url=url,
+                        ),
+                        model="test",
+                    )
+                    expected = (
+                        "custom" if adapter is CustomChatModel else provider
+                    )
+                    self.assertEqual(
+                        (
+                            model.client.base_url.host,
+                            _get_provider_name(model),
+                        ),
+                        (host, expected),
+                    )
 
     def test_minimax_provider_name_from_openai_base_url(self) -> None:
         """MiniMax OpenAI-compatible endpoints map to MiniMax with host
@@ -968,34 +1002,47 @@ class TracingTest(IsolatedAsyncioTestCase):
         """A downstream handler may replace the requested model."""
         original = OpenAIChatModel(
             model="original",
-            credential=OpenAICredential(api_key="test"),
+            credential=OpenAICredential(
+                api_key="test",
+                base_url="https://api.openai.com/v1",
+            ),
         )
         response = _make_text_response("ok")
         response.response_model = "routed-v1"
-        response.provider = "anthropic"
-        routed = MockModel(model="routed")
-        for stream in (False, True):
-            self.exporter.clear()
-            routed.set_responses([[response]] if stream else [response])
-            result = await TracingMiddleware().on_model_call(
-                self.agent,
-                {"current_model": original},
-                lambda **_: routed([]),
-            )
-            if stream:
-                async for _ in result:
-                    pass
-            (span,) = self._spans_by_name("chat")
-            self.assertEqual(
-                (
-                    span.name,
-                    span.attributes.get("gen_ai.request.model"),
-                    span.attributes.get("gen_ai.response.model"),
-                    span.attributes.get("gen_ai.provider.name"),
-                    span.attributes.get("gen_ai.usage.input_tokens"),
-                ),
-                ("chat routed", "routed", "routed-v1", "anthropic", 15),
-            )
+        routed = MockModel()
+        for name, provider, expected in (
+            ("routed", "anthropic", "anthropic"),
+            ("custom-route", None, "unknown"),
+            ("original", None, "openai"),
+        ):
+            response.provider = provider
+            routed.model = name
+            for stream in (False, True):
+                with self.subTest(name=name, stream=stream):
+                    self.exporter.clear()
+                    routed.set_responses(
+                        [[response]] if stream else [response],
+                    )
+                    result = await TracingMiddleware().on_model_call(
+                        self.agent,
+                        {"current_model": original},
+                        lambda **_: routed([]),
+                    )
+                    if stream:
+                        async for _ in result:
+                            pass
+                    (span,) = self._spans_by_name("chat")
+                    attrs = span.attributes
+                    self.assertEqual(
+                        (
+                            span.name,
+                            attrs.get("gen_ai.request.model"),
+                            attrs.get("gen_ai.response.model"),
+                            attrs.get("gen_ai.provider.name"),
+                            attrs.get("gen_ai.usage.input_tokens"),
+                        ),
+                        (f"chat {name}", name, "routed-v1", expected, 15),
+                    )
 
     async def test_continuation_usage_attribution(self) -> None:
         """Do not charge a single model for a mixed logical call."""

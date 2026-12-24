@@ -365,14 +365,14 @@ class OpenAIResponseModel(ChatModelBase):
             self.allow_agent_recovery = False
             self.client = _oauth.client_for(credential, self.client_kwargs)
         else:
-            if self._provider == "openai" and credential.base_url:
-                self._provider = _openai_provider(credential.base_url)
             self.client = openai.AsyncClient(
                 api_key=credential.api_key.get_secret_value(),
                 organization=credential.organization,
                 base_url=credential.base_url,
                 **self.client_kwargs,
             )
+            if self._provider == "openai":
+                self._provider = _openai_provider(str(self.client.base_url))
 
     def _should_skip_continuation(self, kwargs: dict) -> bool:
         """Avoid replaying history into a server-managed conversation."""

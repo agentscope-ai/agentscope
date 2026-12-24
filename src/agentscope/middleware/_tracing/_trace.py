@@ -91,7 +91,10 @@ def _set_chat_model(
     """Resolve routing and continuation before attributing span usage."""
     if response is None:
         return
+    name = response.model_name or requested
     provider = _get_response_provider(response)
+    if not provider and name != requested:
+        provider = "unknown"
     if provider:
         span.set_attribute(SpanAttributes.GEN_AI_PROVIDER_NAME, provider)
     if response.has_mixed_model_usage:
@@ -99,7 +102,6 @@ def _set_chat_model(
         span.set_attribute(SpanAttributes.GEN_AI_REQUEST_MODEL, "mixed")
         span.update_name(OperationNameValues.CHAT)
         return
-    name = response.model_name or requested
     span.set_attribute(SpanAttributes.GEN_AI_REQUEST_MODEL, name)
     if name != requested:
         span.update_name(f"{OperationNameValues.CHAT} {name}")
