@@ -22,6 +22,10 @@ from ...tool import BackendBase, ExecResult
 from .._lease import SandboxLeaseLost
 
 
+class _CommandTimeout(Exception):
+    """The SDK timed out waiting for a started command at its deadline."""
+
+
 def _is_command_timeout(error: Exception) -> bool:
     """Only recognize explicit command deadlines in E2B timeout errors."""
     # HTTP 504 shares the RPC deadline code and SDK timeout hint.
@@ -103,16 +107,39 @@ class E2BBackend(BackendBase):
                 "close and initialize it before direct reuse",
             )
 
+    async def _execute_command(self, command: str, **kwargs: Any) -> Any:
+        """Distinguish opening the RPC from waiting for a started process."""
+        from e2b import TimeoutException
+        from httpcore import ReadTimeout
+
+        timeout = kwargs.get("timeout")
+        if not timeout:
+            return await self._sandbox.commands.run(command, **kwargs)
+
+        # The SDK's timeout covers the whole stream, including startup.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        handle = await self._sandbox.commands.run(
+            command,
+            background=True,
+            **kwargs,
+        )
+        try:
+            return await handle.wait()
+        except (TimeoutException, ReadTimeout) as exc:
+            if loop.time() < deadline or getattr(exc, "status_code", None):
+                raise
+            raise _CommandTimeout from exc
+
     async def _run_command(self, command: str, **kwargs: Any) -> Any:
         """Bound the lease monitor to the lifetime of this SDK call."""
         from e2b import CommandExitException
 
+        execution = self._execute_command(command, **kwargs)
         if self._maintain_command_lease is None:
-            return await self._sandbox.commands.run(command, **kwargs)
+            return await execution
 
-        run = asyncio.create_task(
-            self._sandbox.commands.run(command, **kwargs),
-        )
+        run = asyncio.create_task(execution)
         monitor = asyncio.ensure_future(self._maintain_command_lease())
         try:
             done, _ = await asyncio.wait(
@@ -196,6 +223,8 @@ class E2BBackend(BackendBase):
             )
         except SandboxLeaseLost:
             raise
+        except _CommandTimeout:
+            return ExecResult(-1, b"", b"timed out")
         except CommandExitException as e:
             return ExecResult(
                 exit_code=int(e.exit_code or 1),

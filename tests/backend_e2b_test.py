@@ -14,11 +14,12 @@ reusing its already-wired :class:`E2BBackend` (``ws._backend``), which
 avoids duplicating the sandbox bring-up logic here.
 """
 
+import asyncio
 import os
 import unittest
 from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from sandbox_test_support import CheckoutWheelTestCase
 
@@ -31,6 +32,71 @@ from agentscope.workspace._e2b._constants import SANDBOX_WORKDIR
 @unittest.skipUnless(find_spec("e2b"), "e2b SDK is not installed")
 class TestE2BBackendUnit(unittest.IsolatedAsyncioTestCase):
     """Test E2B error handling without a live sandbox."""
+
+    async def test_sdk_stream_deadline_after_start(self) -> None:
+        """Run the SDK against a local envd stream with no end event."""
+        from e2b import AsyncSandbox, ConnectionConfig
+        from e2b.envd.versions import Version
+
+        async def serve(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                if scenario == "gateway":
+                    writer.write(
+                        b"HTTP/1.1 504 Gateway Timeout\r\n"
+                        b"Content-Type: text/plain\r\n"
+                        b"Connection: close\r\n\r\nGateway Timeout",
+                    )
+                    await writer.drain()
+                    return
+                if scenario == "started":
+                    # Connect frames contain flags, length and JSON payload.
+                    event = b'{"event":{"start":{"pid":123}}}'
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/connect+json\r\n"
+                        b"Connection: close\r\n\r\n",
+                    )
+                    frame = b"\x00" + len(event).to_bytes(4, "big") + event
+                    writer.write(frame)
+                    await writer.drain()
+                await reader.read()
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with patch.dict(os.environ, E2B_HTTP_VERSION="1.1"):
+                config = ConnectionConfig(
+                    api_key="local",
+                    sandbox_url=f"http://127.0.0.1:{port}",
+                    request_timeout=5,
+                )
+            sandbox = AsyncSandbox(
+                sandbox_id="local",
+                sandbox_domain=None,
+                envd_version=Version("0.6.0"),
+                envd_access_token=None,
+                connection_config=config,
+            )
+            backend = E2BBackend(sandbox, "/home/user")
+            for scenario in ("gateway", "opening", "started"):
+                with self.subTest(scenario=scenario):
+                    async with asyncio.timeout(3):
+                        result = await backend.exec_shell(["pwd"], timeout=0.3)
+                    if scenario == "gateway":
+                        self.assertIn(b"Gateway Timeout", result.stderr)
+                    elif scenario == "opening":
+                        self.assertEqual(result.exit_code, -1)
+                        self.assertNotEqual(result.stderr, b"timed out")
+                    else:
+                        self.assertEqual(
+                            result,
+                            ExecResult(-1, b"", b"timed out"),
+                        )
 
     async def test_e2b_command_timeout_uses_sentinel(self) -> None:
         """Only explicit command deadlines match the builtin contract."""
@@ -98,6 +164,15 @@ class TestE2BBackendUnit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await backend.exec_shell(["pwd"], timeout=120),
             ExecResult(-1, b"", b"Execution timed out"),
+        )
+
+        # A proxy can also cancel a running stream before its deadline.
+        error = TimeoutException("Stream cancelled by proxy")
+        handle = SimpleNamespace(wait=AsyncMock(side_effect=error))
+        commands.run = AsyncMock(return_value=handle)
+        self.assertEqual(
+            await backend.exec_shell(["pwd"], timeout=120),
+            ExecResult(-1, b"", b"Stream cancelled by proxy"),
         )
 
 
