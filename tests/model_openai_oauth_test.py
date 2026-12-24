@@ -382,6 +382,139 @@ class OAuthModelTest(_OAuthTestCase):
         with self.assertRaisesRegex(ModelGenerationError, "inconsistent_tool"):
             await model([], tools=[_TOOL])
 
+    async def test_unregistered_argument_delta(self) -> None:
+        """Do not let repair turn a dropped prefix into a different call."""
+        executed = []
+
+        async def lookup(n: int, options: dict | None = None) -> str:
+            """Record the exact arguments received by the tool."""
+            executed.append((n, options))
+            return "value"
+
+        first = {
+            **_CALL,
+            "id": "fc_2",
+            "call_id": "call_2",
+            "arguments": '{"n":1}',
+        }
+        initial = {**_CALL, "arguments": "", "status": "in_progress"}
+        final = {**_CALL, "arguments": '{"n":12,"options":{"n":7}}'}
+        for streaming in (False, True):
+            agent = Agent(
+                name="test",
+                system_prompt="",
+                model=self.model(streaming),
+                toolkit=Toolkit(tools=[FunctionTool(lookup)]),
+            )
+            self.queue.append(
+                _events(
+                    {"type": "response.output_item.added", "item": first},
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "item_id": first["id"],
+                        "arguments": first["arguments"],
+                    },
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": initial["id"],
+                        "delta": '{"n":12,"options":',
+                    },
+                    {"type": "response.output_item.added", "item": initial},
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": initial["id"],
+                        "delta": '{"n":7}}',
+                    },
+                    _completed(first, final),
+                ),
+            )
+            with self.subTest(streaming=streaming):
+                with self.assertRaisesRegex(
+                    ModelGenerationError,
+                    "unexpected_tool_argument_delta",
+                ):
+                    await agent.reply(UserMsg("user", "lookup"))
+                self.assertEqual(executed, [])
+
+    async def test_initial_arguments(self) -> None:
+        """A populated added item must agree with later snapshots."""
+        initial = {**_CALL, "arguments": '{"n":1}', "status": "in_progress"}
+        added: dict = {"type": "response.output_item.added", "item": initial}
+        final = {**_CALL, "arguments": '{"n":12}'}
+        delta: dict = {
+            "type": "response.function_call_arguments.delta",
+            "item_id": initial["id"],
+            "delta": final["arguments"],
+        }
+        for streaming in (True, False):
+            model = self.model(streaming)
+            for events in ([added], [added, delta]):
+                self.queue.append(_events(*events, _completed(final)))
+                with self.subTest(
+                    streaming=streaming,
+                    deltas=len(events) - 1,
+                ), self.assertRaisesRegex(
+                    ModelGenerationError,
+                    "inconsistent_tool_arguments",
+                ):
+                    result = await model([], tools=[_TOOL])
+                    if streaming:
+                        async for _ in result:
+                            pass
+            matching = {**_CALL, "arguments": initial["arguments"]}
+            repeat: dict = {**delta, "delta": initial["arguments"]}
+            for events in ([added], [added, repeat]):
+                self.queue.append(_events(*events, _completed(matching)))
+                result = await model([], tools=[_TOOL])
+                if streaming:
+                    result = [chunk async for chunk in result][-1]
+                self.assertEqual(
+                    [(b.id, b.name, b.input) for b in result.content],
+                    [("call_1", "lookup", '{"n":1}')],
+                )
+
+    async def test_completed_arguments_need_no_repair(self) -> None:
+        """Never pass a malformed completed snapshot to JSON repair."""
+        for streaming in (True, False):
+            model = self.model(streaming)
+            for arguments in ('{"n":7}}', '[{"n":7}]'):
+                item = {**_CALL, "arguments": arguments}
+                self.queue.append(_events(_completed(item)))
+                with self.subTest(
+                    streaming=streaming,
+                    arguments=arguments,
+                ), self.assertRaisesRegex(
+                    ModelGenerationError,
+                    "invalid_tool_arguments",
+                ):
+                    result = await model([], tools=[_TOOL])
+                    if streaming:
+                        await anext(result)
+
+    async def test_late_argument_delta(self) -> None:
+        """A completed call cannot accept more fragments."""
+        self.queue.append(
+            _events(
+                {"type": "response.output_item.added", "item": _CALL},
+                {
+                    "type": "response.function_call_arguments.done",
+                    "item_id": _CALL["id"],
+                    "arguments": "{}",
+                },
+                {
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": _CALL["id"],
+                    "delta": " ",
+                },
+                _completed({**_CALL, "arguments": "{} "}),
+            ),
+        )
+        with self.assertRaisesRegex(
+            ModelGenerationError,
+            "unexpected_tool_argument_delta",
+        ):
+            await self.model()([], tools=[_TOOL])
+
     async def test_conflicting_arguments(self) -> None:
         """Conflicting deltas and snapshots invalidate the entire batch."""
         executed = []

@@ -2,6 +2,7 @@
 """Request and tool constraints specific to ChatGPT plan usage."""
 from collections.abc import Callable
 from contextlib import aclosing
+import json
 import os
 from typing import Any, AsyncGenerator
 
@@ -191,7 +192,8 @@ class ToolPolicy:
             raise failure("required_tool_unavailable")
         self._names = {tool["name"] for tool in self.tools}
         self._calls: dict[str, tuple[str, str]] = {}
-        self._arguments: dict[str, list[str]] = {}
+        self._arguments: dict[str, str] = {}
+        self._deltas: dict[str, list[str]] = {}
 
     def apply(self, body: dict) -> None:
         """Declare only functions permitted by this request."""
@@ -208,10 +210,11 @@ class ToolPolicy:
 
     def _confirm(self, item_id: str, arguments: str) -> None:
         """Require all complete snapshots to agree with emitted fragments."""
-        parts = self._arguments.get(item_id)
-        if parts is not None and "".join(parts) != arguments:
+        parts = self._deltas.pop(item_id, None)
+        if parts and "".join(parts) != arguments:
             raise failure("inconsistent_tool_arguments")
-        self._arguments[item_id] = [arguments]
+        if self._arguments.setdefault(item_id, arguments) != arguments:
+            raise failure("inconsistent_tool_arguments")
 
     def observe(self, event: Any) -> None:
         """Validate tool identities and collect argument fragments by item."""
@@ -219,11 +222,24 @@ class ToolPolicy:
             event.type == "response.function_call_arguments.delta"
             and event.delta
         ):
-            self._arguments.setdefault(event.item_id, []).append(event.delta)
+            # The parser can only emit deltas for a registered item.
+            if event.item_id not in self._deltas:
+                raise failure("unexpected_tool_argument_delta")
+            self._deltas[event.item_id].append(event.delta)
         elif event.type == "response.function_call_arguments.done":
+            if event.item_id not in self._calls:
+                raise failure("unexpected_tool_arguments_done")
             self._confirm(event.item_id, event.arguments or "{}")
         elif event.type == "response.output_item.added":
-            self._check_item(event.item)
+            item = event.item
+            if item.type != "function_call":
+                return
+            if item.id in self._calls:
+                raise failure("duplicate_tool_call")
+            self._check_item(item)
+            self._deltas[item.id] = []
+            if item.arguments:
+                self._arguments[item.id] = item.arguments
         elif event.type == "response.output_item.done":
             self._check_item(event.item, complete=True)
 
@@ -260,3 +276,11 @@ class ToolPolicy:
             raise failure("missing_tool_snapshot")
         if (self.required and not calls) or (self.forced and len(calls) != 1):
             raise failure("invalid_tool_selection")
+        # Shared JSON repair must not change a verified call after validation.
+        for arguments in self._arguments.values():
+            try:
+                parsed = json.loads(arguments)
+            except ValueError:
+                raise failure("invalid_tool_arguments") from None
+            if not isinstance(parsed, dict):
+                raise failure("invalid_tool_arguments")
