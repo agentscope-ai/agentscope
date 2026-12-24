@@ -224,13 +224,17 @@ Everything above is composable, so you can assemble your own application on top 
   </tr>
 </table>
 
-Run the following commands to start the agent service backend and the web UI:
+Run the following commands to start the agent service backend and the web UI. The backend stores its data in Redis, so start a Redis server on `localhost:6379` first (see [examples/agent_service/README.md](./examples/agent_service/README.md) for setup options):
 
 ```bash
 git clone -b main https://github.com/agentscope-ai/agentscope.git
-cd agentscope/examples/agent_service
+cd agentscope
+
+# install AgentScope with the agent service dependencies
+uv pip install -e ".[full]"
 
 # start the agent service backend
+cd examples/agent_service
 python main.py
 ```
 
