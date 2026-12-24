@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Model service: builds a ChatModelBase from stored credential + config."""
 import asyncio
-from typing import Type
+from typing import Type, TypedDict
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel
@@ -68,11 +68,17 @@ def _find_model_card(
         return None
 
 
+class _ContinuationOptions(TypedDict, total=False):
+    """Pass a continuation limit only when configured."""
+
+    max_continuations: int
+
+
 def _chat_parameters(
     model_cls: Type[ChatModelBase],
     card: ModelCard | None,
     config: ChatModelConfig,
-) -> tuple[BaseModel | None, dict[str, int]]:
+) -> tuple[BaseModel | None, _ContinuationOptions]:
     """Apply card defaults and separate constructor and provider settings."""
     overrides = card.parameters_overrides if card is not None else {}
     values = {
@@ -81,7 +87,7 @@ def _chat_parameters(
         if isinstance(override, dict) and "default" in override
     }
     values.update(config.parameters)
-    continuation = {}
+    continuation: _ContinuationOptions = {}
     if "max_continuations" in values:
         limit = _CONTINUATION_LIMIT.validate_python(
             values.pop("max_continuations"),
