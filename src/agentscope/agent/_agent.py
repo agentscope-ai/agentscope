@@ -167,7 +167,7 @@ else:
 def _should_stop_compression(error: Exception) -> bool:
     """Protect history when a summary request cannot be replayed."""
     if isinstance(error, ContentBlockedError):
-        return error.partial_output or error.requires_review
+        return not error.can_recover
     if isinstance(error, _IncompleteStructuredOutputError):
         return True
     return (
@@ -4263,6 +4263,7 @@ class Agent:
                 )
 
             for attempt in range(self.model_config.max_retries + 1):
+                allow_recovery = getattr(model, "allow_agent_recovery", True)
                 try:
                     # Apply middleware to wrap the actual model() call
                     if not self._model_call_middlewares:
@@ -4281,7 +4282,14 @@ class Agent:
                             tools: list[dict] = tools,
                             tool_choice: ToolChoice = tool_choice,
                         ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-                            """Execute the model chain."""
+                            """A routed model can only restrict recovery."""
+                            nonlocal allow_recovery
+                            if not getattr(
+                                current_model,
+                                "allow_agent_recovery",
+                                True,
+                            ):
+                                allow_recovery = False
                             if index >= len(self._model_call_middlewares):
                                 return await current_model(
                                     messages=messages,
@@ -4323,6 +4331,8 @@ class Agent:
                     yield result
                     return
                 except Exception as e:
+                    if not allow_recovery:
+                        raise
                     last_exception = e
                     action = _model_retry_action(
                         e,
