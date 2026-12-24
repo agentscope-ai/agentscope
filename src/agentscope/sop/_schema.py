@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from ._state import SOPPhase, SOPStepRunState, VerificationResult
 from ..event import (
     AgentEvent,
+    CustomEvent,
     ExternalExecutionResultEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
@@ -339,16 +340,21 @@ class SOPStep(SOPStepBase):
             inputs,
             (UserConfirmResultEvent, ExternalExecutionResultEvent),
         )
-        unfinished: Msg | None = None
+        pending: list[Msg | CustomEvent] = []
         async for event in agent.reply_stream(
             inputs=inputs,
             structured_schema=schema,
             yield_final_msg=True,
         ):
-            if unfinished is not None:
-                # Another event followed: this was an intermediate message.
-                yield unfinished
-                unfinished = None
+            if pending:
+                # Middleware notifications can follow the waiting message.
+                # Keep their order if the message turns out to be progress.
+                if isinstance(event, CustomEvent):
+                    pending.append(event)
+                    continue
+                for item in pending:
+                    yield item
+                pending.clear()
             if isinstance(
                 event,
                 (RequireUserConfirmEvent, RequireExternalExecutionEvent),
@@ -358,14 +364,15 @@ class SOPStep(SOPStepBase):
                 if event.finished_reason is not None:
                     state.phase = SOPPhase.RUNNING
                 elif resuming or state.phase is SOPPhase.AWAITING:
-                    unfinished = event
+                    # Partial answers do not reissue outstanding requests.
+                    state.phase = SOPPhase.AWAITING
+                    pending.append(event)
                     continue
             yield event
 
-        if unfinished is not None:
-            # On a partial answer the agent emits only its unfinished final
-            # message; it does not repeat the outstanding requests.
-            state.phase = SOPPhase.AWAITING
+        # Omit the waiting message, but deliver trailing notifications.
+        for item in pending[1:]:
+            yield item
 
     def _brief(
         self,

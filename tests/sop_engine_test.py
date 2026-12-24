@@ -5,6 +5,7 @@ Driven with fake executors rather than a model: what is under test is
 the engine's own reasoning — order, attempt budget, parking, and the
 run state it hands out and takes back.
 """
+from itertools import product
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 
@@ -517,8 +518,10 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
             ],
         )
 
-        for role in ("executor", "verifier"):
-            with self.subTest(role=role):
+        cleanup = CustomEvent(name="tts_error", value={"stage": "cleanup"})
+        update = CustomEvent(name="state_updated", value={})
+        for role, tail in product(("executor", "verifier"), ([], [cleanup])):
+            with self.subTest(role=role, tail=tail):
                 handover = _finished("ex", {"handover": "did A"})
                 verdict = _finished("ve", {"passed": True})
                 waiting = AssistantMsg(name=role, content="Still waiting")
@@ -527,10 +530,11 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                     role,
                     [
                         [confirm, progress, external, waiting],
-                        [progress, waiting],
+                        [progress, update, waiting, *tail],
                         [
                             progress,
                             handover if role == "executor" else verdict,
+                            *tail,
                         ],
                     ],
                 )
@@ -552,18 +556,17 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                 events = await self._drive(engine, UserMsg("user", "go"))
                 self.assertEqual(events[1:-1], [confirm, progress, external])
                 self.assertEqual(engine.phase, SOPPhase.AWAITING)
+                submission = record.submission
+                self.assertEqual(submission is not None, role == "verifier")
 
                 events = await self._drive(engine, result)
-                self.assertEqual(events[1:-1], [progress])
                 self.assertEqual(engine.phase, SOPPhase.AWAITING)
+                self.assertEqual(events[1:-1], [progress, update, *tail])
                 self.assertEqual(record.verifications, [])
-                self.assertEqual(
-                    record.submission is not None,
-                    role == "verifier",
-                )
+                self.assertEqual(record.submission, submission)
 
                 events = await self._drive(engine, _answer())
-                self.assertEqual(events[1:-1], [progress])
+                self.assertEqual(events[1:-1], [progress, *tail])
                 self.assertEqual(engine.phase, SOPPhase.COMPLETED)
                 self.assertEqual(
                     [v.passed for v in record.verifications],
