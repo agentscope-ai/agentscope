@@ -2029,6 +2029,151 @@ class TestWakeupDispatcherLifecycle(IsolatedAsyncioTestCase):
         self.assertIsNone(dispatcher._task)
         self.assertTrue(loop_task.cancelled() or loop_task.done())
 
+    async def test_exit_cancels_retries_scheduled_during_shutdown(
+        self,
+    ) -> None:
+        """Keep retry handles until the dispatcher can no longer add any."""
+        bus = InMemoryMessageBus()
+        dispatcher = WakeupDispatcher(
+            bus,
+            _FakeStorage(),
+            _FakeChatService(),
+            ChatRunRegistry(),
+        )
+        second_waiting = asyncio.Event()
+        release_second = asyncio.Event()
+        is_locked = bus.is_locked
+
+        async def check_lock(key: str) -> bool:
+            if key == MessageBusKeys.session_lock("first"):
+                return True
+            if key == MessageBusKeys.session_lock("second"):
+                second_waiting.set()
+                await release_second.wait()
+                return True
+            return await is_locked(key)
+
+        started: set[asyncio.Task] = set()
+        schedule_retry = dispatcher._schedule_retry
+
+        def schedule(*args: Any) -> None:
+            schedule_retry(*args)
+            started.update(dispatcher._retry_tasks)
+
+        for session_id in ("first", "second"):
+            await enqueue_run_trigger(
+                bus,
+                user_id="u",
+                session_id=session_id,
+                agent_id="a",
+                signal=False,
+            )
+        with patch.object(bus, "is_locked", check_lock), patch.object(
+            dispatcher,
+            "_schedule_retry",
+            schedule,
+        ), patch(
+            "agentscope.app._manager._wakeup_dispatcher."
+            "_RESUME_RETRY_BACKOFF_SECS",
+            60,
+        ):
+            # pylint: disable-next=unnecessary-dunder-call
+            await dispatcher.__aenter__()
+            try:
+                await asyncio.wait_for(second_waiting.wait(), timeout=1)
+                self.assertEqual(len(started), 1)
+                closing = asyncio.create_task(
+                    dispatcher.__aexit__(None, None, None),
+                )
+                # Let the second lock check return while exit is waiting
+                # for cancellation of the already scheduled first retry.
+                asyncio.get_running_loop().call_soon(release_second.set)
+                await asyncio.wait_for(closing, timeout=1)
+                self.assertEqual(dispatcher._retry_tasks, set())
+                self.assertTrue(all(task.done() for task in started))
+            finally:
+                release_second.set()
+                if dispatcher._task is not None:
+                    await dispatcher.__aexit__(None, None, None)
+                for task in started:
+                    task.cancel()
+                await asyncio.gather(*started, return_exceptions=True)
+                await bus.aclose()
+
+    async def test_exit_cleans_retries_after_producer_failure(
+        self,
+    ) -> None:
+        """Propagate a failed producer only after stopping the other work."""
+        bus = InMemoryMessageBus()
+        self.addAsyncCleanup(bus.aclose)
+        dispatcher = WakeupDispatcher(
+            bus,
+            _FakeStorage(),
+            _FakeChatService(),
+            ChatRunRegistry(),
+        )
+        started = asyncio.Event()
+        fail = asyncio.Event()
+        schedule_retry = dispatcher._schedule_retry
+
+        def schedule(*args: Any) -> None:
+            schedule_retry(*args)
+            started.set()
+
+        async def fallback() -> None:
+            await fail.wait()
+            raise RuntimeError("fallback failed")
+
+        await enqueue_run_trigger(
+            bus,
+            user_id="u",
+            session_id="s",
+            agent_id="a",
+            signal=False,
+        )
+        with patch.object(dispatcher, "_schedule_retry", schedule), patch(
+            "agentscope.app._manager._wakeup_dispatcher."
+            "_RESUME_RETRY_BACKOFF_SECS",
+            60,
+        ), patch.object(dispatcher, "_fallback_loop", fallback):
+            async with bus.acquire_lock(MessageBusKeys.session_lock("s")):
+                # pylint: disable-next=unnecessary-dunder-call
+                await dispatcher.__aenter__()
+                listener = dispatcher._task
+                failed_producer = dispatcher._fallback_task
+                assert listener is not None
+                assert failed_producer is not None
+                retries: list[asyncio.Task] = []
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=1)
+                    retries = list(dispatcher._retry_tasks)
+                    fail.set()
+                    done, _ = await asyncio.wait(
+                        {failed_producer},
+                        timeout=1,
+                    )
+                    self.assertIn(failed_producer, done)
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "fallback failed",
+                    ):
+                        await dispatcher.__aexit__(None, None, None)
+                    self.assertTrue(listener.done())
+                    self.assertTrue(all(task.done() for task in retries))
+                    self.assertIsNone(dispatcher._task)
+                    self.assertIsNone(dispatcher._fallback_task)
+                    self.assertTrue(dispatcher._chat_queue._closed)
+                finally:
+                    for task in (listener, *retries):
+                        task.cancel()
+                    await asyncio.gather(
+                        listener,
+                        *retries,
+                        return_exceptions=True,
+                    )
+                    if not dispatcher._chat_queue._closed:
+                        await dispatcher._chat_queue.close()
+
     async def test_subscription_failure_before_ready_fails_startup(
         self,
     ) -> None:
