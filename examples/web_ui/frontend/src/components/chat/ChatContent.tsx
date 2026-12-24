@@ -1,7 +1,4 @@
-import {
-	type ExternalExecutionResultEvent,
-	ReplyFinishedReason,
-} from '@agentscope-ai/agentscope/event';
+import { ReplyFinishedReason } from '@agentscope-ai/agentscope/event';
 import {
 	type ContentBlock,
 	type Msg,
@@ -10,6 +7,7 @@ import {
 } from '@agentscope-ai/agentscope/message';
 import { FolderOpen, GitBranch, TriangleAlert } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 
 import { ArtifactDrawer } from './artifacts/ArtifactDrawer';
 import { type FileArtifact, fileChangeVersion } from './artifacts/artifacts';
@@ -23,7 +21,6 @@ import { ClientToolsMenu } from '@/components/chat/ClientToolsMenu';
 import { ConfirmCard } from '@/components/chat/ConfirmCard.tsx';
 import { ExternalExecutionCard } from '@/components/chat/ExternalExecutionCard.tsx';
 import { FlipCard } from '@/components/chat/FlipCard.tsx';
-import { ManualClientToolCard } from '@/components/chat/ManualClientToolCard';
 import { QueuedMessages } from '@/components/chat/QueuedMessages.tsx';
 import { TextInput, type TextInputRef } from '@/components/chat/TextInput.tsx';
 import { DiffStats } from '@/components/chat/tool-renderers/_shared';
@@ -39,9 +36,11 @@ import {
 	MessageScrollerItem,
 	MessageScrollerProvider,
 	MessageScrollerViewport,
+	useMessageScroller,
 } from '@/components/ui/message-scroller.tsx';
 import { Spinner } from '@/components/ui/spinner';
 import { UnacknowledgedToolSubmission, type ReplyPhase } from '@/hooks/useMessages';
+import { useSearchHistory } from '@/hooks/useSearchHistory';
 import { useTranslation } from '@/i18n/useI18n';
 import type { RealtimeASRConfig } from '@/lib/browserRealtimeASRTransport';
 import type { RealtimeConnectionState } from '@/lib/browserWebRTCTransport';
@@ -81,6 +80,7 @@ function markerStamp(at: Date, previous: Date, language: string): string {
 
 interface ChatContentProps {
 	msgs: Msg[];
+	hasEarlierMessages: boolean;
 	/**
 	 * Whether the history for the currently selected session is still on
 	 * the wire. Takes precedence over {@link msgs}, which still holds the
@@ -99,6 +99,7 @@ interface ChatContentProps {
 	activeReplyId: string | null;
 	disabled: boolean;
 	onSend: (content: ContentBlock[], source?: 'continue') => Promise<void> | void;
+	onBackToLatest: () => void;
 	onUserConfirm: (
 		toolCall: ToolCallBlock,
 		confirm: boolean,
@@ -109,10 +110,6 @@ interface ChatContentProps {
 		toolCall: ToolCallBlock,
 		result: ClientExternalToolResult,
 		replyId: string,
-		onUnconfirmed?: (error: Error) => void,
-	) => Promise<void>;
-	onExternalExecutionResult: (
-		event: ExternalExecutionResultEvent,
 		onUnconfirmed?: (error: Error) => void,
 	) => Promise<void>;
 	autoComplete?: (input: string) => string | null;
@@ -173,8 +170,20 @@ function waitForReceiptOrRetry(submit: (allowRetry: (error: Error) => void) => P
 	});
 }
 
+function ScrollToMatch({ id }: { id: string }) {
+	const { scrollToMessage } = useMessageScroller();
+	useEffect(() => {
+		const frame = requestAnimationFrame(() =>
+			scrollToMessage(id, { align: 'center', behavior: 'instant' }),
+		);
+		return () => cancelAnimationFrame(frame);
+	}, [id, scrollToMessage]);
+	return null;
+}
+
 const ChatContentComponent: React.FC<ChatContentProps> = ({
-	msgs,
+	msgs: liveMessages,
+	hasEarlierMessages,
 	loading = false,
 	phase,
 	queuedCount,
@@ -183,9 +192,9 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	activeReplyId,
 	disabled,
 	onSend,
+	onBackToLatest,
 	onUserConfirm,
 	onClientExternalToolResult,
-	onExternalExecutionResult,
 	autoComplete,
 	className,
 	onInterrupt,
@@ -215,9 +224,20 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	onRefreshGit,
 }) => {
 	const { t, i18n } = useTranslation();
+	const location = useLocation();
+	const target = location.state?.messageId as string | undefined;
+	const history = useSearchHistory(
+		agentId,
+		sessionId,
+		target,
+		liveMessages,
+		loading,
+		hasEarlierMessages,
+	);
+	const { messages: msgs, pending, error, retry, browsing } = history;
 	const inputRef = useRef<TextInputRef>(null);
 	const scope = JSON.stringify([getBaseUrl(), getUserId(), agentId, sessionId]);
-	const fileChanges = useFileChanges(msgs, scope, loading);
+	const fileChanges = useFileChanges(liveMessages, scope, loading);
 	const [fileView, setFileView] = useState<
 		| { scope: string; kind: 'preview'; artifact: FileArtifact }
 		| { scope: string; kind: 'browse' }
@@ -275,7 +295,7 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 		return () => clearTimeout(timer);
 	}, [loading]);
 
-	const pendingHitlCalls = useMemo(() => getPendingHitlCalls(msgs), [msgs]);
+	const pendingHitlCalls = useMemo(() => getPendingHitlCalls(liveMessages), [liveMessages]);
 	const toConfirmedToolCalls = pendingHitlCalls.filter((call) => call.kind === 'confirmation');
 	const externalToolCalls = pendingHitlCalls.filter((call) => call.kind === 'external_execution');
 
@@ -283,10 +303,6 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	const pendingExternalToolRegistration = pendingExternalTool
 		? getClientExternalToolRegistration(pendingExternalTool.toolCall.name)
 		: undefined;
-	const PendingExternalToolComponent = pendingExternalToolRegistration?.PendingComponent;
-	const isManualClientTool =
-		pendingExternalTool?.toolCall.name.startsWith('client__') === true &&
-		!PendingExternalToolComponent;
 	const acceptsInput =
 		Boolean(pendingExternalToolRegistration?.composerResult) &&
 		(!pendingExternalToolRegistration?.canCompose ||
@@ -295,13 +311,6 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 				pendingExternalToolRegistration.canCompose(pendingExternalTool.toolCall),
 			));
 
-	const submitClientToolResult = (result: ClientExternalToolResult) => {
-		if (!pendingExternalTool) return Promise.resolve();
-		const { toolCall, replyId } = pendingExternalTool;
-		return waitForReceiptOrRetry((retry) =>
-			onClientExternalToolResult(toolCall, result, replyId, retry),
-		);
-	};
 	const handleSend = async (content: ContentBlock[], allowRetry?: () => void) => {
 		const pending = pendingExternalTool;
 		if (!pending || !acceptsInput) {
@@ -356,6 +365,24 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 						onReference={referenceFile}
 					/>
 				))}
+			{(pending || error) && (
+				<p role="status" className="text-xs text-muted-foreground">
+					{t(
+						history.notFoundKey ??
+							(error ? 'chat.session.jumpError' : 'chat.session.loadingMatch'),
+					)}
+					{error && !history.notFoundKey && (
+						<Button variant="ghost" size="sm" onClick={() => void retry()}>
+							{t('common.retry')}
+						</Button>
+					)}
+				</p>
+			)}
+			{target && !loading && (
+				<Button variant="secondary" size="sm" onClick={onBackToLatest}>
+					{t('chat.session.backToLatest')}
+				</Button>
+			)}
 			{loading ? (
 				<div className="flex flex-1 w-full items-center justify-center">
 					{showSpinner ? <Spinner className="size-5 text-muted-foreground" /> : null}
@@ -365,11 +392,28 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 					{t('chat.greeting')}
 				</span>
 			) : (
-				<MessageScrollerProvider autoScroll={true} defaultScrollPosition={'end'}>
+				<MessageScrollerProvider
+					key={browsing ? 'history' : target ? 'match' : 'latest'}
+					autoScroll={!target}
+					defaultScrollPosition={browsing ? 'start' : 'end'}
+				>
 					<MessageScroller className="flex-row">
 						<TurnHistory key={scope} messages={msgs} />
-						<MessageScrollerViewport className="flex-1">
+						{target && msgs.some((msg) => msg.id === target) && (
+							<ScrollToMatch key={location.key} id={target} />
+						)}
+						<MessageScrollerViewport className="flex-1" preserveScrollOnPrepend>
 							<MessageScrollerContent>
+								{history.hasOlder && (
+									<Button
+										variant="ghost"
+										size="sm"
+										disabled={history.fetching}
+										onClick={history.loadOlder}
+									>
+										{t('chat.session.loadOlder')}
+									</Button>
+								)}
 								{msgs.map((message, index) => {
 									const previous = msgs[index - 1];
 									const at = new Date(message.created_at);
@@ -380,6 +424,9 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 										<MessageScrollerItem
 											key={message.id}
 											messageId={message.id}
+											className={
+												target ? '[content-visibility:visible]' : undefined
+											}
 										>
 											{at.getTime() - previousAt.getTime() >
 												TIME_MARKER_GAP_MS && (
@@ -402,19 +449,31 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 										</MessageScrollerItem>
 									);
 								})}
-								{steeringMessages.map((message) => (
-									<MessageScrollerItem
-										key={message.id}
-										messageId={`steering:${message.id}`}
+								{history.hasNewer && (
+									<Button
+										variant="ghost"
+										size="sm"
+										disabled={history.fetching}
+										onClick={history.loadNewer}
 									>
-										<SteeringMessageBubble
-											blocks={message.content}
-											createdAt={message.created_at}
-											status="steering"
-										/>
-									</MessageScrollerItem>
-								))}
-								{msgs.length > 0 &&
+										{t('chat.session.loadNewer')}
+									</Button>
+								)}
+								{!browsing &&
+									steeringMessages.map((message) => (
+										<MessageScrollerItem
+											key={message.id}
+											messageId={`steering:${message.id}`}
+										>
+											<SteeringMessageBubble
+												blocks={message.content}
+												createdAt={message.created_at}
+												status="steering"
+											/>
+										</MessageScrollerItem>
+									))}
+								{!browsing &&
+									msgs.length > 0 &&
 									msgs[msgs.length - 1].finished_reason ===
 										ReplyFinishedReason.EXCEED_MAX_ITERS &&
 									phase === 'idle' && (
@@ -456,7 +515,7 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 									)}
 							</MessageScrollerContent>
 						</MessageScrollerViewport>
-						<MessageScrollerButton className="rounded-full" />
+						{!browsing && <MessageScrollerButton className="rounded-full" />}
 					</MessageScroller>
 				</MessageScrollerProvider>
 			)}
@@ -473,7 +532,11 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 					>
 						{toConfirmedToolCalls.length > 0 ? (
 							<ConfirmCard
-								key={`${toConfirmedToolCalls[0].replyId}:${toConfirmedToolCalls[0].toolCall.id}`}
+								key={JSON.stringify([
+									toConfirmedToolCalls[0].replyId,
+									toConfirmedToolCalls[0].toolCall.id,
+									toConfirmedToolCalls[0].requestId,
+								])}
 								toolCall={toConfirmedToolCalls[0].toolCall}
 								onUserConfirm={(confirm, rules) =>
 									onUserConfirm(
@@ -485,34 +548,25 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 								}
 							/>
 						) : pendingExternalTool ? (
-							PendingExternalToolComponent ? (
-								<PendingExternalToolComponent
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									toolCall={pendingExternalTool.toolCall}
-									onSubmit={submitClientToolResult}
-									onCancel={onInterrupt}
-									cancelling={phase === 'interrupting'}
-								/>
-							) : isManualClientTool ? (
-								<ManualClientToolCard
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									toolCall={pendingExternalTool.toolCall}
-									onSubmit={submitClientToolResult}
-									onCancel={onInterrupt}
-									cancelling={phase === 'interrupting'}
-								/>
-							) : (
-								<ExternalExecutionCard
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									replyId={pendingExternalTool.replyId}
-									toolCall={pendingExternalTool.toolCall}
-									onResult={(event) =>
-										waitForReceiptOrRetry((retry) =>
-											onExternalExecutionResult(event, retry),
-										)
-									}
-								/>
-							)
+							<ExternalExecutionCard
+								key={JSON.stringify([
+									pendingExternalTool.replyId,
+									pendingExternalTool.toolCall.id,
+								])}
+								toolCall={pendingExternalTool.toolCall}
+								onSubmit={(result) =>
+									waitForReceiptOrRetry((allowRetry) =>
+										onClientExternalToolResult(
+											pendingExternalTool.toolCall,
+											result,
+											pendingExternalTool.replyId,
+											allowRetry,
+										),
+									)
+								}
+								onCancel={onInterrupt}
+								cancelling={phase === 'interrupting'}
+							/>
 						) : (
 							footerSlot
 						)}

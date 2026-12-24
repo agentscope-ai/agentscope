@@ -189,6 +189,17 @@ class ApproxTokenChunker(ChunkerBase):
         chunk_bytes = self.chunk_size * 4
         overlap_bytes = self.overlap * 4
 
+        return self._split_utf8_windows(encoded, chunk_bytes, overlap_bytes)
+
+    @staticmethod
+    def _split_utf8_windows(
+        encoded: bytes,
+        chunk_bytes: int,
+        overlap_bytes: int,
+        *,
+        round_overlap_up: bool = True,
+    ) -> list[str]:
+        """Round the overlap up or down to the nearest UTF-8 boundary."""
         pieces: list[str] = []
         start = 0
         while start < len(encoded):
@@ -205,7 +216,7 @@ class ApproxTokenChunker(ChunkerBase):
 
             next_start = max(start, end - overlap_bytes)
             while encoded[next_start] & 0xC0 == 0x80:
-                next_start -= 1
+                next_start += -1 if round_overlap_up else 1
             if next_start == start:
                 # Rounding the overlap back can leave us at the same point.
                 next_start += 1

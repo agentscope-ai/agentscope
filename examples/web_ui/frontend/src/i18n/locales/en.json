@@ -339,7 +339,9 @@
 		"externalExecution": {
 			"title": "{{name}} is waiting for an external executor",
 			"rejected": "The result was not accepted. Please check your answer and submit again.",
-			"unconfirmed": "The connection closed before your result was confirmed. If the tool is still waiting, you can submit again.",
+			"unconfirmed": "Your submission has not been confirmed yet. You can retry.",
+			"notAccepted": "The call ended without accepting this submission.",
+			"restoreTool": "Re-enable {{name}} or use a client configured with the original tool, then submit again.",
 			"endedWithoutResult": "The tool call ended without accepting your submitted result.",
 			"unknownAnswer": "The tool call finished. The server did not identify which answer it accepted.",
 			"reconnecting": "Wait for the chat to reconnect, then submit the tool result again.",
@@ -364,6 +366,18 @@
 			"emptyTitle": "No sessions",
 			"emptyNoAgent": "Select an agent first.",
 			"emptyHasAgent": "Create a session to start chatting.",
+			"search": "Search sessions and messages",
+			"clearSearch": "Clear search",
+			"noMatches": "No matching sessions.",
+			"searchError": "Couldn’t search sessions.",
+			"openError": "Couldn’t open this session.",
+			"loadingMatch": "Loading the matching message…",
+			"jumpError": "Couldn’t open the matching message.",
+			"messageMissing": "This message no longer exists.",
+			"pageUnavailable": "Chat history changed. Go back to the latest messages and reopen the search result to continue.",
+			"backToLatest": "Back to latest",
+			"loadOlder": "Load earlier messages",
+			"loadNewer": "Load later messages",
 			"today": "Today",
 			"earlier": "Earlier"
 		}
@@ -508,7 +522,7 @@
 	},
 	"dialog-knowledge-base-edit": {
 		"title": "Edit knowledge base",
-		"description": "Update the knowledge base name and description.",
+		"description": "Update knowledge-base details and chunking.",
 		"name": {
 			"label": "Name",
 			"placeholder": "My knowledge base"
@@ -523,8 +537,15 @@
 		"chunker": {
 			"label": "Chunker"
 		},
+		"reindex": {
+			"title": "The knowledge base will be reindexed",
+			"description": "Saving reindexes all existing documents and may incur embedding charges. Search results may be incomplete while chunks are replaced. If replacement fails partway through, some or all of that document may remain missing from search results. Select Retry in the document list to reindex it.",
+			"submit": "Save and reindex"
+		},
 		"errors": {
-			"nameRequired": "Please give the knowledge base a name."
+			"nameRequired": "Please give the knowledge base a name.",
+			"chunkerRequired": "Please pick a chunking strategy.",
+			"chunkerNotSaved": "The server did not save the requested chunking settings. Your edits are still here."
 		}
 	},
 	"dialog-knowledge-base-delete": {
@@ -574,6 +595,7 @@
 			"deleteConfirmTitle": "Delete document",
 			"deleteConfirmDescription": "Delete \"{{name}}\"? This removes the document and every indexed chunk. This action cannot be undone.",
 			"deleteError": "Could not delete document.",
+			"indexFailureHint": "Some or all of this document may be missing from search results. An editor can select Retry to index it again.",
 			"dropHintIdle": "or drop files here",
 			"unsupportedExtension": "\"{{name}}\" was skipped — file type not supported.",
 			"status": {
@@ -591,6 +613,7 @@
 				"cancel": "Cancel",
 				"dismiss": "Dismiss",
 				"remove": "Remove",
+				"retry": "Retry",
 				"clearFinished": "Clear finished"
 			},
 			"title": "Documents"
@@ -617,6 +640,7 @@
 			"counts": "Contents",
 			"countsValue": "{{documents}} documents · {{chunks}} chunks",
 			"status": "Indexing",
+			"preparingReindex": "Preparing to reindex documents",
 			"statusValue": "{{ready}} ready · {{indexing}} in progress · {{failed}} failed",
 			"createdAt": "Created"
 		},
@@ -718,6 +742,73 @@
 					"description": "Number of approximate tokens shared between consecutive chunks."
 				}
 			}
+		},
+		"markdown_header": {
+			"label": "Markdown Header",
+			"params": {
+				"chunk_size": {
+					"label": "Chunk Size",
+					"description": "Maximum approximate tokens per chunk, including the heading path."
+				},
+				"overlap": {
+					"label": "Overlap",
+					"description": "Maximum overlap in approximate tokens within a chapter, up to half the chunk size."
+				},
+				"max_header_level": {
+					"label": "Maximum Heading Level",
+					"description": "Split at headings from level 1 through this level (1–6). Deeper headings stay in the body."
+				},
+				"include_headers": {
+					"label": "Include Heading Path",
+					"description": "Prepend headings to each chunk. The path stays in metadata even when this is off."
+				}
+			}
+		},
+		"recursive_token": {
+			"label": "Recursive Token",
+			"params": {
+				"chunk_size": {
+					"label": "Chunk Size",
+					"description": "Maximum number of approximate tokens per chunk."
+				},
+				"overlap": {
+					"label": "Overlap",
+					"description": "Number of approximate tokens shared between consecutive chunks, up to 50% of the chunk size."
+				},
+				"separators": {
+					"label": "Separator Priority",
+					"description": "Applied from coarse to fine; use \\n for newlines and \\\\ for a literal backslash."
+				}
+			}
+		}
+	},
+	"chunker-summary": {
+		"automaticFallback": "Oversized text is automatically split at character boundaries.",
+		"enterSeparator": "Enter separator",
+		"separators": "Separators",
+		"count_one": "{{count}} item",
+		"count_other": "{{count}} items",
+		"expand": "Expand",
+		"collapse": "Collapse",
+		"priority": "Listed from highest to lowest priority",
+		"labels": {
+			"paragraph": "Paragraph",
+			"newline": "Newline",
+			"carriageReturn": "Carriage return",
+			"tab": "Tab",
+			"periodSpace": "Period + space",
+			"exclamationSpace": "Exclamation + space",
+			"questionSpace": "Question + space",
+			"semicolonSpace": "Semicolon + space",
+			"commaSpace": "Comma + space",
+			"space": "Space"
+		}
+	},
+	"schema-form": {
+		"array": {
+			"emptyString": "Empty string",
+			"add": "Add item",
+			"remove": "Remove item {{index}}"
 		}
 	},
 	"dimension-select": {
@@ -725,14 +816,27 @@
 		"pickModelFirst": "Pick a model first"
 	},
 	"permission-mode": {
-		"placeholder": "Select permission mode",
-		"trigger-tooltip": "Permission Mode",
-		"label": "Permission Mode",
-		"default-tooltip": "Default mode: all operations require explicit permission (most secure)",
-		"accept_edits-tooltip": "Auto-allow file reads/writes in working directories and filesystem commands; other operations follow normal rules",
-		"explore-tooltip": "Read-only mode: allow read/grep/glob tools, deny write/edit/bash modification tools",
-		"bypass-tooltip": "All operations automatically allowed without any permission checks (use in trusted/sandbox environments)",
-		"dont_ask-tooltip": "Convert all ASK decisions to DENY; suitable for scheduled tasks or background execution when user is unavailable"
+		"constraints": "Access and approval settings",
+		"interactive": "Ask me when approval is needed",
+		"interactive-tooltip": "When on, operations that need your approval wait for your response. When off, those operations are denied. Approved operations can still run.",
+		"placeholder": "Select approval mode",
+		"trigger-tooltip": "Approval mode",
+		"label": "Approval mode",
+		"ask": "Ask for approval",
+		"auto": "Auto review",
+		"bypass": "Bypass approvals",
+		"ask-tooltip": "Apply permission rules and ask you when approval is required. Explicit denials and environment restrictions still apply.",
+		"ask-unattended": "Run only authorized actions",
+		"ask-unattended-tooltip": "Run only actions allowed by the permission rules. Actions that need your approval are denied without prompting you.",
+		"auto-tooltip": "Apply rules and let a model review pending approvals. Failed reviews require human approval or are denied when unattended.",
+		"bypass-tooltip": "Skip tool prompts while respecting denials and environment limits. Explicit ask rules still require confirmation. If no one can approve, the operation is denied.",
+		"read-only": "Allow only read-only operations",
+		"read-only-tooltip": "When on, tools must identify an operation as read-only for it to run, even in bypass mode. When off, changes follow your permission rules and approval mode.",
+		"workspace-edits": "Skip approval for workspace edits",
+		"workspace-edits-paused": "On (inactive while read-only)",
+		"workspace-edits-tooltip": "When on, eligible file operations in working directories can run without approval, including creating, editing, moving and deleting files. When off, normal approval rules apply.",
+		"workspace-edits-disabled-tooltip": "Read-only access blocks file changes. Turning it off restores your previous setting.",
+		"unattended": "Unattended: deny unresolved approvals"
 	},
 	"dialog-mcp-create": {
 		"configLabel": "MCP Configuration",
@@ -904,9 +1008,43 @@
 			"add": "Add MCP",
 			"addDescription": "Reuse one you have already installed, or paste a configuration.",
 			"fromConfig": "From configuration",
-			"tools": "{{count}} tools",
+			"parameters": {
+				"title": "Input parameters",
+				"required": "Required",
+				"optional": "Optional",
+				"prohibited": "Must be omitted",
+				"choices": "Allowed values: {{values}}",
+				"default": "Default: {{value}}",
+				"raw": "View original definition",
+				"none": "No input required",
+				"seeDefinition": "See the original definition for input requirements.",
+				"types": {
+					"string": "Text",
+					"integer": "Whole number",
+					"number": "Number",
+					"boolean": "Yes or no",
+					"array": "List",
+					"object": "Object",
+					"null": "Null"
+				}
+			},
+			"toolsCount": "{{enabled}} of {{total}} tools enabled",
+			"enableTool": "Enable tool {{name}}",
+			"paused": "Paused",
+			"checking": "Checking",
+			"healthUnknown": "Connection status unknown",
+			"pausedTools": "This server is paused. Resume it to use the selected tools.",
+			"noCatalogYet": "No tool list yet. Enable the server to load it.",
+			"serverSwitch": "Enable MCP server {{name}}",
+			"disableTool": "Disable tool {{name}}",
+			"allowlistMode": "Allowlist mode",
+			"allowlistModeDescription": "New tools are disabled by default",
+			"allToolsDisabled": "All tools are disabled. The agent cannot use this MCP.",
+			"readOnlyCatalog": "Showing enabled tools only. Check the sandbox gateway version to manage tool availability.",
+			"refreshing": "Refreshing",
 			"unhealthy": "This MCP could not be reached",
 			"healthy": "Connected",
+			"loadFailed": "Could not load MCP servers",
 			"emptyTitle": "No MCP servers",
 			"emptyDescription": "Add an MCP server to equip the workspace with tools.",
 			"fromInstalled": "Installed MCPs",

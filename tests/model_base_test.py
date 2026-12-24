@@ -548,7 +548,7 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                     is_last=False,
                 ),
                 # accumulated final — thinking / text preserved and the
-                # partial tool input repaired before it is returned
+                # partial tool input retained verbatim for diagnostics
                 _expected(
                     content=[
                         {
@@ -565,7 +565,7 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                             "type": "tool_call",
                             "id": "tool-1",
                             "name": "get_weather",
-                            "input": '{"city": "Beijing"}',
+                            "input": '{"city":"Beijing"',
                             "state": "pending",
                             "suggested_rules": [],
                         },
