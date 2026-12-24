@@ -16,16 +16,21 @@ On each :meth:`initialize`, MCPs are restored from ``<workdir>/.mcp``
 the file. The gateway reads ``.mcp`` directly as its config.
 """
 
+import asyncio
 import io
 import os
+import posixpath
 import shutil
 import sys
 import tarfile
 from typing import Any
 
+from .._base import DEFAULT_SKILL_PARTITION
+from .._purge import AgentPurgedError
 from .._utils import DEFAULT_WORKSPACE_INSTRUCTIONS
 from ..._logging import logger
 from ...mcp import MCPClient
+from ...skill import Skill
 from .._sandboxed_base import SandboxedWorkspaceBase
 from ._docker_backend import DockerBackend
 from ._make_dockerfile import (
@@ -325,3 +330,95 @@ class DockerWorkspace(SandboxedWorkspaceBase):
         # Create the backend now that the container is running. All
         # subsequent container I/O in this workspace goes through it.
         self._backend = DockerBackend(self._container, CONTAINER_WORKDIR)
+
+    # ── skill listing (bind-mount fast path) ────────────────────
+
+    async def list_skills(
+        self,
+        *,
+        agent_id: str | None = None,
+    ) -> list[Skill]:
+        """Enumerate the skills one agent can use.
+
+        When ``host_workdir`` is bind-mounted at ``/workspace``, read
+        ``SKILL.md`` files directly from the host partition instead of
+        issuing one ``get_archive`` round-trip per skill. Returned
+        ``Skill.dir`` values remain container-side paths. Ephemeral
+        workspaces without ``host_workdir`` fall back to
+        :meth:`WorkspaceBase.list_skills`.
+
+        Args:
+            agent_id (`str | None`, optional):
+                The agent asking. ``None`` reads the default partition.
+
+        Returns:
+            `list[Skill]`:
+                Skills available to the agent.
+        """
+        if self.host_workdir is None:
+            return await super().list_skills(agent_id=agent_id)
+
+        self.get_backend()
+        try:
+            partition = await self._equip_partition(agent_id)
+        except AgentPurgedError:
+            return []
+
+        return await asyncio.to_thread(
+            _list_bind_mounted_partition_skills,
+            self.host_workdir,
+            agent_id,
+            partition,
+        )
+
+
+def _list_bind_mounted_partition_skills(
+    host_workdir: str,
+    agent_id: str | None,
+    container_partition: str,
+) -> list[Skill]:
+    """Read ``<partition>/<dir>/SKILL.md`` from a bind-mounted host dir."""
+    import frontmatter as fm
+
+    partition_name = agent_id or DEFAULT_SKILL_PARTITION
+    host_partition = os.path.join(host_workdir, "skills", partition_name)
+    skills: list[Skill] = []
+    if not os.path.isdir(host_partition):
+        return skills
+
+    try:
+        entries = os.listdir(host_partition)
+    except OSError as exc:
+        logger.warning(
+            "Failed to list skill partition %s: %s",
+            host_partition,
+            exc,
+        )
+        return skills
+
+    for dir_name in entries:
+        host_skill_dir = os.path.join(host_partition, dir_name)
+        skill_md = os.path.join(host_skill_dir, "SKILL.md")
+        if not os.path.isdir(host_skill_dir) or not os.path.isfile(skill_md):
+            continue
+        try:
+            with open(skill_md, "rb") as fp:
+                raw = fp.read()
+            # Strip an optional UTF-8 BOM before parsing front matter.
+            doc = fm.loads(raw.decode("utf-8-sig"))
+            name = doc.get("name")
+            desc = doc.get("description")
+            if not name or not desc:
+                continue
+            skills.append(
+                Skill(
+                    name=str(name),
+                    description=str(desc),
+                    dir=posixpath.join(container_partition, dir_name),
+                    markdown=doc.content or "",
+                    updated_at=0.0,
+                ),
+            )
+        except Exception as exc:
+            logger.warning("Failed to load skill %s: %s", skill_md, exc)
+    return skills
