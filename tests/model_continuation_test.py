@@ -146,6 +146,7 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                         [TextBlock(text=name)],
                         True,
                         model_name=name,
+                        provider=name.lower(),
                         usage=ChatUsage(10, 2, 0.1) if used else None,
                         finished_reason=FinishedReason.LENGTH,
                         metadata={"source": "cache"},
@@ -160,12 +161,14 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                     (
                         result.model_name,
                         result.has_mixed_model_usage,
+                        result.has_mixed_provider_usage,
                         result.usage.input_tokens,
                         result.usage.output_tokens,
                         parts[0].metadata,
                     ),
                     (
                         names[-1],
+                        mixed,
                         mixed,
                         10 * sum(reported),
                         2 * sum(reported),

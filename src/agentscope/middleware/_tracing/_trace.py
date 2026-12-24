@@ -38,6 +38,7 @@ from ._extractor import (
     _get_llm_request_attributes,
     _get_llm_span_name,
     _get_llm_response_attributes,
+    _get_response_provider,
     _get_tool_request_attributes,
     _get_tool_span_name,
     _get_tool_response_attributes,
@@ -88,10 +89,17 @@ def _set_chat_model(
     response: "ChatResponse | None",
 ) -> None:
     """Resolve routing and continuation before attributing span usage."""
-    if response is not None and response.has_mixed_model_usage:
+    if response is None:
+        return
+    provider = _get_response_provider(response)
+    if provider:
+        span.set_attribute(SpanAttributes.GEN_AI_PROVIDER_NAME, provider)
+    if response.has_mixed_model_usage:
+        # OTel supports overwriting attributes, but not removing them.
+        span.set_attribute(SpanAttributes.GEN_AI_REQUEST_MODEL, "mixed")
         span.update_name(OperationNameValues.CHAT)
         return
-    name = (response.model_name if response is not None else None) or requested
+    name = response.model_name or requested
     span.set_attribute(SpanAttributes.GEN_AI_REQUEST_MODEL, name)
     if name != requested:
         span.update_name(f"{OperationNameValues.CHAT} {name}")
@@ -306,10 +314,9 @@ class TracingMiddleware(MiddlewareBase):
             combined_kwargs,
         )
         span_name = _get_llm_span_name(request_attributes)
-        # OTel cannot remove a span attribute. Defer the model label until
-        # we know whether this call combined usage from different models.
-        requested = request_attributes.pop(SpanAttributes.GEN_AI_REQUEST_MODEL)
+        requested = request_attributes[SpanAttributes.GEN_AI_REQUEST_MODEL]
 
+        # Head samplers can only see attributes supplied at span creation.
         with tracer.start_as_current_span(
             name=span_name,
             attributes={
@@ -334,11 +341,9 @@ class TracingMiddleware(MiddlewareBase):
                 return result
 
             except (GeneratorExit, asyncio.CancelledError):
-                _set_chat_model(span, requested, None)
                 span.end()
                 raise
             except BaseException as e:
-                _set_chat_model(span, requested, None)
                 _set_span_error_status(span, e)
                 raise
 

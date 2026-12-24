@@ -24,6 +24,7 @@ from .._utils import (
     _chat_choice,
     _chat_finish_reason,
     _iter_chat_choices,
+    _openai_provider,
     _response_model,
     _sdk_model_name,
 )
@@ -201,6 +202,8 @@ class OpenAIChatModel(ChatModelBase):
             raise_on_refusal=raise_on_refusal,
         )
         self.formatter = formatter or OpenAIChatFormatter()
+        if self._provider == "openai" and credential.base_url:
+            self._provider = _openai_provider(credential.base_url)
         self.client_kwargs = client_kwargs or {}
         self.extra_body = dict(extra_body) if extra_body is not None else None
 

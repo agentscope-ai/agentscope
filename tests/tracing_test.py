@@ -12,6 +12,7 @@ import httpx
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import StatusCode
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -58,6 +59,7 @@ from agentscope.model import (
     FinishedReason,
     MiniMaxChatModel,
     OpenAIChatModel,
+    OpenAIResponseModel,
     VolcengineChatModel,
     ZhipuChatModel,
 )
@@ -876,18 +878,108 @@ class TracingTest(IsolatedAsyncioTestCase):
                         7,
                     ),
                 )
+                # A router can also select a different compatible endpoint.
+                self.exporter.clear()
+                original = OpenAIResponseModel(
+                    model="original",
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url="https://api.minimax.io/v1",
+                    ),
+                )
+                self.assertEqual(_get_provider_name(original), "minimax")
+
+                async def route(
+                    target: OpenAIChatModel = model,
+                    **_kwargs: Any,
+                ) -> Any:
+                    return await target([])
+
+                result = await TracingMiddleware().on_model_call(
+                    agent,
+                    {"current_model": original},
+                    route,
+                )
+                if stream:
+                    async for _ in result:
+                        pass
+                (span,) = self._spans_by_name("chat")
+                self.assertEqual(
+                    span.attributes.get("gen_ai.provider.name"),
+                    "deepseek",
+                )
+
+    async def test_chat_head_sampling(self) -> None:
+        """The SDK sampler must see the model before the call starts."""
+
+        class SelectModel(Sampler):
+            """Only keep requests to the selected model."""
+
+            def should_sample(  # pylint: disable=unused-argument
+                self,
+                parent_context: Any,
+                trace_id: int,
+                name: str,
+                kind: Any = None,
+                attributes: Any = None,
+                links: Any = None,
+                trace_state: Any = None,
+            ) -> SamplingResult:
+                """Filter requests by their initial model and provider."""
+                attrs = attributes or {}
+                if (
+                    attrs.get("gen_ai.request.model") == "selected"
+                    and attrs.get("gen_ai.provider.name") == "unknown"
+                ):
+                    return SamplingResult(Decision.RECORD_AND_SAMPLE)
+                return SamplingResult(Decision.DROP)
+
+            def get_description(self) -> str:
+                """Describe this sampler to the SDK."""
+                return "SelectModel"
+
+        provider = TracerProvider(sampler=SelectModel())
+        self.addCleanup(provider.shutdown)
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        with patch.object(
+            _trace,
+            "_get_tracer",
+            return_value=provider.get_tracer("test"),
+        ):
+            for stream in (False, True):
+                exporter.clear()
+                for name in ("skipped", "selected"):
+                    self.model.model = name
+                    response = _make_text_response("ok")
+                    self.model.set_responses(
+                        [[response]] if stream else [response],
+                    )
+                    await self.agent.reply(UserMsg("u", "hi"))
+                self.assertEqual(
+                    [
+                        (s.name, s.attributes.get("gen_ai.request.model"))
+                        for s in exporter.get_finished_spans()
+                    ],
+                    [("chat selected", "selected")],
+                )
 
     async def test_routed_chat_span(self) -> None:
         """A downstream handler may replace the requested model."""
+        original = OpenAIChatModel(
+            model="original",
+            credential=OpenAICredential(api_key="test"),
+        )
         response = _make_text_response("ok")
         response.response_model = "routed-v1"
+        response.provider = "anthropic"
         routed = MockModel(model="routed")
         for stream in (False, True):
             self.exporter.clear()
             routed.set_responses([[response]] if stream else [response])
             result = await TracingMiddleware().on_model_call(
                 self.agent,
-                {"current_model": self.model},
+                {"current_model": original},
                 lambda **_: routed([]),
             )
             if stream:
@@ -899,8 +991,10 @@ class TracingTest(IsolatedAsyncioTestCase):
                     span.name,
                     span.attributes.get("gen_ai.request.model"),
                     span.attributes.get("gen_ai.response.model"),
+                    span.attributes.get("gen_ai.provider.name"),
+                    span.attributes.get("gen_ai.usage.input_tokens"),
                 ),
-                ("chat routed", "routed", "routed-v1"),
+                ("chat routed", "routed", "routed-v1", "anthropic", 15),
             )
 
     async def test_continuation_usage_attribution(self) -> None:
@@ -910,6 +1004,7 @@ class TracingTest(IsolatedAsyncioTestCase):
                 ("A", "first", "a-v1", "A"),
                 ("B", "second", "b-v1", None),
                 ("A", "second", "a-v1", None),
+                ("B", "first", "b-v1", None),
                 ("A", "first", "a-v2", None),
             ):
                 with self.subTest(
@@ -966,6 +1061,7 @@ class TracingTest(IsolatedAsyncioTestCase):
                             span.name,
                             attrs.get("gen_ai.request.model"),
                             attrs.get("gen_ai.response.model"),
+                            attrs.get("gen_ai.provider.name"),
                             attrs.get("gen_ai.usage.input_tokens"),
                             attrs.get("gen_ai.usage.output_tokens"),
                         ),
@@ -976,8 +1072,9 @@ class TracingTest(IsolatedAsyncioTestCase):
                             4,
                             6,
                             "chat A" if expected else "chat",
-                            expected,
+                            expected or "mixed",
                             revision if expected else None,
+                            "first" if provider == "first" else "mixed",
                             110,
                             22,
                         ),
@@ -1819,7 +1916,9 @@ class TracingTest(IsolatedAsyncioTestCase):
             return stream(UserMsg(name="user", content="partial"))
 
         async def model_handler(**_kwargs: Any) -> Any:
-            return stream(_make_text_response("partial"))
+            response = _make_text_response("partial")
+            response.provider = "anthropic"
+            return stream(response)
 
         reply = middleware.on_reply(
             self.agent,
@@ -1840,6 +1939,11 @@ class TracingTest(IsolatedAsyncioTestCase):
                 spans = self._spans_by_name(name)
                 self.assertEqual(len(spans), 1)
                 self.assertEqual(spans[0].status.status_code, StatusCode.ERROR)
+                if name == "chat":
+                    self.assertEqual(
+                        spans[0].attributes.get("gen_ai.provider.name"),
+                        "anthropic",
+                    )
                 self.assertEqual(
                     [event.name for event in spans[0].events],
                     ["exception"],

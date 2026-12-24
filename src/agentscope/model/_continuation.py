@@ -5,7 +5,12 @@ from typing import Annotated
 
 from pydantic import Field, TypeAdapter
 
-from ._model_response import ChatResponse, FinishedReason, _MIXED_MODEL_USAGE
+from ._model_response import (
+    ChatResponse,
+    FinishedReason,
+    _MIXED_MODEL_USAGE,
+    _MIXED_PROVIDER_USAGE,
+)
 
 _CONTINUE_PROMPT = (
     "Continue your previous answer exactly where it stopped. "
@@ -89,6 +94,8 @@ def _append_continuation(
         or combined.response_model != part.response_model
     ):
         combined.metadata = {**combined.metadata, _MIXED_MODEL_USAGE: True}
+        if combined.provider != part.provider:
+            combined.metadata[_MIXED_PROVIDER_USAGE] = True
 
     # The first segment can share a cached response's content. Appending
     # mutates matching blocks and extends the list with new ones.

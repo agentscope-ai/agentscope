@@ -2,7 +2,6 @@
 """Extract attributes from AgentScope components for OpenTelemetry tracing."""
 import inspect
 from typing import Any, Dict, TYPE_CHECKING
-from urllib.parse import urlparse
 
 from ...message import HintBlock, Msg, TextBlock, ToolCallBlock
 
@@ -23,7 +22,9 @@ if TYPE_CHECKING:
     from ...agent import Agent
     from ...tool import Toolkit, ToolChoice
 
-_CLASS_NAME_MAP = {
+_PROVIDER_NAMES = {
+    "azure_openai": ProviderNameValues.AZURE_AI_OPENAI,
+    "bedrock": ProviderNameValues.AWS_BEDROCK,
     "dashscope": ProviderNameValues.DASHSCOPE,
     "openai": ProviderNameValues.OPENAI,
     "anthropic": ProviderNameValues.ANTHROPIC,
@@ -36,24 +37,6 @@ _CLASS_NAME_MAP = {
     "volcengine": ProviderNameValues.VOLCENGINE,
     "zhipu": ProviderNameValues.ZHIPU,
 }
-
-# Map hostname patterns to provider names for OpenAI-compatible APIs
-_BASE_URL_PROVIDER_MAP = [
-    ("api.openai.com", ProviderNameValues.OPENAI),
-    ("dashscope", ProviderNameValues.DASHSCOPE),
-    ("deepseek", ProviderNameValues.DEEPSEEK),
-    ("moonshot", ProviderNameValues.MOONSHOT),
-    ("minimax.io", ProviderNameValues.MINIMAX),
-    ("minimax.cn", ProviderNameValues.MINIMAX),
-    ("minimaxi.com", ProviderNameValues.MINIMAX),
-    ("volces.com", ProviderNameValues.VOLCENGINE),
-    ("bigmodel.cn", ProviderNameValues.ZHIPU),
-    ("z.ai", ProviderNameValues.ZHIPU),
-    ("generativelanguage.googleapis.com", ProviderNameValues.GCP_GEMINI),
-    ("openai.azure.com", ProviderNameValues.AZURE_AI_OPENAI),
-    ("amazonaws.com", ProviderNameValues.AWS_BEDROCK),
-    ("api.x.ai", ProviderNameValues.XAI),
-]
 
 
 def _get_common_attributes(session_id: str = "") -> Dict[str, str]:
@@ -74,32 +57,11 @@ def _get_common_attributes(session_id: str = "") -> Dict[str, str]:
     }
 
 
-def _extract_hostname(base_url: str) -> str:
-    """Extract a normalized lowercase hostname from a base URL."""
-    try:
-        hostname = urlparse(base_url).hostname
-        if hostname is None and "://" not in base_url:
-            hostname = urlparse(f"//{base_url}").hostname
-    except ValueError:
-        return ""
-    return (hostname or "").rstrip(".").lower()
-
-
-def _matches_provider_host(hostname: str, pattern: str) -> bool:
-    """Match a provider host pattern against a normalized hostname."""
-    if not hostname:
-        return False
-    if "." in pattern:
-        return hostname == pattern or hostname.endswith(f".{pattern}")
-    return pattern in hostname
-
-
 def _get_provider_name(instance: "ChatModelBase") -> str:
     """Get provider name from ChatModelBase instance.
 
-    Maps ChatModelBase class names to provider names, with special handling
-    for OpenAI-compatible APIs that may use different base URLs.
-    This follows the implementation pattern from agentscope-java PR #73.
+    Prefer the adapter's provider, including compatible endpoints.
+    Fall back to the class name for models without a provider identifier.
 
     Args:
         instance (`ChatModelBase`):
@@ -109,6 +71,10 @@ def _get_provider_name(instance: "ChatModelBase") -> str:
         `str`:
             Provider name (e.g., "openai", "dashscope", "anthropic")
     """
+    provider = instance._provider  # pylint: disable=protected-access
+    if provider:
+        return _PROVIDER_NAMES.get(provider, provider)
+
     classname = instance.__class__.__name__
 
     # For other model types, use direct mapping
@@ -119,18 +85,16 @@ def _get_provider_name(instance: "ChatModelBase") -> str:
         .lower()
     )
 
-    # Special handling for OpenAI-compatible models — inspect base_url
-    # from credential to distinguish the actual provider.
-    if prefix_key == "openai":
-        base_url = getattr(instance.credential, "base_url", None)
-        if base_url:
-            hostname = _extract_hostname(str(base_url))
-            for url_fragment, provider_name in _BASE_URL_PROVIDER_MAP:
-                if _matches_provider_host(hostname, url_fragment):
-                    return provider_name
-        return ProviderNameValues.OPENAI
+    return _PROVIDER_NAMES.get(prefix_key, "unknown")
 
-    return _CLASS_NAME_MAP.get(prefix_key, "unknown")
+
+def _get_response_provider(response: ChatResponse) -> str | None:
+    """Resolve the provider for usage after routing or continuation."""
+    if response.has_mixed_provider_usage:
+        return "mixed"
+    if response.provider:
+        return _PROVIDER_NAMES.get(response.provider, response.provider)
+    return None
 
 
 def _get_tool_definitions(

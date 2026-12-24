@@ -3,6 +3,7 @@
 import base64
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, Self, TypeAlias
+from urllib.parse import urlparse
 
 from pydantic import Field
 
@@ -24,6 +25,41 @@ from ..message import (
 # The name the chat-model adapters record for a tool-call delta that carries
 # no name; it is replaced as soon as a delta supplies the real one.
 _UNKNOWN_TOOL_NAME = "unknown"
+
+_OPENAI_ENDPOINTS = (
+    ("api.openai.com", "openai"),
+    ("dashscope", "dashscope"),
+    ("deepseek", "deepseek"),
+    ("moonshot", "moonshot"),
+    ("minimax.io", "minimax"),
+    ("minimax.cn", "minimax"),
+    ("minimaxi.com", "minimax"),
+    ("volces.com", "volcengine"),
+    ("bigmodel.cn", "zhipu"),
+    ("z.ai", "zhipu"),
+    ("generativelanguage.googleapis.com", "gemini"),
+    ("openai.azure.com", "azure_openai"),
+    ("amazonaws.com", "bedrock"),
+    ("api.x.ai", "xai"),
+)
+
+
+def _openai_provider(base_url: str) -> str:
+    """Identify a known compatible endpoint without exposing its URL."""
+    try:
+        hostname = urlparse(base_url).hostname
+        if hostname is None and "://" not in base_url:
+            hostname = urlparse(f"//{base_url}").hostname
+    except ValueError:
+        return "openai"
+    host = (hostname or "").rstrip(".").lower()
+    for pattern, provider in _OPENAI_ENDPOINTS:
+        if "." in pattern:
+            if host == pattern or host.endswith(f".{pattern}"):
+                return provider
+        elif pattern in host:
+            return provider
+    return "openai"
 
 
 def _sdk_model_name(
