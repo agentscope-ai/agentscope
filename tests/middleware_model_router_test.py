@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Tests for the model router middleware."""
+import asyncio
 from contextlib import aclosing
 from typing import Any, Mapping
 from unittest import IsolatedAsyncioTestCase
@@ -27,6 +28,8 @@ from agentscope.message import (
     DataBlock,
     Msg,
     TextBlock,
+    ToolCallBlock,
+    ToolCallState,
     UserMsg,
 )
 from agentscope.middleware import (
@@ -41,7 +44,7 @@ from agentscope.model import ChatModelBase, ChatResponse, StructuredResponse
 class _MockClassifier(ClassifierModelBase):
     """A classifier that returns the configured choices in turn."""
 
-    def __init__(self, outcomes: list[str | Exception]) -> None:
+    def __init__(self, outcomes: list[str | BaseException]) -> None:
         """Initialize the classifier with choices or exceptions."""
         super().__init__(CredentialBase(), "mock-classifier")
         self.outcomes = outcomes
@@ -61,7 +64,7 @@ class _MockClassifier(ClassifierModelBase):
             },
         )
         outcome = self.outcomes[len(self.calls) - 1]
-        if isinstance(outcome, Exception):
+        if isinstance(outcome, BaseException):
             raise outcome
         return ClassifierResponse(
             model=self.model,
@@ -309,9 +312,9 @@ class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
         async for _ in agent.reply_stream():
             pass
 
-        # Both replies are entered on the agent's own model; the routed model
-        # only becomes visible once ReplyStartEvent has been handled.
-        self.assertListEqual(spy.seen, [self.primary, self.primary])
+        # The first reply is entered on its routed model. The second has no
+        # input to route, so it's entered on the agent's own model.
+        self.assertListEqual(spy.seen, [self.reasoning, self.primary])
         self.assertIs(agent.model, self.primary)
 
     async def test_new_reply_is_gated_by_its_own_routing(self) -> None:
@@ -362,6 +365,99 @@ class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_media_is_gated_by_the_selected_model(self) -> None:
+        """The selected model, not the agent's own, decides whether the media
+        in the input is kept."""
+        text_only = OpenAIChatFormatter(input_types=["text/plain"])
+        multimodal = OpenAIChatFormatter(
+            input_types=["text/plain", "image/png"],
+        )
+        for model in (self.primary, self.fast):
+            model.context_size = 100000
+        placeholder = (
+            "<system-reminder>An unsupported input file is attached with "
+            "media type 'image/png'.</system-reminder>"
+        )
+        for primary, selected, expected in (
+            (text_only, multimodal, ("data", None)),
+            (multimodal, text_only, ("text", placeholder)),
+        ):
+            with self.subTest(expected=expected[0]):
+                self.primary.formatter = primary
+                self.fast.formatter = selected
+                agent, called = await self._reply(
+                    ModelRouterMiddleware(
+                        _MockClassifier(["fast"]),
+                        self.candidates,
+                    ),
+                    [
+                        TextBlock(text="What is in this image?"),
+                        DataBlock(
+                            source=Base64Source(
+                                data="AA==",
+                                media_type="image/png",
+                            ),
+                        ),
+                    ],
+                )
+
+                self.assertListEqual(called, ["fast-model"])
+                attachment = agent.state.context[0].content[1]
+                self.assertEqual(
+                    (attachment.type, getattr(attachment, "text", None)),
+                    expected,
+                )
+
+    async def test_interrupted_routing_keeps_the_input(self) -> None:
+        """An input whose routing is interrupted stays in the context."""
+        middleware = ModelRouterMiddleware(
+            _MockClassifier([asyncio.CancelledError()]),
+            self.candidates,
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="Help the user.",
+            model=self.primary,
+            middlewares=[middleware],
+        )
+
+        with self.assertRaises(asyncio.CancelledError):
+            await agent.reply(UserMsg(name="user", content="I'm Bob."))
+
+        self.assertListEqual(
+            [_.get_text_content() for _ in agent.state.context],
+            ["I'm Bob."],
+        )
+        self.assertIs(agent.model, self.primary)
+
+    async def test_parked_reply_is_not_routed(self) -> None:
+        """A message sent while a reply is parked is rejected by the agent,
+        so no routing call is spent on it."""
+        classifier = _MockClassifier([])
+        agent = Agent(
+            name="Friday",
+            system_prompt="Help the user.",
+            model=self.primary,
+            middlewares=[ModelRouterMiddleware(classifier, self.candidates)],
+        )
+
+        with patch.object(
+            type(agent.state),
+            "get_awaiting_tool_calls",
+            return_value=[
+                ToolCallBlock(
+                    id="1",
+                    name="Bash",
+                    input="{}",
+                    state=ToolCallState.ASKING,
+                ),
+            ],
+        ):
+            with self.assertRaisesRegex(ValueError, "Agent is waiting"):
+                await agent.reply(UserMsg(name="user", content="Hello?"))
+
+        self.assertListEqual(classifier.calls, [])
 
     async def test_chat_model_routes_with_structured_output(self) -> None:
         """A chat model routes through a structured choice."""
