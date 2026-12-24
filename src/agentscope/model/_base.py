@@ -51,6 +51,20 @@ _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
 
 
+def _skip_model_retry(
+    error: Exception,
+    retryable: tuple[Type[Exception], ...],
+) -> bool:
+    """Generation failures require an exact opt-in to the model retry budget.
+
+    Broad SDK exception types must not replay a generation.
+    """
+    return (
+        isinstance(error, ModelGenerationError)
+        and type(error) not in retryable
+    )
+
+
 class _StructuredOutputInput:
     """Source messages and the corresponding native structured request."""
 
@@ -143,6 +157,9 @@ class ChatModelBase:
 
     credential: CredentialBase
     """The API credential."""
+
+    allow_agent_recovery: bool = True
+    """Whether the agent may retry or fall back after using this model."""
 
     model: str
     """The model name."""
@@ -565,11 +582,9 @@ class ChatModelBase:
                     finished_reason=FinishedReason.INTERRUPTED,
                 )
 
-            except ModelGenerationError:
-                # The agent owns generation retries, even for adapters
-                # with broad SDK retry types.
-                raise
             except Exception as e:
+                if _skip_model_retry(e, retryable):
+                    raise
                 normalized_error = self._normalize_exception(e)
                 if not isinstance(normalized_error, retryable):
                     if normalized_error is not e:
@@ -917,12 +932,11 @@ class ChatModelBase:
                             name,
                         )
                     return result
-                except (
-                    _IncompleteStructuredOutputError,
-                    ModelGenerationError,
-                ):
+                except _IncompleteStructuredOutputError:
                     raise
                 except Exception as e:  # pylint: disable=broad-except
+                    if _skip_model_retry(e, retryable):
+                        raise
                     # CancelledError / KeyboardInterrupt derive from
                     # BaseException and are not caught here, so they
                     # propagate as expected.
@@ -1042,33 +1056,14 @@ class ChatModelBase:
             **kwargs,
         )
 
-        completed_response: ChatResponse | None = None
-        if self.stream:
-            # ``_call_api`` yields raw incremental chunks whose ``is_last``
-            # is always ``False``; subclasses rely on the ``__call__``
-            # wrapper to accumulate them and emit a final ``is_last=True``
-            # chunk. Since this method calls ``_call_api`` directly (to
-            # avoid duplicating the retry logic in ``__call__``), we must
-            # replicate that accumulation here, otherwise the stream may
-            # end without ever producing an ``is_last=True`` chunk.
-            acc_res = _StreamAccumulator()
-
-            async for chunk in res:
-                if chunk.is_last:
-                    completed_response = chunk
-                    break
-                acc_res.append_chat_response(chunk)
-                acc_res.id = chunk.id
-
-            if completed_response is None:
-                completed_response = acc_res.build()
-        else:
-            completed_response = res
-
-        if completed_response is None:
+        if res is None:
             raise StructuredOutputError(
                 f"Failed to get a response from model {model_name}.",
             )
+        if isinstance(res, ChatResponse):
+            completed_response = res
+        else:
+            completed_response = await _StreamAccumulator.collect(res)
         if completed_response.finished_reason == FinishedReason.INTERRUPTED:
             raise asyncio.CancelledError()
         if completed_response.finished_reason == FinishedReason.LENGTH:

@@ -47,7 +47,7 @@ def _model_retry_action(
             return "fallback" if error.fallback_allowed else "raise"
     if isinstance(error, ContentBlockedError):
         # Custom models or middleware may consume a stream before returning.
-        if error.partial_output or error.requires_review:
+        if not error.can_recover:
             return "raise"
         if error.phase != ContentBlockedPhase.OUTPUT:
             logger.warning(

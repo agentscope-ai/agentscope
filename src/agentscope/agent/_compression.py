@@ -8,7 +8,7 @@ from ..message import TextBlock, ToolResultBlock
 def _should_stop_compression(error: Exception) -> bool:
     """Protect history when a summary request cannot be replayed."""
     if isinstance(error, ContentBlockedError):
-        return error.partial_output or error.requires_review
+        return not error.can_recover
     if isinstance(error, _IncompleteStructuredOutputError):
         return True
     return (

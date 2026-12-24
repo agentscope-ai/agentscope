@@ -32,9 +32,9 @@ from .._bus_ops import (
     finish_cancelled_wait,
     finish_chat_submission,
     has_pending_inbox_or_release,
+    inbox_consumer_lease,
     publish_session_event,
     register_active_chat_reply,
-    register_inbox_consumer,
     session_execution,
 )
 from ..message_bus import MessageBus, MessageBusKeys
@@ -1401,6 +1401,7 @@ class ChatService:
         async with (
             session_execution(self._message_bus, session_id),
             AsyncExitStack() as workspace_lease,
+            AsyncExitStack() as inbox_lease,
         ):
             # Bound before the try: an assembly failure reports through
             # them, and may happen before either is resolved.
@@ -1599,10 +1600,27 @@ class ChatService:
                             leader_name=leader.name,
                         )
 
+                async def _close_inbox(*, hand_off: bool) -> None:
+                    """Stop renewal and hand off pending work under shield."""
+                    await inbox_lease.aclose()
+                    if hand_off:
+                        await abandon_inbox_consumer(
+                            self._message_bus,
+                            user_id=user_id,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            session_generation=session_record.generation,
+                        )
+
                 if isinstance(input_msg, UserInterruptEvent):
-                    await register_inbox_consumer(
-                        self._message_bus,
-                        session_id,
+                    await inbox_lease.enter_async_context(
+                        inbox_consumer_lease(
+                            self._message_bus,
+                            user_id=user_id,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            session_generation=session_record.generation,
+                        ),
                     )
                     try:
                         await _finish_under_lock(
@@ -1620,13 +1638,7 @@ class ChatService:
                     finally:
                         # A fresh run drains pending inbox content with the
                         # current model after the parked reply is closed.
-                        await abandon_inbox_consumer(
-                            self._message_bus,
-                            user_id=user_id,
-                            session_id=session_id,
-                            agent_id=agent_id,
-                            session_generation=session_record.generation,
-                        )
+                        await _finish_under_lock(_close_inbox(hand_off=True))
                     return
 
                 workspace = await workspace_lease.enter_async_context(
@@ -2109,7 +2121,15 @@ class ChatService:
                 pipeline_chat_config is not None
                 or pipeline_tts_config is not None
             )
-            await register_inbox_consumer(self._message_bus, session_id)
+            await inbox_lease.enter_async_context(
+                inbox_consumer_lease(
+                    self._message_bus,
+                    user_id=user_id,
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    session_generation=session_record.generation,
+                ),
+            )
             try:
                 while True:
                     reply_msg = None
@@ -2613,15 +2633,10 @@ class ChatService:
                                 interrupted_reply,
                             )
                     finally:
-                        if not released:
-                            await abandon_inbox_consumer(
-                                self._message_bus,
-                                user_id=user_id,
-                                session_id=session_id,
-                                agent_id=agent_id,
-                                session_generation=session_record.generation,
-                            )
-                        await _persist(cursor)
+                        try:
+                            await _close_inbox(hand_off=not released)
+                        finally:
+                            await _persist(cursor)
 
                 await _finish_under_lock(_finalize())
                 interrupted = any(
