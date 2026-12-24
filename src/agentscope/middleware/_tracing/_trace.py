@@ -101,7 +101,7 @@ def _set_chat_model(
         span.set_attribute(SpanAttributes.GEN_AI_REQUEST_MODEL, "mixed")
         span.update_name(OperationNameValues.CHAT)
         return
-    name = response.model_name or requested
+    name = response.model_name or "unknown"
     span.set_attribute(SpanAttributes.GEN_AI_REQUEST_MODEL, name)
     if name != requested:
         span.update_name(f"{OperationNameValues.CHAT} {name}")

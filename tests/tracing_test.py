@@ -1068,9 +1068,125 @@ class TracingTest(IsolatedAsyncioTestCase):
                         (f"chat {name}", name, "routed-v1", expected, 15),
                     )
 
+    async def _chat_outcome(
+        self,
+        agent: Agent,
+    ) -> tuple[ModelCallEndEvent, ReadableSpan]:
+        """Collect the single end event and corresponding chat span."""
+        self.exporter.clear()
+        (end,) = [
+            event
+            async for event in agent.reply_stream(UserMsg("u", "hi"))
+            if isinstance(event, ModelCallEndEvent)
+        ]
+        (span,) = self._spans_by_name("chat")
+        self.assertEqual(
+            (
+                span.attributes.get("gen_ai.usage.input_tokens"),
+                span.attributes.get("gen_ai.usage.output_tokens"),
+            ),
+            (end.input_tokens, end.output_tokens),
+        )
+        return end, span
+
+    async def test_unknown_response_model_name(self) -> None:
+        """A cached response need not identify its requested alias."""
+
+        class Cache(MiddlewareBase):
+            """Serve a cached result without invoking the configured model."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable,
+            ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+                """Return the same metadata in both response modes."""
+                response = _make_text_response("cached")
+                response.provider = "anthropic"
+                response.response_model = "claude-v1"
+
+                async def chunks() -> AsyncGenerator[ChatResponse, None]:
+                    yield response
+
+                if input_kwargs["current_model"].stream:
+                    return chunks()
+                return response
+
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                agent = Agent(
+                    name="test",
+                    system_prompt="",
+                    model=MockModel(model="primary", stream=stream),
+                    middlewares=[TracingMiddleware(), Cache()],
+                )
+                end, span = await self._chat_outcome(agent)
+                attrs = span.attributes
+                self.assertEqual(
+                    (
+                        end.model_name,
+                        end.input_tokens,
+                        end.output_tokens,
+                        span.name,
+                        attrs.get("gen_ai.request.model"),
+                        attrs.get("gen_ai.provider.name"),
+                        attrs.get("gen_ai.response.model"),
+                    ),
+                    (
+                        None,
+                        15,
+                        8,
+                        "chat unknown",
+                        "unknown",
+                        "anthropic",
+                        "claude-v1",
+                    ),
+                )
+
+    async def test_empty_continuation_attribution(self) -> None:
+        """An empty continuation can change how the reply ended."""
+        self.model.max_continuations = 1
+        for stream, reason in product((False, True), FinishedReason):
+            with self.subTest(stream=stream, reason=reason):
+                first = ChatResponse(
+                    [TextBlock(text="A")],
+                    not stream,
+                    finished_reason=FinishedReason.LENGTH,
+                    model_name="A",
+                    provider="first",
+                    response_model="a-v1",
+                    usage=ChatUsage(11, 7, 0.1),
+                )
+                second = ChatResponse(
+                    [],
+                    True,
+                    finished_reason=reason,
+                    model_name="B",
+                    provider="second",
+                )
+                self.model.set_responses(
+                    [[first], [second]] if stream else [first, second],
+                )
+                end, span = await self._chat_outcome(self.agent)
+                attrs = span.attributes
+                self.assertEqual(
+                    (
+                        end.finished_reason,
+                        end.model_name,
+                        end.input_tokens,
+                        end.output_tokens,
+                        span.name,
+                        attrs.get("gen_ai.request.model"),
+                        attrs.get("gen_ai.provider.name"),
+                        attrs.get("gen_ai.response.model"),
+                    ),
+                    (reason, "A", 11, 7, "chat A", "A", "first", "a-v1"),
+                )
+
     async def test_continuation_usage_attribution(self) -> None:
         """Do not charge a single model for a mixed logical call."""
-        for stream in (False, True):
+        for stream, usage_only in product((False, True), repeat=2):
             for name, provider, revision, expected in (
                 ("A", "first", "a-v1", "A"),
                 ("B", "second", "b-v1", None),
@@ -1083,8 +1199,8 @@ class TracingTest(IsolatedAsyncioTestCase):
                     name=name,
                     provider=provider,
                     revision=revision,
+                    usage_only=usage_only,
                 ):
-                    self.exporter.clear()
                     first = ChatResponse(
                         [TextBlock(text="A")],
                         not stream,
@@ -1101,7 +1217,7 @@ class TracingTest(IsolatedAsyncioTestCase):
                         ),
                     )
                     second = ChatResponse(
-                        [TextBlock(text="B")],
+                        [] if usage_only else [TextBlock(text="B")],
                         not stream,
                         model_name=name,
                         provider=provider,
@@ -1112,15 +1228,7 @@ class TracingTest(IsolatedAsyncioTestCase):
                     self.model.set_responses(
                         [[first], [second]] if stream else [first, second],
                     )
-                    events = [
-                        e
-                        async for e in self.agent.reply_stream(
-                            UserMsg("u", "hi"),
-                        )
-                        if isinstance(e, ModelCallEndEvent)
-                    ]
-                    (end,) = events
-                    (span,) = self._spans_by_name("chat")
+                    end, span = await self._chat_outcome(self.agent)
                     attrs = span.attributes
                     self.assertEqual(
                         (
@@ -1133,8 +1241,6 @@ class TracingTest(IsolatedAsyncioTestCase):
                             attrs.get("gen_ai.request.model"),
                             attrs.get("gen_ai.response.model"),
                             attrs.get("gen_ai.provider.name"),
-                            attrs.get("gen_ai.usage.input_tokens"),
-                            attrs.get("gen_ai.usage.output_tokens"),
                         ),
                         (
                             expected,
@@ -1146,8 +1252,6 @@ class TracingTest(IsolatedAsyncioTestCase):
                             expected or "mixed",
                             revision if expected else None,
                             "first" if provider == "first" else "mixed",
-                            110,
-                            22,
                         ),
                     )
 

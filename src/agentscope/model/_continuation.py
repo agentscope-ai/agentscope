@@ -7,7 +7,6 @@ from pydantic import Field, TypeAdapter
 
 from ._model_response import (
     ChatResponse,
-    FinishedReason,
     _MIXED_MODEL_USAGE,
     _MIXED_PROVIDER_USAGE,
 )
@@ -77,12 +76,8 @@ def _append_continuation(
 ) -> None:
     """Merge new blocks and account for each request's usage once."""
     combined.finished_reason = part.finished_reason
-    if (
-        part.finished_reason == FinishedReason.INTERRUPTED
-        and not part.content
-        and part.usage is None
-    ):
-        # An empty interruption ends the reply without contributing output.
+    if not part.content and part.usage is None:
+        # Only the finish reason changes when the request contributed nothing.
         return
 
     previous = combined.usage
