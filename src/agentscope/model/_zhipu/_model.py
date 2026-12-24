@@ -14,7 +14,13 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._utils import _chat_choice, _chat_finish_reason, _iter_chat_choices
+from .._utils import (
+    _chat_choice,
+    _chat_finish_reason,
+    _iter_chat_choices,
+    _response_model,
+    _sdk_model_name,
+)
 from ..._utils._common import _generate_id
 from ...credential import ZhipuCredential
 from ...exception import ContentBlockedError, ContentBlockedPhase
@@ -90,6 +96,8 @@ class ZhipuChatModel(ChatModelBase):
     ``openai`` async client is reused instead of adding the ``zhipuai`` SDK as
     a new dependency.
     """
+
+    _provider = "zhipu"
 
     class Parameters(BaseModel):
         """The parameters for the Zhipu chat model."""
@@ -250,6 +258,10 @@ class ZhipuChatModel(ChatModelBase):
             return {}
         return {"extra_body": {"thinking": {"type": "disabled"}}}
 
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs)
+
     async def _call_api(
         self,
         model_name: str,
@@ -385,6 +397,7 @@ class ZhipuChatModel(ChatModelBase):
         async with response as stream:
             async for chunk, choice, terminal in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -415,7 +428,7 @@ class ZhipuChatModel(ChatModelBase):
                     # base class ``__call__`` can absorb ``usage`` into
                     # ``acc_res``; the empty delta itself is filtered out of
                     # the surfaced stream by ``_stream``.
-                    if usage is not None:
+                    if usage is not None or delta_res.response_model:
                         delta_res.usage = usage
                         yield delta_res
                     continue
@@ -475,6 +488,7 @@ class ZhipuChatModel(ChatModelBase):
 
                 if (
                     delta_res.content
+                    or delta_res.response_model
                     or usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
                 ):
@@ -547,6 +561,7 @@ class ZhipuChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(response),
             "content": content_blocks,
             "finished_reason": reason,
             "is_last": True,

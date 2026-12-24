@@ -16,6 +16,7 @@ from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import _enum_name
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _response_model
 from ...credential import GeminiCredential
 from ...exception import (
     ContentBlockedError,
@@ -423,6 +424,8 @@ def _normalize_gemini_schema_node(schema: dict) -> dict:
 
 class GeminiChatModel(ChatModelBase):
     """The Google Gemini chat model."""
+
+    _provider = "gemini"
 
     class Parameters(BaseModel):
         """The parameters for the Gemini chat model."""
@@ -854,6 +857,7 @@ class GeminiChatModel(ChatModelBase):
             async for chunk in response:
                 # Capture response_id from the first chunk that carries it
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk, "model_version"),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -932,6 +936,7 @@ class GeminiChatModel(ChatModelBase):
                     )
                 if (
                     delta_res.content
+                    or delta_res.response_model
                     or usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
                 ):
@@ -1010,6 +1015,7 @@ class GeminiChatModel(ChatModelBase):
         usage = self._extract_usage(response.usage_metadata, start_datetime)
 
         return ChatResponse(
+            response_model=_response_model(response, "model_version"),
             id=getattr(response, "response_id", None) or _generate_id(),
             finished_reason=reason,
             content=content_blocks,

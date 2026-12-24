@@ -71,6 +71,16 @@ class ChatResponse(DictMixin):
     )
     """The metadata of the chat response"""
 
+    model_name: str | None = field(default_factory=lambda: None)
+    """The requested model name or alias for the attempt that produced
+    this response, after routing or fallback."""
+
+    provider: str | None = field(default_factory=lambda: None)
+    """The provider identifier of the model adapter, when known."""
+
+    response_model: str | None = field(default_factory=lambda: None)
+    """The model or version reported by the provider, if supplied."""
+
     def __post_init__(self) -> None:
         """A filtered message can contain unfinished tool arguments."""
         if (
@@ -331,6 +341,12 @@ class ChatResponse(DictMixin):
         # Override the chat usage
         if chat_response.usage:
             self.usage = chat_response.usage
+
+        self.model_name = chat_response.model_name or self.model_name
+        self.provider = chat_response.provider or self.provider
+        self.response_model = (
+            chat_response.response_model or self.response_model
+        )
 
         return self
 

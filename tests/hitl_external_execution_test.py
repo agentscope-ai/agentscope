@@ -164,6 +164,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             },
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -411,6 +412,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             ),
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -679,6 +681,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             tool_call_2_events[2],
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1037,6 +1040,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             tool_call_2_events[2],
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1406,6 +1410,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             tool_call_2_events[2],
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,

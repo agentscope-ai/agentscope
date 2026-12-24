@@ -28,6 +28,8 @@ from agentscope.agent import (
     TurnAggregator,
 )
 from agentscope.event import (
+    ModelCallEndEvent,
+    ModelCallStartEvent,
     ReplyEndEvent,
     ReplyStartEvent,
     TextBlockDeltaEvent,
@@ -1148,6 +1150,32 @@ class RealtimeAgentReconnectTest(RealtimeAgentTestCase):
 
 class RealtimeAgentLifecycleTest(IsolatedAsyncioTestCase):
     """Verify interruption and terminal events are synchronized."""
+
+    async def test_model_event_identity(self) -> None:
+        """Keep the name captured at the start of each realtime call."""
+        for live in (False, True):
+            with self.subTest(live=live):
+                model = ScriptedModel([])
+                agent = RealtimeAgent("Friday", "be brief", model)
+                self.addAsyncCleanup(agent.close)
+                if live:
+                    agent._start_live_reply("assistant")
+                else:
+                    agent._start_reply("response")
+                model.model = "next"
+                if live:
+                    agent._finish_live_replies(ReplyFinishedReason.COMPLETED)
+                else:
+                    agent._finish_reply(ReplyFinishedReason.COMPLETED)
+                kinds = (ModelCallStartEvent, ModelCallEndEvent)
+                self.assertEqual(
+                    [
+                        (type(e), e.model_name)
+                        for e in agent.drain_events()
+                        if isinstance(e, kinds)
+                    ],
+                    [(kind, "scripted") for kind in kinds],
+                )
 
     async def test_model_error_waits_for_barge_in_reconciliation(self) -> None:
         """A terminal error waits for an in-progress interruption."""

@@ -5,7 +5,7 @@ from typing import Annotated
 
 from pydantic import Field, TypeAdapter
 
-from ._model_response import ChatResponse
+from ._model_response import ChatResponse, FinishedReason
 
 _CONTINUE_PROMPT = (
     "Continue your previous answer exactly where it stopped. "
@@ -71,9 +71,28 @@ def _append_continuation(
     part: ChatResponse,
 ) -> None:
     """Merge new blocks and account for each request's usage once."""
-    previous = combined.usage
-    combined.append_chat_response(part)
     combined.finished_reason = part.finished_reason
+    if (
+        part.finished_reason == FinishedReason.INTERRUPTED
+        and not part.content
+        and part.usage is None
+    ):
+        # An empty interruption ends the reply without contributing output.
+        return
+
+    previous = combined.usage
+    # The first segment can share a cached response's content. Appending
+    # mutates matching blocks and extends the list with new ones.
+    incoming = {block.id for block in part.content}
+    combined.content = [
+        block.model_copy() if block.id in incoming else block
+        for block in combined.content
+    ]
+    combined.append_chat_response(part)
+    # A continuation is a new request, even when the alias is unchanged.
+    combined.model_name = part.model_name
+    combined.provider = part.provider
+    combined.response_model = part.response_model
     usage = part.usage
     if previous and usage:
         combined.usage = replace(

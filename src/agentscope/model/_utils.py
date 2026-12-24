@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Internal utilities for the model module."""
 import base64
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, Self, TypeAlias
 
 from pydantic import Field
@@ -24,6 +24,26 @@ from ..message import (
 # The name the chat-model adapters record for a tool-call delta that carries
 # no name; it is replaced as soon as a delta supplies the real one.
 _UNKNOWN_TOOL_NAME = "unknown"
+
+
+def _sdk_model_name(
+    configured: str,
+    kwargs: dict,
+    default_body: dict | None = None,
+) -> str:
+    """Resolve OpenAI and Anthropic SDK model overrides in wire order."""
+    # Per-call extra_body replaces the default, even when empty or None.
+    body = kwargs.get("extra_body", default_body)
+    model = kwargs.get("model", configured)
+    if isinstance(body, Mapping):
+        model = body.get("model", model)
+    return model if isinstance(model, str) else configured
+
+
+def _response_model(response: Any, field: str = "model") -> str | None:
+    """Read a provider-reported model without inferring it from the alias."""
+    value = getattr(response, field, None)
+    return value if isinstance(value, str) and value else None
 
 
 def _chat_choice(response: Any) -> Any:
@@ -288,6 +308,10 @@ class _StreamAccumulator:
         self.usage: ChatUsage | None = None
         """The usage of the latest delta that reported one, if any."""
 
+        self.model_name: str | None = None
+        self.provider: str | None = None
+        self.response_model: str | None = None
+
         self.finished_reason: FinishedReason = FinishedReason.COMPLETED
         """The finished reason to report in ``build``."""
 
@@ -347,6 +371,12 @@ class _StreamAccumulator:
         if chat_response.usage:
             self.usage = chat_response.usage
 
+        self.model_name = chat_response.get("model_name") or self.model_name
+        self.provider = chat_response.get("provider") or self.provider
+        self.response_model = (
+            chat_response.get("response_model") or self.response_model
+        )
+
         if chat_response.finished_reason != FinishedReason.COMPLETED:
             self.finished_reason = chat_response.finished_reason
 
@@ -361,6 +391,9 @@ class _StreamAccumulator:
         return ChatResponse(
             content=[_.build() for _ in self._blocks.values()],
             is_last=True,
+            model_name=self.model_name,
+            provider=self.provider,
+            response_model=self.response_model,
             usage=self.usage,
             finished_reason=self.finished_reason,
             **kwargs,
