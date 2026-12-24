@@ -13,6 +13,7 @@ from utils import MockModel
 
 from agentscope.agent import Agent, ModelConfig
 from agentscope.event import (
+    EventType,
     ModelCallEndEvent,
     ReplyEndEvent,
     TextBlockDeltaEvent,
@@ -21,7 +22,13 @@ from agentscope.event import (
     ToolResultEndEvent,
 )
 from agentscope.exception import ModelGenerationError
-from agentscope.message import TextBlock, ToolCallBlock, Usage, UserMsg
+from agentscope.message import (
+    AssistantMsg,
+    TextBlock,
+    ToolCallBlock,
+    Usage,
+    UserMsg,
+)
 from agentscope.middleware import MiddlewareBase
 from agentscope.model import (
     AnthropicChatModel,
@@ -191,6 +198,70 @@ class CompletionTest(IsolatedAsyncioTestCase):
         reply = agent.state.get_reply_message(agent.name)
         self.assertEqual(list(reply.get_content_blocks("tool_call")), [])
         self.assertEqual(model.cnt, 1)
+
+    async def test_stream_rebuilt_msg_withdraws_length_truncated_calls(
+        self,
+    ) -> None:
+        """Msg.append_event must withdraw streamed LENGTH-truncated calls."""
+        c1 = ChatResponse(content=[], is_last=False)
+        c1.append_text("Writing report.", block_id="txt_1")
+        c2 = ChatResponse(content=[], is_last=False)
+        c2.append_tool_call(
+            block_id="call_trunc_1",
+            name="record",
+            input='{"title": "Q4", "body": "partial',
+        )
+        c3 = ChatResponse(
+            content=[],
+            is_last=False,
+            finished_reason=FinishedReason.LENGTH,
+        )
+        model = MockModel(stream=True)
+        model.set_responses([[c1, c2, c3]])
+        agent = Agent(name="test", system_prompt="", model=model)
+
+        rebuilt = AssistantMsg(id="init", name="test", content=[])
+        end_events: list[ToolResultEndEvent] = []
+        async for event in agent.reply_stream(UserMsg("user", "test")):
+            if event.type == EventType.REPLY_START:
+                rebuilt = AssistantMsg(
+                    id=event.reply_id,
+                    name=event.name,
+                    content=[],
+                )
+            rebuilt.append_event(event)
+            if isinstance(event, ToolResultEndEvent):
+                end_events.append(event)
+
+        expected_diag = {
+            "id": "call_trunc_1",
+            "name": "record",
+            "input": '{"title": "Q4", "body": "partial',
+        }
+        self.assertEqual(
+            [
+                (e.tool_call_id, e.state, e.metadata)
+                for e in end_events
+            ],
+            [
+                (
+                    "call_trunc_1",
+                    "interrupted",
+                    {"truncated_tool_call": expected_diag},
+                ),
+            ],
+        )
+        reply = agent.state.get_reply_message(agent.name)
+        self.assertEqual(list(rebuilt.get_content_blocks("tool_call")), [])
+        self.assertEqual(list(rebuilt.get_content_blocks("tool_result")), [])
+        self.assertEqual(
+            rebuilt.metadata.get("truncated_tool_calls"),
+            [expected_diag],
+        )
+        self.assertEqual(
+            rebuilt.metadata.get("truncated_tool_calls"),
+            reply.metadata.get("truncated_tool_calls"),
+        )
 
     async def test_pending_continuation_stops(self) -> None:
         """Never retry or hide a live job during text continuation."""
