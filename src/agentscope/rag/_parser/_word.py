@@ -523,43 +523,56 @@ def _body_elements(body: Any) -> Iterator[Any]:
             yield element
 
 
-def _merge_deleted_paragraph_marks(elements: Iterator[Any]) -> Iterator[Any]:
-    """Join adjacent body paragraphs whose separating mark was deleted.
+def _has_visible_drawing(element: Any) -> bool:
+    """Check whether a paragraph triggers the image extraction pass."""
+    return bool(
+        element.xpath(
+            "(.//w:drawing | .//w:pict)"
+            "[not(ancestor::w:del or ancestor::w:moveFrom)]",
+        ),
+    )
 
-    Move inline content into the following paragraph before extracting text
-    so that spaces at the former paragraph boundary are not stripped.
-    Keep the following paragraph's properties, and never join across tables
-    or other non-paragraph elements. The parsed XML is local to this parse.
 
-    Args:
-        elements (`Iterator[Any]`):
-            Body elements in document order.
+def _merge_deleted_paragraph_marks(
+    elements: Iterator[Any],
+    *,
+    include_image: bool,
+) -> Iterator[Any]:
+    """Join body paragraphs before trimming their boundary whitespace.
 
-    Yields:
-        `Any`:
-            Body elements with joined paragraphs in place of deleted marks.
+    Accumulate runs in the first paragraph and keep the last paragraph's
+    properties. A table or an image section ends the current text block.
     """
     from docx.oxml import CT_P
-    from docx.oxml.ns import qn
 
     pending = None
     for element in elements:
-        if pending is not None:
-            if isinstance(element, CT_P):
-                # Insert before the next paragraph's runs, not its pPr.
-                index = int(element.pPr is not None)
-                for child in list(pending):
-                    if child.tag != qn("w:pPr"):
-                        element.insert(index, child)
-                        index += 1
-            else:
+        if not isinstance(element, CT_P):
+            if pending is not None:
                 yield pending
-            pending = None
+                pending = None
+            yield element
+            continue
 
-        if isinstance(element, CT_P) and element.xpath("./w:pPr/w:rPr/w:del"):
+        # Inspect only the new paragraph, even in a long chain of edits.
+        join_next = (
+            element.pPr is not None
+            and element.xpath("./w:pPr/w:rPr/w:del")
+            and not (include_image and _has_visible_drawing(element))
+        )
+        if pending is not None:
+            pending.remove(pending.pPr)
+            if element.pPr is not None:
+                pending.insert(0, element.pPr)
+            pending.extend(list(element))
+            element = pending
+
+        if join_next:
             pending = element
         else:
             yield element
+            pending = None
+
     if pending is not None:
         yield pending
 
@@ -692,6 +705,7 @@ class WordParser(ParserBase):
 
         for element in _merge_deleted_paragraph_marks(
             _body_elements(doc.element.body),
+            include_image=self.include_image,
         ):
             if isinstance(element, CT_P):
                 para = Paragraph(element, doc)
@@ -704,10 +718,7 @@ class WordParser(ParserBase):
                     # only spaces, or a run holding only <w:br/>/<w:cr/>.
                     text_buffer.append("")
 
-                if self.include_image and element.xpath(
-                    "(.//w:drawing | .//w:pict)"
-                    "[not(ancestor::w:del or ancestor::w:moveFrom)]",
-                ):
+                if self.include_image and _has_visible_drawing(element):
                     flush_text()
                     for block in _extract_image_blocks(para, filename):
                         sections.append(
