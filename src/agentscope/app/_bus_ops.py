@@ -2048,7 +2048,7 @@ async def inbox_consumer_lease(
     except (asyncio.CancelledError, Exception):
         # The write may have committed without acknowledgement. Only hand
         # off our own marker, under the same lock that producers take.
-        try:
+        async def _recover_registration() -> None:
             async with bus.acquire_lock(
                 MessageBusKeys.inbox_lock(session_id),
                 ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
@@ -2070,6 +2070,12 @@ async def inbox_consumer_lease(
                     agent_id=agent_id,
                     session_generation=session_generation,
                 )
+
+        # A repeated Stop must not interrupt the handoff before the wake.
+        try:
+            await finish_cancelled_wait(
+                asyncio.create_task(_recover_registration()),
+            )
         except Exception:
             logger.warning(
                 "Failed to hand off inbox %s after registration failed",

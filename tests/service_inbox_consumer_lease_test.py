@@ -185,6 +185,71 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
                     await self._tick()
                 self.assertEqual(cas.await_count, 2)
 
+    async def test_repeated_cancel_during_registration_handoff(self) -> None:
+        """A second Stop cannot interrupt marker removal or the wake."""
+        for operation, successor in (
+            ("registry_del_if", False),
+            ("registry_del_if", True),
+            ("queue_push", False),
+        ):
+            with self.subTest(operation=operation, successor=successor):
+                await self._cancel_during_handoff(operation, successor)
+
+    async def _cancel_during_handoff(
+        self,
+        operation: str,
+        successor: bool,
+    ) -> None:
+        registered = asyncio.Event()
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+        original_set = self.bus.registry_set
+        original_operation = getattr(self.bus, operation)
+
+        async def lose_ack(
+            namespace: str,
+            field: str,
+            token: str,
+            *,
+            ttl_secs: int,
+        ) -> None:
+            await original_set(namespace, field, token, ttl_secs=ttl_secs)
+            registered.set()
+            await asyncio.Future()
+
+        async def pause(*args: object, **kwargs: object) -> object:
+            paused.set()
+            await resume.wait()
+            return await original_operation(*args, **kwargs)
+
+        async def run() -> None:
+            async with self._lease():
+                self.fail("Cancelled registration must not enter the lease")
+
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            with patch.object(self.bus, "registry_set", lose_ack):
+                task = group.create_task(run())
+                await registered.wait()
+                await self._deliver()
+                self.assertEqual(await self.bus.queue_read(_WAKE), [])
+                if successor:
+                    await original_set(
+                        _KEY,
+                        _FIELD,
+                        "next-owner",
+                        ttl_secs=_TTL,
+                    )
+                with patch.object(self.bus, operation, pause):
+                    task.cancel("first")
+                    await paused.wait()
+                    task.cancel("second")
+                    resume.set()
+                    with self.assertRaises(asyncio.CancelledError) as raised:
+                        await task
+
+        await self._assert_handoff(pending=True, successor=successor)
+        self.assertEqual(raised.exception.args, ("first",))
+
     async def test_registration_ack_error_hands_off_only_own_work(
         self,
     ) -> None:
@@ -253,6 +318,13 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
                 self.fail("Lease entered despite failed registration")
 
         self.assertIs(raised.exception, ack_error)
+        await self._assert_handoff(pending, successor)
+        self.assertEqual(
+            lock_states,
+            [False] if pending and not successor else [],
+        )
+
+    async def _assert_handoff(self, pending: bool, successor: bool) -> None:
         self.assertEqual(
             await self.bus.registry_get(_KEY, _FIELD),
             "next-owner" if successor else None,
@@ -280,10 +352,6 @@ class TestInboxConsumerLease(IsolatedAsyncioTestCase):
                 )
             ],
             [{"type": "hint", "hint": "pending"}] if pending else [],
-        )
-        self.assertEqual(
-            lock_states,
-            [False] if pending and not successor else [],
         )
 
     async def test_without_heartbeat_lease_expires(self) -> None:
