@@ -8,7 +8,42 @@ from unittest.mock import patch
 from rag_parser_test_support.fixtures import _dump_pdf_text, _make_pdf
 from utils import AnyString
 
-from agentscope.rag import PDFParser
+from agentscope.rag import (
+    ApproxTokenChunker,
+    PDFParser,
+    RecursiveTokenChunker,
+)
+
+
+def _make_pdf_with_lone_surrogate() -> bytes:
+    """Build a one-page PDF whose ToUnicode map sends 'x' to U+D835."""
+    cmap = (
+        b"begincmap\n1 begincodespacerange <00> <FF> endcodespacerange\n"
+        b"1 beginbfchar\n<78> <D835>\nendbfchar endcmap\n"
+    )
+    content = b"BT /F1 12 Tf 72 700 Td (Area A = x here) Tj ET"
+    objs = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]"
+        b"/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R>>",
+        b"<</Length %d>>stream\n%s\nendstream" % (len(content), content),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 6 0 R>>",
+        b"<</Length %d>>stream\n%s\nendstream" % (len(cmap), cmap),
+    ]
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for i, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (i, obj)
+    start = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for offset in offsets:
+        out += b"%010d 00000 n \n" % offset
+    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objs) + 1,
+        start,
+    )
+    return bytes(out)
 
 
 class PDFParserTest(IsolatedAsyncioTestCase):
@@ -167,6 +202,31 @@ class PDFParserTest(IsolatedAsyncioTestCase):
                     "broken-stream.pdf",
                 )
         self.assertIs(context.exception.__cause__, error)
+
+    async def test_lone_surrogate_is_replaced(self) -> None:
+        """A glyph mapped to half a surrogate pair becomes U+FFFD."""
+        sections = await PDFParser().parse(
+            _make_pdf_with_lone_surrogate(),
+            "surrogate.pdf",
+        )
+
+        text = sections[0].content.text
+        self.assertNotRegex(text, "[\ud800-\udfff]")
+        self.assertEqual(text.strip(), "Area A = \ufffd here")
+        text.encode("utf-8")
+
+    async def test_lone_surrogate_pdf_can_be_chunked(self) -> None:
+        """Chunkers can process a PDF containing a lone surrogate."""
+        sections = await PDFParser().parse(
+            _make_pdf_with_lone_surrogate(),
+            "surrogate.pdf",
+        )
+
+        for chunker_cls in (ApproxTokenChunker, RecursiveTokenChunker):
+            with self.subTest(chunker=chunker_cls.__name__):
+                chunks = await chunker_cls().chunk(sections)
+                joined = "".join(chunk.content.text for chunk in chunks)
+                self.assertIn("Area A = \ufffd here", joined)
 
     async def test_supported_extensions(self) -> None:
         """``.pdf`` is the only extension exposed to the file picker."""
