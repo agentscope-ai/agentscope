@@ -3,7 +3,7 @@
 """Exercise ChatGPT plan inference through the actual SDK and mock HTTP."""
 import json
 import os
-from typing import Any
+from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
@@ -602,6 +602,21 @@ class OAuthRecoveryTest(_OAuthTestCase):
         self.enterContext(patch.object(key, "_call_api", regular))
         self.enterContext(patch.object(fallback, "_call_api", paid))
 
+        async def wrap_stream(
+            stream: AsyncGenerator[ChatResponse, None],
+        ) -> AsyncGenerator[ChatResponse, None]:
+            """Replace the first read error with a retryable one."""
+            try:
+                async for chunk in stream:
+                    yield chunk
+            except ModelGenerationError as exc:
+                raise ModelGenerationError(
+                    "wrapped stream",
+                    provider="middleware",
+                    reason="server_error",
+                    retryable=True,
+                ) from exc
+
         class Wrap(MiddlewareBase):
             """Route the primary and transform failures or completed calls."""
 
@@ -625,6 +640,8 @@ class OAuthRecoveryTest(_OAuthTestCase):
                     if self.mode == "hide":
                         raise RuntimeError("wrapped") from None
                     raise RuntimeError("wrapped") from exc
+                if self.mode == "first":
+                    return wrap_stream(result)
                 if oauth.stream:
                     async for _ in result:
                         pass
@@ -649,11 +666,12 @@ class OAuthRecoveryTest(_OAuthTestCase):
                 ("hide", RuntimeError, "wrapped"),
                 ("post", ValueError, "postprocessing"),
                 ("stream", ValueError, "postprocessing"),
+                ("first", ModelGenerationError, "wrapped stream"),
                 ("second", RuntimeError, "key failure"),
             ):
                 with self.subTest(primary=primary.model, mode=mode):
                     middleware.mode = mode
-                    oauth.stream = mode == "stream"
+                    oauth.stream = mode in ("stream", "first")
                     self.requests.clear()
                     paid.reset_mock()
                     regular.reset_mock()
@@ -662,11 +680,24 @@ class OAuthRecoveryTest(_OAuthTestCase):
                             429,
                             json={"error": {"code": _LIMIT}},
                         )
+                    elif mode == "first":
+                        response = _events(
+                            {
+                                "type": "response.failed",
+                                "response": {
+                                    "id": "resp_1",
+                                    "status": "failed",
+                                    "error": {"code": _LIMIT},
+                                },
+                            },
+                        )
                     else:
                         response = _events(_TEXT, _completed())
                     self.queue.append(response)
                     with self.assertRaisesRegex(error, expected):
-                        await agent._call_model(messages=[], tools=[])
+                        result = await agent._call_model(messages=[], tools=[])
+                        if mode == "first":
+                            await anext(result)
                     self.assertEqual(
                         (
                             len(self.requests),
