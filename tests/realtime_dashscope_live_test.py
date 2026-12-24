@@ -490,7 +490,7 @@ class DashScopeLiveTest(IsolatedAsyncioTestCase):
             self.assertIsNone(self.model._parse({**frame, key: ""}))
 
 
-class LiveAgentTest(IsolatedAsyncioTestCase):
+class _LiveAgentCase(IsolatedAsyncioTestCase):
     """Use the same chat backend, tools and confirmations as GPT Live."""
 
     def setUp(self) -> None:
@@ -538,6 +538,71 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
             while self.agent._tasks:
                 await asyncio.wait(self.agent._tasks)
                 await asyncio.sleep(0)
+
+
+class LiveCaptionBudgetTest(_LiveAgentCase):
+    """Reserve space for partial context in a long conversation."""
+
+    async def test_short_restatements_reach_backend(self) -> None:
+        """Old captions must not keep rejecting short follow-up tasks."""
+        await self.agent.connect()
+        done = ChatResponse(content=[TextBlock(text="Done")], is_last=True)
+        self.chat.set_responses([done, done])
+        with patch(
+            "agentscope.agent._realtime._agent._HISTORY_MAX_TEXT_CHARS",
+            96,
+        ):
+            for index, text in enumerate(("x" * 80, "Coats", " only")):
+                await self.agent._on_model_event(
+                    TimelineTranscriptDeltaEvent(
+                        role="user" if index else "assistant",
+                        delta=text,
+                        start_ms=index * 10,
+                        end_ms=(index + 1) * 10,
+                    ),
+                )
+                if index:
+                    self.agent._start_client_delegation(
+                        str(index),
+                        "Check stock",
+                        context="User: No hats",
+                    )
+                    await self._settle()
+        self.assertEqual(
+            (self.chat.cnt, [f["content"] for f in self.ws.sent[1:]]),
+            (2, ["Done", "Done"]),
+        )
+
+    def test_partial_context_budget(self) -> None:
+        """Keep the newest caption and never slice the task correction."""
+        self.agent._live_transcript.extend(
+            [("assistant", "x" * 100, 0, 10), ("user", "Coats", 10, 20)],
+        )
+        context = "User: Do not buy hats"
+        labels = "Local captions:\n\nPartial task context:\n"
+        full = labels.replace("\n\n", "\nUser: Coats\n") + context
+        for budget, expected in (
+            (len(full), full),
+            (len(labels) + len(context), context),
+            (len(context), context),
+            (len(context) - 1, None),
+        ):
+            with self.subTest(budget=budget), patch(
+                "agentscope.agent._realtime._agent._HISTORY_MAX_TEXT_CHARS",
+                budget,
+            ):
+                prompt = self.agent._build_delegation_prompt(
+                    "Stock",
+                    context,
+                    False,
+                )
+                if prompt is not None:
+                    prompt = prompt.partition("task summary: Stock\n")[2]
+                self.assertEqual(prompt, expected)
+
+
+class LiveAgentTest(_LiveAgentCase):
+    """Exercise delegated tool approvals and Live session lifecycle."""
 
     async def _park(self) -> UserConfirmResultEvent:
         self.chat.set_responses(

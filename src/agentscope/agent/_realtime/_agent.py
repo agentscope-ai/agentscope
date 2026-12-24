@@ -2158,17 +2158,17 @@ class RealtimeAgent:
         context_complete: bool,
     ) -> str | None:
         """Use task-scoped user text when captions may still be in flight."""
+        # Reserve the task verbatim before trimming older captions.
+        if max(len(context), len(summary)) > _HISTORY_MAX_TEXT_CHARS:
+            return None
         transcript = context
         if not context_complete:
-            transcript = self._live_caption_text()[-_HISTORY_MAX_TEXT_CHARS:]
-            if context:
-                transcript = (
-                    f"Local captions:\n{transcript}\n"
-                    f"Partial task context:\n{context}"
-                )
-        # Cutting a correction mid-sentence can reverse its meaning.
-        if max(len(transcript), len(summary)) > _HISTORY_MAX_TEXT_CHARS:
-            return None
+            prefix = "Local captions:\n" if context else ""
+            suffix = f"\nPartial task context:\n{context}" if context else ""
+            budget = _HISTORY_MAX_TEXT_CHARS - len(prefix) - len(suffix)
+            if budget > 0:
+                captions = self._live_caption_text()[-budget:]
+                transcript = f"{prefix}{captions}{suffix}"
         if not transcript.strip():
             transcript = "No transcript text is available."
         if summary or context:
