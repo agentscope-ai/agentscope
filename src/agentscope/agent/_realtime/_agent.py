@@ -1845,11 +1845,11 @@ class RealtimeAgent:
                 or self._delegations.get(delegation.delegation_id)
                 is not delegation
                 or self._active_delegation_id != delegation.delegation_id
-                or (
-                    delegation.expiring
-                    and not isinstance(inputs, UserInterruptEvent)
-                )
             ):
+                return
+            if (
+                delegation.expiring or self.model.session_terminal
+            ) and not isinstance(inputs, UserInterruptEvent):
                 return
             if isinstance(
                 inputs,

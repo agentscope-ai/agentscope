@@ -761,8 +761,8 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
         self.assertEqual(self.agent._delegations, {})
         self.assertEqual(self.connect.await_count, 1)
 
-    async def test_hangup_during_playout(self) -> None:
-        """A blocked audio sink cannot hide a hangup from audio or text."""
+    async def _hangup_during_playout(self) -> None:
+        """Let the reader finish while the downlink is still playing."""
         transport = WebRTCAudioTransport(16000, 24000)
         self.addAsyncCleanup(transport.close)
         self.agent._transport = transport
@@ -772,11 +772,7 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
             playing.set()
             await asyncio.Event().wait()
 
-        other = _Socket()
-        other.frames.put_nowait(_READY)
-        self.connect.side_effect = [self.ws, other]
         with patch.object(transport, "send_audio", side_effect=hold):
-            await self.agent.connect()
             self.ws.frames.put_nowait(
                 {"type": "session.output_audio.delta", "delta": "AQI="},
             )
@@ -784,9 +780,42 @@ class LiveAgentTest(IsolatedAsyncioTestCase):
             self.ws.frames.put_nowait({**_CLOSED, "reason": "remote_hangup"})
             assert self.model._reader is not None
             await asyncio.wait_for(self.model._reader, 2)
-            await self.agent._on_audio(AudioFrame(pcm=bytes(640)))
-            with self.assertRaises(ModelDisconnectedError):
-                await self.agent.send("late")
+        self.assertTrue(self.model.session_terminal)
+        self.assertFalse(self.agent._closing)
+
+    async def test_approval_after_hangup(self) -> None:
+        """Reject a late approval but still interrupt the parked reply."""
+        approval = await self._park()
+        backend = self.agent._delegations["D"].agent
+        assert backend is not None
+        await self._hangup_during_playout()
+        await self.agent.send(approval)
+        await self._settle()
+        self.assertEqual(self.calls, [])
+        await self.agent.close()
+        self.assertEqual(backend.state.get_awaiting_tool_calls("Friday"), [])
+        self.assertEqual(self.agent._delegations, {})
+
+    async def test_hangup_while_approval_waits_for_lock(self) -> None:
+        """An approval queued before hangup must not resume the tool."""
+        approval = await self._park()
+        async with self.agent._delegation_lock:
+            await self.agent.send(approval)
+            await asyncio.sleep(0)
+            await self._hangup_during_playout()
+        await self._settle()
+        self.assertEqual(self.calls, [])
+
+    async def test_hangup_during_playout(self) -> None:
+        """A blocked audio sink cannot hide a hangup from audio or text."""
+        other = _Socket()
+        other.frames.put_nowait(_READY)
+        self.connect.side_effect = [self.ws, other]
+        await self.agent.connect()
+        await self._hangup_during_playout()
+        await self.agent._on_audio(AudioFrame(pcm=bytes(640)))
+        with self.assertRaises(ModelDisconnectedError):
+            await self.agent.send("late")
         self.assertEqual(self.agent._backlog, [])
         self.assertEqual((self.connect.await_count, other.sent), (1, []))
 
