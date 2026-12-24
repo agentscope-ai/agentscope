@@ -3,11 +3,13 @@
 from typing import Type
 
 from fastapi import HTTPException, status
+from pydantic import BaseModel
 
 from ._access import ResourceAccessService
 from ..storage import ChatModelConfig, RealtimeModelConfig
 from ...credential import CredentialBase, CredentialFactory
 from ...model import ChatModelBase, ModelCard
+from ...model._continuation import _CONTINUATION_LIMIT
 from ...realtime import RealtimeModelBase
 from ..._logging import logger
 
@@ -65,15 +67,28 @@ def _find_model_card(
         return None
 
 
-def _card_parameter_defaults(card: ModelCard | None) -> dict:
-    """Extract the ``parameters_overrides`` defaults of a model card."""
-    if card is None:
-        return {}
-    return {
+def _chat_parameters(
+    model_cls: Type[ChatModelBase],
+    card: ModelCard | None,
+    config: ChatModelConfig,
+) -> tuple[BaseModel | None, dict[str, int]]:
+    """Apply card defaults and separate constructor and provider settings."""
+    overrides = card.parameters_overrides if card is not None else {}
+    values = {
         name: override["default"]
-        for name, override in card.parameters_overrides.items()
+        for name, override in overrides.items()
         if isinstance(override, dict) and "default" in override
     }
+    values.update(config.parameters)
+    continuation = {}
+    if "max_continuations" in values:
+        limit = _CONTINUATION_LIMIT.validate_python(
+            values.pop("max_continuations"),
+        )
+        continuation["max_continuations"] = limit
+    # Empty settings let custom adapters supply their own defaults.
+    parameters = model_cls.Parameters(**values) if values else None
+    return parameters, continuation
 
 
 async def validate_chat_model_config(
@@ -83,15 +98,8 @@ async def validate_chat_model_config(
 ) -> None:
     """Validate a chat model config at session write time.
 
-    Mirrors the parameter handling of :func:`get_model`: resolve the
-    model class the same way, merge model-card defaults over the
-    user-supplied parameters, and construct
-    ``model_cls.Parameters`` — without instantiating the model, so no
-    credential is consumed and no network call is made. A model card
-    that cannot be found degrades to validating the user-supplied
-    parameters on their own, as :func:`get_model` does.
-
-    No-op when ``config`` is ``None``.
+    Validate the same settings as :func:`get_model` without constructing
+    a provider client. Skip omitted or explicitly cleared configurations.
 
     Raises:
         `HTTPException`:
@@ -110,27 +118,24 @@ async def validate_chat_model_config(
     credential = CredentialFactory.from_dict(credential_record.data)
     try:
         model_cls = _resolve_chat_model_class(credential, config)
+    except NotImplementedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The selected credential does not support chat models.",
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
 
-    merged_parameters = {
-        **_card_parameter_defaults(
-            _find_model_card(model_cls, config.model),
-        ),
-        **(config.parameters or {}),
-    }
+    card = _find_model_card(model_cls, config.model)
     try:
-        model_cls.Parameters(**merged_parameters)
+        _chat_parameters(model_cls, card, config)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Invalid chat model parameters for model "
-                f"{config.model!r}."
-            ),
+            detail=f"Invalid chat model parameters for {config.model!r}.",
         ) from exc
 
 
@@ -180,20 +185,12 @@ async def get_model(
     model_cls = _resolve_chat_model_class(credential, config)
 
     card = _find_model_card(model_cls, config.model)
-
-    merged_parameters = {
-        **_card_parameter_defaults(card),
-        **(config.parameters or {}),
-    }
-    parameters = (
-        model_cls.Parameters(**merged_parameters)
-        if merged_parameters
-        else None
-    )
+    parameters, continuation = _chat_parameters(model_cls, card, config)
     model = model_cls(
         credential=credential,
         model=config.model,
         parameters=parameters,
+        **continuation,
     )
 
     # Override the context size and the formatter's input types with the

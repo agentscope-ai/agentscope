@@ -31,6 +31,7 @@ from ._tools import _build_memory_tools
 from ._utils import (
     _extract_memory_texts,
     _extract_query_text,
+    _is_pending_add,
     _mem0_extracted_anything,
 )
 
@@ -649,7 +650,9 @@ class Mem0Middleware(MiddlewareBase):
             user_id=user_id,
             agent_id=agent_id,
         )
-        if _mem0_extracted_anything(result):
+        # Platform queues the extraction and returns a receipt before any
+        # results exist. Submitting the raw text now would write it twice.
+        if _is_pending_add(result) or _mem0_extracted_anything(result):
             return result
 
         # 2. Raw save: extraction returned empty, persist the raw text

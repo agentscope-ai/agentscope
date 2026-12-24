@@ -42,6 +42,12 @@ class TeamMember(BaseModel):
         ),
     )
 
+    override_leader_mode: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Keep the creating template's own mode and edit grant.",
+    )
+
     role: Literal["created", "invited"] = Field(
         description=(
             "How this member joined the team. ``created`` — spawned "

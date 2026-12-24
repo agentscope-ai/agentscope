@@ -4,6 +4,8 @@
 from datetime import datetime
 from typing import Any
 
+import httpx
+
 from .._embedding_response import EmbeddingResponse
 from .._embedding_usage import EmbeddingUsage
 from .._cache_base import EmbeddingCacheBase
@@ -53,8 +55,9 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 persisted ``dimensions`` inside ``parameters``.
             parameters (`OllamaEmbeddingModel.Parameters | None`, \
             defaults to ``None``):
-                Provider-specific non-dimensional parameters.  Currently
-                empty for Ollama.
+                Provider-specific non-dimensional parameters, such as
+                ``truncate``, ``options``, and ``keep_alive``. Per-call
+                keyword arguments take precedence.
             embedding_cache (`EmbeddingCacheBase | None`, defaults to \
             ``None``):
                 Optional embedding cache.
@@ -86,6 +89,17 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             self.client._client.base_url,  # pylint: disable=protected-access
         )
 
+    @classmethod
+    def _get_retryable_exceptions(cls) -> tuple[type[Exception], ...]:
+        """Return Ollama exceptions that warrant a retry."""
+        # The Ollama SDK translates httpx.ConnectError to ConnectionError.
+        return (
+            ConnectionError,
+            httpx.ConnectError,
+            httpx.ReadTimeout,
+            httpx.RemoteProtocolError,
+        )
+
     async def _call_api(
         self,
         inputs: list[str],
@@ -110,6 +124,7 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             "input": inputs,
             "model": self.model,
             "dimensions": self.dimensions,
+            **self.parameters.model_dump(exclude_none=True),
             **kwargs,
         }
 

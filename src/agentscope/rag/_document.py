@@ -40,8 +40,8 @@ class Section(BaseModel):
     - **PDF**: one section per page (plus separate sections for
       embedded images).
     - **PPTX**: one section per slide.
-    - **Markdown**: one section per top-level heading, or the entire
-      file if unstructured.
+    - **Markdown**: one section for the whole file with TextParser.
+      MarkdownHeaderChunker can split it further by heading.
     - **TXT / image / video**: one section for the whole file.
     """
 

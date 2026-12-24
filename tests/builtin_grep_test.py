@@ -4,7 +4,8 @@ import os
 import subprocess
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+
+from pytest import MonkeyPatch
 
 from agentscope.message import ToolResultState
 from agentscope.tool import Edit, Grep, LocalBackend
@@ -262,7 +263,8 @@ class GrepToolTest(IsolatedAsyncioTestCase):
         with open(config, "w", encoding="utf-8") as f:
             f.write("--fixed-strings\n")
 
-        with patch.dict(os.environ, {"RIPGREP_CONFIG_PATH": config}):
+        with MonkeyPatch.context() as env:
+            env.setenv("RIPGREP_CONFIG_PATH", config)
             # The config really does reach a plain ripgrep invocation, so
             # the assertion below is about the tool's isolation rather than
             # about a config ripgrep would ignore anyway.

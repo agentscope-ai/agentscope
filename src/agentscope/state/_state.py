@@ -1,9 +1,17 @@
 # -*- coding: utf-8 -*-
 """The agent state class."""
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from enum import Enum
-from typing import Any, Type
+from typing import Any, Literal, Type, TYPE_CHECKING
 
-from pydantic import BaseModel, Field, field_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    field_serializer,
+    model_validator,
+)
 
 import aiofiles.os
 
@@ -16,9 +24,27 @@ from ..message import (
     ToolCallBlock,
     ToolCallState,
     ToolResultBlock,
+    ToolResultState,
     HintBlock,
 )
-from ..permission import PermissionContext
+from ..permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionDecision,
+    PermissionRule,
+    PermissionMode,
+)
+from ..permission._context import migrate_stored_permissions, unsplit_mode
+from ..permission._evidence import (
+    AuthorizationEvidence,
+    has_unreviewable_input,
+    ScheduleAuthorization,
+    retain_authorization_evidence,
+)
+
+
+if TYPE_CHECKING:
+    from ..event import ExternalExecutionResultEvent, UserConfirmResultEvent
 
 
 class _MtimeSource(Enum):
@@ -176,9 +202,8 @@ class ToolContext(BaseModel):
         """Drop read caches whose paths are not in ``reserved_file_paths``.
 
         Args:
-            reserved_file_paths: File paths from Read calls that remain in the
-                context. Caches for these files are kept; all others are
-                evicted.
+            reserved_file_paths: Paths referenced by retained Read calls or
+                successful Write calls. All other cache entries are evicted.
         """
         reserved_file_paths = reserved_file_paths or set()
 
@@ -196,12 +221,60 @@ class TaskContext(BaseModel):
     """The task context."""
 
 
+class ActingRewrite(BaseModel):
+    """Original middleware input and the invocation it forwarded."""
+
+    source: tuple[str, str]
+    forwarded: tuple[str, str]
+    final_input: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Final tool middleware arguments, before any confirmation edits."""
+
+    cache_index: int | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+    )
+    """Acting middleware that supplied the cached result, if applicable."""
+
+
+class ToolApproval(BaseModel):
+    """Server checkpoint for a pending or confirmed invocation."""
+
+    user_confirmed: bool = False
+    confirmation_target: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    acting_rewrite: ActingRewrite | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    external_request_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """ID of the outstanding external execution request."""
+
+    external_result_schema: dict | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Dispatched metadata contract. An empty schema accepts any metadata."""
+
+
 class ReplyContext(BaseModel):
     """The context of the current agent reply."""
 
     reply_id: str = Field(default_factory=_generate_id)
     """The id of the current reply, which is also used as the id of the
     final message of the reply."""
+
+    tool_approvals: dict[str, ToolApproval] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
 
     cur_iter: int = 0
     """The current iteration of the agent's reasoning-acting loop in this
@@ -222,6 +295,57 @@ class ReplyContext(BaseModel):
     structured_output: dict | None = None
     """The structured output generated within this reply."""
 
+    def approval_for(self, call_id: str) -> ToolApproval:
+        """Create a checkpoint only when an invocation needs one."""
+        if call_id not in self.tool_approvals:
+            self.tool_approvals = {
+                **self.tool_approvals,
+                call_id: ToolApproval(),
+            }
+        return self.tool_approvals[call_id]
+
+    def has_user_confirmation(self, call: ToolCallBlock) -> bool:
+        """Only a confirmed, executable invocation can skip another review."""
+        approval = self.tool_approvals.get(call.id)
+        return bool(
+            call.state == ToolCallState.ALLOWED
+            and approval
+            and approval.user_confirmed,
+        )
+
+
+class _MemberLimits(BaseModel):
+    """Additional restrictions for the current delegated team turn."""
+
+    mode: PermissionMode = PermissionMode.BYPASS
+    allow_workspace_edits: bool = True
+    read_only: bool
+    interactive: bool
+    deny_rules: dict[str, list[PermissionRule]] = Field(default_factory=dict)
+    evidence: list[AuthorizationEvidence] = Field(default_factory=list)
+    complete: bool = True
+    schedule: ScheduleAuthorization | None = None
+
+
+class ScheduleSessionLimits(BaseModel):
+    """Session preferences which can only narrow the schedule's policy."""
+
+    mode: PermissionMode = PermissionMode.BYPASS
+    read_only: bool = False
+    allow_workspace_edits: bool = True
+
+    @classmethod
+    def from_context(
+        cls,
+        context: PermissionContext,
+    ) -> "ScheduleSessionLimits":
+        """Keep persisted settings when their original source is unknown."""
+        return cls(
+            mode=context.mode,
+            read_only=context.read_only,
+            allow_workspace_edits=context.allow_workspace_edits,
+        )
+
 
 class AgentState(BaseModel):
     """The agent state that should be saved and loaded from storage."""
@@ -237,9 +361,169 @@ class AgentState(BaseModel):
     context: list[Msg] = Field(default_factory=list)
     """The uncompressed conversation context, which will be fed into the LLM"""
 
+    authorization_evidence: list[AuthorizationEvidence] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+    )
+    """Original instructions removed from the active context by compression."""
+    authorization_evidence_complete: bool = Field(
+        default=True,
+        exclude_if=lambda value: value is True,
+    )
+    """Whether earlier instructions were retained before compression."""
+    schedule_authorization: ScheduleAuthorization | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Current task evidence, refreshed from trusted schedule storage."""
+
+    authorization_version: Literal[0, 1] = 0
+    """Unversioned checkpoints start at zero and are saved as version one."""
+
+    # Bound at run start, never restored from a previous checkpoint.
+    _schedule_policy_id: str | None = PrivateAttr(default=None)
+    _schedule_trigger_id: str | None = PrivateAttr(default=None)
+    # Only inbox delivery checks a trigger alongside the live policy.
+    _permission_guard: Callable[
+        [str | None],
+        Awaitable[bool],
+    ] | None = PrivateAttr(default=None)
+
+    async def check_dispatch_policy(
+        self,
+        decision: PermissionDecision,
+    ) -> PermissionDecision:
+        """Reject a grant if its persisted policy changed during approval."""
+        if decision.behavior != PermissionBehavior.ALLOW:
+            return decision
+        if self._delegation_parent is not None:
+            return await self._delegation_parent().check_dispatch_policy(
+                decision,
+            )
+        if self._permission_guard and not await self._permission_guard(None):
+            return PermissionDecision(
+                behavior=PermissionBehavior.DENY,
+                message="Authorization changed before tool dispatch.",
+            )
+        return decision
+
+    _delegation_parent: Callable[[], "AgentState"] | None = PrivateAttr(
+        default=None,
+    )
+
+    def model_post_init(self, context: Any) -> None:
+        """Stamp migrated and new states for compact checkpoint writes."""
+        super().model_post_init(context)
+        self.authorization_version = 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def _mark_missing_authorization_history(cls, data: Any) -> Any:
+        """Old serialized user turns can also be generated team or SOP work."""
+        if not isinstance(data, dict) or (
+            data.get("authorization_version") == 1
+            or "authorization_evidence_complete" in data
+            or "authorization_evidence" in data
+        ):
+            return data
+        incomplete = bool(data.get("summary"))
+        context = []
+        for message in data.get("context") or []:
+            if (
+                isinstance(message, dict)
+                and message.get("role") == "user"
+                and not (message.get("metadata") or {}).get(
+                    "authorization_source",
+                )
+            ):
+                incomplete = True
+                message = {
+                    **message,
+                    "metadata": {
+                        **(message.get("metadata") or {}),
+                        "authorization_source": "unverified",
+                    },
+                }
+            context.append(message)
+        if incomplete:
+            return {
+                **data,
+                "context": context,
+                "authorization_evidence_complete": False,
+            }
+        return data
+
+    def retain_authorization(self, messages: list[Msg]) -> None:
+        """Archive source-tagged instructions before removing their context."""
+        if has_unreviewable_input(messages):
+            self.authorization_evidence_complete = False
+        self.authorization_evidence = retain_authorization_evidence(
+            self.authorization_evidence,
+            messages,
+        )
+
+    def permission_review_context(self) -> dict[str, Any]:
+        """Provide only retained evidence, never the generated summary."""
+        evidence = self.authorization_evidence
+        complete = (
+            self.authorization_evidence_complete
+            and not has_unreviewable_input(self.context)
+        )
+        schedule = self.schedule_authorization
+        if self.member_limits:
+            evidence = list(evidence)
+        for limits in self.member_limits.values():
+            evidence.extend(limits.evidence)
+            complete &= limits.complete
+            if limits.schedule is not None:
+                if schedule is not None and (
+                    schedule.user_id != limits.schedule.user_id
+                    or schedule.schedule_id != limits.schedule.schedule_id
+                ):
+                    complete = False
+                schedule = limits.schedule
+        if self._delegation_parent is not None:
+            parent = self._delegation_parent()
+            current = parent.permission_review_context()
+            schedule = current.get("schedule_authorization")
+            evidence = retain_authorization_evidence(
+                [*evidence, *current.get("authorization_evidence", [])],
+                parent.context,
+            )
+            complete &= current.get("evidence_complete", True)
+        elif self.member_limits:
+            evidence = retain_authorization_evidence(evidence, [])
+        result: dict[str, Any] = {}
+        if evidence:
+            result["authorization_evidence"] = evidence
+        if not complete:
+            result["evidence_complete"] = False
+        if schedule is not None:
+            result["schedule_authorization"] = schedule
+        return result
+
     # =================================================================
     # For backward compatibility
     # =================================================================
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_permissions(cls, data: Any) -> Any:
+        """Keep old session limits and identify shared schedule settings."""
+        if not isinstance(data, dict):
+            return data
+        context = data.get("permission_context")
+        if not isinstance(context, dict):
+            return data
+        migrated = migrate_stored_permissions(context, "mode")
+        original = unsplit_mode(context, "mode")
+        if migrated is context and original is None:
+            return data
+        return {
+            **data,
+            "permission_context": migrated,
+            "legacy_permission_mode": original,
+        }
+
     @model_validator(mode="before")
     @classmethod
     def _migrate_legacy_reply_fields(cls, data: Any) -> Any:
@@ -265,6 +549,8 @@ class AgentState(BaseModel):
     @reply_id.setter
     def reply_id(self, value: str) -> None:
         """Set the reply id of the current reply."""
+        if value != self.reply_context.reply_id:
+            self.reply_context.tool_approvals.clear()
         self.reply_context.reply_id = value
 
     @property
@@ -291,8 +577,89 @@ class AgentState(BaseModel):
     permission_context: PermissionContext = Field(
         default_factory=PermissionContext,
     )
-    """The permission context that will be passed to the toolkit to determine
-    the tool permissions."""
+    """Local permission settings. Use effective_permission_context to check
+    a tool or pass permissions to another agent."""
+
+    legacy_permission_mode: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Unmodified legacy preset for matching a stateful schedule."""
+
+    schedule_session_limits: ScheduleSessionLimits | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Explicit local bounds for sessions managed by a schedule."""
+
+    member_limits: dict[str, _MemberLimits] = Field(
+        default_factory=dict,
+        exclude_if=lambda limits: not limits,
+    )
+    """Active team restrictions by leader session, apart from local policy."""
+
+    def inherit_member_scope(
+        self,
+        parent: "AgentState",
+        *,
+        key: str | None = None,
+    ) -> None:
+        """Keep the current assignment separate from the member's own state."""
+        policy = parent.effective_permission_context
+        authority = parent.permission_review_context()
+        self.member_limits[key or parent.session_id] = _MemberLimits(
+            read_only=policy.read_only,
+            interactive=policy.interactive,
+            deny_rules=policy.deny_rules,
+            evidence=retain_authorization_evidence(
+                authority.get("authorization_evidence", []),
+                parent.context,
+            ),
+            complete=authority.get("evidence_complete", True),
+            schedule=authority.get("schedule_authorization"),
+        ).model_copy(deep=True)
+
+    @contextmanager
+    def assignment_scope(
+        self,
+        parent: "AgentState",
+        key: str,
+    ) -> Iterator[None]:
+        """Apply one assignment's authority during dispatch and resume."""
+        self.inherit_member_scope(parent, key=key)
+        try:
+            yield
+        finally:
+            self.member_limits.pop(key, None)
+
+    @property
+    def effective_permission_context(self) -> PermissionContext:
+        """Combine the current local settings with active team restrictions."""
+        context = self.permission_context
+        if not self.member_limits:
+            return context
+        limits = self.member_limits.values()
+        denials = {
+            name: list(rules) for name, rules in context.deny_rules.items()
+        }
+        mode = context.mode
+        for scope in limits:
+            mode = mode.restricted_by(scope.mode)
+            for name, rules in scope.deny_rules.items():
+                current = denials.setdefault(name, [])
+                current.extend(rule for rule in rules if rule not in current)
+        return context.model_copy(
+            update={
+                "deny_rules": denials,
+                "mode": mode,
+                "allow_workspace_edits": context.allow_workspace_edits
+                and all(limit.allow_workspace_edits for limit in limits),
+                "read_only": context.read_only
+                or any(limit.read_only for limit in limits),
+                "interactive": context.interactive
+                and all(limit.interactive for limit in limits),
+            },
+        )
 
     # =================================================================
     # The tool context
@@ -363,7 +730,7 @@ class AgentState(BaseModel):
         """Whether the current reply written by ``name`` has
         any tool call still awaiting an outside response — an
         ``ASKING`` user confirmation or a ``SUBMITTED`` external
-        execution with no matching tool result yet.
+        execution with no matching completed tool result yet.
 
         Args:
             name (`str | None`):
@@ -375,13 +742,118 @@ class AgentState(BaseModel):
         """
         return bool(self.get_awaiting_tool_calls(name))
 
+    def confirmation_request(
+        self,
+        name: str | None,
+        call_id: str,
+    ) -> str | None:
+        """Get the current request ID from the persisted reply."""
+        message = self.get_reply_message(name)
+        return message.confirmation_request(call_id) if message else None
+
+    def confirmation_status(
+        self,
+        name: str | None,
+        event: "UserConfirmResultEvent",
+    ) -> Literal["stale", "ready", "reissue", "invalid"]:
+        """Classify a receipt against the active reply before resuming it."""
+        if event.reply_id != self.reply_id:
+            return "stale"
+        message = self.get_reply_message(name)
+        if message is None:
+            return "invalid"
+        calls = {
+            call.id: call for call in message.get_content_blocks("tool_call")
+        }
+        if any(r.request_id is None for r in event.confirm_results):
+            event.validate_request_ids(
+                {
+                    call.id: message.confirmation_request(call.id)
+                    for call in calls.values()
+                    if call.state == ToolCallState.ASKING
+                },
+            )
+        ready = False
+        reissue = False
+        for result in event.confirm_results:
+            call = calls.get(result.tool_call.id)
+            if call is None:
+                return "invalid"
+            if call.state in (ToolCallState.SUBMITTED, ToolCallState.FINISHED):
+                continue
+            if call.state != ToolCallState.ASKING:
+                return "invalid"
+            request = message.confirmation_request(call.id)
+            if request is None:
+                reissue = True
+            elif result.answers(call, request):
+                ready = True
+        if reissue:
+            return "reissue"
+        return "ready" if ready else "stale"
+
+    def pending_external_results(
+        self,
+        name: str | None,
+        event: "ExternalExecutionResultEvent",
+    ) -> "ExternalExecutionResultEvent | None":
+        """Keep the first result for each submitted call in this reply."""
+        if event.reply_id != self.reply_id:
+            return None
+        message = self.get_reply_message(name)
+        if message is None:
+            raise ValueError("Agent is not waiting for external execution.")
+        calls = {
+            call.id: call for call in message.get_content_blocks("tool_call")
+        }
+        consumed = {
+            block.id
+            for block in message.get_content_blocks("tool_result")
+            if block.state != ToolResultState.RUNNING
+        }
+        if not event.execution_results:
+            if any(
+                call.state == ToolCallState.SUBMITTED
+                and call.id not in consumed
+                for call in calls.values()
+            ):
+                return event
+            raise ValueError("Agent is not waiting for external execution.")
+        pending = []
+        for result in event.execution_results:
+            call = calls.get(result.id)
+            status = call.state if call is not None else None
+            if status == ToolCallState.FINISHED or (
+                status == ToolCallState.SUBMITTED and result.id in consumed
+            ):
+                continue
+            if status != ToolCallState.SUBMITTED:
+                raise ValueError(
+                    f"Tool call {result.id!r} is not waiting for an "
+                    "external execution result.",
+                )
+            if result.name != call.name:
+                raise ValueError(
+                    f"Expected tool {call.name!r} for call {call.id!r}.",
+                )
+            if result.state == ToolResultState.RUNNING:
+                raise ValueError(
+                    f"Expected a terminal result for call {call.id!r}.",
+                )
+            pending.append(result)
+            consumed.add(result.id)
+        if not pending:
+            return None
+        return event.model_copy(update={"execution_results": pending})
+
     def get_awaiting_tool_calls(
         self,
         name: str | None = None,
     ) -> list[ToolCallBlock]:
         """Get the current reply's tool calls still awaiting an
         outside response — an ``ASKING`` user confirmation or a
-        ``SUBMITTED`` external execution with no matching tool result yet.
+        ``SUBMITTED`` external execution with no matching completed
+        tool result yet.
 
         Args:
             name (`str | None`):
@@ -394,7 +866,11 @@ class AgentState(BaseModel):
         last_msg = self.get_reply_message(name)
         if last_msg is None:
             return []
-        result_ids = {b.id for b in last_msg.get_content_blocks("tool_result")}
+        result_ids = {
+            b.id
+            for b in last_msg.get_content_blocks("tool_result")
+            if b.state != ToolResultState.RUNNING
+        }
         return [
             tc
             for tc in last_msg.get_content_blocks("tool_call")
@@ -405,10 +881,10 @@ class AgentState(BaseModel):
         ]
 
     def get_unfinished_tool_calls(self, name: str) -> list[ToolCallBlock]:
-        """Get the current reply's tool calls with no matching tool result
-        yet, whatever their state. A reply accumulates into a single message,
-        so the calls of the finished reasoning-acting rounds are excluded
-        while the ones of the ongoing round are returned.
+        """Get calls in the current reply that still need a result.
+
+        A running result keeps its call open until the result ends or an
+        external receipt explicitly finishes the call.
 
         Args:
             name (`str`):
@@ -422,9 +898,15 @@ class AgentState(BaseModel):
         last_msg = self.get_reply_message(name)
         if last_msg is None:
             return []
-        result_ids = {b.id for b in last_msg.get_content_blocks("tool_result")}
-        return [
-            tc
-            for tc in last_msg.get_content_blocks("tool_call")
-            if tc.id not in result_ids
-        ]
+        calls = last_msg.get_content_blocks("tool_call")
+        # External receipts may omit the result state (default RUNNING).
+        # A FINISHED call still needs a matching result in the context.
+        finished_ids = {
+            call.id for call in calls if call.state == ToolCallState.FINISHED
+        }
+        result_ids = {
+            b.id
+            for b in last_msg.get_content_blocks("tool_result")
+            if b.state != ToolResultState.RUNNING or b.id in finished_ids
+        }
+        return [call for call in calls if call.id not in result_ids]

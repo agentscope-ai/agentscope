@@ -27,6 +27,50 @@ from agentscope.model import (
 _CREDENTIAL = {"type": "deepseek_credential", "api_key": "test"}
 
 
+class ContinuationConfigTest(IsolatedAsyncioTestCase):
+    """Saved App model settings configure the model instance."""
+
+    async def test_continuation_setting_round_trip(self) -> None:
+        """Restore the constructor budget from saved settings."""
+        access = MagicMock(
+            resolve_credential=AsyncMock(
+                return_value=SimpleNamespace(data=_CREDENTIAL),
+            ),
+        )
+        cases: list[tuple[dict, int]] = [
+            ({}, 0),
+            ({"max_continuations": 2}, 2),
+        ]
+        for options, expected in cases:
+            with self.subTest(options=options):
+                settings = {"max_tokens": 64, **options}
+                config = ChatModelConfig(
+                    type="deepseek",
+                    credential_id="cred-1",
+                    model="deepseek-v4-flash",
+                    parameters=settings,
+                )
+                saved = config.model_dump_json()
+                restored = ChatModelConfig.model_validate_json(saved)
+                await validate_chat_model_config("user-1", restored, access)
+                model = await get_model("user-1", restored, access)
+                try:
+                    self.assertEqual(
+                        (
+                            model.max_continuations,
+                            model.parameters.max_tokens,
+                            restored.parameters,
+                        ),
+                        (expected, 64, settings),
+                    )
+                    self.assertNotIn(
+                        "max_continuations",
+                        model.parameters.model_dump(),
+                    )
+                finally:
+                    await model.client.close()
+
+
 class _CustomOpenAIChatModel(OpenAIChatModel):
     """A custom adapter selected through the legacy credential getter."""
 
@@ -86,15 +130,20 @@ class OpenAICredentialModelTest(IsolatedAsyncioTestCase):
                     type="openai_credential",
                     credential_id="cred-1",
                     model="custom-model",
-                    parameters={"max_tokens": 123},
+                    parameters={"max_tokens": 123, "max_continuations": 2},
                 ),
                 access,
             )
         try:
             get_classes.assert_not_called()
             self.assertEqual(
-                (type(model), model.model, model.parameters.max_tokens),
-                (_CustomOpenAIChatModel, "custom-model", 123),
+                (
+                    type(model),
+                    model.model,
+                    model.parameters.max_tokens,
+                    model.max_continuations,
+                ),
+                (_CustomOpenAIChatModel, "custom-model", 123, 2),
             )
         finally:
             await model.client.close()
@@ -241,6 +290,28 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(model.client.close)
         return model
+
+    async def test_responses_audio_follows_model_card(self) -> None:
+        """Enable audio only when the selected model card declares it."""
+        for name, expected in (
+            ("gpt-6.2-astra", []),
+            ("gpt-6.3-astra", ["audio/wav", "audio/mpeg", "audio/mp3"]),
+        ):
+            with self.subTest(model=name):
+                model = await self._build_model(
+                    {},
+                    model_name=name,
+                    credential_type="openai_credential",
+                    model_class=OpenAIResponseModel.type,
+                )
+                self.assertEqual(
+                    [
+                        t
+                        for t in model.formatter.input_types
+                        if t.startswith("audio/")
+                    ],
+                    expected,
+                )
 
     async def test_explicit_model_class_uses_its_card_defaults(self) -> None:
         """Card defaults belong to the selected adapter, not the legacy one."""
@@ -453,6 +524,11 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
         class CustomChatModel(ChatModelBase):
             """A custom model that does not expose a formatter."""
 
+            class Parameters(ChatModelBase.Parameters):
+                """Only explicit overrides require a profile."""
+
+                profile: str
+
             async def _call_api(
                 self,
                 *_args: object,
@@ -486,18 +562,17 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
             ),
             patch.object(CustomChatModel, "list_models", return_value=[card]),
         ):
-            model = await get_model(
-                "user-1",
-                ChatModelConfig(
-                    type="custom",
-                    credential_id="cred-1",
-                    model=card.name,
-                    parameters={},
-                ),
-                access,
+            config = ChatModelConfig(
+                type="custom",
+                credential_id="cred-1",
+                model=card.name,
+                parameters={},
             )
+            await validate_chat_model_config("user-1", config, access)
+            model = await get_model("user-1", config, access)
 
         self.assertIsInstance(model, CustomChatModel)
+        self.assertIsNone(model.parameters)
         self.assertEqual(64000, model.context_size)
 
 
@@ -604,12 +679,15 @@ class ValidateSessionConfigChatParametersTest(IsolatedAsyncioTestCase):
 
     async def test_valid_primary_and_fallback_pass(self) -> None:
         """Legal parameters on both configs are accepted."""
+        access = _chat_access()
         await _validate_session_config(
             self._body({"temperature": 0.5}, {"temperature": 1.0}),
             "user-1",
-            _chat_access(),
+            access,
             MagicMock(),
         )
+        access.get_resource.assert_not_awaited()
+        self.assertEqual(access.resolve_credential.await_count, 2)
 
     async def test_invalid_primary_rejected(self) -> None:
         """An out-of-range primary temperature fails session creation."""

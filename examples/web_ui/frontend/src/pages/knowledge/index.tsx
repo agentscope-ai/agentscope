@@ -4,12 +4,13 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
 
-import type { KnowledgeBaseView } from '@/api';
+import type { KnowledgeBaseView, KnowledgeDocumentView } from '@/api';
 import { CreateCredentialDialog } from '@/components/dialog/CreateCredentialDialog.tsx';
 import { CreateKnowledgeBaseDialog } from '@/components/dialog/CreateKnowledgeBaseDialog.tsx';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog.tsx';
 import { EditKnowledgeBaseDialog } from '@/components/dialog/EditKnowledgeBaseDialog.tsx';
 import { KnowledgeSearchDrawer } from '@/components/drawer/KnowledgeSearchDrawer.tsx';
+import { ChunkerConfigSummary } from '@/components/knowledge/ChunkerConfigSummary';
 import { KnowledgeDocumentsPanel } from '@/components/knowledge/KnowledgeDocumentsPanel.tsx';
 import { Badge } from '@/components/ui/badge.tsx';
 import { Button } from '@/components/ui/button.tsx';
@@ -42,14 +43,18 @@ import {
 	SidebarMenuItem,
 } from '@/components/ui/sidebar.tsx';
 import { useKnowledgeBases } from '@/hooks/useKnowledgeBases.ts';
+import { useKnowledgeDocuments } from '@/hooks/useKnowledgeDocuments.ts';
 
 interface DetailPanelProps {
 	knowledgeBase?: KnowledgeBaseView;
 	onTest?: () => void;
+	onEdit?: () => void;
+	onDocumentsChange: (knowledgeBaseId: string) => Promise<void>;
 }
 
-function DetailPanel({ knowledgeBase, onTest }: DetailPanelProps) {
+function DetailPanel({ knowledgeBase, onTest, onEdit, onDocumentsChange }: DetailPanelProps) {
 	const { t } = useTranslation();
+	const documentState = useKnowledgeDocuments(knowledgeBase?.id ?? null);
 
 	if (!knowledgeBase) {
 		return (
@@ -96,10 +101,16 @@ function DetailPanel({ knowledgeBase, onTest }: DetailPanelProps) {
 			{/* Configuration + documents */}
 			<div className="min-h-0 flex-1 overflow-y-auto p-[20px_18px_24px]">
 				<div className="flex flex-col gap-y-6">
-					<ConfigCard knowledgeBase={knowledgeBase} />
+					<ConfigCard
+						knowledgeBase={knowledgeBase}
+						documents={documentState.documents}
+						onEdit={onEdit}
+					/>
 					<KnowledgeDocumentsPanel
-						key={knowledgeBase.id}
+						documentState={documentState}
 						knowledgeBaseId={knowledgeBase.id}
+						editable={knowledgeBase.editable}
+						onDocumentsChange={onDocumentsChange}
 					/>
 				</div>
 			</div>
@@ -119,41 +130,57 @@ function ConfigItem({ label, value }: { label: string; value: string }) {
 }
 
 /**
- * Read-only card surfacing the full configuration pinned at creation
- * time — embedding model, chunker, credential — plus the aggregated
- * counts the list endpoint now serves (#2360).
+ * Configuration card surfacing the embedding model, current chunker,
+ * credential, plus aggregated counts derived from the knowledge base.
  */
-function ConfigCard({ knowledgeBase }: { knowledgeBase: KnowledgeBaseView }) {
+function ConfigCard({
+	knowledgeBase,
+	documents,
+	onEdit,
+}: {
+	knowledgeBase: KnowledgeBaseView;
+	documents: KnowledgeDocumentView[] | null;
+	onEdit?: () => void;
+}) {
 	const { t } = useTranslation();
 	const embedding = knowledgeBase.embedding_model_config;
 	const chunker = knowledgeBase.chunker_config;
 
-	// Only worth showing when something is not ready — a KB where every
-	// document indexed cleanly says nothing extra beyond the totals.
-	const counts = knowledgeBase.status_counts;
+	let counts = knowledgeBase.status_counts;
+	let chunks = knowledgeBase.chunk_count;
+	if (documents !== null) {
+		counts = { pending: 0, parsing: 0, chunking: 0, indexing: 0, ready: 0, error: 0 };
+		chunks = 0;
+		for (const doc of documents) {
+			counts[doc.status]++;
+			chunks += doc.chunk_count;
+		}
+	}
 	const unfinished = counts.pending + counts.parsing + counts.chunking + counts.indexing;
-	const statusValue =
-		counts.error > 0 || unfinished > 0
-			? t('knowledge.config.statusValue', {
-					ready: counts.ready,
-					indexing: unfinished,
-					failed: counts.error,
-				})
-			: null;
-
-	const chunkerValue = chunker
-		? Object.keys(chunker.parameters).length > 0
-			? `${chunker.type} · ${Object.entries(chunker.parameters)
-					.map(([k, v]) => `${k}=${String(v)}`)
-					.join(', ')}`
-			: chunker.type
-		: '—';
+	let statusValue = null;
+	if (knowledgeBase.reindex_pending) {
+		statusValue = t('knowledge.config.preparingReindex');
+	} else if (counts.error > 0 || unfinished > 0 || (knowledgeBase.reindex_id && counts.ready)) {
+		statusValue = t('knowledge.config.statusValue', {
+			ready: counts.ready,
+			indexing: unfinished,
+			failed: counts.error,
+		});
+	}
 
 	return (
 		<div className="flex flex-col gap-y-3">
-			<h3 className="text-[13.5px] font-medium text-foreground">
-				{t('knowledge.config.title')}
-			</h3>
+			<div className="flex min-h-6 items-center justify-between gap-x-3">
+				<h3 className="text-[13.5px] font-medium text-foreground">
+					{t('knowledge.config.title')}
+				</h3>
+				{knowledgeBase.editable && onEdit && (
+					<Button variant="ghost" size="xs" onClick={onEdit}>
+						<Pencil />
+						{t('common.edit')}
+					</Button>
+				)}
+			</div>
 			<div className="border-border bg-card grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border p-3 sm:grid-cols-3">
 				<ConfigItem label={t('knowledge.config.embeddingModel')} value={embedding.model} />
 				<ConfigItem
@@ -164,12 +191,21 @@ function ConfigCard({ knowledgeBase }: { knowledgeBase: KnowledgeBaseView }) {
 					label={t('knowledge.config.credential')}
 					value={knowledgeBase.credential_name ?? embedding.credential_id}
 				/>
-				<ConfigItem label={t('knowledge.config.chunker')} value={chunkerValue} />
+				<div className="col-span-2 min-w-0 space-y-1.5 sm:col-span-3">
+					<span className="text-xs text-muted-foreground">
+						{t('knowledge.config.chunker')}
+					</span>
+					{chunker ? (
+						<ChunkerConfigSummary key={knowledgeBase.id} config={chunker} />
+					) : (
+						<span className="block text-sm">—</span>
+					)}
+				</div>
 				<ConfigItem
 					label={t('knowledge.config.counts')}
 					value={t('knowledge.config.countsValue', {
-						documents: knowledgeBase.document_count,
-						chunks: knowledgeBase.chunk_count,
+						documents: documents?.length ?? knowledgeBase.document_count,
+						chunks,
 					})}
 				/>
 				{statusValue && (
@@ -189,8 +225,9 @@ export const KnowledgePage = () => {
 	const { kbId: urlKbId } = useParams<{ kbId?: string }>();
 	const { t } = useTranslation();
 
-	const { knowledgeBases, remove, refetch } = useKnowledgeBases();
 	const [selectedKbId, setSelectedKbId] = useState<string | undefined>(urlKbId);
+	const { knowledgeBases, loading, error, remove, refetch, update, refreshKnowledgeBase } =
+		useKnowledgeBases(selectedKbId);
 	const [createDialogOpen, setCreateDialogOpen] = useState(false);
 	const [credentialOpen, setCredentialOpen] = useState(false);
 	const [credentialRefetchTrigger, setCredentialRefetchTrigger] = useState(0);
@@ -204,12 +241,12 @@ export const KnowledgePage = () => {
 	// Default to the first knowledge base when none is selected (or the
 	// selected one no longer exists), mirroring the URL so refresh keeps it.
 	useEffect(() => {
-		if (knowledgeBases.length === 0) return;
+		if (loading || error || knowledgeBases.length === 0) return;
 		if (knowledgeBases.some((kb) => kb.id === selectedKbId)) return;
 		const first = knowledgeBases[0].id;
 		setSelectedKbId(first);
 		navigate(`/knowledge/${first}`, { replace: true });
-	}, [knowledgeBases, selectedKbId, navigate]);
+	}, [knowledgeBases, selectedKbId, navigate, loading, error]);
 
 	const handleCreated = async (knowledgeBaseId: string) => {
 		await refetch();
@@ -229,16 +266,19 @@ export const KnowledgePage = () => {
 	};
 
 	return (
-		<div className="flex size-full p-2 gap-2">
-			<Sidebar collapsible="none" className="rounded-[22px]">
-				<SidebarHeader className={'flex flex-col p-[20px_18px_14px] gap-y-1'}>
+		<div className="flex size-full flex-col gap-2 p-2 md:flex-row">
+			<Sidebar
+				collapsible="none"
+				className="rounded-[22px] max-md:h-auto max-md:max-h-[30%] max-md:w-full"
+			>
+				<SidebarHeader className="flex flex-col gap-y-1 p-[20px_18px_14px] max-md:hidden">
 					<div className="text-xl font-medium tracking-[-0.02em] text-foreground">
 						{t('common.knowledge')}
 					</div>
 					<div className="text-text-tertiary text-xs">{t('knowledge.subtitle')}</div>
 				</SidebarHeader>
 				<SidebarContent>
-					<SidebarGroup className="mt-6 px-2 py-0">
+					<SidebarGroup className="px-2 py-0 md:mt-6">
 						<SidebarGroupLabel className="justify-between">
 							{t('knowledge.list.label')}
 							<Button
@@ -340,7 +380,17 @@ export const KnowledgePage = () => {
 				<SidebarFooter />
 			</Sidebar>
 			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
-				<DetailPanel knowledgeBase={selectedKb} onTest={() => setTestOpen(true)} />
+				<DetailPanel
+					key={JSON.stringify([
+						selectedKb?.id,
+						selectedKb?.reindex_id,
+						selectedKb?.reindex_pending,
+					])}
+					knowledgeBase={selectedKb}
+					onTest={() => setTestOpen(true)}
+					onEdit={selectedKb ? () => setEditTarget(selectedKb) : undefined}
+					onDocumentsChange={refreshKnowledgeBase}
+				/>
 			</main>
 			<CreateKnowledgeBaseDialog
 				open={createDialogOpen}
@@ -360,7 +410,7 @@ export const KnowledgePage = () => {
 					if (!open) setEditTarget(null);
 				}}
 				knowledgeBase={editTarget}
-				onUpdated={() => refetch()}
+				update={update}
 			/>
 			<DeleteDialog
 				open={deleteTarget !== null}

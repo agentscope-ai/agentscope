@@ -101,7 +101,7 @@ class _FakeStorage:
         state = AgentState(context=context)
         if context:
             state.reply_id = context[0].id
-        return SimpleNamespace(state=state)
+        return SimpleNamespace(state=state, generation="current")
 
     async def get_agent(self, _user_id: str, _agent_id: str) -> object:
         """Return the agent name used by canonical HITL detection."""
@@ -321,6 +321,7 @@ class _FakeChatService:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.notify = asyncio.Event()
+        self.wakeups: list[str] = []
 
     async def resolve_agent(self, _user_id: str, _agent_id: str) -> object:
         """Return the agent used by queue parked-state checks."""
@@ -337,19 +338,28 @@ class _FakeChatService:
         client_builtin_tools: list[str] | None = None,
         queue_item_id: str | None = None,
         input_persisted: bool = False,
+        channel_requester_id: str = "",
         submission_id: str | None = None,
+        wakeup: bool = False,
+        session_generation: str | None = None,
     ) -> None:
         """Record the call and signal a waiter."""
+        if wakeup:
+            self.wakeups.append(session_id)
         call: dict[str, Any] = {
             "user_id": user_id,
             "session_id": session_id,
             "agent_id": agent_id,
             "input_msg": input_msg,
         }
+        if channel_requester_id:
+            call["channel_requester_id"] = channel_requester_id
         if client_external_tools is not None:
             call["client_external_tools"] = client_external_tools
         if client_builtin_tools is not None:
             call["client_builtin_tools"] = client_builtin_tools
+        if session_generation is not None:
+            call["session_generation"] = session_generation
         self.calls.append(call)
         self.notify.set()
 
@@ -373,7 +383,10 @@ class _BlockingChatService(_FakeChatService):
         client_builtin_tools: list[str] | None = None,
         queue_item_id: str | None = None,
         input_persisted: bool = False,
+        channel_requester_id: str = "",
         submission_id: str | None = None,
+        wakeup: bool = False,
+        session_generation: str | None = None,
     ) -> None:
         await super().run(
             user_id,
@@ -382,7 +395,10 @@ class _BlockingChatService(_FakeChatService):
             input_msg,
             queue_item_id=queue_item_id,
             input_persisted=input_persisted,
+            channel_requester_id=channel_requester_id,
             submission_id=submission_id,
+            wakeup=wakeup,
+            session_generation=session_generation,
             client_external_tools=client_external_tools,
             client_builtin_tools=client_builtin_tools,
         )
@@ -475,6 +491,7 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
                 },
             ],
         )
+        self.assertEqual(chat.wakeups, [])
 
     async def test_signal_drives_dispatch(self) -> None:
         """A wake-up signal causes the queue to be drained and each
@@ -597,8 +614,8 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
 
     async def test_deleted_session_skipped(self) -> None:
         """A wake-up whose target session no longer exists in storage
-        is dropped without spawning a chat run; later wake-ups for live
-        sessions still dispatch."""
+        is dropped without spawning a chat run or recreating its event log.
+        Later wake-ups for live sessions still dispatch."""
         bus = _FakeBus()
         chat = _FakeChatService()
         storage = _FakeStorage()
@@ -632,6 +649,9 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
                 },
             ],
         )
+
+        self.assertEqual(chat.wakeups, ["live"])
+        self.assertEqual(bus.log_appends, [])
 
     async def test_wrong_user_message_trigger_never_deletes_queue(
         self,
@@ -1543,6 +1563,7 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
                     "user_id": "u",
                     "session_id": "w2",
                     "agent_id": "wa2",
+                    "session_generation": "current",
                 },
             )
             await bus.publish(MessageBusKeys.wakeup_signal(), {})
@@ -1554,6 +1575,7 @@ class TestWakeupDispatcherDispatch(  # pylint: disable=too-many-public-methods
 
         self.assertEqual(len(chat.calls), 1)
         self.assertEqual(chat.calls[0]["session_id"], "w2")
+        self.assertEqual(chat.calls[0]["session_generation"], "current")
         self.assertIsNone(chat.calls[0]["input_msg"])
 
 
