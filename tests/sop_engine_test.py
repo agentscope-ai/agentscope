@@ -8,6 +8,7 @@ run state it hands out and takes back.
 from itertools import product
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import ANY
 
 from utils import AnyString
 
@@ -506,6 +507,7 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
 
     async def test_parallel_requests_can_be_answered_separately(self) -> None:
         """A partial answer parks the same attempt on the unanswered call."""
+        self.maxDiff = None
         confirm = _park()
         external = RequireExternalExecutionEvent(
             reply_id=confirm.reply_id,
@@ -520,6 +522,29 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
 
         cleanup = CustomEvent(name="tts_error", value={"stage": "cleanup"})
         update = CustomEvent(name="state_updated", value={})
+        boundary = {
+            "type": "CUSTOM",
+            "id": AnyString(),
+            "created_at": AnyString(),
+            "metadata": {},
+        }
+        started = {
+            **boundary,
+            "name": "SOP_STEP_STARTED",
+            "value": {"step": "A", "attempt": 1},
+        }
+        ended = {**boundary, "name": "SOP_STEP_ENDED"}
+        awaiting = {**ended, "value": {"step": "A", "phase": "awaiting"}}
+        completed = {**ended, "value": {"step": "A", "phase": "completed"}}
+        submission = [
+            {
+                "type": "text",
+                "text": "did A",
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "finished_at": None,
+            },
+        ]
         for role, tail in product(("executor", "verifier"), ([], [cleanup])):
             with self.subTest(role=role, tail=tail):
                 handover = _finished("ex", {"handover": "did A"})
@@ -551,34 +576,80 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                 engine = SOPEngine(
                     SOP("demo", [SOPStep("A", "do a", executor, verifier)]),
                 )
-                record = engine.state.steps[0]
+                request = UserMsg("user", "go")
+                answer = _answer()
+                expected_calls: dict[str, list[Any]] = {
+                    "executor": [[ANY, request]],
+                    "verifier": [[ANY, request, ANY]],
+                }
+                expected_calls[role].extend([result, answer])
+                inputs = [request.model_dump()]
+                run = {
+                    "id": engine.state.id,
+                    "created_at": engine.state.created_at,
+                    "inputs": inputs,
+                }
+                parked = {
+                    "phase": SOPPhase.AWAITING,
+                    "given": inputs,
+                    "submission": submission if role == "verifier" else None,
+                    "verifications": [],
+                }
+                progress_msg = progress.model_dump()
+                notifications = [event.model_dump() for event in tail]
+                expected = [
+                    started,
+                    confirm.model_dump(),
+                    progress_msg,
+                    external.model_dump(),
+                    awaiting,
+                ]
+                events = await self._drive(engine, request)
+                self.assertEqual([e.model_dump() for e in events], expected)
+                checkpoint = engine.state.model_dump()
+                self.assertEqual(
+                    checkpoint,
+                    {**run, "phase": SOPPhase.AWAITING, "steps": [parked]},
+                )
 
-                events = await self._drive(engine, UserMsg("user", "go"))
-                self.assertEqual(events[1:-1], [confirm, progress, external])
-                self.assertEqual(engine.phase, SOPPhase.AWAITING)
-                submission = record.submission
-                self.assertEqual(submission is not None, role == "verifier")
-
+                expected = [
+                    started,
+                    progress_msg,
+                    update.model_dump(),
+                    *notifications,
+                    awaiting,
+                ]
                 events = await self._drive(engine, result)
-                self.assertEqual(engine.phase, SOPPhase.AWAITING)
-                self.assertEqual(events[1:-1], [progress, update, *tail])
-                self.assertEqual(record.verifications, [])
-                self.assertEqual(record.submission, submission)
+                self.assertEqual([e.model_dump() for e in events], expected)
+                self.assertEqual(engine.state.model_dump(), checkpoint)
 
-                events = await self._drive(engine, _answer())
-                self.assertEqual(events[1:-1], [progress, *tail])
-                self.assertEqual(engine.phase, SOPPhase.COMPLETED)
+                events = await self._drive(engine, answer)
                 self.assertEqual(
-                    [v.passed for v in record.verifications],
-                    [True],
+                    [e.model_dump() for e in events],
+                    [started, progress_msg, *notifications, completed],
+                )
+                finished = {
+                    "phase": SOPPhase.COMPLETED,
+                    "given": inputs,
+                    "submission": checkpoint["steps"][0]["submission"]
+                    if role == "verifier"
+                    else submission,
+                    "verifications": [
+                        {
+                            "passed": True,
+                            "message": "",
+                            "verifier": verifier.name,
+                            "created_at": AnyString(),
+                        },
+                    ],
+                }
+                self.assertEqual(
+                    engine.state.model_dump(),
+                    {**run, "phase": SOPPhase.COMPLETED, "steps": [finished]},
                 )
                 self.assertEqual(
-                    len(executor.asked),
-                    3 if role == "executor" else 1,
-                )
-                self.assertEqual(
-                    len(verifier.asked),
-                    3 if role == "verifier" else 1,
+                    {"executor": executor.asked, "verifier": verifier.asked},
+                    expected_calls,
                 )
 
     async def test_the_verifier_sees_what_the_step_was_given(self) -> None:
