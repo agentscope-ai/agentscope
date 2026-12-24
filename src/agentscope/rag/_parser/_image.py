@@ -33,17 +33,22 @@ class ImageParser(ParserBase):
         "image/gif",
         "image/bmp",
         "image/webp",
+        "image/tiff",
+        "image/avif",
     ]
 
     @classmethod
     def supported_extensions(cls) -> list[str]:
         """Return the canonical image extensions."""
         return [
+            ".avif",
             ".bmp",
             ".gif",
             ".jpeg",
             ".jpg",
             ".png",
+            ".tif",
+            ".tiff",
             ".webp",
         ]
 
