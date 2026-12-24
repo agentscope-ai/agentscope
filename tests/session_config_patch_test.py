@@ -542,6 +542,70 @@ class SessionConfigPatchTest(_SessionConfigTestCase):
         job = call(self.storage.get_schedule, "alice", schedule.id)
         self.assertTrue(job.data.allow_workspace_edits)
 
+    def test_knowledge_config_parameters_validated_at_write_time(
+        self,
+    ) -> None:
+        """Invalid RAG parameters are rejected at write time, not chat time.
+
+        ``SessionKnowledgeConfig.parameters`` is a bare dict, so without
+        validation here an out-of-range value (e.g. ``top_k=0``) is
+        persisted and only fails when the chat run builds
+        ``RAGMiddleware.Parameters``.
+        """
+        created = self.client.post(
+            "/sessions/",
+            headers=HEADERS,
+            json={
+                "agent_id": self.agent_id,
+                "knowledge_config": {
+                    "knowledge_base_ids": [],
+                    "parameters": {"top_k": 10, "mode": "static"},
+                },
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+
+        self.recorded_states.clear()
+        for parameters in (
+            {"top_k": 0},
+            {"top_k": 51},
+            {"mode": "bogus"},
+            {"hint_template": "{context} {context.title_text}"},
+            {"rerank_prompt": "{query} {query.title_text}"},
+        ):
+            with self.subTest(parameters=parameters):
+                knowledge_config = {
+                    "knowledge_base_ids": [],
+                    "parameters": parameters,
+                }
+                rejected = self.client.post(
+                    "/sessions/",
+                    headers=HEADERS,
+                    json={
+                        "agent_id": self.agent_id,
+                        "knowledge_config": knowledge_config,
+                    },
+                )
+                self.assertEqual(rejected.status_code, 400)
+                self.assertIn(
+                    "knowledge base parameters",
+                    rejected.json()["detail"].lower(),
+                )
+                # The update path shares the same validation.
+                patched = self._patch(
+                    {"knowledge_config": knowledge_config},
+                )
+                self.assertEqual(patched.status_code, 400)
+                self.assertEqual(self.recorded_states, [])
+
+        # Omitting knowledge_config entirely is unaffected.
+        plain = self.client.post(
+            "/sessions/",
+            headers=HEADERS,
+            json={"agent_id": self.agent_id, "name": "no-kb"},
+        )
+        self.assertEqual(plain.status_code, 201)
+
     def test_permission_mode_patch_writes_only_that_field(self) -> None:
         """``permission_mode`` is the one field that must carry state."""
         response = self._patch({"permission_mode": "ask"})
