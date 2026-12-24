@@ -102,6 +102,24 @@ class MCPStructuredResultTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_direct_call_preserves_json_text_items(self) -> None:
+        """Each JSON text item can be parsed independently."""
+        items = [{"a": 1}, {"a": 2}]
+        tool = _tool(
+            mcp.types.CallToolResult(
+                content=[
+                    mcp.types.TextContent(type="text", text=json.dumps(item))
+                    for item in items
+                ],
+            ),
+        )
+
+        chunk = await tool()
+        self.assertEqual(
+            [json.loads(block.text) for block in chunk.content],
+            items,
+        )
+
     async def test_direct_call_preserves_text_resources(self) -> None:
         """Each embedded resource remains an independently readable object."""
         resources = [
@@ -338,32 +356,37 @@ class MCPStructuredResultTest(IsolatedAsyncioTestCase):
                 ],
             ),
         )
-        response = None
-        async for item in Toolkit(tools=[tool]).call_tool(
-            ToolCallBlock(
-                id="call_1",
-                name=tool.name,
-                input='{"city": "Paris"}',
-            ),
-            AgentState(),
-        ):
-            if isinstance(item, ToolResponse):
-                response = item
-
-        self.assertEqual(
-            response.model_dump(),
-            {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "report.pdf\nnotes.md\ndata.csv",
-                        "id": AnyString(),
-                        "created_at": AnyString(),
-                        "finished_at": None,
-                    },
-                ],
-                "state": "success",
-                "metadata": {},
-                "id": "call_1",
-            },
+        call = ToolCallBlock(
+            id="call_1",
+            name=tool.name,
+            input='{"city": "Paris"}',
         )
+        toolkit = Toolkit(tools=[tool])
+        expected = "report.pdf\nnotes.md\ndata.csv"
+        expected_response = {
+            "content": [
+                {
+                    "type": "text",
+                    "text": expected,
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+            "state": "success",
+            "metadata": {},
+            "id": "call_1",
+        }
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                tool.stream_progress = streaming
+                chunk, response = [
+                    item
+                    async for item in toolkit.call_tool(call, AgentState())
+                ]
+                self.assertEqual(
+                    "".join(block.text for block in chunk.content),
+                    expected,
+                )
+                self.assertIsInstance(response, ToolResponse)
+                self.assertEqual(response.model_dump(), expected_response)

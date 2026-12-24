@@ -293,6 +293,23 @@ class Toolkit:
         # Obtain the tool function
         tool_func = available_tools[tool_call.name].tool
 
+        def _separate_mcp_items(chunk: ToolChunk) -> ToolChunk:
+            """Separate complete items for both events and accumulation."""
+            if not tool_func.is_mcp or len(chunk.content) < 2:
+                return chunk
+
+            content = chunk.content.copy()
+            for index, block in enumerate(content):
+                if (
+                    index > 0
+                    and isinstance(block, TextBlock)
+                    and isinstance(content[index - 1], TextBlock)
+                ):
+                    content[index] = block.model_copy(
+                        update={"text": f"\n{block.text}"},
+                    )
+            return chunk.model_copy(update={"content": content})
+
         # Async function
         try:
             # Prepare keyword arguments, repairing the argument types
@@ -318,18 +335,21 @@ class Toolkit:
                 res = tool_func(**kwargs)
 
             if isinstance(res, ToolChunk):
+                res = _separate_mcp_items(res)
                 yield res
                 tool_response.append_chunk(res)
 
             # If return an async generator
             elif isinstance(res, AsyncGenerator):
-                async for chunk in res:
+                async for item in res:
+                    chunk = _separate_mcp_items(item)
                     yield chunk
                     tool_response.append_chunk(chunk)
 
             # If return a sync generator
             elif isinstance(res, Generator):
-                for chunk in res:
+                for item in res:
+                    chunk = _separate_mcp_items(item)
                     yield chunk
                     tool_response.append_chunk(chunk)
 

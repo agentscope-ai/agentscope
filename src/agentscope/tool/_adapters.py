@@ -545,19 +545,10 @@ class MCPTool(ToolBase):
     ) -> list[TextBlock | DataBlock]:
         """Convert MCP content directly to AgentScope message blocks."""
         blocks: list[TextBlock | DataBlock] = []
-        text_items: list[str] = []
-
         for content in mcp_content_blocks:
             if isinstance(content, mcp.types.TextContent):
-                text_items.append(content.text)
-                continue
-
-            # Embedded resources can also produce text blocks of their own.
-            if text_items:
-                blocks.append(TextBlock(text="\n".join(text_items)))
-                text_items.clear()
-
-            if isinstance(
+                blocks.append(TextBlock(text=content.text))
+            elif isinstance(
                 content,
                 (mcp.types.ImageContent, mcp.types.AudioContent),
             ):
@@ -625,7 +616,4 @@ class MCPTool(ToolBase):
                     "Unsupported content type: %s. Skipping this content.",
                     type(content),
                 )
-
-        if text_items:
-            blocks.append(TextBlock(text="\n".join(text_items)))
         return blocks
