@@ -10,7 +10,7 @@ import warnings
 from asyncio import Queue
 from collections.abc import Collection
 from copy import deepcopy
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from fnmatch import fnmatch
 from datetime import datetime
 from itertools import groupby
@@ -27,10 +27,16 @@ from typing import (
     Type,
 )
 
-import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
+from ._compression import (
+    CompressionBoundary,
+    apply_compression,
+    copy_context_message,
+)
+from ._journal import InMemoryJournal, Recorder
+from ._metadata import copy_runtime_metadata, copy_tool_metadata
 from ._tool_dispatch import (
     check_dispatch_inputs,
     dispatch_stream,
@@ -40,7 +46,9 @@ from ._tool_replay import (
     close_unfinished_tool_calls,
     interrupted_tool_events,
     interrupt_running_results,
+    matches_prepared_receipt,
     replayed_results,
+    snapshot_receipt,
 )
 from ._config import (
     ContextConfig,
@@ -194,6 +202,7 @@ class Agent:
         react_config: ReActConfig | None = None,
         injection_config: InjectionConfig | None = None,
         permission_reviewer: PermissionReviewer | None = None,
+        journal: InMemoryJournal | None = None,
     ) -> None:
         """Initialize the agent class in AgentScope.
 
@@ -233,6 +242,9 @@ class Agent:
             permission_reviewer (`PermissionReviewer | None`, optional):
                 Independent reviewer for AUTO approvals. Defaults to an
                 isolated structured-output call using this agent's model.
+            journal (`InMemoryJournal | None`, optional):
+                Record committed SDK history. To resume, pass the same
+                journal and its latest load_head().state.
         """
         self.name = name
         self._system_prompt = system_prompt
@@ -331,6 +343,12 @@ class Agent:
         # Set when a `ReplyEndEvent` escapes the reply middleware chain; the
         # reply loop only exits after the event is delivered (not swallowed)
         self._receive_reply_end: bool = False
+        self._writer = journal.bind(self) if journal else None
+
+    @property
+    def _recorder(self) -> Recorder | None:
+        """Only SDK scopes collect facts, never isolated helper calls."""
+        return self._writer if self._writer and self._writer.active else None
 
     def _validate_configs(self) -> None:
         """Validate the config combinations that a single config class cannot
@@ -446,7 +464,12 @@ class Agent:
     async def observe(self, msgs: Msg | list[Msg] | None = None) -> None:
         """Receive external observation message(s) and save them into
         context."""
-        await self._handle_incoming_messages(msgs)
+        recorder = self._writer
+        with (
+            recorder.scope() if recorder else nullcontext(),
+            recorder.accepting(msgs) if recorder else nullcontext(),
+        ):
+            await self._handle_incoming_messages(msgs)
 
     async def compress_context(
         self,
@@ -465,6 +488,16 @@ class Agent:
                 Optional hints or instructions injected into the compression
                 context to guide the summarization behavior.
         """
+        recorder = self._writer
+        with recorder.scope() if recorder else nullcontext():
+            await self._compress_chain(context_config, instructions)
+
+    async def _compress_chain(
+        self,
+        context_config: ContextConfig | None,
+        instructions: HintBlock | None,
+    ) -> None:
+        """Run compression inside the current SDK transaction."""
         if not self._compress_context_middlewares:
             await self._compress_context_impl(
                 context_config=context_config,
@@ -531,7 +564,10 @@ class Agent:
 
         n_msgs = len(self.state.context)
         try:
-            await self.compress_context(context_config=context_config)
+            # This built-in tool runs in a joined dispatch worker.
+            recorder = self._recorder
+            with recorder.executing() if recorder else nullcontext():
+                await self.compress_context(context_config=context_config)
 
         except Exception as e:  # pylint: disable=broad-exception-caught
             if _should_stop_compression(e):
@@ -606,16 +642,14 @@ class Agent:
                 f"threshold ({threshold} tokens), cannot be compressed.",
             )
 
-        # Split the context into the ones to be compressed, and the others to
-        # be reserved
         tools = kwargs.get("tools", [])
-        (
-            msgs_to_compress,
-            msgs_to_reserve,
-        ) = await self._split_context_for_compression(
+        boundary = CompressionBoundary()
+        split = await self._split_context_for_compression(
             cfg.reserve_ratio * self.model.context_size,
             tools,
+            boundary,
         )
+        msgs_to_compress, msgs_to_reserve = split
 
         if len(msgs_to_compress) == 0:
             # The reserve ratio is too large so that although it exceeds the
@@ -626,13 +660,12 @@ class Agent:
                 "Lower the reserve ratio to 0 as a fallback.",
                 cfg.reserve_ratio,
             )
-            (
-                msgs_to_compress,
-                msgs_to_reserve,
-            ) = await self._split_context_for_compression(
-                0 * self.model.context_size,
+            split = await self._split_context_for_compression(
+                0,
                 tools,
+                boundary,
             )
+            msgs_to_compress, msgs_to_reserve = split
 
             # The msgs to be compressed cannot be empty here, unless the
             # system prompt and summary (if any) already exceed the context
@@ -773,108 +806,15 @@ class Agent:
             )
             raise asyncio.CancelledError()
 
-        # Update the summary
-        async def _apply_change() -> None:
-            """Apply the context change with interruption protection."""
-            if res is not None:
-                new_summary = cfg.summary_template.format(**res.content)
-            else:
-                # Keep the previous summary if the compression failed
-                new_summary = self.state.summary or (
-                    "<system-info>Some earlier messages were truncated for "
-                    "limited context.</system-info>"
-                )
-
-            # Offload the compressed context if offloader is provided
-            if self.offloader:
-                path = await self.offloader.offload_context(
-                    self.state.session_id,
-                    msgs=msgs_to_compress,
-                )
-                offload_reminder = (
-                    f"<system-reminder>The compressed context"
-                    f" is offloaded to '{path}', you can refer"
-                    f" to it when needed.</system-reminder>"
-                )
-                # Avoid duplicating the reminder when the previous summary
-                # is reused after a failed compression
-                if isinstance(new_summary, list):
-                    if not any(
-                        isinstance(block, TextBlock)
-                        and block.text == offload_reminder
-                        for block in new_summary
-                    ):
-                        new_summary = [
-                            *new_summary,
-                            TextBlock(text=offload_reminder),
-                        ]
-                elif offload_reminder not in new_summary:
-                    new_summary += f"\n{offload_reminder}"
-
-            # Clear the read tool cache
-            await self._clear_unreserved_read_cache(msgs_to_reserve)
-
-            # The current reply msg may be fully compressed, so keep its usage
-            current_reply_usage = self._get_reply_usage()
-
-            # Update the context and summary
-            self.state.retain_authorization(msgs_to_compress)
-            self.state.summary = new_summary
-            self.state.context = msgs_to_reserve
-
-            if (
-                current_reply_usage is not None
-                and self._get_reply_usage() is None
-            ):
-                self.state.append_context(self.name, [])
-                reply = self.state.get_reply_message(self.name)
-                assert reply is not None
-                reply.usage = current_reply_usage
-
-            # The compression call is not covered by the model call events,
-            # so record its cost in the context to keep it in the token
-            # accounting
-            if res is not None and res.usage is not None:
-                if not self.state.context:
-                    # The whole context is compressed, so carry the cost by an
-                    # empty message, which is skipped by the formatters
-                    self.state.append_context(self.name, [])
-
-                usage_message = (
-                    self.state.get_reply_message(self.name)
-                    or self.state.context[-1]
-                )
-                usage_message.append_usage(
-                    Usage(
-                        input_tokens=res.usage.input_tokens,
-                        output_tokens=res.usage.output_tokens,
-                        cache_input_tokens=res.usage.cache_input_tokens or 0,
-                        cache_creation_input_tokens=(
-                            res.usage.cache_creation_input_tokens or 0
-                        ),
-                    ),
-                )
-
-            logger.info(
-                "[AGENT %s]: The context compression finished.",
-                self.name,
-            )
-
-        apply_task = asyncio.create_task(_apply_change())
-        cancellation: asyncio.CancelledError | None = None
-        with anyio.CancelScope() as scope:
-            while True:
-                try:
-                    await asyncio.shield(apply_task)
-                    break
-                except asyncio.CancelledError as error:
-                    if apply_task.cancelled():
-                        raise
-                    cancellation = error
-                    # An outer cancel scope would cancel every later await.
-                    scope.shield = True
-        if cancellation is not None:
-            raise cancellation
+        await apply_compression(
+            self,
+            cfg,
+            res,
+            msgs_to_compress,
+            msgs_to_reserve,
+            boundary,
+            self._recorder,
+        )
 
     async def _limit_context_images(self, cfg: ContextConfig) -> None:
         """Limit the number of images in the context according to
@@ -1108,12 +1048,21 @@ class Agent:
                 structured_schema: Type[BaseModel] | None = structured_schema,
             ) -> AsyncGenerator[AgentEvent | Msg, None]:
                 if index >= len(self._reply_middlewares):
+                    if recorder and recorder.calls:
+                        recorder.check_calls()
                     async with aclosing(
                         core_reply(inputs, structured_schema),
                     ) as stream:
                         async for item in stream:
                             yield item
                 else:
+
+                    def downstream(**kwargs: Any) -> AsyncGenerator:
+                        inner = execute_chain(index + 1, **kwargs)
+                        if recorder:
+                            return recorder.stream(inner, delegated=True)
+                        return inner
+
                     mw = self._reply_middlewares[index]
                     input_kwargs = {
                         "inputs": inputs,
@@ -1126,10 +1075,7 @@ class Agent:
                                 input_kwargs=input_kwargs,
                                 next_handler=next_handler,
                             ),
-                            lambda **kwargs: execute_chain(
-                                index + 1,
-                                **kwargs,
-                            ),
+                            downstream,
                             input_kwargs,
                         ),
                     ) as stream:
@@ -1138,13 +1084,19 @@ class Agent:
 
             agen = execute_chain()
 
-        self._receive_reply_end = False
-        async with aclosing(agen):
-            async for item in agen:
-                # Set before yielding so the suspended loop can observe it.
-                if isinstance(item, ReplyEndEvent):
-                    self._receive_reply_end = True
-                yield item
+        recorder = self._writer
+        with recorder.scope(inputs, reply=True) if recorder else nullcontext():
+            if recorder:
+                agen = recorder.stream(agen)
+            self._receive_reply_end = False
+            async with aclosing(agen):
+                async for item in agen:
+                    # The suspended loop checks this after the yield.
+                    if isinstance(item, ReplyEndEvent):
+                        self._receive_reply_end = True
+                        if recorder:
+                            recorder.end(item.reply_id, item.finished_reason)
+                    yield item
 
     async def _close_failed_tool_calls(
         self,
@@ -1296,7 +1248,17 @@ class Agent:
                 reply_active = True
             else:
                 self._recover_interrupted_tool_calls()
-                await self._handle_incoming_messages(msgs)
+                recorder = self._recorder
+                with (
+                    recorder.accepting(
+                        msgs,
+                        reply=True,
+                        middleware=bool(self._reply_middlewares),
+                    )
+                    if recorder
+                    else nullcontext(),
+                ):
+                    await self._handle_incoming_messages(msgs)
                 # Update the context with the incoming message and state
                 self.state.reply_context = ReplyContext(
                     reply_id=_generate_id(),
@@ -1310,6 +1272,8 @@ class Agent:
                     reply_id=self.state.reply_id,
                     name=self.name,
                 )
+                if recorder:
+                    recorder.record("reply_started", self.state.reply_id)
                 reply_active = True
                 yield start_event
                 # A consumer may re-arm cancellation while registering or
@@ -2030,7 +1994,7 @@ class Agent:
                 for b in completed_response.content
                 if isinstance(b, ToolCallBlock)
             ]
-            self._save_to_context(content, usage)
+            self._save_to_context(content, usage, model_reason=reason)
             metadata = {}
             if calls:
                 # Even a tool-only response without usage needs diagnostics.
@@ -2087,7 +2051,7 @@ class Agent:
         elif reason != FinishedReason.COMPLETED:
             raise RuntimeError("Unrecognized model completion status.")
 
-        self._save_to_context(content, usage)
+        self._save_to_context(content, usage, model_reason=reason)
 
         # A thinking-only response is an intermediate reasoning step rather
         # than a user-visible final answer. Keep the ReAct loop running so the
@@ -2143,6 +2107,9 @@ class Agent:
             self.state.reply_context.approval_for(
                 call.id,
             ).confirmation_target = tool.confirmation_identity()
+        if self._recorder:
+            for prompt in prompts:
+                self._recorder.waiting(prompt.tool_calls[0], prompt.id)
         return [*prompts, message] if prompts else None
 
     async def _check_incoming_event(
@@ -2304,10 +2271,15 @@ class Agent:
         self,
         event: ExternalExecutionResultEvent,
     ) -> None:
-        """Validate a pending batch before a service acknowledges it."""
+        """Validate a pending batch before a service acknowledges it.
+
+        Structured and copyable business objects are isolated and checked
+        again on receipt. Validators must treat these snapshots as read-only
+        and must not rely on private resources or opaque handles.
+        """
         self._prepared_receipt = None
         # Isolate the checked values from edits by the caller or middleware.
-        receipt = event.model_copy(deep=True)
+        receipt = snapshot_receipt(event)
         message = self.state.get_reply_message(self.name)
         if message is not None:
             replayed_results(message, receipt.execution_results)
@@ -2378,8 +2350,12 @@ class Agent:
                     # allowed
                     tool_call.name = confirmation.tool_call.name
                     tool_call.input = confirmation.tool_call.input
+                    if self._recorder:
+                        self._recorder.decision(tool_call, "approved")
 
                 else:
+                    if self._recorder:
+                        self._recorder.decision(tool_call, "rejected")
                     self._update_tool_call_state(
                         tool_call.id,
                         ToolCallState.FINISHED,
@@ -2399,12 +2375,10 @@ class Agent:
         elif isinstance(event, ExternalExecutionResultEvent):
             receipt = self._prepared_receipt
             self._prepared_receipt = None
-            prepared = receipt is not None and event == receipt
-            results = (
-                receipt.execution_results
-                if prepared
-                else event.execution_results
-            )
+            prepared = matches_prepared_receipt(receipt, event)
+            # Keep the checked batch stable across streamed result deltas.
+            event = receipt if prepared else snapshot_receipt(event)
+            results = event.execution_results
             running, remaining = replayed_results(last_msg, results)
             for tool_result in results:
                 if not prepared:
@@ -2430,6 +2404,8 @@ class Agent:
                 if tool_result.id in running:
                     index, _ = running[tool_result.id]
                     last_msg.content[index] = tool_result
+                    if self._recorder:
+                        self._recorder.result(tool_result)
                 else:
                     self._save_to_context([tool_result])
                 self._update_tool_call_state(
@@ -2443,7 +2419,7 @@ class Agent:
                     reply_id=self.state.reply_id,
                     tool_call_id=tool_result.id,
                     state=tool_result.state,
-                    metadata=tool_result.metadata,
+                    metadata=copy_tool_metadata(tool_result.metadata),
                     external_request_id=event.id,
                 )
 
@@ -2941,6 +2917,40 @@ class Agent:
             return input_failure(self.state, decision, exc), []
         return decision, checks
 
+    async def _check_tool_execution(
+        self,
+        call_id: str,
+        decision: PermissionDecision,
+        tool: ToolBase,
+        arguments: dict,
+        approved: PermissionContext,
+        confirmed: bool,
+    ) -> PermissionDecision:
+        """Freeze the actual grant after START and the final policy check."""
+        current = await self._engine.check_execution(
+            self.state,
+            decision,
+            tool,
+            arguments,
+            approved,
+            confirmed,
+        )
+        if self._recorder:
+            self._recorder.tool(
+                "tool_decision",
+                call_id,
+                decision=current.behavior.value,
+                name=tool.name,
+                input=arguments,
+            )
+        return current
+
+    def _set_tool_input(self, call: ToolCallBlock, arguments: dict) -> None:
+        """Keep a rewritten or formatted call in sync before yielding."""
+        call.input = json.dumps(arguments, ensure_ascii=False)
+        if self._recorder:
+            self._recorder.update_target(call)
+
     async def _execute_tool_call(
         self,
         tool_call: ToolCallBlock,
@@ -3054,10 +3064,7 @@ class Agent:
                                 ),
                             )
                             tool_call.name = target.name
-                            tool_call.input = json.dumps(
-                                arguments,
-                                ensure_ascii=False,
-                            )
+                            self._set_tool_input(tool_call, arguments)
                             approval.user_confirmed = False
                             self._update_tool_call_state(
                                 tool_call.id,
@@ -3134,10 +3141,7 @@ class Agent:
                         if current.behavior == PermissionBehavior.ALLOW:
                             bound = target.bind_for_dispatch()
                             if bound.is_external_tool:
-                                tool_call.input = json.dumps(
-                                    arguments,
-                                    ensure_ascii=False,
-                                )
+                                self._set_tool_input(tool_call, arguments)
                                 external = self._external_execution_events(
                                     tool_call,
                                     (
@@ -3163,8 +3167,8 @@ class Agent:
                         return False
                     # Release approval guards before waiting for the consumer.
                     await start
-                    current = await self._engine.check_execution(
-                        self.state,
+                    current = await self._check_tool_execution(
+                        invocation.id,
                         current,
                         bound,
                         arguments,
@@ -3300,11 +3304,16 @@ class Agent:
             message = self.state.get_reply_message(self.name)
             if message:
                 message.set_confirmation_request(tool_call.id, prompt.id)
+            if self._recorder:
+                self._recorder.decision(tool_call, "ask", parsed_input)
+                self._recorder.waiting(tool_call, prompt.id)
             yield prompt
             return
 
         # Case 2: Denied by the permission system
         if decision.behavior == PermissionBehavior.DENY:
+            if self._recorder:
+                self._recorder.decision(tool_call, "deny", parsed_input)
             async for evt in self._handle_error_tool_call(
                 tool_call,
                 decision.message,
@@ -3354,7 +3363,7 @@ class Agent:
                     if isinstance(chunk.content, str)
                     else chunk.content,
                     state=chunk.state,
-                    metadata=chunk.metadata,
+                    metadata=copy_runtime_metadata(chunk.metadata),
                 )
 
                 await self._save_tool_result(tool_result_block)
@@ -3367,8 +3376,8 @@ class Agent:
                 yield ToolResultEndEvent(
                     reply_id=self.state.reply_id,
                     tool_call_id=tool_call.id,
-                    state=chunk.state,
-                    metadata=chunk.metadata,
+                    state=tool_result_block.state,
+                    metadata=copy_runtime_metadata(tool_result_block.metadata),
                 )
 
             else:
@@ -3627,6 +3636,7 @@ class Agent:
         self,
         to_reserved_tokens: float,
         tools: list[dict],
+        boundary: CompressionBoundary | None = None,
     ) -> tuple[list[Msg], list[Msg]]:
         """Split context into parts to compress and parts to keep recent.
 
@@ -3635,6 +3645,8 @@ class Agent:
                 The tokens to be reserved.
             tools (`list[dict]`):
                 The tools JSON schemas used for token counting.
+            boundary:
+                If given, record the final cut after keeping tool pairs.
 
         Returns:
             `tuple[list[Msg], list[Msg]]`:
@@ -3666,7 +3678,7 @@ class Agent:
             msg_index -= 1
 
         if msg_index < 0:
-            return [], deepcopy(self.state.context)
+            return [], [copy_context_message(m) for m in self.state.context]
 
         # Compression can also be requested from inside the acting loop. In
         # that case the current tool call has been written to context but its
@@ -3690,13 +3702,9 @@ class Agent:
         msgs_to_reserve = self.state.context[msg_index + 1 :]
         boundary_msg = self.state.context[msg_index]
 
-        # Handle the boundary Msg
-        boundary_msg_to_compress = deepcopy(boundary_msg)
-        boundary_msg_to_reserve = deepcopy(boundary_msg)
-
-        attempt_msg = deepcopy(boundary_msg)
-
-        boundary_msg_content = boundary_msg.get_content_blocks()
+        # Use detached blocks for the trial slices and both final messages.
+        attempt_msg = copy_context_message(boundary_msg)
+        boundary_msg_content = attempt_msg.get_content_blocks()
         block_index = len(boundary_msg_content) - 1
         while block_index >= 0:
             attempt_msg.content = boundary_msg_content[block_index:]
@@ -3762,20 +3770,24 @@ class Agent:
             else:
                 block_index = new_block_index
 
-        # Split the boundary msg content
-        boundary_msg_to_compress.content = boundary_msg_content[
-            : block_index + 1
-        ]
-        boundary_msg_to_reserve.content = boundary_msg_content[
-            block_index + 1 :
-        ]
+        if block_index >= 0:
+            prefix = boundary_msg.model_copy(
+                update={"content": boundary_msg.content[: block_index + 1]},
+            )
+            msgs_to_compress.append(copy_context_message(prefix))
 
-        if len(boundary_msg_to_compress.content) > 0:
-            msgs_to_compress += [boundary_msg_to_compress]
+        if block_index + 1 < len(boundary_msg_content):
+            suffix = boundary_msg.model_copy(
+                update={"content": boundary_msg.content[block_index + 1 :]},
+            )
+            msgs_to_reserve.insert(0, copy_context_message(suffix))
 
-        if len(boundary_msg_to_reserve.content) > 0:
-            msgs_to_reserve = [boundary_msg_to_reserve] + msgs_to_reserve
-
+        if boundary is not None:
+            offset = block_index + 1
+            if offset == len(boundary_msg_content):
+                msg_index, offset = msg_index + 1, 0
+            boundary.message_index = msg_index
+            boundary.block_offset = offset
         return msgs_to_compress, msgs_to_reserve
 
     async def _clear_unreserved_read_cache(
@@ -3821,6 +3833,8 @@ class Agent:
                 remainder,
             ) = await self._split_tool_result_for_compression(result)
             if remainder is not None and self.offloader:
+                # The uploader can mutate its copy independently of history.
+                remainder.metadata = copy_runtime_metadata(result.metadata)
                 if remainder.state == ToolResultState.RUNNING:
                     # The history prefix stays open until the closing events.
                     remainder.state = ToolResultState.INTERRUPTED
@@ -3891,27 +3905,19 @@ class Agent:
         if n_tokens <= limit:
             return tool_result, None
 
-        # Use a copied block for token counting
-        copied_tool_result = deepcopy(tool_result)
-
-        # Normalized into content blocks
-        if isinstance(copied_tool_result.output, str):
-            copied_tool_result.output = [
-                TextBlock(text=copied_tool_result.output),
-            ]
+        # Count output prefixes without copying runtime metadata.
+        blocks = (
+            [TextBlock(text=tool_result.output)]
+            if isinstance(tool_result.output, str)
+            else tool_result.output
+        )
 
         # Keep the longest prefix of whole blocks that fits the limit.
         boundary_index = 0
         budget_exhausted = False
-        for i in range(len(copied_tool_result.output) - 1, 0, -1):
-            copied_tool_result.output = tool_result.output[:i]
+        for i in range(len(blocks) - 1, 0, -1):
             cur_tokens = await self.model.count_tokens(
-                [
-                    AssistantMsg(
-                        self.name,
-                        content=copied_tool_result.output,
-                    ),
-                ],
+                [AssistantMsg(self.name, content=blocks[:i])],
                 None,
             )
             if cur_tokens <= limit:
@@ -3921,15 +3927,13 @@ class Agent:
 
         # The blocks to reserve and offload (deep copy to avoid
         # modifying original)
-        reserved_blocks: list = [
-            deepcopy(b) for b in tool_result.output[:boundary_index]
-        ]
+        reserved_blocks: list = [deepcopy(b) for b in blocks[:boundary_index]]
         offload_blocks: list = [
-            deepcopy(b) for b in tool_result.output[boundary_index + 1 :]
+            deepcopy(b) for b in blocks[boundary_index + 1 :]
         ]
 
         # Only split the next text block if there is still room for it.
-        boundary_block = tool_result.output[boundary_index]
+        boundary_block = blocks[boundary_index]
         if isinstance(boundary_block, TextBlock) and not budget_exhausted:
             # Truncate it
             truncated_text = boundary_block.text
@@ -4003,27 +4007,11 @@ class Agent:
         if len(offload_blocks) == 0:
             return tool_result, None
 
-        # Create new ToolResultBlock instances for reserved and offload
-        reserved_tool_result = ToolResultBlock(
-            id=tool_result.id,
-            name=tool_result.name,
-            output=reserved_blocks,
-            state=tool_result.state,
-            metadata=deepcopy(tool_result.metadata),
-            created_at=tool_result.created_at,
-            finished_at=tool_result.finished_at,
+        # Both halves stay internal until an offloader receives the tail.
+        return (
+            tool_result.model_copy(update={"output": reserved_blocks}),
+            tool_result.model_copy(update={"output": offload_blocks}),
         )
-        offload_tool_result = ToolResultBlock(
-            id=tool_result.id,
-            name=tool_result.name,
-            output=offload_blocks,
-            state=tool_result.state,
-            metadata=deepcopy(tool_result.metadata),
-            created_at=tool_result.created_at,
-            finished_at=tool_result.finished_at,
-        )
-
-        return reserved_tool_result, offload_tool_result
 
     async def _fit_text_prefix_to_token_limit(
         self,
@@ -4396,8 +4384,8 @@ class Agent:
         confirmed: bool,
     ) -> AsyncGenerator:
         """Recheck the grant before parking a call for the client."""
-        current = await self._engine.check_execution(
-            self.state,
+        current = await self._check_tool_execution(
+            snapshot[0],
             decision,
             tool,
             arguments,
@@ -4406,6 +4394,8 @@ class Agent:
         )
         # Restore the approved fields after START and the async recheck.
         call.id, call.name, call.input = snapshot
+        if self._recorder:
+            self._recorder.update_target(call)
         if current.behavior != PermissionBehavior.ALLOW:
             async for event in self._handle_error_tool_call(
                 call,
@@ -4430,6 +4420,8 @@ class Agent:
             approval.external_result_schema = deepcopy(
                 tool.metadata_schema or {},
             )
+        if self._recorder:
+            self._recorder.waiting(call, request.id)
         yield request
 
     def _update_tool_call_state(
@@ -4473,6 +4465,8 @@ class Agent:
             | DataBlock
         ],
         usage: ChatUsage | None = None,
+        *,
+        model_reason: FinishedReason | None = None,
     ) -> None:
         """Save content blocks into the context.
 
@@ -4507,6 +4501,8 @@ class Agent:
                 and b.source.media_type.startswith("audio/")
             )
         ]
+        if self._recorder and model_reason is not None:
+            self._recorder.model(persisted_blocks, usage, model_reason)
         if not persisted_blocks and msg_usage is None:
             return
 
@@ -4514,6 +4510,10 @@ class Agent:
             if isinstance(block, ToolCallBlock):
                 self.state.reply_context.tool_approvals.pop(block.id, None)
         self.state.append_context(self.name, persisted_blocks)
+        if self._recorder:
+            for block in persisted_blocks:
+                if isinstance(block, ToolResultBlock):
+                    self._recorder.result(block)
 
         if msg_usage is not None:
             reply = self.state.get_reply_message(self.name)
