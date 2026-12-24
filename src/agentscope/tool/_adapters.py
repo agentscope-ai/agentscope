@@ -545,10 +545,19 @@ class MCPTool(ToolBase):
     ) -> list[TextBlock | DataBlock]:
         """Convert MCP content directly to AgentScope message blocks."""
         blocks: list[TextBlock | DataBlock] = []
+        text_items: list[str] = []
+
         for content in mcp_content_blocks:
             if isinstance(content, mcp.types.TextContent):
-                blocks.append(TextBlock(text=content.text))
-            elif isinstance(
+                text_items.append(content.text)
+                continue
+
+            # Embedded resources can also produce text blocks of their own.
+            if text_items:
+                blocks.append(TextBlock(text="\n".join(text_items)))
+                text_items.clear()
+
+            if isinstance(
                 content,
                 (mcp.types.ImageContent, mcp.types.AudioContent),
             ):
@@ -617,19 +626,6 @@ class MCPTool(ToolBase):
                     type(content),
                 )
 
-        # Each MCP content item is complete on its own, e.g. one item per
-        # element of a list returned by the server, while the toolkit joins
-        # consecutive text blocks of a tool response as streamed fragments
-        # without a separator. Keep adjacent text items apart with a newline,
-        # so that ["a.txt", "b.txt"] doesn't reach the model as "a.txtb.txt".
-        joined: list[TextBlock | DataBlock] = []
-        for block in blocks:
-            if (
-                isinstance(block, TextBlock)
-                and joined
-                and isinstance(joined[-1], TextBlock)
-            ):
-                joined[-1].text += "\n" + block.text
-            else:
-                joined.append(block)
-        return joined
+        if text_items:
+            blocks.append(TextBlock(text="\n".join(text_items)))
+        return blocks

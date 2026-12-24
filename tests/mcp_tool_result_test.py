@@ -102,6 +102,27 @@ class MCPStructuredResultTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_direct_call_preserves_text_resources(self) -> None:
+        """Each embedded resource remains an independently readable object."""
+        resources = [
+            mcp.types.TextResourceContents(uri=uri, text=uri)
+            for uri in ("file:///first.txt", "file:///second.txt")
+        ]
+        tool = _tool(
+            mcp.types.CallToolResult(
+                content=[
+                    mcp.types.EmbeddedResource(type="resource", resource=item)
+                    for item in resources
+                ],
+            ),
+        )
+
+        chunk = await tool()
+        self.assertEqual(
+            [json.loads(block.text) for block in chunk.content],
+            [item.model_dump(mode="json") for item in resources],
+        )
+
     async def test_embedded_blob_preserves_data_and_media_type(self) -> None:
         """Keep the blob even when the server omits its MIME type."""
         for fields, expected_type in (
