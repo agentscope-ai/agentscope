@@ -538,10 +538,7 @@ def _stream_override_transport(seen: list[bool]) -> httpx.MockTransport:
             }
             return httpx.Response(
                 200,
-                content=json.dumps(body)
-                + "\n"
-                + json.dumps(done)
-                + "\n",
+                content=json.dumps(body) + "\n" + json.dumps(done) + "\n",
                 headers={"content-type": "application/x-ndjson"},
             )
         return httpx.Response(200, json=body)
