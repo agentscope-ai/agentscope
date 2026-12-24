@@ -56,6 +56,7 @@ from agentscope.message import (
 from agentscope.realtime import (
     AudioFrame,
     DashScopeAudioRealtimeModel,
+    DashScopeLiveModel,
     GeminiRealtimeModel,
     OpenAILiveModel,
     RealtimeModelBase,
@@ -823,6 +824,40 @@ class WebRTCAudioTransportTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_live_config_selects_session_chat(self) -> None:
+        """Select the duplex adapter from a persisted workspace config."""
+        access = AsyncMock()
+        access.resolve_credential.return_value = CredentialRecord(
+            user_id="alice",
+            data={
+                "type": "dashscope_credential",
+                "id": "credential-1",
+                "name": "DashScope",
+                "api_key": "secret",
+                "base_url": "https://demo.cn-beijing.maas.aliyuncs.com",
+            },
+        )
+        model = await get_realtime_model(
+            "alice",
+            RealtimeModelConfig(
+                type="dashscope_live",
+                credential_id="credential-1",
+                model="qwen-audio-3.1-live",
+                parameters={"voice": "zhixia"},
+            ),
+            access,
+        )
+        self.assertIsInstance(model, DashScopeLiveModel)
+        self.assertEqual(
+            (
+                model.card.delegation_backend,
+                model.parameters.voice,
+                model.input_sample_rate,
+                model.output_sample_rate,
+            ),
+            ("session_chat", "zhixia", 16000, 24000),
+        )
+
     async def test_realtime_config_resolves_the_matching_adapter(self) -> None:
         """The persisted adapter type selects the intended model class."""
         access = AsyncMock()
@@ -1048,7 +1083,7 @@ class RealtimeOfferTest(unittest.IsolatedAsyncioTestCase):
                         "status": 409,
                         "detail": (
                             "Complete the pending Chat confirmation or "
-                            "external execution before starting GPT Live."
+                            "external execution before starting Live."
                         ),
                         "negotiation_calls": 0,
                         "connections": {},

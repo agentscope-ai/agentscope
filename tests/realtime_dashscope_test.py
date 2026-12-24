@@ -476,6 +476,7 @@ class DashScopeCardsTest(unittest.TestCase):
                 "qwen-audio-3.0-realtime-flash": "DashScopeAudioRealtimeModel",
                 "qwen-audio-3.0-realtime-plus": "DashScopeAudioRealtimeModel",
                 "qwen-audio-3.1-realtime-plus": "DashScopeAudioRealtimeModel",
+                "qwen-audio-3.1-live": "DashScopeLiveModel",
                 "qwen-omni-turbo-realtime": "DashScopeRealtimeModel",
                 "qwen3-omni-flash-realtime": "DashScopeRealtimeModel",
                 "qwen3.5-omni-flash-realtime": "DashScopeRealtimeModel",

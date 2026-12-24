@@ -64,6 +64,9 @@ class RealtimeModelBase(ABC):
     input_buffer_generation: int = 0
     """Increment when a new input buffer invalidates queued snapshots."""
 
+    session_terminal: bool = False
+    """Whether the provider ended the session and forbids auto-reconnect."""
+
     supports_history_replay: bool = False
     """Whether completed messages can seed a newly opened session."""
 
