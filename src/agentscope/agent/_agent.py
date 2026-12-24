@@ -2122,7 +2122,7 @@ class Agent:
             return None
         if event is not None:
             status = self.state.confirmation_status(self.name, event)
-            if status == "stale" or self.state.delegation_changed:
+            if status == "stale":
                 return [message] if message else []
             if status != "reissue":
                 return None
@@ -2341,8 +2341,6 @@ class Agent:
 
         if isinstance(event, UserConfirmResultEvent):
             for tool_call, confirmation in event.matching_results(last_msg):
-                if self.state.delegation_changed:
-                    return
                 if confirmation.confirmed:
                     approval = self.state.reply_context.approval_for(
                         tool_call.id,
@@ -2352,8 +2350,6 @@ class Agent:
                             confirmation.tool_call,
                             approval.confirmation_target,
                         )
-                        if self.state.delegation_changed:
-                            return
                         if last_msg is not self.state.get_reply_message(
                             self.name,
                         ) or not confirmation.answers(

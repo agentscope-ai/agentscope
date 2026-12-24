@@ -26,7 +26,7 @@ class InteractionMode(StrEnum):
     FULL_DUPLEX = "full_duplex"
 
 
-class RealtimeModelBase(ABC):  # pylint: disable=too-many-public-methods
+class RealtimeModelBase(ABC):
     """A realtime model with audio, optional images and tool calls.
 
     Facts live in three places: class attributes for what the adapter
@@ -309,22 +309,6 @@ class RealtimeModelBase(ABC):  # pylint: disable=too-many-public-methods
         have separate lifecycles.
         """
         await self.cancel_response()
-
-    async def send_delegation_progress(
-        self,
-        delegation_id: str,
-        content: str,
-    ) -> None:
-        """Optionally update a task without requesting speech."""
-
-    async def request_delegation_input(
-        self,
-        delegation_id: str,
-        question: str,
-    ) -> bool:
-        """Return whether the frontend can ask for missing task details."""
-        del delegation_id, question
-        return False
 
     async def send_delegation_result(
         self,

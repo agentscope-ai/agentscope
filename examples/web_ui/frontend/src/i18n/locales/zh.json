@@ -712,7 +712,6 @@
 		"backendFollows": "任务后端跟随 Chat 模型 · {{model}}",
 		"backendMissing": "请先选择 Chat 模型，再启动语音会话",
 		"pendingChatInteraction": "请先完成 Chat 中待处理的工具确认或外部执行，再启动语音会话。",
-		"textFailed": "文字未发送，请检查语音连接后重试。",
 		"start": "开始语音对话",
 		"stop": "结束语音对话"
 	},

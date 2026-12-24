@@ -174,23 +174,26 @@ export class BrowserWebRTCTransport {
 		this.options.onStateChange('idle');
 	}
 
-	sendText(text: string): void {
-		this.sendControl('text', { text });
-	}
-
 	userConfirm(event: UserConfirmResultEvent): void {
-		this.sendControl('user_confirm', event);
-	}
-
-	externalExecutionResult(event: ExternalExecutionResultEvent): void {
-		this.sendControl('external_execution_result', event);
-	}
-
-	private sendControl(control: string, data: object): void {
 		if (this.controlChannel?.readyState !== 'open') {
 			throw new Error('The realtime control channel is not open.');
 		}
-		this.controlChannel.send(JSON.stringify({ type: 'control', control, data }));
+		this.controlChannel.send(
+			JSON.stringify({ type: 'control', control: 'user_confirm', data: event }),
+		);
+	}
+
+	externalExecutionResult(event: ExternalExecutionResultEvent): void {
+		if (this.controlChannel?.readyState !== 'open') {
+			throw new Error('The realtime control channel is not open.');
+		}
+		this.controlChannel.send(
+			JSON.stringify({
+				type: 'control',
+				control: 'external_execution_result',
+				data: event,
+			}),
+		);
 	}
 
 	private attachRemoteTrack(track: MediaStreamTrack): void {

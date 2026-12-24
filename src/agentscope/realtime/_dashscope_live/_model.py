@@ -5,6 +5,7 @@ import base64
 import json
 import re
 import uuid
+from hashlib import sha256
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlencode, urlsplit
 
@@ -18,11 +19,6 @@ from ...credential import DashScopeCredential
 from ...message import ToolResultBlock
 
 _FRONTEND = "qwen-audio-4.0-realtime-preview"
-_PROGRESS_PREFIX = "live_progress_"
-_RECEIPTS = {
-    "session.instruction.append": "session.instructions.appended",
-    "session.commentary.append": "session.commentary.appended",
-}
 _INSTRUCTIONS = (
     "Talk naturally and briefly. Clarify missing details. Delegate tasks "
     "requiring tools or complex reasoning to the application. Report only "
@@ -44,53 +40,6 @@ def _live_url(base_url: str, model: str) -> str:
         )
     query = urlencode({"model": model})
     return f"wss://{parsed.netloc}/api-ws/v1/live?{query}"
-
-
-def _snapshot(context: dict) -> dict:
-    """Round snapshot times on the same timeline as transcript deltas."""
-    messages = context.get("messages")
-    if not isinstance(messages, list):
-        return context
-    normalized = []
-    for message in messages:
-        if isinstance(message, dict):
-            message = message.copy()
-            for key in ("audio_start_ms", "audio_end_ms"):
-                value = message.get(key)
-                if isinstance(value, float):
-                    message[key] = round(value)
-        normalized.append(message)
-    return {**context, "messages": normalized}
-
-
-def _delegation(frame: dict) -> me.DelegationCreatedEvent | None:
-    """Read top-level Live identifiers and the optional task snapshot."""
-    if not frame.get("event_id") or not frame.get("delegation_id"):
-        logger.warning("Ignoring Live delegation with missing identifiers.")
-        return None
-    summary = frame.get("summary") or ""
-    if not summary and frame.get("arguments"):
-        try:
-            legacy = json.loads(frame["arguments"])
-        except (TypeError, ValueError):
-            legacy = None
-        if isinstance(legacy, dict):
-            summary = legacy.get("summary") or ""
-    offset = frame.get("offset_ms")
-    return me.DelegationCreatedEvent(
-        target="client",
-        event_id=frame["event_id"],
-        delegation_id=frame["delegation_id"],
-        offset_ms=round(offset) if offset is not None else None,
-        summary=summary,
-        context=_snapshot(frame.get("context") or {}),
-        supplements=[
-            {**item, "context": _snapshot(item["context"])}
-            if isinstance(item.get("context"), dict)
-            else item
-            for item in frame.get("supplements") or []
-        ],
-    )
 
 
 class DashScopeLiveModel(RealtimeModelBase):
@@ -137,11 +86,10 @@ class DashScopeLiveModel(RealtimeModelBase):
         self._failure: Exception | None = None
         self._close_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
-        self._receipts: dict[
-            str,
-            tuple[str, asyncio.Future[Exception | None]],
-        ] = {}
-        self._ambiguous_receipts: set[str] = set()
+        self._receipts: dict[str, asyncio.Future[None]] = {}
+        self._allow_untagged = True
+        self._events_seen: set[str] = set()
+        self._tasks_seen: dict[str, bytes] = {}
         self._closing = False
         self._session_id = ""
         self.usage_seconds = 0.0
@@ -179,7 +127,9 @@ class DashScopeLiveModel(RealtimeModelBase):
         self._ready = asyncio.Event()
         self._failure = None
         self._session_id = ""
-        self._ambiguous_receipts.clear()
+        self._allow_untagged = True
+        self._events_seen.clear()
+        self._tasks_seen.clear()
         self.usage_seconds = 0.0
         self.usage_finalized = False
         self.context_usage_ratio = None
@@ -231,38 +181,15 @@ class DashScopeLiveModel(RealtimeModelBase):
         while (event := await queue.get()) is not None:
             yield event
 
-    async def _send(self, kind: str, **payload: Any) -> None:
-        """Wait for command receipts outside the audio write lock."""
-        event_id = uuid.uuid4().hex
-        expected = _RECEIPTS.get(kind)
-        if expected is None:
-            await self._write(kind, event_id, payload)
-            return
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
-        try:
-            async with asyncio.timeout(self.parameters.ack_timeout_s):
-                await self._write(kind, event_id, payload, future)
-                error = await future
-                if error is not None:
-                    raise error
-        finally:
-            if event_id in self._receipts and (
-                not future.done() or future.cancelled()
-            ):
-                # A late anonymous ACK has no documented maximum delay.
-                # Only tagged ACKs can prove delivery until reconnect.
-                self._ambiguous_receipts.add(expected)
-            self._receipts.pop(event_id, None)
-
-    async def _write(
+    async def _send(
         self,
         kind: str,
-        event_id: str,
-        payload: dict,
-        receipt: asyncio.Future[Exception | None] | None = None,
+        *,
+        event_id: str | None = None,
+        receipt: asyncio.Future[None] | None = None,
+        **payload: Any,
     ) -> None:
-        """Serialize commands and reject stale or premature writes."""
+        """Serialize writes without blocking audio on result receipts."""
         from websockets.exceptions import ConnectionClosed
 
         ws = self._ws
@@ -273,9 +200,10 @@ class DashScopeLiveModel(RealtimeModelBase):
                 not self._session_id and kind != "session.update"
             ):
                 raise ModelDisconnectedError("Live session is not active.")
+            event_id = event_id or uuid.uuid4().hex
             frame = {"type": kind, "event_id": event_id, **payload}
             if receipt is not None:
-                self._receipts[event_id] = (_RECEIPTS[kind], receipt)
+                self._receipts[event_id] = receipt
             try:
                 await ws.send(json.dumps(frame, ensure_ascii=False))
             except ConnectionClosed as exc:
@@ -320,32 +248,6 @@ class DashScopeLiveModel(RealtimeModelBase):
     async def interrupt_speech(self) -> None:
         """Only clear local playout in the agent. Keep delegation running."""
 
-    async def send_delegation_progress(
-        self,
-        delegation_id: str,
-        content: str,
-    ) -> None:
-        """Send a non-spoken progress update."""
-        # Identify late rejections without tracking outstanding progress.
-        await self._write(
-            "session.thinking.append",
-            f"{_PROGRESS_PREFIX}{uuid.uuid4().hex}",
-            {"delegation_id": delegation_id, "content": content},
-        )
-
-    async def request_delegation_input(
-        self,
-        delegation_id: str,
-        question: str,
-    ) -> bool:
-        """Ask the frontend to collect missing information."""
-        await self._send(
-            "session.instruction.append",
-            delegation_id=delegation_id,
-            content=question,
-        )
-        return True
-
     async def send_delegation_result(
         self,
         delegation_id: str,
@@ -354,11 +256,23 @@ class DashScopeLiveModel(RealtimeModelBase):
         """Return the verified task result for speech."""
         if not delegation_id or not content.strip():
             raise ValueError("A task ID and a nonempty result are required.")
-        await self._send(
-            "session.commentary.append",
-            delegation_id=delegation_id,
-            content=content,
-        )
+        event_id = uuid.uuid4().hex
+        receipt = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(self.parameters.ack_timeout_s):
+                await self._send(
+                    "session.commentary.append",
+                    event_id=event_id,
+                    receipt=receipt,
+                    delegation_id=delegation_id,
+                    content=content,
+                )
+                await receipt
+        finally:
+            # After a timeout, a late anonymous ACK could belong to either
+            # command. Require tagged receipts until the next connection.
+            if self._receipts.pop(event_id, None) is not None:
+                self._allow_untagged = False
 
     async def _read(self, instructions: str) -> None:
         """Own the socket from the handshake through the last server event."""
@@ -394,9 +308,9 @@ class DashScopeLiveModel(RealtimeModelBase):
                         break
             finally:
                 self._ws = None
-                for _, future in self._receipts.values():
+                for future in self._receipts.values():
                     if not future.done():
-                        future.set_result(
+                        future.set_exception(
                             ModelDisconnectedError("Live socket closed."),
                         )
                 self._receipts.clear()
@@ -417,28 +331,46 @@ class DashScopeLiveModel(RealtimeModelBase):
             self._queue.put_nowait(me.SessionEndedEvent(reason="closed"))
         self._queue.put_nowait(None)
 
-    def _acknowledge(self, kind: str, event_id: str | None) -> None:
-        """Accept an untagged receipt only for an unambiguous command."""
-        if event_id is None:
-            if kind in self._ambiguous_receipts:
-                return
-            matching = [
-                key
-                for key, (expected, future) in self._receipts.items()
-                if expected == kind and not future.done()
-            ]
-            if len(matching) != 1:
-                return
-            event_id = matching[0]
-        receipt = self._receipts.get(event_id)
-        if receipt and receipt[0] == kind and not receipt[1].done():
-            receipt[1].set_result(None)
+    def _delegation(self, frame: dict) -> me.ModelEvent | None:
+        """Dispatch once per task. A changed request needs a fresh task."""
+        event_id = frame.get("event_id")
+        task_id = frame.get("delegation_id")
+        if not event_id or not task_id or event_id in self._events_seen:
+            return None
+        summary = frame.get("summary") or ""
+        if not summary and frame.get("arguments"):
+            summary = json.loads(frame["arguments"]).get("summary", "")
+        evidence = (summary, frame.get("context"), frame.get("supplements"))
+        payload = json.dumps(evidence, sort_keys=True)
+        signature = sha256(payload.encode()).digest()
+        self._events_seen.add(event_id)
+        previous = self._tasks_seen.get(task_id)
+        if previous is not None:
+            if previous == signature:
+                return None
+            return me.DelegationCancelledEvent(delegation_id=task_id)
+        self._tasks_seen[task_id] = signature
+        return me.DelegationCreatedEvent(
+            target="client",
+            delegation_id=task_id,
+            offset_ms=round(frame.get("offset_ms") or 0),
+            summary=summary,
+        )
 
     def _parse(self, frame: dict) -> me.ModelEvent | None:
         """Normalize Live events without fabricating turn boundaries."""
         kind = frame.get("type", "")
-        if kind in _RECEIPTS.values():
-            self._acknowledge(kind, frame.get("client_event_id"))
+        if kind == "session.commentary.appended":
+            key = frame.get("client_event_id")
+            if (
+                key is None
+                and self._allow_untagged
+                and len(self._receipts) == 1
+            ):
+                key = next(iter(self._receipts))
+            receipt = self._receipts.pop(key or "", None)
+            if receipt and not receipt.done():
+                receipt.set_result(None)
             return None
         if kind == "error":
             error = frame.get("error") or {}
@@ -449,14 +381,9 @@ class DashScopeLiveModel(RealtimeModelBase):
             if not self._session_id:
                 raise ModelDisconnectedError(message)
             request = error.get("event_id") or ""
-            if isinstance(request, str) and request.startswith(
-                _PROGRESS_PREFIX,
-            ):
-                logger.warning("Live progress update rejected.")
-                return None
-            receipt = self._receipts.get(request)
-            if receipt and not receipt[1].done():
-                receipt[1].set_result(RuntimeError(message))
+            receipt = self._receipts.pop(request, None)
+            if receipt and not receipt.done():
+                receipt.set_exception(RuntimeError(message))
                 return None
             return me.ModelErrorEvent(
                 code=error.get("code") or "",
@@ -490,7 +417,7 @@ class DashScopeLiveModel(RealtimeModelBase):
         if not self._session_id:
             return None
         if kind == "session.delegation.created":
-            return _delegation(frame)
+            return self._delegation(frame)
         if kind == "session.usage.updated":
             self._update_usage(frame)
             return me.SessionUsageEvent(

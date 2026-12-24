@@ -55,7 +55,6 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.permission import PermissionBehavior, PermissionRule
-from agentscope.realtime import InteractionMode
 from agentscope.tool import AskUser
 from agentscope.tui import ChatUI, MessagesUI
 from agentscope.tui._ask_user import AskUserUI
@@ -1664,10 +1663,7 @@ class _FakeRealtimeAgent:
         events: list[Any] | None = None,
         supports_text_input: bool = True,
     ) -> None:
-        self.model = SimpleNamespace(
-            supports_text_input=supports_text_input,
-            interaction_mode=InteractionMode.TURN_BASED,
-        )
+        self.model = SimpleNamespace(supports_text_input=supports_text_input)
         self.events = events or []
         self.sent: list[Any] = []
         self.streamed = asyncio.Event()
@@ -1788,16 +1784,6 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
                 ],
             )
             self.assertDictEqual(app._replies, {})
-
-    async def test_live_text_is_rendered_by_the_stream_only(self) -> None:
-        agent = _FakeRealtimeAgent()
-        agent.model.interaction_mode = InteractionMode.FULL_DUPLEX
-        app = _RealtimeTUI(agent, object(), [], "user")
-        msg = UserMsg(name="user", content="Hello")
-        with patch.object(app, "_publish") as publish:
-            await app._send(msg)
-        self.assertEqual(agent.sent, [msg])
-        publish.assert_not_called()
 
     async def test_typed_turn_is_shown_and_sent(self) -> None:
         agent = _FakeRealtimeAgent()

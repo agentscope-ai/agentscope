@@ -34,8 +34,7 @@ class SessionClosedEvent(ModelEvent):
     session_id: str
     reason: str = ""
     usage_seconds: float | None = None
-    # Only reconnect automatically when the adapter allows it.
-    terminal: bool = True
+    terminal: bool = False
 
 
 class SessionUsageEvent(ModelEvent):
@@ -120,16 +119,19 @@ class TimelineAudioDeltaEvent(ModelEvent):
 
 
 class DelegationCreatedEvent(ModelEvent):
-    """A Live frontend requested or supplemented a backend task."""
+    """A Live session requested an independent backend task."""
 
     delegation_id: str
     target: Literal["responses", "client"]
     response_id: str | None = None
-    offset_ms: int | None = None
-    event_id: str | None = None
+    offset_ms: int = 0
     summary: str = ""
-    context: dict[str, Any] = Field(default_factory=dict)
-    supplements: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DelegationCancelledEvent(ModelEvent):
+    """The original task is no longer valid for execution."""
+
+    delegation_id: str
 
 
 class DelegatedResponseEvent(ModelEvent):

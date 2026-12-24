@@ -27,7 +27,7 @@ from ..event import (
 )
 from ..message import AssistantMsg, Msg, UserMsg
 from ..pipeline import PipelineProtocol
-from ..realtime import InteractionMode, TransportBase
+from ..realtime import TransportBase
 from ._chat import ChatUI
 from ._messages import MessagesUI
 
@@ -286,13 +286,9 @@ class _RealtimeTUI(_ChatAppBase):
             logger.exception("Realtime TUI input failed")
             self.notify(str(error), title="Agent error", severity="error")
         else:
-            # Live projects typed messages through its bounded event stream.
-            if (
-                isinstance(inputs, Msg)
-                and self.agent.model.interaction_mode
-                is InteractionMode.FULL_DUPLEX
-            ):
-                return
+            # An interrupt leaves its mark on the reply it cuts off; the
+            # rest is shown after the agent accepts it, since the agent does
+            # not echo it.
             if not isinstance(inputs, UserInterruptEvent):
                 await self._publish(inputs)
 

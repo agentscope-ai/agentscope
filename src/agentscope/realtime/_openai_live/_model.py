@@ -488,7 +488,7 @@ class OpenAILiveModel(RealtimeModelBase):
                 delegation_id=delegation.get("id", ""),
                 target=delegation.get("target", "responses"),
                 response_id=delegation.get("response_id"),
-                offset_ms=data.get("offset_ms"),
+                offset_ms=data.get("offset_ms", 0),
             )
 
         if kind == "response.event":
@@ -515,15 +515,12 @@ class OpenAILiveModel(RealtimeModelBase):
             )
             self._finalized = True
             self._closed.set()
-            reason = data.get("reason", "")
-            stop = reason in ("close_requested", "remote_hangup", "content")
             return me.SessionClosedEvent(
                 session_id=data.get("session", {}).get(
                     "id",
                     self._session_id,
                 ),
-                reason=reason,
-                terminal=stop,
+                reason=data.get("reason", ""),
                 usage_seconds=self._usage_seconds,
             )
 

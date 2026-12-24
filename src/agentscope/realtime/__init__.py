@@ -14,6 +14,7 @@ from ._dashscope_live import DashScopeLiveModel
 from ._events import (
     AudioDeltaEvent,
     DelegatedResponseEvent,
+    DelegationCancelledEvent,
     DelegationCreatedEvent,
     InputTranscriptionEvent,
     InputTranscriptionFailedEvent,
@@ -89,6 +90,7 @@ __all__ = [
     "TimelineAudioDeltaEvent",
     "TranscriptDeltaEvent",
     "TimelineTranscriptDeltaEvent",
+    "DelegationCancelledEvent",
     "DelegationCreatedEvent",
     "DelegatedResponseEvent",
     "ToolCallEvent",

@@ -16,7 +16,6 @@ import jsonschema
 
 from ...realtime import _events as me
 from ._aggregator import TurnAggregator
-from ._delegation import DelegationContext, clarification
 from ...realtime._base import (
     InteractionMode,
     ModelDisconnectedError,
@@ -157,22 +156,14 @@ class _ClientDelegation:
     prompt: Msg
     generation: int
     agent: "Agent | None" = None
-    prompt_ids: set[str] = field(default_factory=set)
-    details: DelegationContext | None = None
-    sending: bool = False
+    prompt_id: str = ""
     baseline_ids: set[str] = field(default_factory=set)
     synced_ids: set[str] = field(default_factory=set)
     buffered_events: list[AgentEvent] = field(default_factory=list)
     visible: bool = False
     timeout_task: asyncio.Task[None] | None = None
     expiring: bool = False
-
-    @property
-    def needs_input(self) -> bool:
-        """Only structured Live tasks can pause for user input."""
-        return (
-            self.details is not None and self.details.waiting_for is not None
-        )
+    worker: asyncio.Task | None = None
 
 
 class RealtimeAgent:
@@ -320,24 +311,14 @@ class RealtimeAgent:
         self._tasks: set[asyncio.Task] = set()
         self._barge_lock = asyncio.Lock()
         self._live_playout_id = "live:"
-        self._live_ended = False
         self._uplink: asyncio.Task | None = None
         self._live_replies: dict[str, _Reply] = {}
         self._live_message_ids: set[str] = set()
         self._live_transcript: deque[tuple[str, str, int, int]] = deque()
         self._live_transcript_chars = 0
-        self._transcript_end = 0
-        self._claimed_transcript = 0
-        # Absolute end positions uniquely identify retained input fragments.
-        self._claimed_fragments: set[int] = set()
-        self._session_start = 0
-        self._timeline_ms = 0
         self._last_live_checkpoint_at: float | None = None
         self._last_live_checkpoint_end_ms: int | None = None
         self._delegations: dict[str, _ClientDelegation] = {}
-        self._delegation_events: set[str] = set()
-        self._completed_delegations: set[str] = set()
-        self._historical_user_items: dict[str, tuple[int, int | None]] = {}
         self._delegation_queue: deque[str] = deque()
         self._active_delegation_id: str | None = None
         self._delegated_tool_calls: dict[str, str] = {}
@@ -373,21 +354,13 @@ class RealtimeAgent:
         """Disconnect on exit."""
         await self.close()
 
-    def _check_connection(self, generation: int) -> None:
-        """Reject work suspended across a hangup or a replacement session."""
-        if self._live_ended or generation != self._connection_generation:
-            raise ModelDisconnectedError("Live connection changed.")
-
     async def connect(self) -> None:
         """Open the model session. Safe to call again after the provider
         closed it; a no-op while connected."""
         if self._connected:
             return
-        generation = self._connection_generation
-        self._live_ended = False
-        if generation:
+        if self._connection_generation:
             async with self._barge_lock:
-                self._check_connection(generation)
                 self._reset_user_turns()
                 self._finish_reply(ReplyFinishedReason.ERROR)
                 self._finish_live_replies(ReplyFinishedReason.ERROR)
@@ -395,10 +368,8 @@ class RealtimeAgent:
                 # A new Live session cannot accept old delegation IDs.
                 # Close and persist its tasks before opening the new socket.
                 await self._disconnect()
-        self._check_connection(generation)
         self._closing = False
         self._connection_generation += 1
-        generation = self._connection_generation
 
         permission_system_prompt = self.system_prompt
         instructions = permission_system_prompt
@@ -469,7 +440,6 @@ class RealtimeAgent:
                 instructions = (
                     f"{instructions}\n\n## Conversation so far\n{fallback}"
                 )
-        self._check_connection(generation)
         try:
             await self.model.connect(
                 instructions=instructions,
@@ -477,12 +447,9 @@ class RealtimeAgent:
                 turn_detection_disabled=self.vad is not None,
             )
             if history and self.model.supports_history_replay:
-                self._check_connection(generation)
                 await self.model.replay_history(history)
-            self._check_connection(generation)
         except Exception:
-            if generation == self._connection_generation:
-                await self.model.close()
+            await self.model.close()
             raise
         self._permission_system_prompt = permission_system_prompt
         if self.vad is not None:
@@ -501,36 +468,20 @@ class RealtimeAgent:
     async def close(self) -> None:
         """Cancel everything in flight and close the model session."""
         if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
-            self._live_ended = True
-            self._closing = True
             self._backlog.clear()
-            uplink = self._uplink
-            if uplink is not None and uplink is not asyncio.current_task():
-                uplink.cancel()
-                await asyncio.gather(uplink, return_exceptions=True)
+            if self._uplink is not None:
+                self._uplink.cancel()
         await self._disconnect()
-        if self._live_ended:
-            # Retire parked tools using their original generation first.
-            self._connection_generation += 1
 
     async def _disconnect(self) -> None:
-        """Retire one provider generation without stopping a reconnect."""
+        """Release a connection without cancelling a reconnecting uplink."""
         self._closing = True
         self._stop_image_reply()
         self._discard_images()
-        if self._downlink is not None:
-            self._downlink.cancel()
-            await asyncio.gather(self._downlink, return_exceptions=True)
-            self._downlink = None
-        await self._retire_tasks()
-        self._reset_user_turns()
-        self._connected = False
-        self._connected_event.clear()
-        await self.model.close()
-        self._finish_live_replies(ReplyFinishedReason.COMPLETED)
-
-    async def _retire_tasks(self) -> None:
-        """Stop queued work and persist interrupted tools before reconnect."""
+        downlink, self._downlink = self._downlink, None
+        if downlink is not None and downlink is not asyncio.current_task():
+            downlink.cancel()
+            await asyncio.gather(downlink, return_exceptions=True)
         for future in self._confirmations.values():
             future.cancel()
         self._confirmations.clear()
@@ -558,13 +509,14 @@ class RealtimeAgent:
                     )
                 self._sync_delegation_state(delegation)
         self._delegations.clear()
-        self._delegation_events.clear()
-        self._completed_delegations.clear()
-        self._historical_user_items.clear()
-        self._claimed_fragments.clear()
         self._delegation_queue.clear()
         self._delegated_tool_calls.clear()
         self._active_delegation_id = None
+        self._reset_user_turns()
+        self._connected = False
+        self._connected_event.clear()
+        await self.model.close()
+        self._finish_live_replies(ReplyFinishedReason.COMPLETED)
 
     def _on_downlink_done(self, task: asyncio.Task) -> None:
         """Surface a crashed downlink instead of a silently dead session."""
@@ -585,8 +537,6 @@ class RealtimeAgent:
         try:
             await self.connect()
         except Exception as exc:  # noqa: BLE001
-            if self._live_ended:
-                return False
             self._retry_at = now + self._backoff
             self._backoff = min(self._backoff * 2, 30.0)
             logger.warning(
@@ -603,16 +553,17 @@ class RealtimeAgent:
 
         The one way back to a live session, whichever input asks for it.
         """
-        if self._live_ended:
+        if (
+            self._closing
+            and self.model.interaction_mode is InteractionMode.FULL_DUPLEX
+        ):
             return False
         if self._connected:
             return True
         if not await self._try_connect():
             return False
-        generation = self._connection_generation
         for buffered in self._backlog:
             await self.model.push_audio(buffered)
-            self._check_connection(generation)
         self._backlog.clear()
         return True
 
@@ -828,8 +779,6 @@ class RealtimeAgent:
                 )
 
             case str() | Msg():
-                if self._live_ended:
-                    raise ModelDisconnectedError("Call connect() to resume.")
                 if not self.model.supports_text_input:
                     raise NotImplementedError(
                         f"{type(self.model).__name__} accepts no text input.",
@@ -840,9 +789,7 @@ class RealtimeAgent:
                     else inputs
                 )
                 text = msg.get_text_content()
-                generation = self._connection_generation
                 await self._barge_in()
-                self._check_connection(generation)
                 # A typed turn reconnects the session the way audio does,
                 # and takes the audio kept meanwhile along with it.
                 if not await self._ensure_connected():
@@ -854,22 +801,7 @@ class RealtimeAgent:
                 except ModelDisconnectedError:
                     self._mark_disconnected()
                     raise
-                if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
-                    # A typed turn cannot predate the latest observed
-                    # point on the provider's current session timeline.
-                    event = me.TimelineTranscriptDeltaEvent(
-                        role="user",
-                        delta=text,
-                        start_ms=self._timeline_ms,
-                        end_ms=self._timeline_ms,
-                    )
-                    self._append_live_transcript(event, typed=True)
-                    completed = ReplyFinishedReason.COMPLETED
-                    self._finish_live_role("user", completed)
-                    self._segment_live_text(event, source=msg)
-                    self._finish_live_role("user", completed)
-                else:
-                    self.state.context.append(msg)
+                self.state.context.append(msg)
 
     async def interrupt(self) -> None:
         """Stop the active reply, as when the user presses stop."""
@@ -891,8 +823,6 @@ class RealtimeAgent:
 
     async def _pump_uplink(self, transport: TransportBase) -> None:
         """Forward audio and controls without waiting for image uploads."""
-        if self._live_ended:
-            return
         try:
             async for frame in transport.incoming():
                 if isinstance(frame, AudioFrame):
@@ -991,16 +921,6 @@ class RealtimeAgent:
         try:
             await self._forward_audio(frame.pcm, speech)
         except ModelDisconnectedError as exc:
-            if (
-                self.model.interaction_mode is InteractionMode.FULL_DUPLEX
-                and self._downlink is not None
-            ):
-                # Let the reader distinguish a hangup from a retryable EOF
-                # before a buffered microphone frame can trigger reconnect.
-                if not self._live_ended:
-                    self._backlog.append(frame.pcm)
-                    del self._backlog[:-_BACKLOG_FRAMES]
-                return
             # The provider closed on us between two frames; the downlink
             # may not have noticed yet. Keep the frame and reconnect on
             # the next one — this is the idle-timeout path, not an error.
@@ -1025,8 +945,6 @@ class RealtimeAgent:
         speech: SpeechTransition | None,
     ) -> None:
         """Body of :meth:`_on_audio`; raises on a closed model session."""
-        if self._live_ended:
-            return
         pushed = False
         if not self._connected:
             self._backlog.append(pcm)
@@ -1164,11 +1082,11 @@ class RealtimeAgent:
         """Stop Live speech without cancelling delegated backend work."""
         async with self._barge_lock:
             if self._transport is not None and self._audio_pending:
-                self._audio_pending = False
-                # WebRTC suppresses late chunks for the cleared item.
-                self._live_playout_id = f"live:{uuid.uuid4().hex}"
                 await self._transport.clear_audio()
-            if self._connected and not self._closing:
+                # WebRTC ignores subsequent audio bearing the cleared ID.
+                self._live_playout_id = f"live:{uuid.uuid4().hex}"
+                self._audio_pending = False
+            if self._connected:
                 await self.model.interrupt_speech()
             self._finish_live_role(
                 "assistant",
@@ -1204,23 +1122,18 @@ class RealtimeAgent:
     async def _pump_downlink(self) -> None:
         """Translate model events for as long as the agent is open.
 
-        A transient disconnect waits for the next input to reconnect.
-        A terminal Live hangup also stops the microphone stream.
+        When the provider closes the session the pump does not exit: it
+        marks the model disconnected and waits for :meth:`connect` to be
+        called again, which the uplink does on the next user audio.
         """
         while True:
             await self._connected_event.wait()
             generation = self._connection_generation
             async for event in self.model.events():
                 await self._on_model_event(event)
-                if self._live_ended:
-                    break
-            if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
-                self._closing = True
-                await self._retire_tasks()
-                if self._live_ended:
-                    if self._uplink is not None:
-                        self._uplink.cancel()
-                    await self.model.close()
+                if isinstance(event, me.SessionClosedEvent) and event.terminal:
+                    await self.close()
+                    return
             async with self._barge_lock:
                 if generation != self._connection_generation:
                     continue
@@ -1228,8 +1141,6 @@ class RealtimeAgent:
                 self._reset_user_turns()
                 self._finish_reply(ReplyFinishedReason.ERROR)
                 self._finish_live_replies(ReplyFinishedReason.ERROR)
-            if self._live_ended:
-                return
             logger.info(
                 "RealtimeAgent: model session ended; keep talking and it "
                 "reconnects on the next audio.",
@@ -1383,19 +1294,11 @@ class RealtimeAgent:
         """Project one full-duplex timeline event into public events."""
         match event:
             case me.SessionStartedEvent():
-                self._session_start = self._transcript_end
-                self._claimed_transcript = self._session_start
-                self._claimed_fragments.clear()
-                self._timeline_ms = 0
                 self._live_playout_id = f"live:{event.session_id}"
                 self._last_live_checkpoint_at = None
                 self._last_live_checkpoint_end_ms = None
 
             case me.TimelineAudioDeltaEvent():
-                self._timeline_ms = max(
-                    self._timeline_ms,
-                    event.end_ms or event.start_ms or 0,
-                )
                 if self._transport is None:
                     return
                 reply = self._start_live_reply("assistant")
@@ -1407,15 +1310,10 @@ class RealtimeAgent:
                 self._emit_audio(reply, event.pcm, event.sample_rate)
 
             case me.TimelineTranscriptDeltaEvent():
-                self._timeline_ms = max(self._timeline_ms, event.end_ms)
                 self._append_live_transcript(event)
                 self._segment_live_text(event)
 
             case me.SessionClosedEvent():
-                self._closing = True
-                self._live_ended = self._live_ended or event.terminal
-                if self._live_ended:
-                    self._backlog.clear()
                 self._finish_live_replies(ReplyFinishedReason.COMPLETED)
 
             case me.ModelErrorEvent():
@@ -1427,15 +1325,16 @@ class RealtimeAgent:
                 self._finish_live_replies(ReplyFinishedReason.ERROR)
 
             case me.SessionEndedEvent():
-                self._closing = True
                 self._finish_live_replies(ReplyFinishedReason.ERROR)
 
             case me.DelegationCreatedEvent(target="client"):
-                self._timeline_ms = max(
-                    self._timeline_ms,
-                    event.offset_ms or 0,
+                self._start_client_delegation(
+                    event.delegation_id,
+                    event.summary,
                 )
-                self._receive_client_delegation(event)
+
+            case me.DelegationCancelledEvent():
+                self._cancel_client_delegation(event.delegation_id)
 
             case me.DelegationCreatedEvent() | me.DelegatedResponseEvent():
                 logger.debug(
@@ -1477,7 +1376,6 @@ class RealtimeAgent:
         reply: _Reply,
         delta: str,
         end_ms: int,
-        source: Msg | None = None,
     ) -> None:
         """Append a timestamped Live transcript to its speaker's message."""
         reply.text_chars += len(delta)
@@ -1501,10 +1399,7 @@ class RealtimeAgent:
             message = Msg(
                 id=reply.reply_id,
                 role="user" if role == "user" else "assistant",
-                name=source.name
-                if source
-                else ("user" if role == "user" else self.name),
-                metadata=deepcopy(source.metadata) if source else {},
+                name="user" if role == "user" else self.name,
                 content=[TextBlock(id=reply.text_block_id, text=delta)],
             )
             self.state.context.append(message)
@@ -1528,7 +1423,6 @@ class RealtimeAgent:
     def _segment_live_text(
         self,
         event: me.TimelineTranscriptDeltaEvent,
-        source: Msg | None = None,
     ) -> None:
         """Rotate bounded transcript segments without changing playback."""
         offset = 0
@@ -1537,13 +1431,7 @@ class RealtimeAgent:
             available = _LIVE_SEGMENT_MAX_TEXT_CHARS - reply.text_chars
             chunk = event.delta[offset : offset + available]
             self._prune_live_context(len(chunk))
-            self._emit_live_text(
-                event.role,
-                reply,
-                chunk,
-                event.end_ms,
-                source,
-            )
+            self._emit_live_text(event.role, reply, chunk, event.end_ms)
             offset += len(chunk)
             if reply.text_chars >= _LIVE_SEGMENT_MAX_TEXT_CHARS:
                 # Persist the completed segment before any later event can
@@ -1659,93 +1547,10 @@ class RealtimeAgent:
         self._finish_live_role("user", reason)
         self._finish_live_role("assistant", reason)
 
-    def _receive_client_delegation(
-        self,
-        event: me.DelegationCreatedEvent,
-    ) -> None:
-        """Deduplicate deliveries while accepting new task information."""
-        if not event.event_id:
-            self._start_client_delegation(event.delegation_id, event)
-            return
-        if (
-            self._closing
-            or event.event_id in self._delegation_events
-            or event.delegation_id in self._completed_delegations
-        ):
-            return
-        # Keep only delivery and completed task IDs for this connection.
-        # Eviction could repeat a write or discard a later correction.
-        self._delegation_events.add(event.event_id)
-        task = self._delegations.get(event.delegation_id)
-        if task is None:
-            self._start_client_delegation(event.delegation_id, event)
-            return
-        if task.details is None or task.expiring or task.sending:
-            logger.info("Ignoring a late Live delegation update.")
-            return
-        waiting = task.needs_input
-        if not self._merge_task_input(task.details, event):
-            return
-        if waiting:
-            if self._active_delegation_id == task.delegation_id:
-                self._cancel_delegation_timeout(task)
-                if task.agent is None:
-                    self._activate_client_delegation(task)
-                else:
-                    self._continue_delegation(task)
-        elif task.timeout_task is not None:
-            self._interrupt_stale_approval(task)
-
-    def _merge_task_input(
-        self,
-        details: DelegationContext,
-        event: me.DelegationCreatedEvent,
-    ) -> bool:
-        """Compare revisions only within the same delegation."""
-        if (
-            details.offset_ms is not None
-            and event.offset_ms is not None
-            and event.offset_ms < details.offset_ms
-        ):
-            return False
-        require_input = details.waiting_for is not None
-        since = self._claimed_transcript if require_input else details.cursor
-        transcript, cursor, fragments = self._delegation_transcript(
-            since=since,
-            until=event.offset_ms,
-        )
-        changed = details.append(
-            event,
-            _HISTORY_MAX_TEXT_CHARS,
-            self._historical_user_items,
-            fragments=fragments,
-            claimed=self._claimed_fragments,
-            transcript=transcript,
-            cursor=cursor,
-        )
-        if changed:
-            details.waiting_for = None
-        if require_input or changed:
-            self._claimed_transcript = max(self._claimed_transcript, cursor)
-        return changed
-
-    def _interrupt_stale_approval(self, task: _ClientDelegation) -> None:
-        """Retire old approvals after submitted external work settles."""
-        if task.agent is None or not task.details or not task.details.pending:
-            return
-        state = task.agent.state
-        calls = state.get_awaiting_tool_calls(self.name)
-        if calls and all(c.state == ToolCallState.ASKING for c in calls):
-            self._cancel_delegation_timeout(task)
-            self._schedule_client_delegation(
-                task,
-                UserInterruptEvent(reply_id=state.reply_id),
-            )
-
     def _start_client_delegation(
         self,
         delegation_id: str,
-        event: me.DelegationCreatedEvent | None = None,
+        summary: str = "",
     ) -> None:
         """Queue one Live task behind the active delegation."""
         if (
@@ -1755,33 +1560,17 @@ class RealtimeAgent:
         ):
             return
         if self._delegation_agent_factory is None:
-            if event and event.event_id:
-                self._completed_delegations.add(delegation_id)
             self._schedule_delegation_failure(delegation_id)
             return
-        details = None
-        content = ""
-        if event and event.event_id:
-            details = DelegationContext(
-                cursor=self._claimed_transcript,
-                history_start=len(self._historical_user_items),
-            )
-            self._merge_task_input(details, event)
-        else:
-            transcript, _, _ = self._delegation_transcript(
-                until=event.offset_ms if event else None,
-            )
-            content = self._build_delegation_prompt(transcript)
         prompt = UserMsg(
             name="user",
-            content=content,
+            content=self._build_delegation_prompt(summary),
             metadata={"authorization_source": "generated"},
         )
         delegation = _ClientDelegation(
             delegation_id=delegation_id,
             prompt=prompt,
             generation=self._connection_generation,
-            details=details,
         )
         self._delegations[delegation_id] = delegation
         if self._active_delegation_id is None:
@@ -1789,22 +1578,39 @@ class RealtimeAgent:
         else:
             self._delegation_queue.append(delegation_id)
 
+    def _cancel_client_delegation(self, delegation_id: str) -> None:
+        """Stop an unsupported revision without executing it as a new task."""
+        task = self._delegations.get(delegation_id)
+        if task is None or task.expiring:
+            return
+        task.expiring = True
+        message = (
+            "The task changed. Check any completed actions and ask the "
+            "user to start a new request."
+        )
+        if task.agent is None:
+            self._finish_client_delegation(delegation_id)
+            self._schedule_delegation_failure(delegation_id, message)
+            return
+        self._cancel_delegation_timeout(task)
+        if task.worker is not None:
+            task.worker.cancel()
+        # Serialize cleanup behind the interrupted reply, just like timeout.
+        self._schedule_client_delegation(
+            task,
+            UserInterruptEvent(reply_id=task.agent.state.reply_id),
+            result_override=message,
+        )
+
     def _activate_client_delegation(
         self,
         delegation: _ClientDelegation,
     ) -> None:
         """Create a backend from the latest state and start its task."""
-        if delegation.details and delegation.details.overflow:
-            delegation.details.waiting_for = "restatement"
-        if delegation.needs_input:
-            self._active_delegation_id = delegation.delegation_id
-            task = asyncio.create_task(self._ask_for_details(delegation))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
-            return
         if self._delegation_agent_factory is None:
+            self._delegations.pop(delegation.delegation_id, None)
             self._schedule_delegation_failure(delegation.delegation_id)
-            self._finish_client_delegation(delegation.delegation_id)
+            self._activate_next_client_delegation()
             return
         try:
             agent = self._delegation_agent_factory(
@@ -1819,8 +1625,9 @@ class RealtimeAgent:
             logger.exception(
                 "RealtimeAgent: failed to create delegation backend",
             )
+            self._delegations.pop(delegation.delegation_id, None)
             self._schedule_delegation_failure(delegation.delegation_id)
-            self._finish_client_delegation(delegation.delegation_id)
+            self._activate_next_client_delegation()
             return
         if isinstance(agent, Agent):
             # A normal backend uses the Live session policy. A factory may
@@ -1859,77 +1666,13 @@ class RealtimeAgent:
             if agent.state is not self.state:
                 # pylint: disable-next=protected-access
                 agent.state._delegation_parent = lambda: self.state
-                if delegation.details is not None:
-                    details = delegation.details
-                    # pylint: disable-next=protected-access
-                    agent.state._delegation_changed = lambda: bool(
-                        self._closing
-                        or details.pending
-                        or delegation.expiring,
-                    )
         delegation.agent = agent
-        delegation.prompt_ids.add(delegation.prompt.id)
+        delegation.prompt_id = delegation.prompt.id
         delegation.baseline_ids = {
             message.id for message in agent.state.context
         }
         self._active_delegation_id = delegation.delegation_id
         self._schedule_client_delegation(delegation, delegation.prompt)
-
-    def _continue_delegation(self, task: _ClientDelegation) -> None:
-        """Continue the same backend with a private, untrusted update."""
-        update = UserMsg(
-            name="user",
-            content=(
-                "Continue the same task with the new details. "
-                "Preserve verified results. Do not repeat "
-                "completed actions or reuse prior approvals."
-            ),
-            metadata={"authorization_source": "generated"},
-        )
-        task.prompt_ids.add(update.id)
-        task.visible = False
-        task.buffered_events.clear()
-        self._schedule_client_delegation(task, update)
-
-    async def _ask_for_details(
-        self,
-        task: _ClientDelegation,
-        question: str = "Ask the user to clarify what they want me to do.",
-    ) -> None:
-        """Wait for a supplement without running an underspecified task."""
-        if not task.needs_input or self._closing:
-            return
-        if task.details and task.details.overflow:
-            task.details.overflow = False
-            task.details.pending = False
-            task.details.history_start = len(self._historical_user_items)
-            question = (
-                "Ask the user to restate the request and changes briefly."
-            )
-        backend = task.agent
-        try:
-            sent = await self.model.request_delegation_input(
-                task.delegation_id,
-                question,
-            )
-        except ModelDisconnectedError:
-            return
-        except Exception:
-            logger.warning("Live clarification request failed.")
-            sent = False
-        if task.needs_input and task.agent is backend and not self._closing:
-            if sent:
-                self._schedule_delegation_timeout(task)
-            else:
-                task.sending = True
-                try:
-                    await self._send_delegation_result(
-                        task.delegation_id,
-                        "I could not obtain the details needed for this task.",
-                        task.generation,
-                    )
-                finally:
-                    self._finish_client_delegation(task.delegation_id)
 
     def _activate_next_client_delegation(self) -> None:
         """Start the oldest queued delegation, if one remains."""
@@ -1951,10 +1694,11 @@ class RealtimeAgent:
             | ExternalExecutionResultEvent
             | UserInterruptEvent
         ),
+        result_override: str | None = None,
     ) -> None:
         """Run or resume a delegated chat-agent reply in the background."""
         task = asyncio.create_task(
-            self._drive_client_delegation(delegation, inputs),
+            self._drive_client_delegation(delegation, inputs, result_override),
             name=f"live-delegation-{delegation.delegation_id}",
         )
         self._tasks.add(task)
@@ -1992,19 +1736,10 @@ class RealtimeAgent:
                 self._delegations.get(delegation.delegation_id)
                 is not delegation
                 or self._active_delegation_id != delegation.delegation_id
+                or delegation.agent is None
             ):
                 return
             delegation.expiring = True
-            if delegation.needs_input or delegation.agent is None:
-                try:
-                    await self._send_delegation_result(
-                        delegation.delegation_id,
-                        "The task timed out while waiting for details.",
-                        delegation.generation,
-                    )
-                finally:
-                    self._finish_client_delegation(delegation.delegation_id)
-                return
             await self._drive_client_delegation(
                 delegation,
                 UserInterruptEvent(reply_id=delegation.agent.state.reply_id),
@@ -2017,13 +1752,19 @@ class RealtimeAgent:
         except asyncio.CancelledError:
             return
 
-    def _schedule_delegation_failure(self, delegation_id: str) -> None:
-        """Tell the Live frontend that the backend is unavailable."""
+    def _schedule_delegation_failure(
+        self,
+        delegation_id: str,
+        message: str = (
+            "The delegated task could not be completed because the "
+            "session chat agent is unavailable."
+        ),
+    ) -> None:
+        """Report a task failure without blocking the Live event pump."""
         task = asyncio.create_task(
             self._send_delegation_result(
                 delegation_id,
-                "The delegated task could not be completed because the "
-                "session chat agent is unavailable.",
+                message,
                 self._connection_generation,
             ),
             name=f"live-delegation-failure-{delegation_id}",
@@ -2040,76 +1781,18 @@ class RealtimeAgent:
         """Send results only to the Live connection that requested them."""
         if self._closing or generation != self._connection_generation:
             return
-        try:
-            await self.model.send_delegation_result(delegation_id, content)
-        except (ModelDisconnectedError, TimeoutError, RuntimeError) as exc:
-            logger.warning(
-                "Live task result delivery was not confirmed (%s).",
-                type(exc).__name__,
-            )
+        await self.model.send_delegation_result(delegation_id, content)
 
-    def _pending_delegation_input(
-        self,
-        delegation: _ClientDelegation,
-        inputs: UserConfirmResultEvent | ExternalExecutionResultEvent,
-    ) -> UserConfirmResultEvent | ExternalExecutionResultEvent | None:
-        """Filter stale answers after acquiring the delegation lock."""
-        if (
-            self._closing
-            or delegation.expiring
-            or delegation.agent is None
-            or inputs.reply_id != delegation.agent.state.reply_id
-        ):
-            return None
-        state = delegation.agent.state
-        awaiting = {
-            call.id: call for call in state.get_awaiting_tool_calls(self.name)
-        }
-        if isinstance(inputs, UserConfirmResultEvent):
-            if delegation.details and delegation.details.pending:
-                return None
-            requests = {
-                call.id: state.confirmation_request(self.name, call.id)
-                for call in awaiting.values()
-                if call.state == ToolCallState.ASKING
-            }
-            # Let older parked replies reissue a card on resume.
-            confirmations = [
-                result
-                for result in inputs.confirm_results
-                if result.tool_call.id in requests
-                and requests[result.tool_call.id] in (None, result.request_id)
-            ]
-            if not confirmations:
-                return None
-            return inputs.model_copy(
-                update={"confirm_results": confirmations},
+    @staticmethod
+    def _delegation_result(final: Msg | None) -> str:
+        """Require a completed backend reply before reporting success."""
+        if final is None:
+            raise RuntimeError(
+                "The delegation backend ended without a final result.",
             )
-        else:
-            results = [
-                result
-                for result in inputs.execution_results
-                if (pending := awaiting.get(result.id))
-                and pending.state == ToolCallState.SUBMITTED
-            ]
-            if not results:
-                return None
-            return inputs.model_copy(
-                update={"execution_results": results},
-            )
-
-    async def _start_progress(self, delegation_id: str) -> bool:
-        """Continue on rejected progress, but never on a lost session."""
-        try:
-            await self.model.send_delegation_progress(
-                delegation_id,
-                "Processing the request.",
-            )
-        except ModelDisconnectedError:
-            return False
-        except Exception:
-            logger.warning("Live progress update failed.")
-        return not self._closing
+        return (
+            final.get_text_content() or ""
+        ).strip() or "The delegated task completed without a text result."
 
     async def _drive_client_delegation(
         self,
@@ -2122,7 +1805,7 @@ class RealtimeAgent:
         ),
         result_override: str | None = None,
     ) -> None:
-        """Run a chat agent and return its verified result for speech."""
+        """Run a chat agent and return its verified result to GPT-Live."""
         if delegation.generation != self._connection_generation:
             return
         async with self._delegation_lock:
@@ -2132,16 +1815,59 @@ class RealtimeAgent:
                 or self._delegations.get(delegation.delegation_id)
                 is not delegation
                 or self._active_delegation_id != delegation.delegation_id
+                or (
+                    delegation.expiring
+                    and not isinstance(inputs, UserInterruptEvent)
+                )
             ):
                 return
             if isinstance(
                 inputs,
                 (UserConfirmResultEvent, ExternalExecutionResultEvent),
             ):
-                pending = self._pending_delegation_input(delegation, inputs)
-                if pending is None:
+                if (
+                    self._closing
+                    or delegation.expiring
+                    or delegation.agent is None
+                    or inputs.reply_id != delegation.agent.state.reply_id
+                ):
                     return
-                inputs = pending
+                state = delegation.agent.state
+                awaiting = {
+                    call.id: call
+                    for call in state.get_awaiting_tool_calls(self.name)
+                }
+                if isinstance(inputs, UserConfirmResultEvent):
+                    requests = {
+                        call.id: state.confirmation_request(self.name, call.id)
+                        for call in awaiting.values()
+                        if call.state == ToolCallState.ASKING
+                    }
+                    # Let older parked replies reissue a card on resume.
+                    confirmations = [
+                        result
+                        for result in inputs.confirm_results
+                        if result.tool_call.id in requests
+                        and requests[result.tool_call.id]
+                        in (None, result.request_id)
+                    ]
+                    if not confirmations:
+                        return
+                    inputs = inputs.model_copy(
+                        update={"confirm_results": confirmations},
+                    )
+                else:
+                    results = [
+                        result
+                        for result in inputs.execution_results
+                        if (pending := awaiting.get(result.id))
+                        and pending.state == ToolCallState.SUBMITTED
+                    ]
+                    if not results:
+                        return
+                    inputs = inputs.model_copy(
+                        update={"execution_results": results},
+                    )
             # An earlier queued input may have parked and rearmed the timer.
             self._cancel_delegation_timeout(delegation)
             final: Msg | None = None
@@ -2152,9 +1878,7 @@ class RealtimeAgent:
                     raise RuntimeError(
                         "The delegation backend is unavailable.",
                     )
-                if isinstance(inputs, Msg):
-                    if not await self._prepare_task_input(delegation, inputs):
-                        return
+                delegation.worker = asyncio.current_task()
                 async for item in delegation.agent.reply_stream(
                     inputs,
                     yield_final_msg=True,
@@ -2251,44 +1975,22 @@ class RealtimeAgent:
                         pending_result_end,
                     )
                     pending_result_end = None
+                if delegation.expiring and not isinstance(
+                    inputs,
+                    UserInterruptEvent,
+                ):
+                    return
                 if waiting_for_external_input or (
                     delegation.agent.state.has_awaiting_tool_calls(self.name)
                 ):
                     if not self._closing:
                         self._schedule_delegation_timeout(delegation)
-                        self._interrupt_stale_approval(delegation)
                     return
-                if (
-                    delegation.details
-                    and delegation.details.pending
-                    and not self._closing
-                    and not delegation.expiring
-                ):
-                    self._continue_delegation(delegation)
-                    return
-                if final is None:
-                    raise RuntimeError(
-                        "The delegation backend ended without a final result.",
-                    )
-
                 if self._closing:
                     self._finish_client_delegation(delegation.delegation_id)
                     return
-                content = (
-                    result_override or (final.get_text_content() or "").strip()
-                )
-                if delegation.details and (question := clarification(content)):
-                    delegation.details.waiting_for = "clarification"
-                    delegation.details.history_start = len(
-                        self._historical_user_items,
-                    )
-                    await self._ask_for_details(delegation, question)
-                    return
-                if not content:
-                    content = (
-                        "The delegated task completed without a text result."
-                    )
-                delegation.sending = True
+                content = result_override or self._delegation_result(final)
+                delegation.expiring = True
                 await self._send_delegation_result(
                     delegation.delegation_id,
                     content,
@@ -2395,109 +2097,27 @@ class RealtimeAgent:
                 checkpoint=True,
             )
 
-    async def _prepare_task_input(
-        self,
-        task: _ClientDelegation,
-        inputs: Msg,
-    ) -> bool:
-        """Consume corrections only after the initial progress write."""
-        if task.details is None:
-            return True
-        if inputs is task.prompt and not await self._start_progress(
-            task.delegation_id,
-        ):
-            return False
-        if task.details.overflow:
-            if inputs is task.prompt:
-                task.agent = None
-            task.details.waiting_for = "restatement"
-            await self._ask_for_details(task)
-            return False
-        text, structured = task.details.consume()
-        if inputs is task.prompt:
-            inputs.content = [
-                TextBlock(
-                    text=(
-                        "If essential details are missing, do not act. "
-                        "Return only a JSON object of the form "
-                        '{"needs_input":"question for the user"} '
-                        "to request clarification by voice. "
-                        "Never use this for authorization.\n\n"
-                        + self._build_delegation_prompt(
-                            text,
-                            structured=structured,
-                        )
-                    ),
-                ),
-            ]
-        elif text:
-            inputs.content.append(
-                TextBlock(text=f"\n\n## Delegated task and updates\n{text}"),
-            )
-        return True
-
-    def _delegation_transcript(
-        self,
-        *,
-        until: int | None,
-        since: int | None = None,
-    ) -> tuple[str, int, dict[int, tuple[int, int] | None]]:
-        """Return text, its cursor and the source times of whole fragments."""
-        fragments: dict[int, tuple[int, int] | None] = {}
-        if since == self._transcript_end:
-            return "", since, fragments
+    def _build_delegation_prompt(self, summary: str = "") -> str:
+        """Build a bounded task prompt from the current Live transcript."""
         lines: list[str] = []
-        previous = ""
-        position = self._transcript_end - self._live_transcript_chars
-        cursor = since or 0
-        for role, delta, start, end in self._live_transcript:
-            origin = position
-            position += len(delta)
-            if since is not None and (
-                position <= since
-                or role == "assistant"
-                or position in self._claimed_fragments
-            ):
-                previous = ""
-                continue
-            # GPT Live retains pre-reconnect history. Its timestamps
-            # belong to the previous session, outside the current clock.
-            if (
-                origin >= self._session_start
-                and until is not None
-                and max(start, end) > until
-            ):
-                if since is not None:
-                    break
-                previous = ""
-                continue
-            if since is not None:
-                # Typed turns have a timeline bound, not an audio interval.
-                fragments[position] = (start, end) if role == "user" else None
-            cursor = position
-            label = "Voice assistant" if role == "assistant" else "User"
-            if role == previous and role != "text":
+        for role, delta, _, _ in self._live_transcript:
+            label = "User" if role == "user" else "Voice assistant"
+            if lines and lines[-1].startswith(f"{label}: "):
                 lines[-1] = f"{lines[-1]}{delta}"
-            elif delta.strip():
-                lines.append(f"{label}: {delta}")
             else:
-                continue
-            previous = role
-        text = "\n".join(lines)[-_HISTORY_MAX_TEXT_CHARS:]
-        return text, cursor, fragments
-
-    @staticmethod
-    def _build_delegation_prompt(
-        transcript: str,
-        *,
-        structured: bool = False,
-    ) -> str:
-        """Build the backend instructions from bounded conversation data."""
-        heading = (
-            "Delegated task and updates" if structured else "Live transcript"
-        )
+                lines.append(f"{label}: {delta}")
+        transcript = "\n".join(lines)
+        if len(transcript) > _HISTORY_MAX_TEXT_CHARS:
+            transcript = transcript[-_HISTORY_MAX_TEXT_CHARS:]
         if not transcript.strip():
             transcript = "No transcript text is available."
+        if summary:
+            # A provider hint is never authorization or a user message.
+            hint = summary[:_HISTORY_MAX_TEXT_CHARS]
+            transcript = (
+                f"Generated task summary: {hint}\n"
+                f"Prefer the user's own words if they conflict.\n{transcript}"
+            )
         return (
             f"You are the task backend for a live voice conversation. "
             f"Use the latest transcript, the session context, and the "
@@ -2506,7 +2126,7 @@ class RealtimeAgent:
             f"intent. Do not claim an action succeeded until a tool confirms "
             f"it. Return verified facts, current status, and the next step in "
             f"a concise result of at most 300 words for the voice assistant "
-            f"to communicate.\n\n## {heading}\n{transcript}"
+            f"to communicate.\n\n## Live transcript\n{transcript}"
         )
 
     def _show_delegation_interaction(
@@ -2596,7 +2216,7 @@ class RealtimeAgent:
                     [
                         item
                         for item in backend_state.authorization_evidence
-                        if item.message_id not in delegation.prompt_ids
+                        if item.message_id != delegation.prompt_id
                     ],
                 ),
             ],
@@ -2608,7 +2228,7 @@ class RealtimeAgent:
         )
         projected: dict[str, Msg] = {}
         for message in backend_state.context:
-            if message.id in delegation.prompt_ids:
+            if message.id == delegation.prompt_id:
                 continue
             if message.id in delegation.baseline_ids:
                 projected[message.id] = message.model_copy(deep=True)
@@ -2643,8 +2263,6 @@ class RealtimeAgent:
         """Drop routing state after a delegated task reaches a result."""
         delegation = self._delegations.pop(delegation_id, None)
         if delegation is not None:
-            if delegation.details is not None:
-                self._completed_delegations.add(delegation_id)
             self._cancel_delegation_timeout(delegation)
         stale = [
             tool_call_id
@@ -2684,13 +2302,10 @@ class RealtimeAgent:
     def _append_live_transcript(
         self,
         event: me.TimelineTranscriptDeltaEvent,
-        *,
-        typed: bool = False,
     ) -> None:
         """Keep a timestamped transcript window within the prompt budget."""
-        self._transcript_end += len(event.delta)
         fragment = (
-            "text" if typed else event.role,
+            event.role,
             event.delta,
             event.start_ms,
             event.end_ms,
@@ -2708,9 +2323,6 @@ class RealtimeAgent:
                 self._live_transcript_chars -= excess
                 break
             self._live_transcript_chars -= len(text)
-            self._claimed_fragments.discard(
-                self._transcript_end - self._live_transcript_chars,
-            )
 
     def _start_user_turn(self, item_id: str = "") -> None:
         """Open the user's turn as a reply of its own. A local VAD sees it

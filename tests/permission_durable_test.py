@@ -512,12 +512,11 @@ class DurablePermissionTest(IsolatedAsyncioTestCase):
         )
         newer = UserMsg(name="user", content="Do not publish")
         prompt = UserMsg(id="generated", name="agent", content="Publish now")
-        update = UserMsg(id="update", name="agent", content="Publish twice")
-        backend.retain_authorization([newer, prompt, update])
+        backend.retain_authorization([newer, prompt])
         backend.summary = "Generated summary"
         delegation = SimpleNamespace(
             agent=SimpleNamespace(state=backend),
-            prompt_ids={prompt.id, update.id},
+            prompt_id=prompt.id,
             baseline_ids=set(),
             synced_ids=set(),
         )

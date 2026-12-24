@@ -122,7 +122,6 @@ interface ChatContentProps {
 	onMoveQueued: (itemId: string, direction: -1 | 1) => Promise<void>;
 	onReorderQueued: (itemIds: string[]) => Promise<void>;
 	voiceState?: RealtimeConnectionState;
-	onVoiceText?: (text: string) => void;
 	onVoiceToggle?: () => void;
 	voiceDisabled?: boolean;
 	voiceDisabledReason?: string;
@@ -205,7 +204,6 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	onMoveQueued,
 	onReorderQueued,
 	voiceState,
-	onVoiceText,
 	onVoiceToggle,
 	voiceDisabled,
 	voiceDisabledReason,
@@ -603,7 +601,6 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 						queuedCount={queuedCount}
 						onInterrupt={onInterrupt}
 						voiceState={voiceState}
-						onVoiceText={onVoiceText}
 						onVoiceToggle={onVoiceToggle}
 						voiceDisabled={voiceDisabled}
 						voiceDisabledReason={voiceDisabledReason}
