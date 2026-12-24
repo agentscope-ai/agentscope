@@ -117,12 +117,11 @@ class DaytonaBackend(BackendBase):
                 stderr=b"",
             )
         except Exception as e:  # noqa: BLE001
-            # Daytona SDK versions expose the daemon code under either name.
-            if isinstance(e, DaytonaError) and "PROCESS_EXECUTION_TIMEOUT" in (
-                getattr(e, "code", None),
-                getattr(e, "error_code", None),
-            ):
-                return ExecResult(-1, b"", b"timed out")
+            if isinstance(e, DaytonaError):
+                # New SDKs expose error_code as a deprecated alias of code.
+                field = "code" if hasattr(e, "code") else "error_code"
+                if getattr(e, field, None) == "PROCESS_EXECUTION_TIMEOUT":
+                    return ExecResult(-1, b"", b"timed out")
             return ExecResult(
                 exit_code=-1,
                 stdout=b"",

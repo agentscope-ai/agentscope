@@ -6,6 +6,7 @@ A live smoke suite exercises the real SDK mapping and is skipped unless
 ``DAYTONA_API_KEY`` is set.
 """
 
+import inspect
 import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -38,15 +39,18 @@ class TestDaytonaBackend(unittest.IsolatedAsyncioTestCase):
         process = SimpleNamespace(exec=AsyncMock())
         sandbox = SimpleNamespace(process=process)
         backend = DaytonaBackend(sandbox, "/home/daytona")
-        for field, code, stderr in (
-            ("code", "PROCESS_EXECUTION_TIMEOUT", b"timed out"),
-            ("error_code", "PROCESS_EXECUTION_TIMEOUT", b"timed out"),
-            ("error_code", "UNKNOWN", b"process failed"),
+        params = inspect.signature(DaytonaError).parameters
+        field = "code" if "code" in params else "error_code"
+        for code, stderr in (
+            ("PROCESS_EXECUTION_TIMEOUT", b"timed out"),
+            ("UNKNOWN", b"process failed"),
+            (None, b"process failed"),
         ):
             with self.subTest(field=field, code=code):
-                error = DaytonaError("process failed")
-                setattr(error, field, code)
-                process.exec.side_effect = error
+                process.exec.side_effect = DaytonaError(
+                    "process failed",
+                    **{field: code},
+                )
                 result = await backend.exec_shell(["pwd"], timeout=1)
                 self.assertEqual(
                     result,
