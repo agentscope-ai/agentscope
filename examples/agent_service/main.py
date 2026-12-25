@@ -7,7 +7,7 @@ import uvicorn
 from fastapi.middleware import Middleware
 from fastapi.middleware.cors import CORSMiddleware
 
-from agentscope.app import create_app, SubAgentTemplate
+from agentscope.app import create_app, OpenAIOAuthConfig, SubAgentTemplate
 from agentscope.app.channel import (
     DingTalkChannel,
     DiscordChannel,
@@ -71,13 +71,28 @@ async def longterm_memory_factory(
     del user_id, agent_id, session_id
     return [
         AgenticMemoryMiddleware(
+            # Retrieval can spend an extra model request for each reply.
+            parameters=AgenticMemoryMiddleware.Parameters(
+                retrieval_async=oauth is None,
+            ),
             workdir=workspace.workdir,
             backend=workspace.get_backend(),
         ),
     ]
 
 
+oauth = None
+mode = os.getenv("AGENTSCOPE_OPENAI_OAUTH_MODE")
+if mode and mode != "disabled":
+    oauth = OpenAIOAuthConfig(
+        mode=mode,
+        user_id=os.environ["AGENTSCOPE_OPENAI_OAUTH_OWNER"],
+        origin=os.environ["AGENTSCOPE_OPENAI_OAUTH_ORIGIN"],
+        gateway_secret=os.getenv("AGENTSCOPE_GATEWAY_SECRET", ""),
+    )
+
 app = create_app(
+    openai_oauth=oauth,
     storage=storage,
     message_bus=InMemoryMessageBus(),
     # -- To use a Redis-backed message bus instead (recommended for
@@ -95,7 +110,7 @@ app = create_app(
             "workspaces",
         ),
         # The default MCP servers that will be added into the workspace
-        default_mcps=default_mcps,
+        default_mcps=[] if mode == "manual_callback" else default_mcps,
     ),
     # Knowledge base feature — backed by an in-memory Qdrant store. The
     # CollectionPerKbManager allocates one collection per knowledge base,
@@ -162,7 +177,7 @@ so anything you want them to see MUST be sent through `TeamSay`.""",
     extra_middlewares=[
         Middleware(
             CORSMiddleware,
-            allow_origins=["*"],
+            allow_origins=[oauth.origin] if oauth else ["*"],
             allow_methods=["*"],
             allow_headers=["*"],
         ),
@@ -179,9 +194,10 @@ if __name__ == "__main__":
     # Start the service
     uvicorn.run(
         "main:app",
-        host="0.0.0.0",
+        host="127.0.0.1" if oauth else "0.0.0.0",
+        proxy_headers=oauth is None,
         port=8000,
         # Hot reload forces a SelectorEventLoop on Windows, which cannot
         # spawn the subprocesses that the builtin tools rely on
-        reload=sys.platform != "win32",
+        reload=oauth is None and sys.platform != "win32",
     )

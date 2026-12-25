@@ -3,9 +3,10 @@
 import asyncio
 import base64
 import hashlib
+from dataclasses import dataclass
 import secrets
 import webbrowser
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from aiohttp import web
 import httpx
@@ -36,7 +37,13 @@ def discover(field: str) -> str:
     return url
 
 
-def verify(token: str, client_id: str, nonce: str) -> str:
+def verify(
+    token: str,
+    client_id: str,
+    nonce: str,
+    *,
+    display: dict | None = None,
+) -> str:
     """Bind a signed ID token to this attempt and issued registration."""
     jwks = jwt.PyJWKClient(discover("jwks_uri"), timeout=10)
     key = jwks.get_signing_key_from_jwt(token)
@@ -55,7 +62,97 @@ def verify(token: str, client_id: str, nonce: str) -> str:
         raise jwt.InvalidAudienceError("Unexpected authorized party.")
     if not secrets.compare_digest(claims["nonce"], nonce):
         raise ValueError("Invalid OAuth nonce.")
+    if display is not None:
+        email = claims.get("email")
+        if isinstance(email, str) and "@" in email:
+            domain = email.rsplit("@", 1)[1]
+            display["account_hint"] = f"{email[:1]}***@{domain}"
     return claims["sub"]
+
+
+@dataclass(repr=False)
+class Authorization:
+    """Single-use PKCE and identity context for one exact redirect."""
+
+    host: str
+    client_id: str | None
+    consent: bool
+    redirect: str
+
+    def __post_init__(self) -> None:
+        self.state = secrets.token_urlsafe(32)
+        self.nonce = secrets.token_urlsafe(32)
+        self.verifier = secrets.token_urlsafe(48)
+
+    def url(self) -> str:
+        """Build the URL only from the current registration."""
+        digest = hashlib.sha256(self.verifier.encode()).digest()
+        challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        params = {
+            "client_id": self.client_id or _REGISTER,
+            "response_type": "code",
+            "ext_agent_host_id": self.host,
+            "redirect_uri": self.redirect,
+            "scope": (
+                f"openid profile email offline_access resource.invoke {DIRECT}"
+            ),
+            "resource": RESOURCE,
+            "state": self.state,
+            "nonce": self.nonce,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+        if not self.client_id:
+            params["agent_name_hint"] = "AgentScope"
+        elif self.consent:
+            params["prompt"] = "consent"
+        return ISSUER + "/api/accounts/authorize?" + urlencode(params)
+
+    def parse(self, url: str) -> tuple[str, str, dict[str, str]]:
+        """Validate the response as data. Never visit a supplied URL."""
+        if (
+            url.partition("?")[0] != self.redirect
+            or "#" in url
+            or not url.isascii()
+            or any(ord(c) <= 32 or ord(c) == 127 for c in url)
+        ):
+            raise ValueError
+        query = parse_qs(
+            urlsplit(url).query,
+            keep_blank_values=True,
+            strict_parsing=True,
+            max_num_fields=20,
+        )
+        if any(len(values) != 1 for values in query.values()):
+            raise ValueError
+        if not secrets.compare_digest(
+            query.get("state", [""])[0].encode(),
+            self.state.encode(),
+        ):
+            raise ValueError
+        if "error" in query:
+            if "code" in query:
+                raise ValueError
+            raise PermissionError("OAuth authorization declined.")
+        issued = query.get("client_id", [self.client_id])[0]
+        code = query.get("code", [""])[0]
+        if (
+            not issued
+            or issued == _REGISTER
+            or (self.client_id and issued != self.client_id)
+            or not code
+        ):
+            raise ValueError
+        return (
+            issued,
+            self.nonce,
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": self.redirect,
+                "code_verifier": self.verifier,
+            },
+        )
 
 
 async def authorize(
@@ -64,41 +161,19 @@ async def authorize(
     consent: bool,
 ) -> tuple[str, str, dict[str, str]]:
     """Open a one-shot loopback listener before launching the browser."""
-    state = secrets.token_urlsafe(32)
-    nonce = secrets.token_urlsafe(32)
-    verifier = secrets.token_urlsafe(48)
-    digest = hashlib.sha256(verifier.encode()).digest()
-    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
     result = asyncio.get_running_loop().create_future()
 
     async def callback(request: web.Request) -> web.Response:
-        query = request.query
-        if (
-            result.done()
-            or request.host != address
-            or len(query.getall("state", [])) != 1
-            or not secrets.compare_digest(
-                query["state"].encode(),
-                state.encode(),
-            )
-        ):
+        if result.done() or request.host != address:
             raise web.HTTPBadRequest()
-        issued = query.get("client_id", client_id)
-        invalid_registration = (
-            not issued
-            or issued == _REGISTER
-            or (client_id is not None and issued != client_id)
-            or len(query.getall("client_id", [])) > 1
-        )
-        if (
-            "error" in query
-            or invalid_registration
-            or len(query.getall("code", [])) != 1
-            or not query["code"]
-        ):
-            result.set_result(None)
-            raise web.HTTPBadRequest(text="Authorization declined or invalid.")
-        result.set_result((issued, query["code"]))
+        try:
+            grant = attempt.parse(f"http://{address}{request.raw_path}")
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        except PermissionError as exc:
+            result.set_exception(exc)
+            raise web.HTTPBadRequest(text="Authorization declined.") from None
+        result.set_result(grant)
         return web.Response(
             text="Return to AgentScope to finish signing in.",
             headers={"Cache-Control": "no-store"},
@@ -111,42 +186,15 @@ async def authorize(
     try:
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         address = f"127.0.0.1:{runner.addresses[0][1]}"
-        redirect = f"http://{address}{_CALLBACK}"
-        params = {
-            "client_id": client_id or _REGISTER,
-            "response_type": "code",
-            "ext_agent_host_id": host,
-            "redirect_uri": redirect,
-            "scope": (
-                f"openid profile email offline_access resource.invoke {DIRECT}"
-            ),
-            "resource": RESOURCE,
-            "state": state,
-            "nonce": nonce,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        }
-        if not client_id:
-            params["agent_name_hint"] = "AgentScope"
-        elif consent:
-            params["prompt"] = "consent"
-        url = ISSUER + "/api/accounts/authorize?" + urlencode(params)
+        attempt = Authorization(
+            host,
+            client_id,
+            consent,
+            f"http://{address}{_CALLBACK}",
+        )
         async with asyncio.timeout(180):
-            if not await asyncio.to_thread(webbrowser.open, url):
+            if not await asyncio.to_thread(webbrowser.open, attempt.url()):
                 raise RuntimeError("Could not open the sign-in browser.")
-            returned = await result
-            if not returned:
-                raise PermissionError("OAuth authorization declined.")
-            issued, code = returned
-            return (
-                issued,
-                nonce,
-                {
-                    "grant_type": "authorization_code",
-                    "code": code,
-                    "redirect_uri": redirect,
-                    "code_verifier": verifier,
-                },
-            )
+            return await result
     finally:
         await runner.cleanup()

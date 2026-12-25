@@ -46,7 +46,9 @@ from .._service import (
     SubagentHitlProjector,
 )
 from ..message_bus import MessageBus, MessageBusKeys
-from ..storage import SessionRecord, StorageBase
+from ..storage import ChatModelSnapshot, SessionRecord, StorageBase
+from .._service._model import check_oauth
+from .._oauth import OAUTH, check_oauth_input, failure
 from .._bus_ops import (
     ChatSubmissionConflictError,
     cancel_chat_submission,
@@ -650,9 +652,21 @@ async def chat(
         try:
             chat_config = None
             tts_config = None
+            queued_config = None
             if request.mode == "pipeline_voice":
                 chat_config, tts_config = await chat_service.pipeline_snapshot(
                     session,
+                )
+            elif primary := session.config.chat_model_config:
+                fallback = session.config.fallback_chat_model_config
+                if primary.type == OAUTH:
+                    check_oauth_input(request.input)
+                    check_oauth(primary, fallback)
+                    if session.config.tts_model_config:
+                        raise failure("oauth_text_only", 422)
+                queued_config = ChatModelSnapshot(
+                    primary=primary,
+                    fallback=fallback,
                 )
             item = await enqueue_chat_input(
                 message_bus,
@@ -672,6 +686,7 @@ async def chat(
                     if request.client_request_id is not None
                     else None
                 ),
+                queued_chat_config=queued_config,
                 pipeline_chat_config=chat_config,
                 pipeline_tts_config=tts_config,
             )

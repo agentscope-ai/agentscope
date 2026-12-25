@@ -1484,6 +1484,32 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
         self.assertEqual(storage.upserted, [])
         self.assertEqual(scheduler.notified, [])
 
+    async def test_oauth_schedule_does_not_persist(self) -> None:
+        """The agent tool and HTTP route both reject subscription runs."""
+        storage = _Storage()
+        scheduler = _Scheduler()
+        request = _request("0 9 * * *")
+        request.chat_model_config.type = "openai_oauth_credential"
+        tool = ScheduleCreate(
+            user_id="user-1",
+            agent_id=request.agent_id,
+            chat_model_config=request.chat_model_config,
+            storage=storage,
+            scheduler_manager=scheduler,
+        )
+        with self.assertRaises(HTTPException) as error:
+            await create_schedule(
+                request,
+                user_id="user-1",
+                storage=storage,
+                scheduler=scheduler,
+                access=_Access(),
+            )
+        self.assertEqual(error.exception.status_code, 422)
+        with self.assertRaisesRegex(ValueError, "OAuth"):
+            await tool(name="test", cron_expression=request.cron_expression)
+        self.assertEqual((storage.upserted, scheduler.notified), ([], []))
+
     async def test_tool_invalid_cron_does_not_persist(self) -> None:
         """The agent-facing create tool validates before writing too."""
         storage = _Storage()

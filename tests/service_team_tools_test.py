@@ -49,6 +49,7 @@ from agentscope.app.storage import (
     UserOrigin,
     AgentData,
     AgentRecord,
+    ChatModelConfig,
     RedisStorage,
     SessionConfig,
     StorageBase,
@@ -230,6 +231,42 @@ class TestTeamCreate(_TeamToolsTestBase):
                 "session_id": self.leader_session.id,
                 "member_ids": [],
             },
+        )
+
+    async def test_rejects_oauth_at_execution(self) -> None:
+        """A tool assembled before a model change cannot strand the chat."""
+        tool = TeamCreate(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=self.workspace_manager,
+            user_id=self.user_id,
+            session_id=self.leader_session.id,
+            agent_id=self.leader_agent.id,
+        )
+        config = self.leader_session.config
+        config.chat_model_config = ChatModelConfig(
+            type="openai_oauth_credential",
+            credential_id="profile",
+            model="selected",
+            model_class="openai_response",
+            parameters={},
+        )
+        await self.storage.upsert_session(
+            self.user_id,
+            self.leader_agent.id,
+            config,
+            session_id=self.leader_session.id,
+        )
+        result = await tool(name="alpha", description="test")
+        session = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        teams = await self.storage.list_teams(self.user_id)
+        self.assertEqual(
+            (result.state, session.team_id, teams),
+            (ToolResultState.ERROR, None, []),
         )
 
     async def test_rejects_when_session_already_in_team(self) -> None:

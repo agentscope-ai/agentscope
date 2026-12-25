@@ -2,6 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 
 import { credentialApi, modelApi } from '@/api';
 import type { CredentialView, ModelCard } from '@/api';
+import { getBaseUrl, getUserId } from '@/api/client';
+import { oauthType } from '@/api/oauth';
 
 export interface CredentialWithModels {
 	credential: CredentialView;
@@ -26,6 +28,10 @@ async function fetchGroups(): Promise<Record<string, CredentialWithModels[]>> {
 			const type = credential.data.type as string | undefined;
 			if (!type) return;
 			if (!result[type]) result[type] = [];
+			if (type === oauthType) {
+				result[type].push({ credential, models: [] });
+				return;
+			}
 			try {
 				const { models } = await modelApi.list(type);
 				// Newest releases first; unknown dates last, then model name.
@@ -58,7 +64,7 @@ export const AVAILABLE_MODELS_KEY = ['available-models'];
 
 export function useAvailableModels() {
 	const { data, isPending, error } = useQuery({
-		queryKey: AVAILABLE_MODELS_KEY,
+		queryKey: [...AVAILABLE_MODELS_KEY, getBaseUrl(), getUserId()],
 		queryFn: fetchGroups,
 	});
 

@@ -9,6 +9,8 @@ import type {
 	ModelCard,
 	TTSModelCard,
 } from '@/api';
+import { oauthType, useOAuthMode } from '@/api/oauth';
+import { ChatGPTConnection } from '@/components/dialog/ChatGPTConnection';
 import { CreateCredentialDialog } from '@/components/dialog/CreateCredentialDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
 import { EditCredentialDialog } from '@/components/dialog/EditCredentialDialog';
@@ -460,6 +462,7 @@ function DetailPanel({ credential, schema, onEdit, onDelete }: DetailPanelProps)
 export const CredentialPage = () => {
 	const { t } = useTranslation();
 	const { credentials, loading, remove, refetch } = useCredentials();
+	const mode = useOAuthMode();
 	const [schemas, setSchemas] = useState<CredentialSchema[]>([]);
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const [createOpen, setCreateOpen] = useState(false);
@@ -498,6 +501,10 @@ export const CredentialPage = () => {
 			};
 		});
 
+	const connections = credentials.filter((c) => c.data.type === oauthType);
+	if (mode !== 'disabled' || connections.length)
+		groupedByType.unshift({ type: oauthType, title: 'ChatGPT OAuth', records: connections });
+
 	// Split providers so the user's actual configuration leads, and the
 	// (mostly empty) "add a provider" entries don't drown it out.
 	const configuredGroups = groupedByType.filter((g) => g.records.length > 0);
@@ -515,9 +522,12 @@ export const CredentialPage = () => {
 	}, [selectedCredential, remove]);
 
 	return (
-		<div className="flex h-full w-full p-2 gap-2">
+		<div className="flex h-full w-full flex-col p-2 gap-2 md:flex-row">
 			{/* Left sidebar */}
-			<Sidebar collapsible="none" className="rounded-[22px]">
+			<Sidebar
+				collapsible="none"
+				className="rounded-[22px] max-md:w-full max-md:max-h-[34dvh]"
+			>
 				<SidebarHeader className={'flex flex-col p-[20px_18px_14px] gap-y-1'}>
 					<div className="text-xl font-medium tracking-[-0.02em] text-foreground">
 						{t('common.credential')}
@@ -604,18 +614,22 @@ export const CredentialPage = () => {
 								<SidebarGroupLabel>{t('credential.addProvider')}</SidebarGroupLabel>
 								<SidebarGroupContent>
 									<SidebarMenu>
-										{groupedByType.map(({ type, title }) => (
-											<SidebarMenuItem key={type}>
-												<SidebarMenuButton
-													onClick={() => handleOpenCreate(type)}
-												>
-													<Plus />
-													<span className="min-w-0 flex-1 truncate">
-														{title}
-													</span>
-												</SidebarMenuButton>
-											</SidebarMenuItem>
-										))}
+										{groupedByType
+											.filter(
+												(g) => g.type !== oauthType || mode !== 'disabled',
+											)
+											.map(({ type, title }) => (
+												<SidebarMenuItem key={type}>
+													<SidebarMenuButton
+														onClick={() => handleOpenCreate(type)}
+													>
+														<Plus />
+														<span className="min-w-0 flex-1 truncate">
+															{title}
+														</span>
+													</SidebarMenuButton>
+												</SidebarMenuItem>
+											))}
 									</SidebarMenu>
 								</SidebarGroupContent>
 							</SidebarGroup>
@@ -626,7 +640,23 @@ export const CredentialPage = () => {
 
 			{/* Right detail */}
 			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
-				{selectedCredential ? (
+				{selectedCredential?.data.type === oauthType ? (
+					<div className="h-full overflow-y-auto px-4 py-6 sm:px-7">
+						<div className="max-w-xl space-y-4">
+							<h2 className="text-xl font-medium break-words">
+								{String(selectedCredential.data.name)}
+							</h2>
+							<ChatGPTConnection
+								key={selectedCredential.id}
+								credentialId={selectedCredential.id}
+								onChange={(id) => {
+									setSelectedId(id ?? null);
+									void refetch();
+								}}
+							/>
+						</div>
+					</div>
+				) : selectedCredential ? (
 					<DetailPanel
 						credential={selectedCredential}
 						schema={selectedSchema}

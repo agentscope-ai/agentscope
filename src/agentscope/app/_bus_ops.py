@@ -35,6 +35,7 @@ from .._logging import logger
 from ..event import CustomEvent
 from ..message import HintBlock
 from ..middleware import SteeringAcknowledgementUncertainError
+from ._oauth import OAUTH, check_oauth_input
 from .message_bus._base import MessageBus
 from .message_bus._keys import MessageBusKeys
 from ._chat_input_store import (
@@ -508,6 +509,7 @@ async def enqueue_chat_input(
     channel_requester_id: str = "",
     pipeline_tts_config: TTSModelConfig | None = None,
     pipeline_chat_config: ChatModelSnapshot | None = None,
+    queued_chat_config: ChatModelSnapshot | None = None,
     client_request_id: str | None = None,
     submission_id: str | None = None,
 ) -> dict:
@@ -543,6 +545,9 @@ async def enqueue_chat_input(
             Server-resolved speech configuration for a pipeline voice turn.
         pipeline_chat_config:
             Server-resolved language models for the same turn.
+        queued_chat_config:
+            Models selected at submission for turns crossing the OAuth
+            boundary before dispatch.
         client_request_id:
             Correlates the start notification with the submitting request.
         submission_id:
@@ -590,6 +595,8 @@ async def enqueue_chat_input(
         item["pipeline_tts_config"] = pipeline_tts_config.model_dump(
             mode="json",
         )
+    if queued_chat_config is not None:
+        item["queued_chat_config"] = queued_chat_config.model_dump(mode="json")
     if pipeline_chat_config is not None:
         item["pipeline_chat_config"] = pipeline_chat_config.model_dump(
             mode="json",
@@ -881,6 +888,15 @@ async def register_active_chat_reply(
         )
 
 
+def _is_oauth_input(item: dict) -> bool:
+    """Older queues stored the subscription snapshot under a separate key."""
+    queued = item.get("queued_chat_config") or {}
+    return (
+        item.get("oauth_chat_config") is not None
+        or queued.get("primary", {}).get("type") == OAUTH
+    )
+
+
 async def steer_chat_input(
     bus: "MessageBus",
     user_id: str,
@@ -953,6 +969,10 @@ async def steer_chat_input(
         if item.get("pipeline_tts_config") is not None:
             raise ChatSteeringUnavailableError(
                 "Pipeline voice inputs must execute as separate turns.",
+            )
+        if _is_oauth_input(item):
+            raise ChatSteeringUnavailableError(
+                "ChatGPT plan inputs must execute as separate turns.",
             )
         target_reply_id = item.get("target_reply_id")
         if item_state == "steering":
@@ -1169,7 +1189,7 @@ async def fail_steering_chat_input(
 async def finish_active_chat_reply(
     bus: "MessageBus",
     session_id: str,
-    reply_id: str,
+    reply_id: str | None,
 ) -> list[str]:
     """Clear an active reply and restore its unconsumed steering items.
 
@@ -1178,8 +1198,9 @@ async def finish_active_chat_reply(
             Application message bus.
         session_id (`str`):
             Session whose run is finishing.
-        reply_id (`str`):
-            Reply whose active registry entry should be cleared.
+        reply_id (`str | None`):
+            Reply to clear. A new session lock holder can pass ``None``
+            to retire a stale target before a non-steerable run.
 
     Returns:
         `list[str]`:
@@ -1189,10 +1210,11 @@ async def finish_active_chat_reply(
         MessageBusKeys.chat_input_mutation_lock(session_id),
         ttl_secs=MessageBusKeys.CHAT_INPUT_MUTATION_TTL_SECS,
     ):
-        active_replies = await bus.registry_getall(
+        active = await bus.registry_get(
             MessageBusKeys.chat_active_reply_registry(),
+            session_id,
         )
-        if active_replies.get(session_id) != reply_id:
+        if active is None or (reply_id is not None and active != reply_id):
             return []
         await bus.registry_del(
             MessageBusKeys.chat_active_reply_registry(),
@@ -1203,7 +1225,7 @@ async def finish_active_chat_reply(
         for payload in payloads:
             if (
                 payload.get("state", "queued") == "steering"
-                and payload.get("target_reply_id") == reply_id
+                and payload.get("target_reply_id") == active
             ):
                 payload["state"] = "queued"
                 payload.pop("target_reply_id", None)
@@ -1268,6 +1290,8 @@ async def update_chat_input(
             raise LookupError(
                 f"Queued message '{item_id}' is currently steering.",
             )
+        if _is_oauth_input(item):
+            check_oauth_input(inputs)
         previous = dict(item)
         if (
             item.get("submission_id")
@@ -1774,6 +1798,8 @@ def _public_chat_input(payload: dict) -> dict:
         "created_at": payload["created_at"],
         "input": payload["input"],
         "state": payload.get("state", "queued"),
+        "steerable": payload.get("pipeline_tts_config") is None
+        and not _is_oauth_input(payload),
         "error": payload.get("error"),
     }
 

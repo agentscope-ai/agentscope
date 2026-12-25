@@ -97,7 +97,15 @@ from .._client_external_tool import (
     ClientExternalToolDefinition,
 )
 from ._access import ResourceAccessService
-from ._model import get_model, REPLY_CHAT_CONFIG, REPLY_PIPELINE_VOICE
+from .._oauth import OAUTH, check_oauth_input, failure
+from ...tool import Toolkit
+from ...credential import OpenAIOAuthCredential
+from ._model import (
+    get_oauth_model,
+    get_model,
+    REPLY_CHAT_CONFIG,
+    REPLY_PIPELINE_VOICE,
+)
 from ._tts_model import (
     build_reply_tts_model,
     resolve_tts_voice_profile,
@@ -135,7 +143,13 @@ from ...exception._classification import (
     _classify_setup_error,
 )
 from ..._utils._common import _generate_id
-from ...message import AssistantMsg, Base64Source, HintBlock, Msg, UserMsg
+from ...message import (
+    AssistantMsg,
+    Base64Source,
+    HintBlock,
+    Msg,
+    UserMsg,
+)
 from ...permission import AdditionalWorkingDirectory
 
 if TYPE_CHECKING:
@@ -250,7 +264,7 @@ class _SessionTitle(BaseModel):
 
 _NAMING_PROMPT = (
     "Give the conversation that opens with the following message a "
-    "short title.\n\n{text}"
+    "short title."
 )
 
 # How much of the opening message the naming model sees, and how long
@@ -434,6 +448,7 @@ class ChatService:
         channel_requester_id: str = "",
         pipeline_tts_config: TTSModelConfig | None = None,
         pipeline_chat_config: ChatModelSnapshot | None = None,
+        queued_chat_config: ChatModelSnapshot | None = None,
         submission_id: str | None = None,
         wakeup: bool = False,
         session_generation: str | None = None,
@@ -491,6 +506,8 @@ class ChatService:
                 Speech snapshot reserved for the initial pipeline input.
             pipeline_chat_config (`ChatModelSnapshot | None`, optional):
                 Language models reserved for the initial pipeline input.
+            queued_chat_config (`ChatModelSnapshot | None`, optional):
+                Models selected at admission for a queued interactive turn.
             input_persisted (`bool`, optional):
                 Internal queue caller already saved this initial input.
             channel_requester_id:
@@ -513,6 +530,7 @@ class ChatService:
                 channel_requester_id=channel_requester_id,
                 pipeline_tts_config=pipeline_tts_config,
                 pipeline_chat_config=pipeline_chat_config,
+                queued_chat_config=queued_chat_config,
                 submission_id=submission_id,
                 wakeup=wakeup,
                 session_generation=session_generation,
@@ -660,28 +678,33 @@ class ChatService:
         # stripped. A multi-line or whitespace-only turn must not put
         # newlines or a blank string into the UI.
         name = " ".join(trigger_text.split())[:_NAMING_NAME_LIMIT]
-        try:
-            res = await model.generate_structured_output(
-                messages=[
-                    UserMsg(
-                        name="user",
-                        content=_NAMING_PROMPT.format(
-                            text=trigger_text[:_NAMING_INPUT_LIMIT],
+        if not isinstance(
+            getattr(model, "credential", None),
+            OpenAIOAuthCredential,
+        ):
+            try:
+                res = await model.generate_structured_output(
+                    messages=[
+                        UserMsg(
+                            name="user",
+                            content=(
+                                f"{_NAMING_PROMPT}\n\n"
+                                f"{trigger_text[:_NAMING_INPUT_LIMIT]}"
+                            ),
                         ),
-                    ),
-                ],
-                structured_model=_SessionTitle,
-            )
-            title = str(res.content.get("title") or "").strip()
-            if title:
-                name = title[:_NAMING_NAME_LIMIT]
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(
-                "Auto-naming session %r failed, keeping an excerpt of "
-                "the first message instead: %s",
-                session_record.id,
-                e,
-            )
+                    ],
+                    structured_model=_SessionTitle,
+                )
+                title = str(res.content.get("title") or "").strip()
+                if title:
+                    name = title[:_NAMING_NAME_LIMIT]
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(
+                    "Auto-naming session %r failed, keeping an excerpt of "
+                    "the first message instead: %s",
+                    session_record.id,
+                    e,
+                )
 
         try:
             await self._storage.upsert_session(
@@ -1003,6 +1026,8 @@ class ChatService:
             if config.chat_model_config is None
             else None
         )
+        if primary.type == OAUTH or (fallback and fallback.type == OAUTH):
+            raise failure("oauth_requires_interactive_chat", 422)
         await self._access.resolve_credential(user_id, primary.credential_id)
         if fallback and fallback.credential_id != primary.credential_id:
             await self._access.resolve_credential(
@@ -1381,6 +1406,7 @@ class ChatService:
         channel_requester_id: str = "",
         pipeline_tts_config: TTSModelConfig | None = None,
         pipeline_chat_config: ChatModelSnapshot | None = None,
+        queued_chat_config: ChatModelSnapshot | None = None,
         submission_id: str | None = None,
         wakeup: bool = False,
         session_generation: str | None = None,
@@ -1700,22 +1726,135 @@ class ChatService:
                 )
 
                 # -------------------------------------------------------------
-                # 2. Middlewares — framework-supplied first, then caller
-                # extras. Background-tool completions deliver their results
-                # via ``message_bus.inbox_push + enqueue_wakeup``, so the
-                # dispatcher (any process) wakes an idle session — no
-                # in-process retrigger plumbing is needed here.
+                # 2. Bind models and speech, including parked resumes.
                 # -------------------------------------------------------------
+                config = session_record.config
+                session_oauth = (
+                    config.chat_model_config is not None
+                    and config.chat_model_config.type == OAUTH
+                )
+                default_tts = config.tts_model_config
+                initial_tts = pipeline_tts_config or default_tts
+                initial_is_snapshot = pipeline_tts_config is not None
+                # Ordinary API-key changes remain live. Only a subscription
+                # on either side binds a text turn to its original models.
+                reply_models = pipeline_chat_config
+                if queued_chat_config is not None and (
+                    session_oauth or queued_chat_config.primary.type == OAUTH
+                ):
+                    reply_models = queued_chat_config
+                previous: Msg | None = None
+                voice_reply = False
+                if isinstance(
+                    input_msg,
+                    (
+                        UserConfirmResultEvent,
+                        ExternalExecutionResultEvent,
+                    ),
+                ):
+                    previous = await self._storage.get_message(
+                        user_id,
+                        session_id,
+                        session_record.state.reply_id,
+                    )
+                    if previous is not None:
+                        voice_reply = (
+                            previous.metadata.get(REPLY_PIPELINE_VOICE)
+                            or REPLY_SUBMISSION in previous.metadata
+                        )
+                        saved_models = previous.metadata.get(REPLY_CHAT_CONFIG)
+                        if saved_models is not None and (
+                            voice_reply
+                            or session_oauth
+                            or saved_models.get("primary", {}).get("type")
+                            == OAUTH
+                            or config.chat_model_config is None
+                        ):
+                            reply_models = ChatModelSnapshot.model_validate(
+                                saved_models,
+                            )
+                        if (
+                            voice_reply
+                            and REPLY_TTS_CONFIG in previous.metadata
+                        ):
+                            initial_is_snapshot = True
+                            saved = previous.metadata[REPLY_TTS_CONFIG]
+                            initial_tts = (
+                                TTSModelConfig.model_validate(saved)
+                                if saved is not None
+                                else None
+                            )
+
+                default_models = (
+                    ChatModelSnapshot(
+                        primary=config.chat_model_config,
+                        fallback=config.fallback_chat_model_config,
+                    )
+                    if config.chat_model_config is not None
+                    else None
+                )
+                selected = reply_models or default_models
+                if selected is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"No model configuration found for agent "
+                            f"{agent_id}"
+                        ),
+                    )
+
+                model_cfg = selected.primary
+                fallback_cfg = selected.fallback
+                oauth_turn = model_cfg.type == OAUTH
+                if oauth_turn:
+                    if (
+                        session_record.origin.type != "user"
+                        or team_ctx is not None
+                        or session_record.team_id
+                        or sop_dispatch is not None
+                        or wakeup
+                    ):
+                        raise failure("oauth_requires_interactive_chat", 400)
+                    if (
+                        pipeline_chat_config
+                        or pipeline_tts_config
+                        or voice_reply
+                    ):
+                        raise failure("oauth_text_only", 422)
+                    # Only HTTP admission and a saved reply can supply
+                    # the subscription snapshot. Recheck edited queue items.
+                    if reply_models is None:
+                        raise failure("oauth_requires_interactive_chat", 400)
+                    if isinstance(input_msg, (Msg, list)):
+                        check_oauth_input(input_msg)
+                    # A later session change cannot add paid speech.
+                    default_tts = initial_tts = None
+                    # A prior worker may have left a steering reservation.
+                    await finish_active_chat_reply(
+                        self._message_bus,
+                        session_id,
+                        None,
+                    )
+
+                # Framework middlewares precede caller-supplied extras.
                 inbox = InboxMiddleware(self._message_bus)
                 middlewares: list = [
-                    SteeringMiddleware(self._message_bus),
                     inbox,
                     StateChangeMiddleware(
                         message_bus=self._message_bus,
                         session_id=session_id,
                     ),
                 ]
-                if self._tool_offload_timeout_secs is not None:
+                if not oauth_turn:
+                    middlewares.insert(
+                        0,
+                        SteeringMiddleware(self._message_bus),
+                    )
+                # Background completions wake the session without user input.
+                if (
+                    not oauth_turn
+                    and self._tool_offload_timeout_secs is not None
+                ):
                     middlewares.append(
                         ToolOffloadMiddleware(
                             bg_manager=self._background_task_manager,
@@ -1747,51 +1886,6 @@ class ChatService:
                     middlewares.extend(
                         await self._extra_agent_middlewares(*factory_args),
                     )
-
-                # -------------------------------------------------------------
-                # 2b. Bind speech to this reply, including parked resumes.
-                # -------------------------------------------------------------
-                default_tts = session_record.config.tts_model_config
-                initial_tts = pipeline_tts_config or default_tts
-                initial_is_snapshot = pipeline_tts_config is not None
-                reply_models = pipeline_chat_config
-                previous: Msg | None = None
-                if isinstance(
-                    input_msg,
-                    (
-                        UserConfirmResultEvent,
-                        ExternalExecutionResultEvent,
-                    ),
-                ):
-                    previous = await self._storage.get_message(
-                        user_id,
-                        session_id,
-                        session_record.state.reply_id,
-                    )
-                    if previous is not None:
-                        voice_reply = (
-                            previous.metadata.get(REPLY_PIPELINE_VOICE)
-                            or REPLY_SUBMISSION in previous.metadata
-                        )
-                        saved_models = previous.metadata.get(REPLY_CHAT_CONFIG)
-                        if saved_models is not None and (
-                            voice_reply
-                            or session_record.config.chat_model_config is None
-                        ):
-                            reply_models = ChatModelSnapshot.model_validate(
-                                saved_models,
-                            )
-                        if (
-                            voice_reply
-                            and REPLY_TTS_CONFIG in previous.metadata
-                        ):
-                            initial_is_snapshot = True
-                            saved = previous.metadata[REPLY_TTS_CONFIG]
-                            initial_tts = (
-                                TTSModelConfig.model_validate(saved)
-                                if saved is not None
-                                else None
-                            )
 
                 async def create_tts(
                     config: TTSModelConfig,
@@ -1876,71 +1970,55 @@ class ChatService:
                 # 3. Toolkit (workspace tools + planning + ToolStop +
                 # schedule + team + extras + skills + mcps).
                 # -------------------------------------------------------------
-                toolkit = await get_toolkit(
-                    storage=self._storage,
-                    workspace=workspace,
-                    workspace_manager=self._workspace_manager,
-                    scheduler_manager=self._scheduler_manager,
-                    background_task_manager=self._background_task_manager,
-                    message_bus=self._message_bus,
-                    middlewares=middlewares,
-                    user_id=user_id,
-                    agent_record=agent_record,
-                    session_record=session_record,
-                    resource_access_service=self._access,
-                    extra_factory=self._extra_agent_tools,
-                    sub_agent_templates=self._sub_agent_templates,
-                    team_role=team_ctx.role if team_ctx else None,
-                    channel_tools=channel_tools,
-                    client_external_tools=client_external_tools,
-                    client_builtin_tools=client_builtin_tools,
-                    sop_dispatch=sop_dispatch,
-                )
+                if (
+                    oauth_turn
+                    and self._access.oauth
+                    and self._access.oauth.config.mode == "manual_callback"
+                ):
+                    toolkit = Toolkit()
+                else:
+                    toolkit = await get_toolkit(
+                        storage=self._storage,
+                        workspace=workspace,
+                        workspace_manager=self._workspace_manager,
+                        scheduler_manager=self._scheduler_manager,
+                        background_task_manager=self._background_task_manager,
+                        message_bus=self._message_bus,
+                        middlewares=middlewares,
+                        user_id=user_id,
+                        agent_record=agent_record,
+                        session_record=session_record,
+                        oauth_turn=oauth_turn,
+                        resource_access_service=self._access,
+                        extra_factory=self._extra_agent_tools,
+                        sub_agent_templates=self._sub_agent_templates,
+                        team_role=team_ctx.role if team_ctx else None,
+                        channel_tools=channel_tools,
+                        client_external_tools=client_external_tools,
+                        client_builtin_tools=client_builtin_tools,
+                        sop_dispatch=sop_dispatch,
+                    )
 
                 # -------------------------------------------------------------
                 # 4. Model + fallback (resolved from session's config).
                 # -------------------------------------------------------------
-                default_primary = session_record.config.chat_model_config
-                default_fallback = (
-                    session_record.config.fallback_chat_model_config
-                )
-                default_models = (
-                    ChatModelSnapshot(
-                        primary=default_primary,
-                        fallback=default_fallback,
+                if oauth_turn:
+                    fallback_model = None
+                    model = await get_oauth_model(
+                        user_id,
+                        model_cfg,
+                        fallback_cfg,
+                        self._access,
+                        workspace_lease,
                     )
-                    if default_primary is not None
-                    else None
-                )
-                model_cfg = (
-                    reply_models.primary
-                    if reply_models is not None
-                    else default_primary
-                )
-                if not model_cfg:
-                    raise HTTPException(
-                        status_code=404,
-                        detail=(
-                            f"No model configuration found for agent "
-                            f"{agent_id}"
-                        ),
+                else:
+                    model = await get_model(user_id, model_cfg, self._access)
+                    fallback_model = (
+                        await get_model(user_id, fallback_cfg, self._access)
+                        if fallback_cfg is not None
+                        else None
                     )
-                model = await get_model(user_id, model_cfg, self._access)
-
-                fallback_cfg = (
-                    reply_models.fallback
-                    if reply_models is not None
-                    else default_fallback
-                )
-                fallback_model = (
-                    await get_model(user_id, fallback_cfg, self._access)
-                    if fallback_cfg is not None
-                    else None
-                )
-                reply_models = ChatModelSnapshot(
-                    primary=model_cfg,
-                    fallback=fallback_cfg,
-                )
+                reply_models = selected
 
                 # -------------------------------------------------------------
                 # 5. Assemble the Agent.
@@ -2072,6 +2150,23 @@ class ChatService:
             terminal_cancel: asyncio.CancelledError | None = None
             released = False
 
+            async def _register_steering(reply_id: str) -> None:
+                nonlocal active_reply_id
+                if oauth_turn:
+                    return
+                if active_reply_id is not None and active_reply_id != reply_id:
+                    await finish_active_chat_reply(
+                        self._message_bus,
+                        session_id,
+                        active_reply_id,
+                    )
+                active_reply_id = reply_id
+                await register_active_chat_reply(
+                    self._message_bus,
+                    session_id,
+                    reply_id,
+                )
+
             async def _publish(event: AgentEvent) -> None:
                 # Record the cursor inside the write so cancellation of
                 # the caller cannot separate it from the published event.
@@ -2198,8 +2293,12 @@ class ChatService:
                                     # Inbox replies may borrow the active LLM
                                     # when no ordinary model is configured.
                                     metadata = reply_msg.metadata
+                                    if oauth_turn:
+                                        event.metadata["steerable"] = False
+                                        metadata["steerable"] = False
                                     if (
                                         pipeline_reply
+                                        or oauth_turn
                                         or default_models is None
                                     ):
                                         metadata[
@@ -2261,20 +2360,7 @@ class ChatService:
                                                 pending_bindings[0],
                                             )
                                             pending_bindings.popleft()
-                                        if (
-                                            active_reply_id is not None
-                                            and active_reply_id
-                                            != event.reply_id
-                                        ):
-                                            await finish_active_chat_reply(
-                                                self._message_bus,
-                                                session_id,
-                                                active_reply_id,
-                                            )
-                                        active_reply_id = event.reply_id
-                                        await register_active_chat_reply(
-                                            self._message_bus,
-                                            session_id,
+                                        await _register_steering(
                                             event.reply_id,
                                         )
                                     await _deliver(event)
@@ -2326,22 +2412,7 @@ class ChatService:
                                     continuation_reply_id,
                                 )
                             try:
-                                if (
-                                    active_reply_id is not None
-                                    and active_reply_id
-                                    != continuation_reply_id
-                                ):
-                                    await finish_active_chat_reply(
-                                        self._message_bus,
-                                        session_id,
-                                        active_reply_id,
-                                    )
-                                active_reply_id = continuation_reply_id
-                                await register_active_chat_reply(
-                                    self._message_bus,
-                                    session_id,
-                                    continuation_reply_id,
-                                )
+                                await _register_steering(continuation_reply_id)
                                 input_msg = await self._resume_event(
                                     session_id,
                                     input_msg,
@@ -2382,6 +2453,9 @@ class ChatService:
                                         session_id=session_id,
                                         reply_id=continuation_reply_id,
                                         name=agent_record.data.name,
+                                        metadata={"steerable": False}
+                                        if oauth_turn
+                                        else {},
                                     )
                                     checkpoint_cursor = (
                                         await publish_session_event(
@@ -2477,13 +2551,20 @@ class ChatService:
                         audio.flush()
 
                     if reply_msg is not None:
+                        # A parked API-key reply can resume after a switch
+                        # to OAuth. Remember its last effective model pair.
+                        if reply_msg.finished_reason is None:
+                            reply_msg.metadata[
+                                REPLY_CHAT_CONFIG
+                            ] = reply_models.model_dump(mode="json")
                         reply_msgs.append(reply_msg)
 
                     if terminal_cancel is not None:
                         raise terminal_cancel
 
-                    # Hand a newer schedule back to a freshly loaded run.
-                    if inbox.needs_refresh:
+                    # Inbox work cannot inherit a subscription or switch
+                    # back to one after a queued API-key turn.
+                    if oauth_turn or session_oauth or inbox.needs_refresh:
                         break
 
                     # Still holding the session lock: anything that

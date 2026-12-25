@@ -15,6 +15,7 @@ from ...._logging import logger
 from ...._utils._common import _generate_id
 from ._tools import ScheduleCreate, ScheduleDelete, ScheduleList, ScheduleView
 from ...message_bus import MessageBus, MessageBusKeys
+from ..._oauth import OAUTH
 from ...workspace_manager import WorkspaceManagerBase
 from ..._bus_ops import (
     SCHEDULE_POLICY_ID,
@@ -408,11 +409,14 @@ class SchedulerManager:
 
         Raises:
             `ValueError`:
-                The cron expression, the timezone, or the activation
-                window is invalid.
+                The model cannot run unattended, or the cron expression,
+                timezone or activation window is invalid.
         """
         from apscheduler.triggers.cron import CronTrigger
         from apscheduler.triggers.combining import OrTrigger
+
+        if record.data.chat_model_config.type == OAUTH:
+            raise ValueError("ChatGPT OAuth cannot run scheduled tasks.")
 
         fields = record.data.cron_expression.split()
         if len(fields) != 5:
@@ -662,7 +666,7 @@ class SchedulerManager:
         self,
         user_id: str,
         agent_id: str,
-        chat_model_config: ChatModelConfig,
+        chat_model_config: ChatModelConfig | None,
     ) -> list[ToolBase]:
         """Return the agent-facing tools provided by the scheduler manager.
 
@@ -671,24 +675,16 @@ class SchedulerManager:
                 The authenticated user who owns the schedules.
             agent_id (`str`):
                 The agent that will be run by newly created schedules.
-            chat_model_config (`ChatModelConfig`):
-                Model configuration inherited from the current session and
-                stored on new :class:`~...ScheduleRecord` objects.
+            chat_model_config (`ChatModelConfig | None`):
+                Model inherited by new schedules. Pass ``None`` to manage
+                existing schedules only.
 
         Returns:
             `list[ToolBase]`:
-                The four schedule tools: :class:`ScheduleCreate`,
-                :class:`ScheduleView`, :class:`ScheduleDelete`, and
-                :class:`ScheduleList`.
+                Schedule management tools, including creation only when
+                the model can run unattended.
         """
-        return [
-            ScheduleCreate(
-                user_id=user_id,
-                agent_id=agent_id,
-                chat_model_config=chat_model_config,
-                storage=self._storage,
-                scheduler_manager=self,
-            ),
+        tools: list[ToolBase] = [
             ScheduleView(
                 user_id=user_id,
                 scheduler=self._scheduler,
@@ -707,3 +703,15 @@ class SchedulerManager:
                 storage=self._storage,
             ),
         ]
+        if chat_model_config is not None and chat_model_config.type != OAUTH:
+            tools.insert(
+                0,
+                ScheduleCreate(
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    chat_model_config=chat_model_config,
+                    storage=self._storage,
+                    scheduler_manager=self,
+                ),
+            )
+        return tools

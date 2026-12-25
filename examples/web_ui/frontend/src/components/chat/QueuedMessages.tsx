@@ -231,7 +231,7 @@ export function QueuedMessages({
 								</>
 							) : (
 								<>
-									{activeReplyId && (
+									{activeReplyId && item.steerable && (
 										<QueueActionButton
 											disabled={steering}
 											label={t('chatQueue.steer')}
