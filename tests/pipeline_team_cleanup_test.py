@@ -1,12 +1,19 @@
 # -*- coding: utf-8 -*-
 """Regression coverage for failed concurrent team assignment rounds."""
 import asyncio
-from typing import Any
+from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
-from pipeline_team_test import SlowTool, _agent, _text, _tool_call
+from pipeline_team_test import AskTool, SlowTool, _agent, _text, _tool_call
 from utils import MockModel
 
+from agentscope.event import (
+    ConfirmResult,
+    ReplyStartEvent,
+    UserConfirmResultEvent,
+    UserInterruptEvent,
+)
 from agentscope.message import TextBlock, ToolCallBlock, UserMsg
 from agentscope.model import ChatResponse
 from agentscope.pipeline import TeamMember, TeamPipeline
@@ -183,3 +190,225 @@ class TeamCleanupTest(IsolatedAsyncioTestCase):
                         ),
                         timeout=5,
                     )
+
+    async def test_close_awaits_active_participant_cleanup(self) -> None:
+        """Explicit close drains leader, member, resume, partial, and
+        interrupt streams before ``aclose()`` returns."""
+
+        def _make_cleanup_stream(
+            marker: ReplyStartEvent,
+            cleaned: asyncio.Event,
+        ) -> AsyncGenerator[ReplyStartEvent, None]:
+            async def _stream() -> AsyncGenerator[ReplyStartEvent, None]:
+                try:
+                    yield marker
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0)
+                    cleaned.set()
+
+            return _stream()
+
+        # 1. Leader main stream
+        with self.subTest(path="leader"):
+            leader = _agent("leader")
+            member = _agent("member")
+            cleaned = asyncio.Event()
+            marker = ReplyStartEvent(
+                session_id="s",
+                reply_id="r-leader",
+                name="leader",
+            )
+            inner = _make_cleanup_stream(marker, cleaned)
+            pipeline = TeamPipeline(
+                leader,
+                [TeamMember(agent=member, description="member")],
+            )
+            outer = pipeline.reply_stream(UserMsg(name="user", content="go"))
+            try:
+                with patch.object(leader, "reply_stream", return_value=inner):
+                    async for evt in outer:
+                        if evt is marker:
+                            break
+                    else:
+                        self.fail("Leader marker event was not forwarded")
+                    await outer.aclose()
+                    self.assertTrue(cleaned.is_set())
+            finally:
+                await outer.aclose()
+                await inner.aclose()
+
+        # 2. Delegated member stream inside _run_assignments
+        with self.subTest(path="member"):
+            leader = _agent("leader")
+            member = _agent("member")
+            leader.model.set_responses(
+                [_tool_call("c1", '{"member":"member","prompt":"work"}')],
+            )
+            cleaned = asyncio.Event()
+            marker = ReplyStartEvent(
+                session_id="s",
+                reply_id="r-member",
+                name="member",
+            )
+            inner = _make_cleanup_stream(marker, cleaned)
+            pipeline = TeamPipeline(
+                leader,
+                [TeamMember(agent=member, description="member")],
+            )
+            outer = pipeline.reply_stream(UserMsg(name="user", content="go"))
+            try:
+                with patch.object(member, "reply_stream", return_value=inner):
+                    async for evt in outer:
+                        if evt is marker:
+                            break
+                    else:
+                        self.fail("Member marker event was not forwarded")
+                    await outer.aclose()
+                    self.assertTrue(cleaned.is_set())
+            finally:
+                await outer.aclose()
+                await inner.aclose()
+
+        # 3. Resumed HITL member stream and 4. Parked member interrupt stream
+        for path in ("resumed_member", "interrupt_member"):
+            with self.subTest(path=path):
+                leader = _agent("leader")
+                member = _agent("member", [AskTool()])
+                leader.model.set_responses(
+                    [_tool_call("c1", '{"member":"member","prompt":"work"}')],
+                )
+                member.model.set_responses(
+                    [_tool_call("m1", '{"input":"x"}', name="ask_tool")],
+                )
+                pipeline = TeamPipeline(
+                    leader,
+                    [TeamMember(agent=member, description="member")],
+                )
+                async for _ in pipeline.reply_stream(
+                    UserMsg(name="user", content="go"),
+                ):
+                    pass
+                self.assertTrue(
+                    member.state.has_awaiting_tool_calls(member.name),
+                )
+
+                cleaned = asyncio.Event()
+                marker = ReplyStartEvent(
+                    session_id="s",
+                    reply_id=member.state.reply_id,
+                    name="member",
+                )
+                inner = _make_cleanup_stream(marker, cleaned)
+                if path == "resumed_member":
+                    follow_up: Any = UserConfirmResultEvent(
+                        reply_id=member.state.reply_id,
+                        confirm_results=[
+                            ConfirmResult(
+                                confirmed=True,
+                                tool_call=member.state.context[-1].content[0],
+                            ),
+                        ],
+                    )
+                else:
+                    follow_up = UserInterruptEvent(
+                        reply_id=member.state.reply_id,
+                    )
+
+                outer = pipeline.reply_stream(follow_up)
+                try:
+                    with patch.object(
+                        member,
+                        "reply_stream",
+                        return_value=inner,
+                    ):
+                        async for evt in outer:
+                            if evt is marker:
+                                break
+                        else:
+                            self.fail(f"{path} marker event was not forwarded")
+                        await outer.aclose()
+                        self.assertTrue(cleaned.is_set())
+                finally:
+                    await outer.aclose()
+                    await inner.aclose()
+
+        # 5. Partial-results leader stream when another member parks on HITL
+        with self.subTest(path="partial_results_leader"):
+            leader = _agent("leader")
+            done_worker = _agent("done_worker")
+            ask_worker = _agent("ask_worker", [AskTool()])
+            leader.model.set_responses(
+                [
+                    [
+                        ChatResponse(
+                            content=[
+                                ToolCallBlock(
+                                    id="c1",
+                                    name="TeamAssign",
+                                    input='{"member":"done_worker",'
+                                    '"prompt":"a"}',
+                                ),
+                                ToolCallBlock(
+                                    id="c2",
+                                    name="TeamAssign",
+                                    input='{"member":"ask_worker",'
+                                    '"prompt":"b"}',
+                                ),
+                            ],
+                            is_last=True,
+                            usage=None,
+                        ),
+                    ],
+                ],
+            )
+            done_worker.model.set_responses([_text("done")])
+            ask_worker.model.set_responses(
+                [_tool_call("m1", '{"input":"x"}', name="ask_tool")],
+            )
+            pipeline = TeamPipeline(
+                leader,
+                [
+                    TeamMember(agent=done_worker, description="finishes"),
+                    TeamMember(agent=ask_worker, description="parks"),
+                ],
+            )
+            cleaned = asyncio.Event()
+            marker = ReplyStartEvent(
+                session_id="s",
+                reply_id="r-partial-leader",
+                name="leader",
+            )
+            inner = _make_cleanup_stream(marker, cleaned)
+            orig_leader_stream = leader.reply_stream
+            call_count = 0
+
+            def _leader_stream_wrapper(
+                *args: Any,
+                **kwargs: Any,
+            ) -> AsyncGenerator[Any, None]:
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    return orig_leader_stream(*args, **kwargs)
+                return inner
+
+            outer = pipeline.reply_stream(UserMsg(name="user", content="go"))
+            try:
+                with patch.object(
+                    leader,
+                    "reply_stream",
+                    side_effect=_leader_stream_wrapper,
+                ):
+                    async for evt in outer:
+                        if evt is marker:
+                            break
+                    else:
+                        self.fail(
+                            "Partial-results leader marker was not forwarded",
+                        )
+                    await outer.aclose()
+                    self.assertTrue(cleaned.is_set())
+            finally:
+                await outer.aclose()
+                await inner.aclose()
