@@ -595,10 +595,10 @@ class Toolkit:
             if len(skill_groups) > 1:
                 groups_str = ", ".join(f"'{name}'" for name in skill_groups)
                 raise ToolGroupInactiveError(
-                    f"ToolGroupInactiveError: The tool '{tool_name}' requires "
-                    f"skills from inactive groups ({groups_str}). You should "
-                    f"first activate one of these groups by calling the "
-                    f"'{meta_tool_name}' tool.",
+                    f"ToolGroupInactiveError: The tool '{tool_name}' has "
+                    f"skills in inactive groups ({groups_str}). Use "
+                    f"'{meta_tool_name}' to activate the group that "
+                    "provides the requested skill.",
                 )
             group_name = skill_groups[0]
 
