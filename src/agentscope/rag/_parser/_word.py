@@ -73,7 +73,7 @@ def _extract_text_from_paragraph(
     ``mc:Fallback`` copy of a text box as a second occurrence of the same text.
     Each ``mc:AlternateContent`` containing a text box uses the first branch
     with readable Word text, retaining the fallback when its choices cannot
-    supply any text. Every ``w:tab``, ``w:cr``, ``w:br`` and
+    supply any text. Every ``w:tab``, ``w:ptab``, ``w:cr``, ``w:br`` and
     ``w:noBreakHyphen`` run child is preserved as its rendered character in
     both the paragraph and its text boxes. Paragraph boundaries and interior
     blank paragraphs within each text box are retained.
@@ -97,10 +97,10 @@ def _extract_text_from_paragraph(
     text_box_tag = qn("w:txbxContent")
     removed_tags = {qn("w:del"), qn("w:moveFrom")}
     run_tag = qn("w:r")
-    tab_tag = qn("w:tab")
+    tab_tags = {qn("w:tab"), qn("w:ptab")}
     carriage_return_tag = qn("w:cr")
     no_break_hyphen_tag = qn("w:noBreakHyphen")
-    separator_tags = {tab_tag, carriage_return_tag, qn("w:br")}
+    separator_tags = {*tab_tags, carriage_return_tag, qn("w:br")}
     root = para._element
 
     def iter_text(element: Any) -> Iterator[Any]:
@@ -157,7 +157,7 @@ def _extract_text_from_paragraph(
             # Word renders the non-breaking hyphen as "-", as does
             # python-docx's ``Paragraph.text``.
             value = "-"
-        elif element.tag == tab_tag:
+        elif element.tag in tab_tags:
             value = "\t"
         elif element.tag == carriage_return_tag:
             value = "\n"
@@ -226,6 +226,7 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
             "w:br",
             "w:cr",
             "w:tab",
+            "w:ptab",
             "w:lastRenderedPageBreak",
             "w:softHyphen",
         )
@@ -272,7 +273,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     from docx.text.paragraph import Paragraph
 
     text_tag = qn("w:t")
-    tab_tag = qn("w:tab")
+    tab_tags = {qn("w:tab"), qn("w:ptab")}
     run_tag = qn("w:r")
     no_break_hyphen_tag = qn("w:noBreakHyphen")
     deleted_tag = qn("w:del")
@@ -342,7 +343,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                     ):
                         text_parts.append(element.text)
                     elif (
-                        element.tag == tab_tag
+                        element.tag in tab_tags
                         and element.getparent().tag == run_tag
                         and not any(
                             ancestor.tag == deleted_tag
