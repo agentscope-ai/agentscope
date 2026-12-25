@@ -16,13 +16,13 @@ to :mod:`agentscope.app.storage._sql._tables` is picked up by
 from __future__ import with_statement
 
 import asyncio
-import os
 
 from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from agentscope._utils._common import _get_env
 from agentscope.app.storage._sql._tables import _Base
 
 # ---------------------------------------------------------------------
@@ -30,7 +30,7 @@ from agentscope.app.storage._sql._tables import _Base
 # ---------------------------------------------------------------------
 config = context.config
 
-url_from_env = os.getenv("AGENTSCOPE_SQL_URL")
+url_from_env = _get_env("AGENTSCOPE_SQL_URL")
 if url_from_env and not config.get_main_option("sqlalchemy.url"):
     # ConfigParser requires literal percent signs to be escaped.
     config.set_main_option(

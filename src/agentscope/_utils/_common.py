@@ -95,6 +95,19 @@ def _normalize_local_path(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
+def _get_env(name: str, default: str | None = None) -> str | None:
+    """Return an environment variable, treating blank values as unset.
+
+    Container and shell misconfiguration commonly leaves variables set
+    to an empty or whitespace-only string. Such values must not
+    override defaults (or be mistaken for a configured path/URL), so
+    they fall back to ``default`` exactly like a missing variable.
+    Surrounding whitespace is stripped from real values.
+    """
+    value = os.environ.get(name, "").strip()
+    return value if value else default
+
+
 def _normalize_media_type(media_type: str) -> str:
     """Lowercase the MIME type and subtype, preserving parameter values."""
     mime, separator, parameters = media_type.partition(";")
