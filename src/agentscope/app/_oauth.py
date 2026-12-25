@@ -6,12 +6,32 @@ from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit
 
+from fastapi import HTTPException
 from starlette.datastructures import Headers, MutableHeaders, QueryParams
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ..message import Msg
 
 OAUTH = "openai_oauth_credential"
+
+
+def failure(code: str, status: int = 409) -> HTTPException:
+    """Expose stable codes without reflecting input or provider messages."""
+    return HTTPException(
+        status,
+        detail={"code": code, "message": code.replace("_", " ")},
+    )
+
+
+def check_oauth_input(inputs: Msg | list[Msg]) -> None:
+    """Only accept user-authored text for a new subscription turn."""
+    messages = inputs if isinstance(inputs, list) else [inputs]
+    for msg in messages:
+        if msg.role != "user" or any(
+            block.type != "text" for block in msg.get_content_blocks()
+        ):
+            raise failure("oauth_text_only", 422)
 
 
 @dataclass(frozen=True)

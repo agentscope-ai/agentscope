@@ -35,7 +35,7 @@ from .._logging import logger
 from ..event import CustomEvent
 from ..message import HintBlock
 from ..middleware import SteeringAcknowledgementUncertainError
-from ._oauth import OAUTH
+from ._oauth import OAUTH, check_oauth_input
 from .message_bus._base import MessageBus
 from .message_bus._keys import MessageBusKeys
 from ._chat_input_store import (
@@ -888,6 +888,15 @@ async def register_active_chat_reply(
         )
 
 
+def _is_oauth_input(item: dict) -> bool:
+    """Older queues stored the subscription snapshot under a separate key."""
+    queued = item.get("queued_chat_config") or {}
+    return (
+        item.get("oauth_chat_config") is not None
+        or queued.get("primary", {}).get("type") == OAUTH
+    )
+
+
 async def steer_chat_input(
     bus: "MessageBus",
     user_id: str,
@@ -961,11 +970,7 @@ async def steer_chat_input(
             raise ChatSteeringUnavailableError(
                 "Pipeline voice inputs must execute as separate turns.",
             )
-        queued = item.get("queued_chat_config") or {}
-        if (
-            item.get("oauth_chat_config") is not None
-            or queued.get("primary", {}).get("type") == OAUTH
-        ):
+        if _is_oauth_input(item):
             raise ChatSteeringUnavailableError(
                 "ChatGPT plan inputs must execute as separate turns.",
             )
@@ -1285,6 +1290,8 @@ async def update_chat_input(
             raise LookupError(
                 f"Queued message '{item_id}' is currently steering.",
             )
+        if _is_oauth_input(item):
+            check_oauth_input(inputs)
         previous = dict(item)
         if (
             item.get("submission_id")
@@ -1791,6 +1798,8 @@ def _public_chat_input(payload: dict) -> dict:
         "created_at": payload["created_at"],
         "input": payload["input"],
         "state": payload.get("state", "queued"),
+        "steerable": payload.get("pipeline_tts_config") is None
+        and not _is_oauth_input(payload),
         "error": payload.get("error"),
     }
 

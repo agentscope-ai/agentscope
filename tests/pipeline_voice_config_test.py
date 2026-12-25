@@ -26,6 +26,7 @@ from agentscope.app._bus_ops import (
     ChatSteeringUnavailableError,
     register_active_chat_reply,
     steer_chat_input,
+    update_chat_input,
     abandon_inbox_consumer,
     cancel_chat_submission,
     delete_chat_input,
@@ -49,7 +50,7 @@ from agentscope.app._service._tts_model import (
     validate_tts_model_config,
 )
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
-from agentscope.app.middleware import SteeringMiddleware
+from agentscope.app.middleware import SteeringMiddleware, ToolOffloadMiddleware
 from agentscope.app.middleware._chat_tts_middleware import (
     ChatTTSMiddleware,
     REPLY_TTS_CONFIG,
@@ -136,6 +137,9 @@ class _ReplyAgent:
         self.models_used = []
         self.has_steering = any(
             isinstance(mw, SteeringMiddleware) for mw in middlewares
+        )
+        self.has_offload = any(
+            isinstance(mw, ToolOffloadMiddleware) for mw in middlewares
         )
         self.prepare_external_results = AsyncMock()
         self.speech = next(
@@ -1062,6 +1066,8 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
         )
         reply = await self.storage.get_message(*scope[:2], "b-reply")
         self.assertEqual(reply.finished_reason, "completed")
+        self.assertTrue(self.agents[-1].has_offload)
+        self.assertNotIn("steerable", reply.metadata)
         self.assertEqual(await list_chat_inputs(self.bus, "session-1"), [])
 
     async def test_parked_ordinary_reply_after_oauth_switch(self) -> None:
@@ -1106,6 +1112,34 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             ["error"],
         )
 
+    async def test_oauth_queue_edit_uses_original_model(self) -> None:
+        """Reject an invalid edit before replacing the original input."""
+        scope = ("user-1", "session-1", "agent-1")
+        config = self.session.config
+        ordinary = config.chat_model_config
+        config.chat_model_config = _oauth_model()
+        item = await self._enqueue_text_turn(UserMsg("user", "original"))
+        config.chat_model_config = ordinary
+        before = await list_chat_inputs(self.bus, scope[1])
+        picture = DataBlock(
+            source=Base64Source(data="YWJj", media_type="image/png"),
+        )
+        text = UserMsg("user", "edited")
+        with self.assertRaises(HTTPException) as error:
+            await update_chat_input(
+                self.bus,
+                *scope,
+                item,
+                [text, UserMsg("user", [picture])],
+            )
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertEqual(error.exception.detail["code"], "oauth_text_only")
+        self.assertEqual(await list_chat_inputs(self.bus, scope[1]), before)
+        self.assertEqual(
+            await update_chat_input(self.bus, *scope, item, text),
+            [{**before[0], "input": text.model_dump(mode="json")}],
+        )
+
     async def test_oauth_steering_both_directions(self) -> None:
         """Never inject a plan message or steer a new or resumed plan reply."""
         scope = ("user-1", "session-1", "agent-1")
@@ -1131,9 +1165,11 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
         second = await self._enqueue_text_turn(UserMsg("user", [picture]))
         before = await list_chat_inputs(self.bus, scope[1])
         attempts = []
+        starts = []
 
         async def observe(bus: Any, sid: str, event: dict, **kw: Any) -> str:
             if event["type"] == "REPLY_START":
+                starts.append(event["metadata"].get("steerable"))
                 try:
                     await steer_chat_input(
                         bus,
@@ -1161,9 +1197,16 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             await self._resume_approval("a-reply")
         self.assertEqual(attempts, ["blocked", "blocked"])
         self.assertEqual(
-            [(a.models_used, a.has_steering) for a in self.agents],
-            [([(plan, None)], False), ([(plan, None)], False)],
+            [
+                (a.models_used, a.has_steering, a.has_offload)
+                for a in self.agents
+            ],
+            [([(plan, None)], False, False)] * 2,
         )
+        self.assertEqual([item["steerable"] for item in before], [False, True])
+        self.assertEqual(starts, [False, False])
+        reply = await self.storage.get_message(*scope[:2], "a-reply")
+        self.assertFalse(reply.metadata["steerable"])
         remaining = await list_chat_inputs(self.bus, scope[1])
         self.assertEqual(remaining, before[1:])
         self.assertEqual(

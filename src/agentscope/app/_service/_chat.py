@@ -97,7 +97,7 @@ from .._client_external_tool import (
     ClientExternalToolDefinition,
 )
 from ._access import ResourceAccessService
-from ._oauth import OAUTH, check_oauth_input, failure
+from .._oauth import OAUTH, check_oauth_input, failure
 from ...tool import Toolkit
 from ...credential import OpenAIOAuthCredential
 from ._model import (
@@ -1726,55 +1726,7 @@ class ChatService:
                 )
 
                 # -------------------------------------------------------------
-                # 2. Middlewares — framework-supplied first, then caller
-                # extras. Background-tool completions deliver their results
-                # via ``message_bus.inbox_push + enqueue_wakeup``, so the
-                # dispatcher (any process) wakes an idle session — no
-                # in-process retrigger plumbing is needed here.
-                # -------------------------------------------------------------
-                inbox = InboxMiddleware(self._message_bus)
-                middlewares: list = [
-                    inbox,
-                    StateChangeMiddleware(
-                        message_bus=self._message_bus,
-                        session_id=session_id,
-                    ),
-                ]
-                if self._tool_offload_timeout_secs is not None:
-                    middlewares.append(
-                        ToolOffloadMiddleware(
-                            bg_manager=self._background_task_manager,
-                            message_bus=self._message_bus,
-                            user_id=user_id,
-                            agent_id=agent_id,
-                            timeout_secs=self._tool_offload_timeout_secs,
-                            storage=self._storage,
-                            session_generation=session_record.generation,
-                        ),
-                    )
-                # Equip the member middleware for loop control
-                if isinstance(team_ctx, _WorkerContext):
-                    middlewares.append(
-                        TeamMemberLoopMiddleware(
-                            leader_name=team_ctx.leader_name,
-                        ),
-                    )
-
-                # Only a turn the run asked for must end in a submission;
-                # a person chatting in the same session must not.
-                if sop_dispatch is not None:
-                    middlewares.append(SOPStepSubmitMiddleware())
-
-                if self._extra_agent_middlewares is not None:
-                    factory_args: tuple = (user_id, agent_id, session_id)
-                    if self._middlewares_take_workspace:
-                        factory_args += (workspace,)
-                    middlewares.extend(
-                        await self._extra_agent_middlewares(*factory_args),
-                    )
-
-                # -------------------------------------------------------------
-                # 2b. Bind speech to this reply, including parked resumes.
+                # 2. Bind models and speech, including parked resumes.
                 # -------------------------------------------------------------
                 config = session_record.config
                 session_oauth = (
@@ -1883,10 +1835,56 @@ class ChatService:
                         session_id,
                         None,
                     )
-                else:
+
+                # Framework middlewares precede caller-supplied extras.
+                inbox = InboxMiddleware(self._message_bus)
+                middlewares: list = [
+                    inbox,
+                    StateChangeMiddleware(
+                        message_bus=self._message_bus,
+                        session_id=session_id,
+                    ),
+                ]
+                if not oauth_turn:
                     middlewares.insert(
                         0,
                         SteeringMiddleware(self._message_bus),
+                    )
+                # Background completions wake the session without user input.
+                if (
+                    not oauth_turn
+                    and self._tool_offload_timeout_secs is not None
+                ):
+                    middlewares.append(
+                        ToolOffloadMiddleware(
+                            bg_manager=self._background_task_manager,
+                            message_bus=self._message_bus,
+                            user_id=user_id,
+                            agent_id=agent_id,
+                            timeout_secs=self._tool_offload_timeout_secs,
+                            storage=self._storage,
+                            session_generation=session_record.generation,
+                        ),
+                    )
+                # Equip the member middleware for loop control
+                if isinstance(team_ctx, _WorkerContext):
+                    middlewares.append(
+                        TeamMemberLoopMiddleware(
+                            leader_name=team_ctx.leader_name,
+                        ),
+                    )
+
+                # Only a turn the run asked for must end in a submission;
+                # a person chatting in the same session must not.
+                if sop_dispatch is not None:
+                    middlewares.append(SOPStepSubmitMiddleware())
+
+                if self._extra_agent_middlewares is not None:
+                    factory_args: tuple = (user_id, agent_id, session_id)
+                    if self._middlewares_take_workspace:
+                        factory_args += (workspace,)
+                    middlewares.extend(
+                        await self._extra_agent_middlewares(*factory_args),
                     )
 
                 async def create_tts(
@@ -2295,6 +2293,9 @@ class ChatService:
                                     # Inbox replies may borrow the active LLM
                                     # when no ordinary model is configured.
                                     metadata = reply_msg.metadata
+                                    if oauth_turn:
+                                        event.metadata["steerable"] = False
+                                        metadata["steerable"] = False
                                     if (
                                         pipeline_reply
                                         or oauth_turn
@@ -2452,6 +2453,9 @@ class ChatService:
                                         session_id=session_id,
                                         reply_id=continuation_reply_id,
                                         name=agent_record.data.name,
+                                        metadata={"steerable": False}
+                                        if oauth_turn
+                                        else {},
                                     )
                                     checkpoint_cursor = (
                                         await publish_session_event(

@@ -9,35 +9,14 @@ from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import AsyncIterator, TYPE_CHECKING
 
-from fastapi import HTTPException
-
-from .._oauth import OAUTH, OpenAIOAuthConfig
+from .._oauth import OAUTH, OpenAIOAuthConfig, failure
 from ..storage import StorageBase
 from ...credential import OpenAIOAuthCredential
-from ...message import Msg
 from ...credential._openai_oauth._credential import _runtime
 
 if TYPE_CHECKING:
     from ...credential._openai_oauth._auth import Authorization
     from ...credential._openai_oauth._session import PendingLogin
-
-
-def failure(code: str, status: int = 409) -> HTTPException:
-    """Expose stable codes without reflecting input or provider messages."""
-    return HTTPException(
-        status,
-        detail={"code": code, "message": code.replace("_", " ")},
-    )
-
-
-def check_oauth_input(inputs: Msg | list[Msg]) -> None:
-    """Only accept user-authored text for a new subscription turn."""
-    messages = inputs if isinstance(inputs, list) else [inputs]
-    for msg in messages:
-        if msg.role != "user" or any(
-            block.type != "text" for block in msg.get_content_blocks()
-        ):
-            raise failure("oauth_text_only", 422)
 
 
 @dataclass(repr=False)

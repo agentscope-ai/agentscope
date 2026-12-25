@@ -15,6 +15,8 @@ export interface ChatQueueItem {
 	created_at: string;
 	/** One message or an ordered message group executed as one turn. */
 	input: Msg | Msg[];
+	/** Whether this turn can be injected into a running reply. */
+	steerable: boolean;
 	/** Current deferred-send or steering lifecycle state. */
 	state: 'queued' | 'steering' | 'failed';
 	/** Visible preparation failure for a failed steering attempt. */
