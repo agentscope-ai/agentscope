@@ -144,6 +144,44 @@ notifications are not supported.
 `compress_context()` is intentionally a no-op: the remote server, not the
 local adapter, owns and compresses its conversation context.
 
+### Send a local image to the example server
+
+Start the server with a vision-capable model such as `qwen3.5-plus`.
+
+```bash
+python server.py --model qwen3.5-plus
+```
+
+Inside the `async with A2AAgent(card) as agent` block above, send a prompt
+and a PNG as two blocks in the same `UserMsg`.
+
+```python
+import base64
+from pathlib import Path
+
+from agentscope.message import Base64Source, DataBlock, TextBlock, UserMsg
+
+path = Path("sample.png")
+image = DataBlock(
+    name=path.name,
+    source=Base64Source(
+        data=base64.b64encode(path.read_bytes()).decode("ascii"),
+        media_type="image/png",
+    ),
+)
+reply = await agent.reply(
+    UserMsg(
+        name="user",
+        content=[TextBlock(text="Describe this image."), image],
+    ),
+)
+print(reply.get_text_content())
+```
+
+The client sends the image as an A2A raw Part. The example server reads
+inline PNG and JPEG Parts and passes them to the selected model along with
+the text. For a JPEG, set `media_type="image/jpeg"` and use a `.jpg` file.
+
 ## Local E2E test
 
 ```bash
