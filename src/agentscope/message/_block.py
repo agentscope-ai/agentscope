@@ -15,12 +15,19 @@ class TextBlock(BaseModel):
     """The type of the text block, which is always 'text'."""
     text: str
     """The text content of the block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Join to the previous text without inserting a separator."""
     id: str = Field(default_factory=_generate_id)
     """The unique identifier of the block."""
     created_at: str = Field(default_factory=_generate_timestamp)
     """The creation time of the block"""
     finished_at: str | None = None
     """The finished time of the block"""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat text blocks from older pickles as independent blocks."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
 
 
 class ThinkingBlock(BaseModel):
@@ -128,6 +135,15 @@ class HintBlock(BaseModel):
     """The sender or origin of this hint. For team messages this is the
     sender's display name (e.g. ``"alice"``); for system notifications
     it may be ``"system"`` or ``None``."""
+    source_role: Literal["user", "assistant", "system"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Original message role, set by a trusted steering input adapter.
+
+    A source label or hint text alone must not establish this provenance.
+    Hints from tools, retrieval, and team inboxes leave this unset.
+    """
     created_at: str = Field(default_factory=_generate_timestamp)
     """The creation time of the block"""
     finished_at: str | None = Field(default_factory=_generate_timestamp)

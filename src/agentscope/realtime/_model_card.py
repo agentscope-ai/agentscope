@@ -66,8 +66,13 @@ class RealtimeModelCard(BaseModel):
     )
     supports_extended_thinking: bool = Field(
         default=False,
-        description="Whether the model uses background thinking with "
+        description="Whether the model supports background thinking with "
         "non-blocking tools and interaction-status completion.",
+    )
+    uses_unified_live: bool = Field(
+        default=False,
+        description="Whether Gemini Live uses one v1beta endpoint for "
+        "fast turns and optional background thinking.",
     )
     interaction_mode: Literal["turn_based", "full_duplex"] = Field(
         default="turn_based",
@@ -116,9 +121,8 @@ class RealtimeModelCard(BaseModel):
         with open(yaml_path, "r", encoding="utf-8") as fh:
             config = yaml.safe_load(fh)
 
-        properties = copy.deepcopy(
-            parameter_class.model_json_schema().get("properties", {}),
-        )
+        base_schema = parameter_class.model_json_schema()
+        properties = copy.deepcopy(base_schema.get("properties", {}))
         overrides = config.pop("parameter_overrides", {}) or {}
         for param, override in overrides.items():
             if override is None or override.get("hidden"):
@@ -126,9 +130,20 @@ class RealtimeModelCard(BaseModel):
             elif param in properties:
                 properties[param] = {**properties[param], **override}
 
+        # Drop null deletion markers after applying them to the schema.
+        overrides = {
+            name: override
+            for name, override in overrides.items()
+            if override is not None
+        }
+
+        final_schema = {"type": "object", "properties": properties}
+        if base_schema.get("additionalProperties") is False:
+            final_schema["additionalProperties"] = False
+
         return cls(
             **config,
-            parameter_schema={"type": "object", "properties": properties},
+            parameter_schema=final_schema,
             parameter_overrides=overrides,
         )
 

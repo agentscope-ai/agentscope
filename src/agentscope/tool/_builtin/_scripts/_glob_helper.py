@@ -120,6 +120,10 @@ def _match_parts(
                             )
             except (PermissionError, OSError):
                 pass
+    elif part == "..":
+        # Let the filesystem resolve symlinks before '..', including at root.
+        parent = os.path.join(current_dir, os.pardir)
+        _match_parts(parts, part_index + 1, parent, results)
     else:
         regex = _glob_part_to_regex(part)
         try:
@@ -128,7 +132,11 @@ def _match_parts(
                     if regex.match(entry.name):
                         full_path = entry.path
                         if is_last:
-                            if entry.is_file(follow_symlinks=False):
+                            try:
+                                is_match = entry.is_file()
+                            except OSError:
+                                is_match = False
+                            if is_match:
                                 results.append(full_path)
                         elif entry.is_dir(follow_symlinks=False):
                             _match_parts(
@@ -146,9 +154,13 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
 
     Splits *pattern* on path separators (``/`` or ``\\``) and
     delegates to :func:`_match_parts` for recursive directory
-    traversal, ignoring standalone current-directory (``.``) segments.
+    traversal, ignoring standalone current-directory (``.``) segments
+    and resolving ``..`` segments to the parent directory.
     Supports ``*`` (any characters within a segment),
     ``?`` (single character), and ``**`` (zero or more directories).
+    Absolute patterns start at the filesystem or drive root. The
+    filesystem resolves directory links in the literal prefix, but
+    wildcard traversal does not follow directory links.
 
     Args:
         pattern: Glob pattern such as ``"**/*.py"`` or
@@ -156,18 +168,34 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
         base_dir: Absolute path of the directory to search from.
 
     Returns:
-        A list of absolute file paths that match *pattern*.  Each
-        path appears once: overlapping ``**`` segments can visit the
-        same file repeatedly, and the first discovery is kept.  The
-        list is unsorted; callers should sort as needed (e.g. by
-        modification time).
+        A list of unique absolute file paths that match *pattern*.
+        When overlapping ``**`` segments match a path more than once,
+        its first occurrence is kept.  Callers can sort the paths as
+        needed (e.g. by modification time).
     """
-    results: list[str] = []
+    absolute = os.path.isabs(pattern)
+    if absolute:
+        drive, pattern = os.path.splitdrive(pattern)
+        base_dir = drive + os.sep
     parts = [p for p in re.split(r"[\\/]+", pattern) if p and p != "."]
-    _match_parts(parts, 0, base_dir, results)
-    # Do not only collapse adjacent ``**`` segments.  Non-adjacent
-    # overlap such as ``**/subdir/**`` can reach one path twice too.
-    # First-discovery order is preserved for the later mtime sort.
+    # Consecutive ``**`` segments match the same directories as one,
+    # but recursing through each of them reports files repeatedly.
+    parts = [
+        part
+        for index, part in enumerate(parts)
+        if part != "**" or index == 0 or parts[index - 1] != "**"
+    ]
+    start = 0
+    if absolute:
+        for part in parts[:-1]:
+            if "*" in part or "?" in part:
+                break
+            base_dir = os.path.join(base_dir, part)
+            start += 1
+
+    results: list[str] = []
+    _match_parts(parts, start, base_dir, results)
+    # Non-adjacent globstars can still overlap, e.g. ``**/subdir/**``.
     return list(dict.fromkeys(results))
 
 

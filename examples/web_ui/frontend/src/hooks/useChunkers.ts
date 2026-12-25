@@ -10,6 +10,7 @@ import type { ChunkerInfo } from '@/api';
  */
 export function useChunkers() {
 	const [chunkers, setChunkers] = useState<ChunkerInfo[]>([]);
+	const [updatesEnabled, setUpdatesEnabled] = useState(false);
 	const [loading, setLoading] = useState(false);
 
 	const refetch = useCallback(async () => {
@@ -17,7 +18,9 @@ export function useChunkers() {
 		try {
 			const res = await knowledgeBaseApi.listChunkers();
 			setChunkers(res.chunkers);
+			setUpdatesEnabled(res.chunker_updates_enabled === true);
 		} catch {
+			setUpdatesEnabled(false);
 			// Graceful fallback — if the endpoint is unavailable
 			// (older backend), the dialog works without chunker
 			// selection.
@@ -30,5 +33,5 @@ export function useChunkers() {
 		refetch();
 	}, [refetch]);
 
-	return { chunkers, loading, refetch };
+	return { chunkers, updatesEnabled, loading, refetch };
 }
