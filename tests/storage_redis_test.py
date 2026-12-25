@@ -48,6 +48,28 @@ from agentscope.sop import SOPPhase, SOPRunState, SOPStepRunState
 from agentscope.state import AgentState
 
 
+class PausedLindexRedis(fakeredis.aioredis.FakeRedis):
+    """FakeRedis that can hold one ``LINDEX 1`` call open.
+
+    Used to interleave a second delete with an in-flight one, at the
+    position the old ``delete_message`` resolved before removing.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(decode_responses=True)
+        self.pause_at_index_one = False
+        self.index_lookup_started = asyncio.Event()
+        self.continue_index_lookup = asyncio.Event()
+
+    async def lindex(self, name: str, index: int) -> Any:
+        """Pause on index 1 while armed, then delegate."""
+        if self.pause_at_index_one and index == 1:
+            self.pause_at_index_one = False
+            self.index_lookup_started.set()
+            await self.continue_index_lookup.wait()
+        return await super().lindex(name, index)
+
+
 def make_storage() -> RedisStorage:
     """Create a RedisStorage instance backed by fakeredis."""
     storage = RedisStorage.__new__(RedisStorage)
@@ -849,6 +871,58 @@ class TestMessage(IsolatedAsyncioTestCase):
         # Should still return results (offset is ignored, latest page).
         self.assertFalse(has_more)
         self.assertEqual(len(messages), 1)
+
+
+class TestDeleteMessageConcurrency(IsolatedAsyncioTestCase):
+    """Concurrent deletes preserve the message list and its ID set."""
+
+    async def test_delete_message_interleaved_with_another_delete(
+        self,
+    ) -> None:
+        """A concurrent delete must not make this one remove the wrong
+        message.
+
+        The positional lookup and the removal used to be separate round
+        trips, so a second delete landing between them shifted every later
+        position and this call removed a message it never resolved.
+        """
+        first = UserMsg(name="alice", content="a")
+        second = UserMsg(name="alice", content="b")
+        third = UserMsg(name="alice", content="c")
+
+        storage = make_storage()
+        self.addAsyncCleanup(storage._client.aclose)
+        redis = PausedLindexRedis()
+        self.addAsyncCleanup(redis.aclose)
+        storage._client = redis
+        for msg in (first, second, third):
+            await storage.upsert_message("u1", "s1", msg)
+
+        redis.pause_at_index_one = True
+        deleting_second = asyncio.create_task(
+            storage.delete_message("u1", "s1", second.id),
+        )
+        try:
+            await asyncio.wait_for(
+                redis.index_lookup_started.wait(),
+                timeout=1,
+            )
+        except asyncio.TimeoutError:
+            # No positional lookup to interleave with: already atomic.
+            pass
+        deleted_first = await storage.delete_message("u1", "s1", first.id)
+        redis.continue_index_lookup.set()
+        deleted_second = await asyncio.wait_for(deleting_second, timeout=5)
+
+        messages = await storage.list_messages("u1", "s1")
+        indexed_ids = await redis.smembers(
+            storage._message_index_key("u1", "s1"),
+        )
+
+        self.assertEqual(
+            (deleted_first, deleted_second, messages, indexed_ids),
+            (True, True, ([third], False), {third.id}),
+        )
 
 
 def make_schedule_record(user_id: str, agent_id: str) -> ScheduleRecord:
