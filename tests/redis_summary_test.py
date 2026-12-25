@@ -118,7 +118,8 @@ class RedisSummaryTest(IsolatedAsyncioTestCase):
         await memory.get_client().expire(key, 1)
         await memory.size()
         self.assertGreater(await memory.get_client().ttl(key), 20)
-        await memory.get_client().expire(key, 0)
+        # Expire in the past even if fakeredis sees the same clock tick.
+        await memory.get_client().expire(key, -1)
         self.assertEqual(await memory.get_memory(), [])
 
     async def test_nonpositive_ttl_does_not_leave_local_summary(self) -> None:
@@ -149,7 +150,7 @@ class RedisSummaryTest(IsolatedAsyncioTestCase):
                 else:
                     client = writer.get_client()
                     (key,) = await client.keys("*:expire:summary")
-                    await client.expire(key, 0)
+                    await client.expire(key, -1)
 
                 await writer.add(Msg("user", "new", "user"))
                 messages = await reader.get_memory()
