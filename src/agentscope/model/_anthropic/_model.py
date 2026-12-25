@@ -21,7 +21,7 @@ from ...exception import (
 )
 from ...formatter import FormatterBase, AnthropicChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
-from ...tool import ToolChoice
+from ...types._tool_choice import ToolChoice
 
 if TYPE_CHECKING:
     from anthropic.types.message import Message

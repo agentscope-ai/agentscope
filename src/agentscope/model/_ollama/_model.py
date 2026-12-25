@@ -16,7 +16,7 @@ from ...credential import OllamaCredential
 from ...exception import ModelGenerationError
 from ...formatter import FormatterBase, OllamaChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
-from ...tool import ToolChoice
+from ...types._tool_choice import ToolChoice
 from ..._logging import logger
 
 if TYPE_CHECKING:
