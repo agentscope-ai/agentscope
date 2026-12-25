@@ -101,7 +101,11 @@ class _FakeStorage:
         state = AgentState(context=context)
         if context:
             state.reply_id = context[0].id
-        return SimpleNamespace(state=state, generation="current")
+        return SimpleNamespace(
+            state=state,
+            generation="current",
+            config=SimpleNamespace(chat_model_config=None),
+        )
 
     async def get_agent(self, _user_id: str, _agent_id: str) -> object:
         """Return the agent name used by canonical HITL detection."""

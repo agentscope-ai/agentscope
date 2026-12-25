@@ -68,6 +68,7 @@ interface TextInputProps {
 	 * When empty array [] → attachment button is disabled (model accepts no files).
 	 */
 	allowedInputTypes?: string[];
+	textOnly?: boolean;
 	/**
 	 * Called immediately when a file is selected (at attach time, NOT at send time).
 	 * Should resolve to a ContentBlock to include in the message, or null to skip the file.
@@ -155,6 +156,7 @@ export const TextInput = forwardRef<TextInputRef, TextInputProps>(
 			autoComplete,
 			disabled = false,
 			className,
+			textOnly,
 			allowedInputTypes,
 			fileProcessor,
 			phase = 'idle',
@@ -397,6 +399,10 @@ export const TextInput = forwardRef<TextInputRef, TextInputProps>(
 			)
 				return;
 
+			if (textOnly && files.length) {
+				toast.error(t('oauth.textOnly'));
+				return;
+			}
 			const blocks: ContentBlock[] = [];
 
 			// Add text block
@@ -477,7 +483,7 @@ export const TextInput = forwardRef<TextInputRef, TextInputProps>(
 					onClick: onInterrupt,
 				};
 			}
-			if (hasContent || hasProcessing || submitting) {
+			if (textOnly || hasContent || hasProcessing || submitting) {
 				return {
 					icon: submitting ? Loader2 : ArrowUp,
 					tooltip:
@@ -703,60 +709,64 @@ export const TextInput = forwardRef<TextInputRef, TextInputProps>(
 							className="flex shrink-0 items-center gap-2"
 							style={{ height: `${COLLAPSED_HEIGHT_PX}px` }}
 						>
-							{/* Attachment button */}
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<Button
-										type="button"
-										variant="ghost"
-										size="icon-lg"
-										onClick={() => fileInputRef.current?.click()}
-										disabled={attachDisabled}
-										className="shrink-0 rounded-full"
-									>
-										<Paperclip className="size-4" />
-									</Button>
-								</TooltipTrigger>
-								<TooltipContent>
-									{attachDisabled && allowedInputTypes?.length === 0
-										? t('textInput.attachNotSupported')
-										: t('textInput.attach')}
-								</TooltipContent>
-							</Tooltip>
+							{!textOnly && (
+								<>
+									{/* Attachment button */}
+									<Tooltip>
+										<TooltipTrigger asChild>
+											<Button
+												type="button"
+												variant="ghost"
+												size="icon-lg"
+												onClick={() => fileInputRef.current?.click()}
+												disabled={attachDisabled}
+												className="shrink-0 rounded-full"
+											>
+												<Paperclip className="size-4" />
+											</Button>
+										</TooltipTrigger>
+										<TooltipContent>
+											{attachDisabled && allowedInputTypes?.length === 0
+												? t('textInput.attachNotSupported')
+												: t('textInput.attach')}
+										</TooltipContent>
+									</Tooltip>
 
-							{/* Speech-to-text recording */}
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<span
-										className="inline-flex shrink-0"
-										tabIndex={speechInputDisabled ? 0 : undefined}
-									>
-										<Button
-											type="button"
-											aria-label={speechInputTooltip}
-											variant="ghost"
-											size="icon-lg"
-											onClick={speechRecorder.toggle}
-											disabled={speechInputDisabled}
-											className={cn(
-												'relative shrink-0 rounded-full transition-colors',
-												speechRecorder.state === 'recording' &&
-													'bg-destructive/10 text-destructive hover:bg-destructive/15 hover:text-destructive',
-											)}
-										>
-											{speechRecorder.state === 'requesting' ||
-											speechRecorder.state === 'transcribing' ? (
-												<Loader2 className="size-4 animate-spin" />
-											) : speechRecorder.state === 'recording' ? (
-												<MicOff className="size-4" />
-											) : (
-												<Mic className="size-4" />
-											)}
-										</Button>
-									</span>
-								</TooltipTrigger>
-								<TooltipContent>{speechInputTooltip}</TooltipContent>
-							</Tooltip>
+									{/* Speech-to-text recording */}
+									<Tooltip>
+										<TooltipTrigger asChild>
+											<span
+												className="inline-flex shrink-0"
+												tabIndex={speechInputDisabled ? 0 : undefined}
+											>
+												<Button
+													type="button"
+													aria-label={speechInputTooltip}
+													variant="ghost"
+													size="icon-lg"
+													onClick={speechRecorder.toggle}
+													disabled={speechInputDisabled}
+													className={cn(
+														'relative shrink-0 rounded-full transition-colors',
+														speechRecorder.state === 'recording' &&
+															'bg-destructive/10 text-destructive hover:bg-destructive/15 hover:text-destructive',
+													)}
+												>
+													{speechRecorder.state === 'requesting' ||
+													speechRecorder.state === 'transcribing' ? (
+														<Loader2 className="size-4 animate-spin" />
+													) : speechRecorder.state === 'recording' ? (
+														<MicOff className="size-4" />
+													) : (
+														<Mic className="size-4" />
+													)}
+												</Button>
+											</span>
+										</TooltipTrigger>
+										<TooltipContent>{speechInputTooltip}</TooltipContent>
+									</Tooltip>
+								</>
+							)}
 
 							<Tooltip>
 								<TooltipTrigger asChild>

@@ -4,6 +4,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from .._service._oauth import OAUTH, failure
 from ..access import ResourceKind
 from .._manager import SchedulerManager
 from ..deps import (
@@ -105,11 +106,15 @@ async def create_schedule(
     # credential here surfaces the error at creation time rather than
     # silently at the first (possibly much later) scheduled run.
     await access.resolve_agent(user_id, body.agent_id)
-    await access.get_resource(
+    credential = await access.get_resource(
         user_id,
         ResourceKind.CREDENTIAL,
         body.chat_model_config.credential_id,
     )
+    if body.chat_model_config.type == OAUTH or (
+        credential is not None and credential.data.get("type") == OAUTH
+    ):
+        raise failure("oauth_requires_interactive_chat", 422)
 
     record = ScheduleRecord(
         user_id=user_id,

@@ -733,6 +733,17 @@ class ChatInputQueue:
                     ),
                     **(
                         {
+                            "oauth_chat_config": (
+                                ChatModelSnapshot.model_validate(
+                                    payload["oauth_chat_config"],
+                                )
+                            ),
+                        }
+                        if payload.get("oauth_chat_config") is not None
+                        else {}
+                    ),
+                    **(
+                        {
                             "pipeline_chat_config": (
                                 ChatModelSnapshot.model_validate(
                                     payload["pipeline_chat_config"],

@@ -9,6 +9,7 @@ covered whether or not they are installed."""
 from typing import Iterator
 
 from ._base import DeveloperOrientedException
+from ._model import ModelGenerationError
 from ..types import ErrorType, ErrorInfo
 
 
@@ -115,6 +116,18 @@ def _is_network_error(e: BaseException) -> bool:
 def _classify_type(e: Exception) -> ErrorType:
     """Map an exception to an :class:`ErrorType` without importing any
     provider SDK."""
+    for exc in _causes(e):
+        if isinstance(exc, ModelGenerationError) and exc.provider == "openai":
+            if exc.reason in (
+                "subscription_sharing_usage_limit_exceeded",
+                "http_429",
+                "rate_limit_exceeded",
+            ):
+                return ErrorType.RATE_LIMIT
+            if exc.reason in ("oauth_session_PermissionError", "http_401"):
+                return ErrorType.AUTHENTICATION
+            if exc.reason == "http_503":
+                return ErrorType.UPSTREAM
     status = _extract_status(e)
     if status is not None:
         if status in _STATUS_MAP:

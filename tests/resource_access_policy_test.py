@@ -309,6 +309,26 @@ class ResourceAccessServiceTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_oauth_is_owner_only(self) -> None:
+        """A policy grant cannot share a ChatGPT subscription."""
+        kind = ResourceKind.CREDENTIAL
+        cid = "credential-1"
+        row = await self.storage.get_credential("owner", cid)
+        assert row is not None
+        row.data = {"type": "openai_oauth_credential", "profile": "app_test"}
+        views = await self.service.list_resource("viewer", kind)
+        self.assertEqual([view.id for view in views], ["credential-own"])
+        for action in (
+            self.service.get_resource,
+            self.service.resolve_for_edit,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await action("viewer", kind, cid)
+            self.assertEqual(raised.exception.status_code, 404)
+        with self.assertRaises(HTTPException) as raised:
+            await self.service.resolve_credential("viewer", cid)
+        self.assertEqual(raised.exception.status_code, 404)
+
     async def test_resolve_shared_credential_returns_raw(self) -> None:
         """Runtime resolution should return the unmasked record."""
         record = await self.service.resolve_credential(

@@ -31,6 +31,7 @@ import type {
 	UpdateSessionRequest,
 } from '@/api';
 import { asrApi, sessionApi } from '@/api';
+import { oauthType, useOAuthStatus } from '@/api/oauth';
 import MCPSvg from '@/assets/images/mcp.svg?react';
 import { ChatContent } from '@/components/chat/ChatContent.tsx';
 import { SubagentHitlCard } from '@/components/chat/SubagentHitlCard';
@@ -227,6 +228,10 @@ export function ChatViewport({
 	const { groups: asrGroups, loading: asrModelsLoading } = useAvailableASRModels();
 
 	const [selectedModel, setSelectedModel] = useState<ChatModelConfig | null>(null);
+	const usingOAuth = selectedModel?.type === oauthType;
+	const connection = useOAuthStatus(usingOAuth ? selectedModel.credential_id : undefined);
+	const oauthBlocked =
+		usingOAuth && (connection.isError || connection.data?.connection !== 'connected');
 	const [selectedFallbackModel, setSelectedFallbackModel] = useState<ChatModelConfig | null>(
 		null,
 	);
@@ -880,8 +885,8 @@ export function ChatViewport({
 	 * @returns The first available `ChatModelConfig`, or `null` when
 	 *   no credentials / models are configured.
 	 */
-	const getFirstAvailableModel = (): ChatModelConfig | null => {
-		const firstType = Object.keys(groups)[0];
+	const getFirstAvailableModel = useCallback((): ChatModelConfig | null => {
+		const firstType = Object.keys(groups).find((type) => type !== oauthType);
 		if (!firstType) return null;
 		const items = groups[firstType];
 		if (!items || items.length === 0) return null;
@@ -895,7 +900,7 @@ export function ChatViewport({
 			model_class: firstModel.model_class,
 			parameters: {},
 		};
-	};
+	}, [groups]);
 
 	// Seed tasks once. Mid-run refreshes must not roll back live task updates.
 	const seededSessionRef = useRef<string | null>(null);
@@ -955,7 +960,7 @@ export function ChatViewport({
 		setSelectedASRModel(view.session.config.asr_model_config ?? null);
 		setSelectedRealtimeModel(view.session.config.realtime_model_config ?? null);
 		setSelectedKnowledgeConfig(view.session.config.knowledge_config ?? null);
-	}, [view, groups, sessionId, agentId]);
+	}, [view, getFirstAvailableModel, sessionId, agentId, refetchSessions]);
 
 	/**
 	 * Persist a model change to the session and refetch so the local
@@ -966,6 +971,28 @@ export function ChatViewport({
 	 */
 	const handleLlmChange = async (config: ChatModelConfig | null) => {
 		if (!config) return;
+		if (config.type === oauthType) {
+			if (
+				(selectedFallbackModel ||
+					selectedTTSModel ||
+					Object.keys(selectedModel?.parameters ?? {}).length) &&
+				!window.confirm(t('oauth.reset'))
+			)
+				return;
+			await patchConfig(
+				{
+					chat_model_config: config,
+					fallback_chat_model_config: null,
+					tts_model_config: null,
+				},
+				() => {
+					setSelectedModel(config);
+					setSelectedFallbackModel(null);
+					setSelectedTTSModel(null);
+				},
+			);
+			return;
+		}
 		await patchConfig({ chat_model_config: config }, () => setSelectedModel(config));
 	};
 
@@ -1119,59 +1146,73 @@ export function ChatViewport({
 											: 'flex shrink-0 flex-row gap-x-1'
 									}
 								>
-									<Select
-										value={voiceMode}
-										onValueChange={(value) =>
-											setVoiceMode(value as 'realtime' | 'pipeline')
-										}
-										disabled={voiceBusy}
-									>
-										<SelectTrigger
-											size="sm"
-											aria-label={t('pipelineVoice.mode')}
-											className="max-w-full"
-										>
-											<SelectValue />
-										</SelectTrigger>
-										<SelectContent>
-											<SelectItem value="realtime">
-												{t('pipelineVoice.realtime')}
-											</SelectItem>
-											<SelectItem value="pipeline">
-												{t('pipelineVoice.pipeline')}
-											</SelectItem>
-										</SelectContent>
-									</Select>
-									{voiceMode === 'pipeline' && (
-										<PipelineVoiceSettings
-											config={pipelineConfig}
-											chatModel={selectedModel}
-											onChange={(patch) => void handlePipelineChange(patch)}
-											disabled={configPending || voiceBusy}
-										/>
-									)}
-									{voiceMode === 'realtime' && (
+									{!usingOAuth && (
 										<>
-											<RealtimeModelSelect
-												value={selectedRealtimeModel}
-												onChange={handleRealtimeModelChange}
-												onAddCredential={() => setCredentialOpen(true)}
-												disabled={configPending || voiceBusy}
-												className="text-muted-foreground hover:text-foreground"
-											/>
-											<ModelParametersPopover
-												selectedModel={selectedRealtimeModel}
-												modelCard={selectedRealtimeModelCard}
-												onChange={handleRealtimeParametersChange}
-												idPrefix="realtime"
-												triggerLabel={t('realtime.parameters')}
-												disabled={configPending || voiceBusy}
-												hideArrayParameters
-												excludedEnumValues={REALTIME_EXCLUDED_ENUM_VALUES}
-											/>
+											<Select
+												value={voiceMode}
+												onValueChange={(value) =>
+													setVoiceMode(value as 'realtime' | 'pipeline')
+												}
+												disabled={voiceBusy}
+											>
+												<SelectTrigger
+													size="sm"
+													aria-label={t('pipelineVoice.mode')}
+													className="max-w-full"
+												>
+													<SelectValue />
+												</SelectTrigger>
+												<SelectContent>
+													<SelectItem value="realtime">
+														{t('pipelineVoice.realtime')}
+													</SelectItem>
+													<SelectItem value="pipeline">
+														{t('pipelineVoice.pipeline')}
+													</SelectItem>
+												</SelectContent>
+											</Select>
+											{voiceMode === 'pipeline' && (
+												<PipelineVoiceSettings
+													config={pipelineConfig}
+													chatModel={selectedModel}
+													onChange={(patch) =>
+														void handlePipelineChange(patch)
+													}
+													disabled={configPending || voiceBusy}
+												/>
+											)}
+											{voiceMode === 'realtime' && (
+												<>
+													<RealtimeModelSelect
+														value={selectedRealtimeModel}
+														onChange={handleRealtimeModelChange}
+														onAddCredential={() =>
+															setCredentialOpen(true)
+														}
+														disabled={configPending || voiceBusy}
+														className="text-muted-foreground hover:text-foreground"
+													/>
+													<ModelParametersPopover
+														selectedModel={selectedRealtimeModel}
+														modelCard={selectedRealtimeModelCard}
+														onChange={handleRealtimeParametersChange}
+														idPrefix="realtime"
+														triggerLabel={t('realtime.parameters')}
+														disabled={configPending || voiceBusy}
+														hideArrayParameters
+														excludedEnumValues={
+															REALTIME_EXCLUDED_ENUM_VALUES
+														}
+													/>
+												</>
+											)}
 										</>
 									)}
 									<LlmSelect
+										allowOAuth={
+											view?.session.origin.type === 'user' &&
+											!view?.session.team_id
+										}
 										id="tour-llm-select"
 										variant="ghost"
 										className="max-w-full font-mono text-muted-foreground hover:text-foreground"
@@ -1180,18 +1221,34 @@ export function ChatViewport({
 										onAddCredential={() => setCredentialOpen(true)}
 										disabled={configPending || voiceBusy}
 									/>
-									<ModelParametersPopover
-										selectedModel={selectedModel}
-										modelCard={selectedModelCard}
-										onChange={handleParametersChange}
-										selectedFallbackModel={selectedFallbackModel}
-										onFallbackChange={handleFallbackChange}
-										selectedTTSModel={selectedTTSModel}
-										onTTSChange={handleTTSChange}
-										selectedASRModel={selectedASRModel}
-										onASRChange={handleASRChange}
-										disabled={configPending || voiceBusy}
-									/>
+									{usingOAuth && (
+										<a
+											className="shrink-0 text-xs underline"
+											href={
+												oauthBlocked
+													? '/credential'
+													: 'https://chatgpt.com/settings/usage'
+											}
+											target={oauthBlocked ? undefined : '_blank'}
+											rel="noreferrer"
+										>
+											{t(oauthBlocked ? 'oauth.reconnect' : 'oauth.manage')}
+										</a>
+									)}
+									{!usingOAuth && (
+										<ModelParametersPopover
+											selectedModel={selectedModel}
+											modelCard={selectedModelCard}
+											onChange={handleParametersChange}
+											selectedFallbackModel={selectedFallbackModel}
+											onFallbackChange={handleFallbackChange}
+											selectedTTSModel={selectedTTSModel}
+											onTTSChange={handleTTSChange}
+											selectedASRModel={selectedASRModel}
+											onASRChange={handleASRChange}
+											disabled={configPending || voiceBusy}
+										/>
+									)}
 									<PermissionModeSelect
 										id="tour-permission-mode"
 										variant={'ghost'}
@@ -1336,7 +1393,13 @@ export function ChatViewport({
 									queuedCount={queuedCount}
 									queuedItems={queuedItems}
 									queueReorderDisabled={queueReorderDisabled}
-									disabled={selectedModel === null || voiceBusy}
+									disabled={
+										selectedModel === null ||
+										configPending ||
+										voiceBusy ||
+										oauthBlocked
+									}
+									textOnly={usingOAuth}
 									onSend={send}
 									onBackToLatest={onBackToLatest}
 									onUserConfirm={onUserConfirm}
@@ -1381,12 +1444,13 @@ export function ChatViewport({
 										void realtimeVoice.toggle();
 									}}
 									voiceDisabled={
-										voiceMode === 'pipeline'
+										usingOAuth ||
+										(voiceMode === 'pipeline'
 											? !pipelineCanStart
 											: !selectedRealtimeModel ||
 												!agentId ||
 												!sessionId ||
-												(realtimeUsesSessionChat && !selectedModel)
+												(realtimeUsesSessionChat && !selectedModel))
 									}
 									asrInputTypes={selectedASRModelCard?.input_types ?? []}
 									onTranscribe={handleTranscribe}
@@ -1401,6 +1465,7 @@ export function ChatViewport({
 											: null
 									}
 									asrDisabled={
+										usingOAuth ||
 										asrModelsLoading ||
 										!selectedASRModel ||
 										!selectedASRModelCard ||
@@ -1450,6 +1515,7 @@ export function ChatViewport({
 											t.startsWith('application/vnd.openxmlformats'),
 									)}
 									fileProcessor={async (file) => {
+										if (usingOAuth) throw new Error(t('oauth.textOnly'));
 										const filePath = (file as File & { path?: string }).path;
 										if (filePath) {
 											return {

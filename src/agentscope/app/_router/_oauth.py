@@ -1,0 +1,192 @@
+# -*- coding: utf-8 -*-
+"""Dedicated session-bound ChatGPT routes. Do not echo submitted URLs."""
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from .._service._oauth import OAuthService, failure
+
+
+async def _private(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+router = APIRouter(
+    prefix="/openai-oauth",
+    dependencies=[Depends(_private)],
+)
+
+
+def _service(request: Request) -> OAuthService:
+    service = getattr(request.app.state, "oauth", None)
+    if service is None or not getattr(request.state, "oauth_session", None):
+        raise failure("oauth_disabled", 403)
+    return service
+
+
+Service = Annotated[OAuthService, Depends(_service)]
+
+
+class _Login(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str | None = Field(None, min_length=1, max_length=100)
+    credential_id: str | None = Field(None, min_length=1)
+
+
+class _Cancel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    attempt_id: str = Field(min_length=1)
+
+
+class _Callback(_Cancel):
+    callback_url: str
+
+
+@router.get("/capabilities")
+async def capabilities(request: Request) -> dict:
+    """Report deployment capabilities without opening any registration."""
+    service = getattr(request.app.state, "oauth", None)
+    return {"mode": service.config.mode if service else "disabled"}
+
+
+@router.post("/login", status_code=202)
+async def login(request: Request, body: _Login, service: Service) -> dict:
+    """Start a new connection or reconnect an owned credential."""
+    if bool(body.name) == bool(body.credential_id):
+        raise failure("invalid_login", 400)
+    return await service.start(
+        request.state.oauth_session,
+        body.name,
+        body.credential_id,
+    )
+
+
+@router.post("/{cid}/complete")
+async def complete(
+    cid: str,
+    request: Request,
+    response: Response,
+    service: Service,
+) -> dict:
+    """Bound input size and suppress FastAPI's raw validation input."""
+    if (
+        request.headers.get("content-type", "").split(";")[0]
+        != "application/json"
+    ):
+        raise failure("invalid_callback", 415)
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 16384:
+            raise failure("invalid_callback", 413)
+        data.extend(chunk)
+    try:
+        body = _Callback.model_validate_json(data)
+    except ValueError:
+        raise failure("invalid_callback", 400) from None
+    result = service.complete(
+        cid,
+        request.state.oauth_session,
+        body.attempt_id,
+        body.callback_url,
+    )
+    response.status_code = 202 if result["phase"] == "committing" else 200
+    return result
+
+
+@router.get("/{cid}/status")
+async def status(
+    cid: str,
+    request: Request,
+    service: Service,
+    attempt_id: str | None = None,
+) -> dict:
+    """Return only permission and connection state, never the profile."""
+    credential = await service.credential(cid)
+    item = service.attempt(cid, request.state.oauth_session, attempt_id)
+    # Snapshot before awaiting storage so a successful commit cannot be
+    # paired with a pre-commit read and end polling prematurely.
+    summary = item.summary() if item else None
+    try:
+        info = await credential.status()
+        connection = (
+            "disconnected"
+            if not info["signed_in"]
+            else "connected"
+            if info["plan_enabled"]
+            else "consent_required"
+        )
+    except Exception:
+        info = {}
+        connection = "unavailable"
+    return {
+        "credential_id": cid,
+        "connection": connection,
+        "account_hint": info.get("account_hint"),
+        "can_refresh": info.get("can_refresh", False),
+        "attempt": summary,
+    }
+
+
+@router.post("/{cid}/cancel")
+async def cancel(
+    cid: str,
+    request: Request,
+    body: _Cancel,
+    service: Service,
+) -> dict:
+    """Stop waiting without revoking a previous session."""
+    item = service.attempt(cid, request.state.oauth_session, body.attempt_id)
+    assert item is not None
+    await service.cancel(item)
+    return item.summary()
+
+
+@router.get("/{cid}/models")
+async def models(cid: str, service: Service) -> dict:
+    """Return only the account's visible models, in upstream order."""
+    async with service.use(cid) as credential:
+        try:
+            entries = await credential.fetch_models()
+        except PermissionError:
+            raise failure("login_required", 409) from None
+        except Exception:
+            raise failure("catalog_unavailable", 502) from None
+        return {
+            "models": [
+                {
+                    "name": item.name,
+                    "label": item.label,
+                    "model_class": "openai_response",
+                    "card": item.card,
+                }
+                for item in entries
+            ],
+        }
+
+
+@router.post("/{cid}/logout")
+async def logout(cid: str, service: Service) -> dict:
+    """Retain the registration even when remote revocation fails."""
+    async with service.use(cid, exclusive=True) as credential:
+        try:
+            confirmed = await credential.logout()
+        except Exception:
+            raise failure("storage_unavailable", 503) from None
+    return {"local_signed_out": True, "revocation_confirmed": confirmed}
+
+
+@router.delete("/{cid}", status_code=204)
+async def delete(cid: str, service: Service) -> None:
+    """Remove only disconnected records, after checking stored tokens."""
+    async with service.use(cid, exclusive=True) as credential:
+        try:
+            info = await credential.status()
+            if not info["signed_in"]:
+                # An uncertain refresh may still hold a renewable token.
+                await credential.logout()
+        except Exception:
+            raise failure("storage_unavailable", 503) from None
+        if info["signed_in"]:
+            raise failure("logout_required")
+        await service.storage.delete_credential(service.config.user_id, cid)

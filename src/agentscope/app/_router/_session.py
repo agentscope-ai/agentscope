@@ -54,6 +54,8 @@ from .._service import (
     validate_chat_model_config,
     validate_tts_model_config,
 )
+from .._service._model import check_oauth
+from .._service._oauth import OAUTH, failure
 from ..storage import (
     ASRModelConfig,
     PipelineVoiceConfig,
@@ -195,11 +197,15 @@ async def _ensure_credential_exists(
         return
     # ``get_resource`` raises 404 when the credential is neither owned
     # nor shared to the viewer — exactly the semantics we want.
-    await access.get_resource(
+    view = await access.get_resource(
         user_id,
         ResourceKind.CREDENTIAL,
         config.credential_id,
     )
+    if config.type == OAUTH or (
+        view is not None and view.data.get("type") == OAUTH
+    ):
+        raise failure("oauth_requires_interactive_chat", 422)
 
 
 async def _ensure_knowledge_bases_exist(
@@ -262,11 +268,16 @@ async def _validate_session_config(
     storage: StorageBase,
 ) -> None:
     """Validate the model and knowledge base references in a request."""
-    await validate_chat_model_config(
-        user_id,
-        body.chat_model_config,
-        access,
-    )
+    primary = body.chat_model_config
+    if primary and primary.type == OAUTH:
+        if not access.oauth or access.oauth.config.user_id != user_id:
+            raise failure("oauth_disabled", 403)
+        check_oauth(primary, body.fallback_chat_model_config)
+        if body.tts_model_config:
+            raise failure("oauth_text_only", 422)
+        await access.oauth.credential(primary.credential_id)
+    else:
+        await validate_chat_model_config(user_id, primary, access)
     await validate_chat_model_config(
         user_id,
         body.fallback_chat_model_config,
@@ -846,6 +857,14 @@ async def _apply_session_patch(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=exc.errors(),
         ) from exc
+
+    primary = updated_config.chat_model_config
+    if primary and primary.type == OAUTH:
+        if existing.origin.type != "user" or existing.team_id:
+            raise failure("oauth_requires_interactive_chat", 422)
+        if updated_config.tts_model_config:
+            raise failure("oauth_text_only", 422)
+        check_oauth(primary, updated_config.fallback_chat_model_config)
 
     saved = await storage.upsert_session(
         user_id=user_id,

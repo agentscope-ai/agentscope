@@ -1,7 +1,18 @@
 import { toast } from 'sonner';
 
-export const getBaseUrl = () => localStorage.getItem('server_url') ?? '';
-export const getUserId = () => localStorage.getItem('username') ?? '';
+export const gatewayMode = import.meta.env.VITE_AGENTSCOPE_GATEWAY === 'true';
+export const getBaseUrl = () =>
+	gatewayMode ? location.origin : (localStorage.getItem('server_url') ?? '');
+export const getUserId = () => (gatewayMode ? 'gateway' : (localStorage.getItem('username') ?? ''));
+
+export function csrfToken() {
+	return gatewayMode
+		? document.cookie
+				.split('; ')
+				.find((c) => c.startsWith('__Host-agentscope-csrf='))
+				?.split('=')[1]
+		: undefined;
+}
 
 /** Fixed destination and identity for work that outlives the current view. */
 export interface ApiScope {
@@ -52,6 +63,8 @@ export const TIMEOUT_STATUS = 408;
 
 function buildHeaders(hasJsonBody: boolean, userId?: string): Record<string, string> {
 	const headers: Record<string, string> = { 'X-User-ID': userId ?? getUserId() };
+	const csrf = csrfToken();
+	if (csrf) headers['X-AgentScope-CSRF'] = csrf;
 	if (hasJsonBody) headers['Content-Type'] = 'application/json';
 	return headers;
 }
@@ -92,7 +105,8 @@ async function streamRequest(path: string, options: RequestOptions = {}): Promis
 		userId,
 		timeoutMs,
 	} = options;
-	const url = new URL(path, baseUrl ?? getBaseUrl());
+	const url = new URL(path, gatewayMode ? location.origin : (baseUrl ?? getBaseUrl()));
+	if (gatewayMode && url.origin !== location.origin) throw new Error('Invalid API origin');
 	if (params) {
 		Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
 	}
@@ -110,6 +124,7 @@ async function streamRequest(path: string, options: RequestOptions = {}): Promis
 			method,
 			headers: buildHeaders(body !== undefined && !isFormData, userId),
 			body: isFormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
+			redirect: path.startsWith('/credential/openai-oauth/') ? 'error' : 'follow',
 			signal: combined,
 		});
 	} catch (e) {

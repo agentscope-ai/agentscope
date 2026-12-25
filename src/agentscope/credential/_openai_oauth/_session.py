@@ -1,13 +1,23 @@
 # -*- coding: utf-8 -*-
 """Thread-offloaded OAuth operations serialized by local registration."""
 import asyncio
+import secrets
+from dataclasses import dataclass
 from datetime import datetime
 import time
 from typing import Any
 
 import httpx
 
-from ._auth import DIRECT, ISSUER, RESOURCE, authorize, discover, verify
+from ._auth import (
+    Authorization,
+    DIRECT,
+    ISSUER,
+    RESOURCE,
+    authorize,
+    discover,
+    verify,
+)
 from ._storage import Storage, storage
 
 _EXPIRED = {
@@ -89,6 +99,8 @@ def _complete(
     issued: str,
     nonce: str,
     grant: dict[str, str],
+    *,
+    app_login: bool = False,
 ) -> None:
     with store.locked() as record:
         if record.get("revision") != revision:
@@ -99,7 +111,8 @@ def _complete(
         tokens = _exchange(store, record, grant)
         if not tokens["identity"]:
             raise PermissionError("The OAuth response lacks an ID token.")
-        subject = verify(tokens["identity"], issued, nonce)
+        options = {"display": tokens} if app_login else {}
+        subject = verify(tokens["identity"], issued, nonce, **options)
         if not subject or subject != record.get("subject", subject):
             raise PermissionError("Choose a separate OAuth profile.")
         record.update(subject=subject, tokens=tokens)
@@ -108,16 +121,61 @@ def _complete(
         store.save(record)
 
 
+@dataclass(repr=False)
+class PendingLogin:
+    """Hold only the registration and PKCE context, never stored tokens."""
+
+    store: Storage
+    revision: str | None
+    client: str | None
+    consent: bool
+
+    @classmethod
+    def start(cls, profile: str) -> "PendingLogin":
+        """Take a snapshot before waiting for the user's consent."""
+        store, record = _begin(profile)
+        tokens = record.get("tokens")
+        return cls(
+            store,
+            record.get("revision"),
+            record.get("client_id"),
+            bool(tokens and not _enabled(tokens)),
+        )
+
+    def manual(self) -> Authorization:
+        """The remote browser's port cannot be reserved on this host."""
+        port = 49152 + secrets.randbelow(16384)
+        return Authorization(
+            self.store.host,
+            self.client,
+            self.consent,
+            f"http://127.0.0.1:{port}/auth/callback",
+        )
+
+    async def wait(self) -> tuple[str, str, dict[str, str]]:
+        """Collect a grant from the local browser."""
+        return await authorize(self.store.host, self.client, self.consent)
+
+    async def commit(
+        self,
+        grant: tuple[str, str, dict[str, str]],
+        *,
+        app_login: bool = False,
+    ) -> None:
+        """Reject concurrent changes using the original revision."""
+        await asyncio.to_thread(
+            _complete,
+            self.store,
+            self.revision,
+            *grant,
+            app_login=app_login,
+        )
+
+
 async def login(profile: str) -> None:
     """Do not hold a lock during browser interaction."""
-    store, record = await asyncio.to_thread(_begin, profile)
-    tokens = record.get("tokens")
-    result = await authorize(
-        store.host,
-        record.get("client_id"),
-        bool(tokens and not _enabled(tokens)),
-    )
-    await asyncio.to_thread(_complete, store, record.get("revision"), *result)
+    pending = await asyncio.to_thread(PendingLogin.start, profile)
+    await pending.commit(await pending.wait())
 
 
 def status(profile: str) -> dict[str, Any]:
@@ -134,6 +192,11 @@ def status(profile: str) -> dict[str, Any]:
         "plan_enabled": valid and _enabled(tokens),
         "can_refresh": valid and bool(tokens.get("refresh")),
         "expires_at": tokens.get("expires"),
+        **(
+            {"account_hint": tokens["account_hint"]}
+            if valid and tokens.get("account_hint")
+            else {}
+        ),
     }
 
 
@@ -181,6 +244,8 @@ def access_token(profile: str) -> str:
         if updated["scope"] is None:
             updated["scope"] = tokens["scope"]
         updated["identity"] = tokens["identity"]
+        if tokens.get("account_hint"):
+            updated["account_hint"] = tokens["account_hint"]
         record.update(tokens=updated)
         record.pop("refreshing")
         try:

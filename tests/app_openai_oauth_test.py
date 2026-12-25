@@ -1,0 +1,636 @@
+# -*- coding: utf-8 -*-
+"""Exercise the App's OAuth boundary without real accounts or model calls."""
+import asyncio
+from contextlib import AsyncExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import httpx
+from cryptography.fernet import Fernet
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
+from model_openai_oauth_test import _completed, _events, _TEXT
+
+from agentscope.app import OpenAIOAuthConfig, create_app
+from agentscope.app._bus_ops import enqueue_chat_input
+from agentscope.app._service._model import get_model, get_oauth_model
+from agentscope.app._service._oauth import OAUTH
+from agentscope.app.storage import (
+    AgentData,
+    AgentRecord,
+    AsyncSQLAlchemyStorage,
+    ChatModelConfig,
+)
+from agentscope.message import AssistantMsg, UserMsg
+from agentscope.app.workspace_manager import LocalWorkspaceManager
+from agentscope.credential import OpenAIOAuthCredential
+from agentscope.credential._openai_oauth import _session, _storage
+from agentscope.credential._openai_oauth._credential import OAuthModel
+
+_ROOT = "/credential/openai-oauth"
+_ORIGIN = "https://agent.example"
+_HEADERS = {
+    "origin": _ORIGIN,
+    "x-agentscope-user": "owner",
+    "x-agentscope-session": "test-session",
+    "x-agentscope-gateway": "g" * 40,
+    "x-user-id": "impostor",
+}
+
+
+class AppOAuthTest(IsolatedAsyncioTestCase):
+    """Use a real ASGI lifespan, isolated key and temporary storage."""
+
+    app: FastAPI
+    client: TestClient
+    cid: str
+    url: str
+    payload: dict
+
+    def setup_app(self, sql: bool = False, local: bool = False) -> None:
+        """Bind one authenticated owner to the test gateway."""
+        directory = TemporaryDirectory()  # pylint: disable=consider-using-with
+        root = self.enterContext(directory)
+        self.enterContext(
+            patch.object(
+                _storage,
+                "user_config_path",
+                return_value=Path(root),
+            ),
+        )
+        self.enterContext(
+            patch.object(_storage, "_key", return_value=Fernet.generate_key()),
+        )
+        storage, bus = fake_backends(self)
+        desktop = "http://127.0.0.1:5173"
+        self.app = create_app(
+            storage=AsyncSQLAlchemyStorage("sqlite+aiosqlite://")
+            if sql
+            else storage,
+            message_bus=bus,
+            workspace_manager=LocalWorkspaceManager(root),
+            openai_oauth=OpenAIOAuthConfig(
+                "local_browser" if local else "manual_callback",
+                "owner",
+                desktop if local else _ORIGIN,
+                "" if local else "g" * 40,
+            ),
+        )
+        if local:
+            self.client = self.enterContext(
+                TestClient(
+                    self.app,
+                    base_url="http://127.0.0.1:8000",
+                    client=("127.0.0.1", 1234),
+                    headers={"origin": desktop, "x-user-id": "owner"},
+                ),
+            )
+            return
+        self.client = self.enterContext(
+            TestClient(
+                self.app,
+                base_url=_ORIGIN,
+                headers=_HEADERS,
+            ),
+        )
+        res = self.client.get(f"{_ROOT}/capabilities")
+        self.assertEqual(res.json(), {"mode": "manual_callback"})
+        self.client.headers["x-agentscope-csrf"] = res.cookies[
+            "__Host-agentscope-csrf"
+        ]
+
+    def begin(self, cid: str | None = None) -> dict:
+        """Start a browserless registration and build the provider response."""
+        res = self.client.post(
+            f"{_ROOT}/login",
+            json={"credential_id": cid} if cid else {"name": "My ChatGPT"},
+        )
+        self.assertEqual(res.status_code, 202, res.text)
+        data = res.json()
+        self.cid = data["credential_id"]
+        self.url = f"{_ROOT}/{self.cid}"
+        query = parse_qs(urlsplit(data["authorization_url"]).query)
+        args = {"code": "test-code", "state": query["state"][0]}
+        if not cid:
+            args["client_id"] = "issued"
+        else:
+            self.assertEqual(query["client_id"], ["issued"])
+        self.payload = {
+            "callback_url": query["redirect_uri"][0] + "?" + urlencode(args),
+            "attempt_id": data["attempt_id"],
+        }
+        return data
+
+    async def authorize(self) -> None:
+        """Run a real PKCE exchange against a stub transport."""
+        with (
+            patch.object(_session, "verify", return_value="person"),
+            patch.object(
+                httpx,
+                "post",
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "access_token": "secret",
+                        "refresh_token": "refresh",
+                        "id_token": "identity",
+                        "scope": _session.DIRECT,
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                    },
+                ),
+            ) as exchange,
+        ):
+            res = self.client.post(f"{self.url}/complete", json=self.payload)
+            self.assertEqual(res.status_code, 202, res.text)
+            self.assertEqual(
+                self.client.post(
+                    f"{self.url}/complete",
+                    json=self.payload,
+                ).status_code,
+                409,
+            )
+            for _ in range(100):
+                state = self.client.get(f"{self.url}/status").json()
+                if state["attempt"]["phase"] == "succeeded":
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(
+                state,
+                {
+                    "connection": "connected",
+                    "can_refresh": True,
+                    "credential_id": self.cid,
+                    "account_hint": None,
+                    "attempt": {
+                        "attempt_id": self.payload["attempt_id"],
+                        "phase": "succeeded",
+                        "error_code": None,
+                        "expires_at": state["attempt"]["expires_at"],
+                    },
+                },
+            )
+            exchange.assert_called_once()
+
+    def test_desktop(self) -> None:
+        """Only a trusted desktop can start the SDK browser listener."""
+        self.setup_app(local=True)
+        for headers in (
+            {"host": "other:8000"},
+            {"origin": "http://127.0.0.1:9999"},
+            {"origin": ""},
+            {"x-user-id": "other"},
+        ):
+            self.assertEqual(
+                self.client.get(
+                    f"{_ROOT}/capabilities",
+                    headers=headers,
+                ).status_code,
+                403,
+            )
+        with patch.object(
+            _session,
+            "authorize",
+            side_effect=PermissionError,
+        ) as browser:
+            res = self.client.post(f"{_ROOT}/login", json={"name": "local"})
+            self.assertEqual(res.status_code, 202, res.text)
+            data = res.json()
+            self.assertNotIn("authorization_url", data)
+            cid = data["credential_id"]
+            state = self.client.get(f"{_ROOT}/{cid}/status").json()
+            self.assertEqual(
+                state["attempt"]["error_code"],
+                "access_denied",
+            )
+            browser.assert_awaited_once()
+
+    def test_desktop_download(self) -> None:
+        """Native downloads lack custom headers and use signed URLs."""
+        self.setup_app(local=True)
+        query = {"agent_id": "a", "session_id": "s", "path": "data.txt"}
+        service = self.app.state.workspace_service
+        with patch.object(service, "resolve") as resolve:
+            minted = self.client.post(
+                "/workspace/files/download-token",
+                params=query,
+            )
+            self.assertEqual(minted.status_code, 200, minted.text)
+            token = minted.json()["token"]
+            self.client.headers.clear()
+            self.assertEqual(
+                self.client.get(
+                    "/workspace/files",
+                    params={**query, "token": "invalid"},
+                ).status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.get(
+                    "/credential/",
+                    params={"token": token},
+                ).status_code,
+                403,
+            )
+            resolve.reset_mock()
+            resolve.side_effect = HTTPException(404, "workspace gone")
+            res = self.client.get(
+                "/workspace/files",
+                params={**query, "token": token},
+            )
+            self.assertEqual(res.json(), {"detail": "workspace gone"})
+            resolve.assert_awaited_once_with("owner", "a", "s")
+
+    def test_session_expiry_and_denial(self) -> None:
+        """Even another valid site session cannot claim this attempt."""
+        self.setup_app()
+        start = self.begin()
+        other = {"x-agentscope-session": "second"}
+        path = f"{self.url}/status"
+        check = self.client.get(
+            path,
+            params={"attempt_id": start["attempt_id"]},
+            headers=other,
+        )
+        self.assertEqual(check.status_code, 404)
+        other["x-agentscope-csrf"] = check.cookies["__Host-agentscope-csrf"]
+        with patch.object(httpx, "post") as exchange:
+            self.assertEqual(
+                self.client.post(
+                    f"{self.url}/complete",
+                    json=self.payload,
+                    headers=other,
+                ).status_code,
+                404,
+            )
+            url = self.payload["callback_url"]
+            denied = url.replace("code=test-code", "error=access_denied")
+            res = self.client.post(
+                f"{self.url}/complete",
+                json={**self.payload, "callback_url": denied},
+            )
+            self.assertEqual(res.json()["error_code"], "access_denied")
+            start = self.begin()
+            with patch(
+                "agentscope.app._service._oauth.time",
+            ) as clock:
+                clock.time.return_value = start["expires_at"] + 1
+                res = self.client.post(
+                    f"{self.url}/complete",
+                    json=self.payload,
+                )
+            self.assertEqual(res.status_code, 410)
+            exchange.assert_not_called()
+
+    def test_storage_failure(self) -> None:
+        """A failed start must not leave an unreported credential."""
+        self.setup_app()
+        with patch.object(
+            _session.PendingLogin,
+            "start",
+            side_effect=OSError("keyring unavailable"),
+        ):
+            res = self.client.post(f"{_ROOT}/login", json={"name": "ChatGPT"})
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(
+            self.client.get("/credential/").json(),
+            {"credentials": [], "total": 0},
+        )
+
+    def test_boundary(self) -> None:
+        """A browser username cannot substitute for gateway authentication."""
+        self.setup_app()
+        for headers in (
+            {"origin": "https://other.test"},
+            {"x-agentscope-user": "other"},
+            {"x-agentscope-gateway": "invalid"},
+            {"x-agentscope-session": ""},
+            {"x-agentscope-csrf": "invalid"},
+        ):
+            self.assertEqual(
+                self.client.post(
+                    f"{_ROOT}/login",
+                    headers=headers,
+                    json={"name": "new"},
+                ).status_code,
+                403,
+            )
+        self.assertEqual(
+            self.client.get("/credential/").json(),
+            {"credentials": [], "total": 0},
+        )
+
+    def test_private_binding_and_cancel(self) -> None:
+        """Never return a profile or reflect an invalid callback URL."""
+        self.setup_app()
+        self.begin()
+        view = self.client.get("/credential/").json()["credentials"][0]
+        self.assertEqual(view["user_id"], "owner")
+        self.assertEqual(view["data"], {"type": OAUTH, "name": "My ChatGPT"})
+        for body in (
+            {"type": OAUTH, "profile": "default"},
+            {"type": "openai_credential", "id": self.cid, "api_key": "x"},
+        ):
+            self.assertEqual(
+                self.client.post(
+                    "/credential/",
+                    json={"data": body},
+                ).status_code,
+                400,
+            )
+            self.assertEqual(
+                self.client.patch(
+                    f"/credential/{self.cid}",
+                    json={"data": body},
+                ).status_code,
+                400,
+            )
+        self.assertEqual(
+            self.client.delete(
+                f"/credential/{self.cid}",
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"{self.url}/complete",
+                json=self.payload,
+                headers={"x-agentscope-session": "other"},
+            ).status_code,
+            403,
+        )
+        for url in (
+            "https://example.test/?code=test-code",
+            self.payload["callback_url"] + "&state=duplicate",
+            self.payload["callback_url"] + "&code=duplicate",
+            self.payload["callback_url"].replace("127.0.0.1", "localhost"),
+        ):
+            response = self.client.post(
+                f"{self.url}/complete",
+                json={**self.payload, "callback_url": url},
+            )
+            self.assertEqual(
+                response.json(),
+                {
+                    "detail": {
+                        "code": "invalid_callback",
+                        "message": "invalid callback",
+                    },
+                },
+            )
+        self.assertEqual(
+            self.client.post(
+                f"{self.url}/cancel",
+                json={"attempt_id": self.payload["attempt_id"]},
+            ).json()["phase"],
+            "cancelled",
+        )
+        self.assertEqual(
+            self.client.post(
+                f"{self.url}/complete",
+                json=self.payload,
+            ).status_code,
+            409,
+        )
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+
+    def test_commit_cannot_be_cancelled(self) -> None:
+        """Prevent a second submission or logout during token exchange."""
+        self.setup_app()
+        self.begin()
+        release = asyncio.Event()
+        portal = self.client.portal
+
+        async def commit(*_: object, **__: object) -> None:
+            await release.wait()
+
+        with patch.object(
+            _session.PendingLogin,
+            "commit",
+            side_effect=commit,
+        ) as exchange:
+            try:
+                for path, body, expected in (
+                    ("complete", self.payload, 202),
+                    ("complete", self.payload, 409),
+                    (
+                        "cancel",
+                        {"attempt_id": self.payload["attempt_id"]},
+                        409,
+                    ),
+                    ("logout", {}, 409),
+                ):
+                    res = self.client.post(f"{self.url}/{path}", json=body)
+                    self.assertEqual(res.status_code, expected, res.text)
+                exchange.assert_awaited_once()
+            finally:
+                portal.call(release.set)
+
+    async def test_catalog_and_billing(self) -> None:
+        """Only the leased interactive primary accepts this credential."""
+        self.setup_app()
+        self.begin()
+        await self.authorize()
+        access = self.app.state.resource_access_service
+        config = ChatModelConfig(
+            type=OAUTH,
+            credential_id=self.cid,
+            model="example",
+            model_class="openai_response",
+            parameters={},
+        )
+        with patch.object(
+            OpenAIOAuthCredential,
+            "fetch_models",
+            new=AsyncMock(return_value=[OAuthModel("example", "First", None)]),
+        ):
+            self.assertEqual(
+                self.client.get(f"{self.url}/models").json(),
+                {
+                    "models": [
+                        {
+                            "name": "example",
+                            "label": "First",
+                            "model_class": "openai_response",
+                            "card": None,
+                        },
+                    ],
+                },
+            )
+            async with AsyncExitStack() as stack:
+                for changes, fallback in (
+                    ({}, config),
+                    ({"parameters": {"temperature": 1}}, None),
+                    ({"model": "absent"}, None),
+                    ({"model_class": "openai_chat"}, None),
+                ):
+                    with self.assertRaises(HTTPException):
+                        await get_oauth_model(
+                            "owner",
+                            config.model_copy(update=changes),
+                            fallback,
+                            access,
+                            stack,
+                        )
+                with self.assertRaises(HTTPException):
+                    await get_model("owner", config, access)
+                model = await get_oauth_model(
+                    "owner",
+                    config,
+                    None,
+                    access,
+                    stack,
+                )
+                self.assertFalse(model.allow_agent_recovery)
+                self.assertEqual(
+                    self.client.post(
+                        f"{self.url}/logout",
+                    ).status_code,
+                    409,
+                )
+
+    async def test_sql_reconnect_and_logout(self) -> None:
+        """Retain the stable id and distinguish unconfirmed revocation."""
+        self.setup_app(sql=True)
+        self.begin()
+        await self.authorize()
+        first = self.cid
+        self.begin(first)
+        await self.authorize()
+        self.assertEqual(self.cid, first)
+        self.assertEqual(self.client.delete(self.url).status_code, 409)
+        with patch.object(_session, "discover", side_effect=ValueError):
+            self.assertEqual(
+                self.client.post(f"{self.url}/logout").json(),
+                {
+                    "local_signed_out": True,
+                    "revocation_confirmed": False,
+                },
+            )
+        self.assertEqual(self.client.delete(self.url).status_code, 204)
+
+    async def test_interactive_reply(self) -> None:
+        """Drive a queued user message through SSE with no title request."""
+        self.setup_app()
+        self.begin()
+        await self.authorize()
+        storage = self.app.state.storage
+        portal = self.client.portal
+        agent = portal.call(
+            storage.upsert_agent,
+            "owner",
+            AgentRecord(user_id="owner", data=AgentData(name="chat")),
+        )
+        config = {
+            "type": OAUTH,
+            "credential_id": self.cid,
+            "model": "selected",
+            "model_class": "openai_response",
+            "parameters": {},
+        }
+        for bad in (
+            {"fallback_chat_model_config": config},
+            {
+                "chat_model_config": {
+                    **config,
+                    "parameters": {"temperature": 1},
+                },
+            },
+            {"chat_model_config": {**config, "type": "openai_credential"}},
+        ):
+            response = self.client.post(
+                "/sessions/",
+                json={"agent_id": agent, **bad},
+            )
+            self.assertEqual(response.status_code, 422, response.text)
+        response = self.client.post(
+            "/sessions/",
+            json={"agent_id": agent, "chat_model_config": config},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        sid = response.json()["session_id"]
+        wrong_role = AssistantMsg("assistant", "not user input")
+        invalid = self.client.post(
+            "/chat/",
+            json={
+                "agent_id": agent,
+                "session_id": sid,
+                "input": wrong_role.model_dump(mode="json"),
+            },
+        )
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+        responses = []
+
+        async def switch_before_dispatch(
+            *args: object,
+            **kwargs: object,
+        ) -> dict:
+            # Reconfigure after HTTP admission but before the worker runs.
+            session = await storage.get_session("owner", agent, sid)
+            paid = ChatModelConfig.model_validate(
+                {
+                    **config,
+                    "type": "openai_credential",
+                    "credential_id": "key",
+                },
+            )
+            await storage.upsert_session(
+                "owner",
+                agent,
+                session.config.model_copy(update={"chat_model_config": paid}),
+                session_id=sid,
+            )
+            return await enqueue_chat_input(*args, **kwargs)
+
+        async def send(request: httpx.Request, **_: object) -> httpx.Response:
+            responses.append(str(request.url))
+            reply = _events(_TEXT, _completed())
+            reply.request = request
+            return reply
+
+        with (
+            patch(
+                "agentscope.app._router._chat.enqueue_chat_input",
+                side_effect=switch_before_dispatch,
+            ),
+            patch(
+                "agentscope.app._service._chat.get_model",
+            ) as ordinary_model,
+            patch.object(
+                httpx.AsyncClient,
+                "send",
+                new=AsyncMock(side_effect=send),
+            ),
+            patch.object(
+                OpenAIOAuthCredential,
+                "fetch_models",
+                return_value=[OAuthModel("selected", "Test", None)],
+            ),
+        ):
+            response = self.client.post(
+                "/chat/",
+                json={
+                    "agent_id": agent,
+                    "session_id": sid,
+                    "input": UserMsg("user", "hello").model_dump(mode="json"),
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            for _ in range(150):
+                messages, _ = portal.call(storage.list_messages, "owner", sid)
+                if len(messages) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(
+                [m.get_text_content() for m in messages],
+                ["hello", "done"],
+            )
+            ordinary_model.assert_not_called()
+            self.assertEqual(
+                responses,
+                ["https://api.openai.com/v1/responses"],
+            )

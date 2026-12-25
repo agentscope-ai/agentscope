@@ -508,6 +508,7 @@ async def enqueue_chat_input(
     channel_requester_id: str = "",
     pipeline_tts_config: TTSModelConfig | None = None,
     pipeline_chat_config: ChatModelSnapshot | None = None,
+    oauth_chat_config: ChatModelSnapshot | None = None,
     client_request_id: str | None = None,
     submission_id: str | None = None,
 ) -> dict:
@@ -543,6 +544,8 @@ async def enqueue_chat_input(
             Server-resolved speech configuration for a pipeline voice turn.
         pipeline_chat_config:
             Server-resolved language models for the same turn.
+        oauth_chat_config:
+            Subscription selected when this user submitted the message.
         client_request_id:
             Correlates the start notification with the submitting request.
         submission_id:
@@ -590,6 +593,8 @@ async def enqueue_chat_input(
         item["pipeline_tts_config"] = pipeline_tts_config.model_dump(
             mode="json",
         )
+    if oauth_chat_config is not None:
+        item["oauth_chat_config"] = oauth_chat_config.model_dump(mode="json")
     if pipeline_chat_config is not None:
         item["pipeline_chat_config"] = pipeline_chat_config.model_dump(
             mode="json",
@@ -953,6 +958,10 @@ async def steer_chat_input(
         if item.get("pipeline_tts_config") is not None:
             raise ChatSteeringUnavailableError(
                 "Pipeline voice inputs must execute as separate turns.",
+            )
+        if item.get("oauth_chat_config") is not None:
+            raise ChatSteeringUnavailableError(
+                "ChatGPT plan inputs must execute as separate turns.",
             )
         target_reply_id = item.get("target_reply_id")
         if item_state == "steering":
