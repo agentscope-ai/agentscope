@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString
 
@@ -426,6 +427,92 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
             chunks[0].content[0].text,
             "# Repair Skill\nUse this for repair tasks.",
         )
+
+    async def test_inactive_skill_hint_reuses_loader_result(self) -> None:
+        """Formatting an activation hint must not query the loader again."""
+        skill = _make_skill("repair_skill")
+        loader = MockSkillLoader([skill])
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup("repair", "Repair", skills_or_loaders=[loader]),
+            ],
+        )
+        call = ToolCallBlock(
+            id="inactive",
+            name="Skill",
+            input=json.dumps({"skill": skill.name}),
+        )
+        with patch.object(
+            loader,
+            "list_skills",
+            side_effect=[[skill], RuntimeError("Unexpected refresh")],
+        ) as listing:
+            with self.assertRaises(ToolGroupInactiveError) as ctx:
+                await toolkit.check_tool_available("Skill", [])
+            listing.assert_awaited_once_with()
+            self.assertIn("group 'repair'", ctx.exception.message)
+
+            error = ctx.exception.message
+            listing.reset_mock()
+            listing.side_effect = [[skill], RuntimeError("Unexpected refresh")]
+            results = [
+                item async for item in toolkit.call_tool(call, AgentState())
+            ]
+            listing.assert_awaited_once_with()
+            self.assertEqual(
+                [
+                    (type(item), item.state, item.content[0].text)
+                    for item in results
+                ],
+                [
+                    (ToolChunk, ToolResultState.ERROR, error),
+                    (ToolResponse, ToolResultState.ERROR, error),
+                ],
+            )
+
+    async def test_skill_appearing_in_active_group_on_lookup(self) -> None:
+        """A refreshed active group makes the viewer available immediately."""
+        skill = _make_skill("repair_skill")
+        skill.markdown = "# Repair"
+        loader = MockSkillLoader([skill])
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup("repair", "Repair", skills_or_loaders=[loader]),
+                ToolGroup(
+                    "other",
+                    "Other",
+                    skills_or_loaders=[_make_skill("other_skill")],
+                ),
+            ],
+        )
+        state = AgentState()
+        state.tool_context.activated_groups = ["repair"]
+        call = ToolCallBlock(
+            id="refreshed",
+            name="Skill",
+            input=json.dumps({"skill": skill.name}),
+        )
+        with patch.object(
+            loader,
+            "list_skills",
+            side_effect=[[], [skill], [skill]],
+        ) as listing:
+            self.assertIs(
+                await toolkit.check_tool_available("Skill", ["repair"]),
+                toolkit.builtin_skill_viewer.tool,
+            )
+            listing.side_effect = [[], [skill], [skill]]
+            results = [item async for item in toolkit.call_tool(call, state)]
+            self.assertEqual(
+                [
+                    (type(item), item.state, item.content[0].text)
+                    for item in results
+                ],
+                [
+                    (ToolChunk, ToolResultState.RUNNING, skill.markdown),
+                    (ToolResponse, ToolResultState.SUCCESS, skill.markdown),
+                ],
+            )
 
     async def test_inactive_single_skill_group_reports_actual_group(
         self,
