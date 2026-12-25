@@ -98,6 +98,24 @@ class KnowledgeDocumentData(BaseModel):
     """The final chunk count, written by the worker when the document
     reaches ``ready``."""
 
+    reindex_id: str | None = None
+    """The chunker-change batch for which this document was reset."""
+
+    needs_reconciliation: bool = False
+    """A replacement may have changed vectors since the last known count."""
+
+    index_revision: int = 0
+    """Advance on publication, including retries within the same batch."""
+
+    first_upload: bool = False
+    """Set only at registration and consumed before the first vector write."""
+
+    requires_configured_chunker: bool = False
+    """This upload requires a worker that strictly loads the KB chunker."""
+
+    pending_since: datetime | None = None
+    """Start of the current pending pass, in UTC; absent on legacy data."""
+
 
 class KnowledgeDocumentRecord(_RecordBase):
     """A persisted knowledge document record.
@@ -119,14 +137,14 @@ class KnowledgeDocumentRecord(_RecordBase):
     processing_node: str | None = Field(
         default=None,
         description=(
-            "Identifier of the worker process that currently holds the "
+            "Unique token of the processing attempt that holds the "
             "lease on this document.  ``None`` if no worker is "
             "processing it."
         ),
     )
-    """The current lease holder.  Promoted to the top level so the
-    storage backend can look up "documents owned by node X" or
-    "documents with no owner" without deserialising every payload."""
+    """The current lease token, unique per processing attempt. Kept at
+    the top level for atomic ownership checks. Legacy records may
+    contain a stable worker id until their next processing attempt."""
 
     status: KnowledgeDocumentStatus = Field(
         default="pending",
@@ -149,9 +167,80 @@ class KnowledgeDocumentRecord(_RecordBase):
     Promoted to the top level so it can be indexed alongside
     ``status`` / ``processing_node``."""
 
+    retry_started_at: datetime | None = None
+    """Latest explicit retry start; retained to reject terminal redelivery."""
+
     data: KnowledgeDocumentData
     """The mutable document payload (filename, size, blob_uri, error,
     chunk_count)."""
+
+    def apply_index_status(
+        self,
+        status: KnowledgeDocumentStatus,
+        error: str | None,
+        chunk_count: int | None,
+        expected_lease_token: str | None,
+        begin_replacement: bool,
+    ) -> bool:
+        """Validate a worker transition before the storage CAS."""
+        if (
+            expected_lease_token is not None
+            and self.processing_node != expected_lease_token
+        ):
+            return False
+        if begin_replacement:
+            if (
+                status != "indexing"
+                or self.status != "indexing"
+                or not self.data.reindex_id
+                or not expected_lease_token
+            ):
+                return False
+            self.data.needs_reconciliation = True
+        if self.data.needs_reconciliation:
+            if not expected_lease_token:
+                return False
+            if status in {"ready", "error"}:
+                if chunk_count is None:
+                    return False
+                self.data.needs_reconciliation = False
+        if status in {"ready", "error"} and chunk_count is not None:
+            self.data.index_revision += 1
+        self.data.first_upload = False
+        self.status = status
+        if error is not None:
+            self.data.error = error
+        if chunk_count is not None:
+            self.data.chunk_count = chunk_count
+        return True
+
+    def can_start_retry(self, now: datetime) -> bool:
+        """Check the decoded lease using the backend's timezone-aware clock."""
+        if self.status != "error":
+            return False
+        deadline = self.lease_expires_at
+        if deadline is None:
+            return self.processing_node is None
+        if deadline.tzinfo is None:
+            now = now.replace(tzinfo=None)
+        return self.processing_node is not None and deadline <= now
+
+    def start_retry(
+        self,
+        now: datetime,
+        reindex_id: str | None,
+    ) -> None:
+        """Start a pending pass and retain the last count during a rebuild."""
+        self.status = "pending"
+        self.data.first_upload = False
+        self.processing_node = None
+        self.lease_expires_at = None
+        self.data.error = None
+        self.data.reindex_id = reindex_id or self.data.reindex_id
+        if self.data.reindex_id is None:
+            self.data.chunk_count = 0
+        self.data.pending_since = None
+        self.retry_started_at = self.updated_at = now
 
     @model_validator(mode="before")
     @classmethod

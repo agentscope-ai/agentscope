@@ -2,7 +2,12 @@
 """The OpenAI embedding model."""
 from __future__ import annotations
 
-from datetime import datetime
+import base64
+import struct
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from time import time as unix_time
 from typing import Any, Type
 
 from .._embedding_response import EmbeddingResponse
@@ -11,6 +16,9 @@ from .._cache_base import EmbeddingCacheBase
 from .._embedding_base import EmbeddingModelBase
 from ...credential import CredentialBase
 from ...message import TextBlock
+
+
+_MAX_RETRY_AFTER_DELAY = 120
 
 
 class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
@@ -72,7 +80,8 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             max_retries (`int`, defaults to ``3``):
                 Number of retries on transient failures.
             retry_delay (`float`, defaults to ``1.0``):
-                Seconds between retry attempts.
+                Seconds between attempts without a valid server delay.
+                Server delays above 120 seconds stop retries for the batch.
         """
         import openai
 
@@ -93,8 +102,13 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         if getattr(credential, "organization", None) is not None:
             client_kwargs["organization"] = credential.organization
 
+        # ``EmbeddingModelBase`` already retries each batch up to
+        # ``max_retries`` times. Disable the SDK's own retries so the
+        # two loops do not multiply the number of HTTP requests
+        # (e.g. ``max_retries=0`` still sent 3 requests per batch).
         self.client: openai.AsyncClient = openai.AsyncClient(
             api_key=credential.api_key.get_secret_value(),
+            max_retries=0,
             **client_kwargs,
         )
         self.pass_dimensions = pass_dimensions
@@ -108,9 +122,35 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         return (
             openai.APIConnectionError,
             openai.APITimeoutError,
+            openai.ConflictError,
             openai.RateLimitError,
             openai.InternalServerError,
         )
+
+    def _get_retry_delay(self, error: Exception) -> float | None:
+        """Honor OpenAI response hints within the batch retry budget."""
+        import openai
+
+        if not isinstance(error, openai.APIStatusError):
+            return super()._get_retry_delay(error)
+
+        headers = error.response.headers
+        should_retry = headers.get("x-should-retry")
+        if should_retry == "false":
+            return None
+        if (
+            should_retry == "true"
+            or error.status_code in (408, 409, 429)
+            or error.status_code >= 500
+            or super()._get_retry_delay(error) is not None
+        ):
+            delay = _retry_after(headers)
+            if delay is None:
+                return self.retry_delay
+            if delay > _MAX_RETRY_AFTER_DELAY:
+                return None
+            return delay
+        return None
 
     async def _call_api(
         self,
@@ -129,6 +169,9 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             `EmbeddingResponse`: Embedding vectors and usage info. The token
             count is ``None`` when a compatible endpoint omits usage, while
             the elapsed time is still recorded.
+
+        Raises:
+            `ValueError`: An input has no non-empty embedding vector.
         """
         api_kwargs: dict[str, Any] = {
             "input": inputs,
@@ -139,13 +182,17 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         if self.pass_dimensions:
             api_kwargs.setdefault("dimensions", self.dimensions)
 
+        cache_identifier: dict[str, Any] = {
+            "base_url": str(self.client.base_url),
+            "api_kwargs": api_kwargs,
+        }
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
-                identifier=api_kwargs,
+                identifier=cache_identifier,
             )
             if cached:
                 return EmbeddingResponse(
-                    embeddings=cached,
+                    embeddings=[_decode_embedding(value) for value in cached],
                     usage=EmbeddingUsage(tokens=0, time=0),
                     source="cache",
                 )
@@ -160,15 +207,25 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             if not isinstance(index, int):
                 index = pos
             if 0 <= index < len(inputs):
-                embeddings[index] = item.embedding or getattr(
+                value = item.embedding or getattr(
                     item,
                     "dense_embedding",
                     None,
                 )
+                embeddings[index] = (
+                    _decode_embedding(value) if value is not None else None
+                )
+
+        missing = sum(1 for vector in embeddings if not vector)
+        if missing:
+            raise ValueError(
+                f"The embedding API returned no vector for {missing} of "
+                f"{len(inputs)} inputs.",
+            )
 
         if self.embedding_cache:
             await self.embedding_cache.store(
-                identifier=api_kwargs,
+                identifier=cache_identifier,
                 embeddings=embeddings,
             )
 
@@ -183,3 +240,42 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 time=time,
             ),
         )
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    """Prefer milliseconds, then seconds or an HTTP date, as in the SDK."""
+    for key, divisor in (("retry-after-ms", 1000), ("retry-after", 1)):
+        value = headers.get(key)
+        if not value:
+            continue
+        # Ignore infinity literals but let overflowing numbers stop retries.
+        if value.strip().lower() in ("inf", "+inf", "infinity", "+infinity"):
+            continue
+        try:
+            delay = float(value) / divisor
+        except ValueError:
+            if key == "retry-after-ms":
+                continue
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                delay = date.timestamp() - unix_time()
+            except (ValueError, OverflowError, OSError):
+                return None
+        if delay > 0:
+            return delay
+    return None
+
+
+def _decode_embedding(value: list[float] | str) -> list[float]:
+    """Decode base64 vectors from the API or a legacy cache."""
+    if not isinstance(value, str):
+        return value
+    raw = base64.b64decode(value, validate=True)
+    if len(raw) % 4 != 0:
+        raise ValueError(
+            "base64 embedding payload is not a multiple of 4 bytes: "
+            f"{len(raw)} bytes",
+        )
+    return list(struct.unpack(f"<{len(raw) // 4}f", raw))

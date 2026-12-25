@@ -1,13 +1,20 @@
 # -*- coding: utf-8 -*-
 """Event types for agent execution."""
 from enum import StrEnum
-from typing import Any, Dict, Literal, List, Self, TypeAlias
+from typing import Any, Dict, Iterator, Literal, List, Self, TypeAlias
 
-from pydantic import BaseModel, Field, ConfigDict, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    ConfigDict,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import deprecated
 
 from .._utils._common import _generate_id, _generate_timestamp
 from ..message import (
+    Msg,
     DataBlock,
     TextBlock,
     ToolCallBlock,
@@ -132,7 +139,8 @@ class ModelCallStartEvent(EventBase):
     reply_id: str
     """ID of the reply message this model call belongs to."""
     model_name: str
-    """Name of the model being called."""
+    """Name of the model at the start of the logical call, before
+    per-attempt middleware and fallback."""
 
 
 class ModelCallEndEvent(EventBase):
@@ -154,6 +162,10 @@ class ModelCallEndEvent(EventBase):
         default=FinishedReason.COMPLETED,
     )
     """The finished reason of this model call."""
+    model_name: str | None = None
+    """The requested model name after routing or fallback. It is absent
+    when the model is unknown or the accumulated usage cannot be attributed
+    to the final model alone."""
 
 
 class TextBlockStartEvent(EventBase):
@@ -165,6 +177,13 @@ class TextBlockStartEvent(EventBase):
     """ID of the reply message this block belongs to."""
     block_id: str
     """Unique identifier of the text block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Whether this block resumes the preceding text verbatim."""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat start events from older pickles as independent text."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
 
 
 class TextBlockDeltaEvent(EventBase):
@@ -306,6 +325,11 @@ class HintBlockEvent(EventBase):
     """Unique identifier of the hint block."""
     source: str | None = None
     """Sender or origin of this hint (e.g. ``"alice"``, ``"system"``)."""
+    source_role: Literal["user", "assistant", "system"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Original role recorded by a trusted steering input adapter."""
     hint: str | List[TextBlock | DataBlock]
     """Complete hint content — ``str`` or ``list[TextBlock | DataBlock]``."""
 
@@ -358,6 +382,11 @@ class ToolResultStartEvent(EventBase):
     """ID of the corresponding tool call."""
     tool_call_name: str
     """Name of the tool that was called."""
+    tool_call_input: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Final arguments when acting middleware changed the approved call."""
 
 
 class ToolResultTextDeltaEvent(EventBase):
@@ -390,6 +419,10 @@ class ToolResultDataDeltaEvent(EventBase):
     """Unique identifier of the data block created by this event."""
     media_type: str
     """MIME type of the binary content."""
+    name: str | None = None
+    """Name of the data, e.g. the source file name of a file returned by a
+    tool. Carried so that a reply rebuilt from the event stream keeps the
+    same name as the tool result it was built from."""
     data: str | None = None
     """Base64-encoded binary data, mutually exclusive with `url`."""
     url: str | None = None
@@ -403,6 +436,11 @@ class ToolResultDataDeltaEvent(EventBase):
                 "Exactly one of `data` or `url` must be provided.",
             )
         return self
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat data delta events from older pickles as unnamed."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("name", None)
 
 
 class ToolResultEndEvent(EventBase):
@@ -418,6 +456,11 @@ class ToolResultEndEvent(EventBase):
     """ID of the corresponding tool call."""
     state: ToolResultState
     """Final execution state of the tool call."""
+    external_request_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """ID of the external result submission consumed by this call."""
     metadata: dict[str, Any] = Field(default_factory=dict)
     """Optional metadata attached to the tool result event."""
 
@@ -451,6 +494,28 @@ class RequireUserConfirmEvent(EventBase):
     tool_calls: List[ToolCallBlock]
     """Tool calls pending user confirmation."""
 
+    @classmethod
+    def issue(cls, reply_id: str, call: ToolCallBlock) -> Self:
+        """Bind the live call and its client-facing snapshot to one prompt."""
+        return cls(
+            reply_id=reply_id,
+            tool_calls=[call.model_copy(deep=True)],
+        )
+
+    @classmethod
+    def reissue_missing(cls, message: Msg) -> list[Self]:
+        """Bind each legacy unanswered call to its own confirmation."""
+        prompts = []
+        for call in message.get_content_blocks("tool_call"):
+            if (
+                call.state == "asking"
+                and message.confirmation_request(call.id) is None
+            ):
+                prompt = cls.issue(message.id, call)
+                message.set_confirmation_request(call.id, prompt.id)
+                prompts.append(prompt)
+        return prompts
+
 
 class RequireExternalExecutionEvent(EventBase):
     """Require external execution event."""
@@ -468,6 +533,11 @@ class RequireExternalExecutionEvent(EventBase):
 class ConfirmResult(BaseModel):
     """Confirm result for a tool call."""
 
+    request_id: str | None = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+    )
+    """ID of the RequireUserConfirmEvent the user answered."""
     confirmed: bool
     """Whether the user confirmed the tool call."""
     tool_call: ToolCallBlock
@@ -477,6 +547,31 @@ class ConfirmResult(BaseModel):
     applicable when ``confirmed`` is True. In case user modification is
     needed, complete permission rules are used here instead of references to
     the suggested rules in ``RequireUserConfirmEvent``."""
+
+    @field_validator("tool_call")
+    @classmethod
+    def _snapshot_answer(cls, call: ToolCallBlock) -> ToolCallBlock:
+        """Keep this answer bound to the card the caller actually saw."""
+        return call.model_copy(deep=True)
+
+    def answers(self, pending: ToolCallBlock, request_id: str | None) -> bool:
+        """Match the exact outstanding prompt for this call."""
+        return (
+            pending.state == "asking"
+            and self.tool_call.id == pending.id
+            and request_id is not None
+            and self.request_id == request_id
+        )
+
+
+class MissingConfirmationIdError(ValueError):
+    """A client answered a current card without its request identifier."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Set confirm_results[].request_id to RequireUserConfirmEvent.id "
+            "from the confirmation card you are answering.",
+        )
 
 
 class UserConfirmResultEvent(EventBase):
@@ -491,6 +586,40 @@ class UserConfirmResultEvent(EventBase):
     confirm_results: list[ConfirmResult]
     """Confirmation results for each pending tool call."""
 
+    def matching_results(
+        self,
+        message: Msg,
+    ) -> Iterator[tuple[ToolCallBlock, ConfirmResult]]:
+        """Yield the first valid receipt for each pending card."""
+        if self.reply_id != message.id:
+            return
+        calls = {
+            call.id: call for call in message.get_content_blocks("tool_call")
+        }
+        for result in self.confirm_results:
+            call = calls.get(result.tool_call.id)
+            if call is not None and result.answers(
+                call,
+                message.confirmation_request(call.id),
+            ):
+                del calls[call.id]
+                yield call, result
+
+    def validate_request_ids(self, pending: dict[str, str | None]) -> None:
+        """Require an ID for current cards; allow legacy cards to reissue."""
+        missing = {
+            result.tool_call.id
+            for result in self.confirm_results
+            if result.request_id is None and pending.get(result.tool_call.id)
+        }
+        if missing and not missing.issubset(
+            result.tool_call.id
+            for result in self.confirm_results
+            if result.request_id == pending.get(result.tool_call.id)
+            and result.request_id is not None
+        ):
+            raise MissingConfirmationIdError()
+
 
 class UserInterruptEvent(EventBase):
     """User-initiated interrupt targeting a parked reply.
@@ -504,6 +633,8 @@ class UserInterruptEvent(EventBase):
     interrupted tool result, emits a fallback assistant message, ends
     the reply with :attr:`ReplyEndReason.INTERRUPTED`, and does **not**
     enter the reasoning-acting loop.
+
+    A stale ``reply_id`` is ignored without modifying the current reply.
 
     .. note:: This event is only meaningful for parked replies. To
         interrupt a running (actively-generating) reply, cancel the
@@ -529,6 +660,21 @@ class ExternalExecutionResultEvent(EventBase):
     execution_results: List[ToolResultBlock]
     """Results returned by the external executor."""
 
+    @field_validator("execution_results")
+    @classmethod
+    def _normalize_legacy_results(
+        cls,
+        results: list[ToolResultBlock],
+    ) -> list[ToolResultBlock]:
+        """Resolve omitted states before HTTP checks and serialization."""
+        return [
+            result.model_copy(update={"state": ToolResultState.SUCCESS})
+            if "state" not in result.model_fields_set
+            and result.state == ToolResultState.RUNNING
+            else result
+            for result in results
+        ]
+
 
 class CustomEvent(EventBase):
     """Generic extensible event for signals that don't fit a specific
@@ -550,6 +696,13 @@ class CustomEvent(EventBase):
               changed during a tool call.
             - ``"team_updated"`` — team membership changed (member
               added / team created or dissolved).
+            - ``"delegation_checkpoint"`` — a hidden Live tool result is
+              ready to persist without displaying a tool card. ``value``
+              contains ``delegation_id``, ``reply_id``, and ``tool_call_id``.
+            - ``"external_execution_result_rejected"`` — a Live result
+              submission needs retry. ``value`` contains ``request_id``
+              (the submitted event ID), ``reply_id``, ``tool_call_ids``
+              (only unaccepted results), and a safe ``message``.
             - ``"chat_input_started"`` — one or more FIFO-queued user
               messages have started their agent turn.
             - ``"chat_input_failed"`` — a dequeued user turn failed before

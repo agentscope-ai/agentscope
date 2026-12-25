@@ -1,13 +1,24 @@
 # -*- coding: utf-8 -*-
-"""Unit tests for RealtimeAgent, driven by a scripted model and a fake
-transport — no network, no sound card."""
-# pylint: disable=protected-access, unused-argument
+"""Realtime agent turns, interruptions, session recovery and history."""
+# pylint: disable=protected-access
 import asyncio
 from itertools import count
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Sequence
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+
+from realtime_agent_test_support import (
+    EndOnSecondFrameVAD,
+    FakeTransport,
+    GatedTransport,
+    PCM_100MS,
+    QueueSessionModel,
+    RealtimeAgentTestCase,
+    ScriptedModel,
+    StreamTool,
+    _message_summary,
+)
 from utils import AnyString, MockModel
 
 from agentscope.agent import (
@@ -16,15 +27,21 @@ from agentscope.agent import (
     RealtimeAgent,
     TurnAggregator,
 )
-from agentscope.credential import DashScopeCredential
 from agentscope.event import (
-    DataBlockDeltaEvent,
+    ModelCallEndEvent,
+    ModelCallStartEvent,
     ReplyEndEvent,
     ReplyStartEvent,
     TextBlockDeltaEvent,
     TextBlockEndEvent,
 )
-from agentscope.message import AssistantMsg, Msg, Usage, UserMsg
+from agentscope.message import (
+    AssistantMsg,
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    UserMsg,
+)
 from agentscope.model import ChatResponse
 from agentscope.realtime import (
     AudioFrame,
@@ -32,57 +49,11 @@ from agentscope.realtime import (
     ControlFrameType,
     ModelDisconnectedError,
     PlayoutPosition,
-    RealtimeModelBase,
-    RealtimeModelCard,
-    SpeechTransition,
-    TransportBase,
-    VADBase,
-)
-from agentscope.event import (
-    ConfirmResult,
-    RequireUserConfirmEvent,
-    ToolCallEndEvent,
-    ToolCallStartEvent,
-    ToolResultEndEvent,
-    ToolResultStartEvent,
-    ToolResultTextDeltaEvent,
-    UserConfirmResultEvent,
-)
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultBlock
-from agentscope.permission import (
-    PermissionBehavior,
-    PermissionContext,
-    PermissionDecision,
+    _events as me,
 )
 from agentscope.state import AgentState
-from agentscope.tool import ToolBase, ToolChunk, ToolResponse, Toolkit
-from agentscope.realtime import _events as me
+from agentscope.tool import Toolkit
 from agentscope.types import ReplyFinishedReason
-
-PCM_100MS = b"\x01\x00" * 2400
-
-
-def _message_summary(message: Msg) -> dict[str, Any]:
-    """Keep only state-machine fields relevant to realtime assertions."""
-    payload = message.model_dump(mode="json")
-    content = []
-    for block in payload["content"]:
-        summary = {
-            key: block[key]
-            for key in ("type", "text", "name", "input", "output", "state")
-            if key in block
-        }
-        if block["type"] in {"tool_call", "tool_result"}:
-            summary["id"] = block["id"]
-        content.append(summary)
-    return {
-        "role": payload["role"],
-        "id": payload["id"],
-        "content": content,
-        "usage": payload["usage"],
-        "finished_reason": payload["finished_reason"],
-    }
-
 
 REPLY_R1 = [
     me.SpeechEndedEvent(item_id="u1"),
@@ -112,114 +83,6 @@ REPLY_R2 = [
 ]
 
 
-class ScriptedModel(RealtimeModelBase):
-    """Plays one event script per session and records every call."""
-
-    class Parameters(RealtimeModelBase.Parameters):
-        """Test-only switch for delayed input transcription."""
-
-        input_audio_transcription: bool = False
-
-    type = "scripted"
-
-    @property
-    def input_transcription_enabled(self) -> bool:
-        """Whether the scripted model delays user turn completion."""
-        return self.parameters.input_audio_transcription
-
-    def __init__(
-        self,
-        scripts: list[list[Any]],
-        input_audio_transcription: bool = False,
-    ) -> None:
-        card = RealtimeModelCard(
-            name="scripted",
-            label="scripted",
-            input_sample_rate=16000,
-            output_sample_rate=24000,
-        )
-        super().__init__(
-            "scripted",
-            DashScopeCredential(api_key="sk-x"),
-            parameters=self.Parameters(
-                input_audio_transcription=input_audio_transcription,
-            ),
-            model_card=card,
-        )
-        self.scripts = scripts
-        self.calls: list[str] = []
-        self.sessions = 0
-        self.instructions = ""
-        self.supports_text_input = False
-        self.connect_error: Exception | None = None
-        self.push_text_error: Exception | None = None
-        self._open = asyncio.Event()
-        self._requested = asyncio.Event()
-
-    async def connect(
-        self,
-        instructions: str,
-        tools: list[dict] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        """Record a session open, its instructions and the turn-detection
-        request."""
-        if self.connect_error is not None:
-            raise self.connect_error
-        self.sessions += 1
-        self._open.clear()
-        self.instructions = instructions
-        self.calls.append(
-            f"connect(session={self.sessions},"
-            f"td_off={kwargs.get('turn_detection_disabled')})",
-        )
-
-    async def close(self) -> None:
-        """Record the close and release a live session."""
-        self.calls.append("close")
-        self._open.set()
-
-    async def events(self) -> AsyncIterator[me.ModelEvent]:
-        """Play the script for the current session."""
-        script = self.scripts[self.sessions - 1]
-        for event in script:
-            if event == "WAIT":  # the follow-up reply after a tool call
-                await self._requested.wait()
-                continue
-            yield event
-            await asyncio.sleep(0)
-        if not script or not isinstance(script[-1], me.SessionEndedEvent):
-            await self._open.wait()  # a live session stays open
-
-    async def push_audio(self, pcm: bytes) -> None:
-        """Count audio pushes."""
-        self.calls.append("push_audio")
-
-    async def push_text(self, text: str) -> None:
-        """Record a text turn; the agent gates on ``supports_text_input``
-        before ever calling this."""
-        if self.push_text_error is not None:
-            raise self.push_text_error
-        self.calls.append(f"push_text({text!r})")
-
-    async def push_tool_result(self, block: ToolResultBlock) -> None:
-        """Record exactly what the provider would receive."""
-        self.calls.append(f"tool_result({block.id},{block.output!r})")
-
-    async def commit_turn(self) -> None:
-        """Record the commit."""
-        self.calls.append("commit_turn")
-
-    async def request_response(self) -> None:
-        """Record the request and let a script waiting on it continue."""
-        self.calls.append("request_response")
-        self._requested.set()
-
-    async def cancel_response(self) -> None:
-        """Record the cancel."""
-        self.calls.append("cancel")
-
-
 class HistoryScriptedModel(ScriptedModel):
     """Records structured history supplied for each new model session."""
 
@@ -236,100 +99,24 @@ class HistoryScriptedModel(ScriptedModel):
         self.calls.append("replay_history")
 
 
-class QueueSessionModel(ScriptedModel):
-    """Keeps each session's event iterator alive on its own queue."""
+class CrashingSessionModel(ScriptedModel):
+    """The first sessions' event streams raise, like a websocket that
+    dies mid-frame; later sessions behave and play their script."""
 
-    def __init__(self) -> None:
-        super().__init__([])
-        self.event_queues: list[asyncio.Queue[me.ModelEvent | None]] = []
-        self.iterator_started: list[asyncio.Event] = []
-        self.iterator_finished: list[asyncio.Event] = []
-
-    async def connect(
+    def __init__(
         self,
-        instructions: str,
-        tools: list[dict] | None = None,
-        **kwargs: Any,
+        scripts: list[list[Any]],
+        crash_sessions: int = 1,
     ) -> None:
-        """Open a session with a distinct event queue."""
-        await super().connect(instructions, tools, **kwargs)
-        self.event_queues.append(asyncio.Queue())
-        self.iterator_started.append(asyncio.Event())
-        self.iterator_finished.append(asyncio.Event())
+        super().__init__(scripts)
+        self.crash_sessions = crash_sessions
 
     async def events(self) -> AsyncIterator[me.ModelEvent]:
-        """Yield only events belonging to the current session."""
-        index = self.sessions - 1
-        queue = self.event_queues[index]
-        self.iterator_started[index].set()
-        try:
-            while True:
-                event = await queue.get()
-                if event is None:
-                    return
-                yield event
-        finally:
-            self.iterator_finished[index].set()
-
-
-class FakeTransport(TransportBase):
-    """Emit ``frames`` chunks of silence and record transport calls."""
-
-    input_sample_rate = 16000
-    output_sample_rate = 24000
-
-    def __init__(self, frames: int) -> None:
-        self.frames = frames
-        self.item = ""
-        self.cleared = 0
-        self.started = 0
-        self.closed = 0
-
-    async def start(self) -> None:
-        """Count starts; the owner is the test."""
-        self.started += 1
-
-    async def close(self) -> None:
-        """Count closes."""
-        self.closed += 1
-
-    async def incoming(self) -> AsyncIterator[AudioFrame]:
-        """Emit silence on a 20 ms clock."""
-        for _ in range(self.frames):
-            await asyncio.sleep(0.02)
-            yield AudioFrame(pcm=b"\x00" * 3200)
-
-    async def send_audio(self, pcm: bytes, item_id: str) -> None:
-        """Remember which item is playing."""
-        self.item = item_id
-
-    async def clear_audio(self) -> PlayoutPosition:
-        """Count cuts and report the fixed playout position."""
-        self.cleared += 1
-        return self.playout()
-
-    def playout(self) -> PlayoutPosition:
-        """Report a fixed position in the current item."""
-        return PlayoutPosition(
-            item_id=self.item,
-            first_played_at=1.0,
-        )
-
-
-class GatedTransport(FakeTransport):
-    """Stays open until ``gate`` is set, then sends its control frames, so
-    a test decides when the user acts instead of a clock."""
-
-    def __init__(self, control_frames: list[ControlFrame]) -> None:
-        super().__init__(frames=0)
-        self.control_frames = control_frames
-        self.gate = asyncio.Event()
-
-    async def incoming(self) -> AsyncIterator[ControlFrame]:
-        """Emit the control frames once the gate opens, then end."""
-        await self.gate.wait()
-        for frame in self.control_frames:
-            yield frame
+        """Crash the stream for the first sessions, then play the script."""
+        if self.sessions <= self.crash_sessions:
+            raise RuntimeError("provider event stream exploded")
+        async for event in super().events():
+            yield event
 
 
 class BlockingClearTransport(GatedTransport):
@@ -418,27 +205,6 @@ async def _run_terminal_event_during_barge_in(
     return events, state_while_clearing
 
 
-class EndOnSecondFrameVAD(VADBase):
-    """Reports the user starting on the first chunk and stopping on the
-    second."""
-
-    sample_rate = 16000
-
-    def __init__(self) -> None:
-        self.seen = 0
-
-    def push(self, pcm: bytes) -> SpeechTransition | None:
-        """STARTED on the first chunk, ENDED on the second, else nothing."""
-        self.seen += 1
-        if self.seen == 1:
-            return SpeechTransition.STARTED
-        return SpeechTransition.ENDED if self.seen == 2 else None
-
-    def reset(self) -> None:
-        """Start counting again."""
-        self.seen = 0
-
-
 class RealtimeCheckpointSnapshotTest(IsolatedAsyncioTestCase):
     """Checkpoint state must stay aligned with its emitted event."""
 
@@ -479,29 +245,33 @@ class RealtimeCheckpointSnapshotTest(IsolatedAsyncioTestCase):
         )
 
 
-class RealtimeAgentTest(IsolatedAsyncioTestCase):
+class RealtimeAgentTest(RealtimeAgentTestCase):
     """Behaviour of the turn-taking state machine."""
 
-    async def _collect(
-        self,
-        agent: RealtimeAgent,
-        transport: FakeTransport,
-    ) -> list[tuple[str, Any]]:
-        """Run the agent over *transport* and summarise the events: the
-        user's transcripts and how each of the agent's replies ended."""
-        summary: list[tuple[str, Any]] = []
-        user_turns: set[str] = set()
-        async with transport:
-            async for event in agent.reply_stream(transport):
-                if isinstance(event, ReplyStartEvent) and event.role == "user":
-                    user_turns.add(event.reply_id)
-                elif isinstance(event, TextBlockDeltaEvent):
-                    if event.reply_id in user_turns:
-                        summary.append(("user", event.delta))
-                elif isinstance(event, ReplyEndEvent):
-                    if event.reply_id not in user_turns:
-                        summary.append(("reply_end", event.finished_reason))
-        return summary
+    async def test_backend_first_audio_precedes_transport_send(self) -> None:
+        """Both sends must see the timestamp of the first chunk."""
+        agent = RealtimeAgent("Friday", "be brief", ScriptedModel([[]]))
+        agent._transport = FakeTransport(frames=0)
+        audio = me.AudioDeltaEvent(
+            item_id="r1",
+            pcm=PCM_100MS,
+            sample_rate=24000,
+        )
+        seen: list[float | None] = []
+
+        async def send_audio(*_args: object) -> None:
+            seen.append(agent.last_turn_metrics.backend_first_audio_at)
+
+        with (
+            patch("agentscope.agent._realtime._agent.time") as clock,
+            patch.object(agent._transport, "send_audio", send_audio),
+        ):
+            for now in (1.0, 2.0):
+                clock.monotonic.return_value = now
+                await agent._on_model_event(audio)
+
+        self.assertEqual(seen, [1.0, 1.0])
+        self.assertEqual(agent.last_turn_metrics.backend_first_audio_at, 1.0)
 
     async def test_barge_in_keeps_generated_text(self) -> None:
         """A barge-in keeps generated text and closes the active reply."""
@@ -511,7 +281,7 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
         ]
         model = ScriptedModel([script])
         agent = RealtimeAgent("Friday", "be brief", model)
-        transport = FakeTransport(frames=3)
+        transport = FakeTransport(frames=3, until=model.played)
 
         # Rebuild the agent's message from its events the way a client does.
         summary = []
@@ -584,7 +354,7 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
         ]
         model = ScriptedModel([script])
         agent = RealtimeAgent("Friday", "be brief", model)
-        transport = FakeTransport(frames=3)
+        transport = FakeTransport(frames=3, until=model.played)
         rebuilt = Msg(
             id="r1",
             role="assistant",
@@ -802,6 +572,129 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_malformed_control_frames_do_not_kill_the_stream(
+        self,
+    ) -> None:
+        """A malformed remote control frame is dropped, not fatal.
+
+        The DataChannel is an untrusted input boundary: a browser page
+        that is out of date, or does not validate before posting, must
+        not be able to end the voice session with one bad frame.
+        """
+        for frame in (
+            ControlFrame(type=ControlFrameType.TEXT, data={}),
+            ControlFrame(type=ControlFrameType.USER_CONFIRM, data={}),
+            ControlFrame(
+                type=ControlFrameType.EXTERNAL_EXECUTION_RESULT,
+                data={},
+            ),
+        ):
+            model = ScriptedModel([[]])
+            agent = RealtimeAgent("Friday", "be brief", model)
+            transport = GatedTransport([frame])
+            transport.gate.set()
+
+            async with agent, transport:
+                async for _ in agent.reply_stream(transport):
+                    pass
+
+            self.assertListEqual(
+                agent.state.context,
+                [],
+                msg=f"{frame.type} frame was not dropped",
+            )
+
+    async def test_local_vad_owns_turns(self) -> None:
+        """Passing a VAD disables provider turn detection, reports the
+        user's speech as events and commits the turn when the VAD reports
+        the user stopped."""
+        model = ScriptedModel([[]])
+        agent = RealtimeAgent(
+            "Friday",
+            "be brief",
+            model,
+            vad=EndOnSecondFrameVAD(),
+        )
+        speech = []
+        async with agent:
+            transport = FakeTransport(frames=3)
+            async with transport:
+                async for event in agent.reply_stream(transport):
+                    if isinstance(event, ReplyStartEvent):
+                        speech.append((event.type, event.role, event.reply_id))
+                    elif isinstance(event, ReplyEndEvent):
+                        speech.append(
+                            (
+                                event.type,
+                                event.finished_reason,
+                                event.reply_id,
+                            ),
+                        )
+
+        # The user's turn is a reply of its own, with a locally generated id
+        # since no provider item exists yet.
+        self.assertListEqual(
+            speech,
+            [
+                ("REPLY_START", "user", AnyString()),
+                ("REPLY_END", "completed", AnyString()),
+            ],
+        )
+        self.assertEqual(speech[0][2], speech[1][2])
+        self.assertListEqual(
+            model.calls,
+            [
+                "connect(session=1,td_off=True)",
+                "push_audio",
+                "commit_turn",
+                "request_response",
+                "push_audio",
+                "push_audio",
+                "close",
+            ],
+        )
+
+    async def test_run_exit_cancels_reply_in_flight(self) -> None:
+        """The transport ending mid-reply cancels the reply so the model
+        does not keep talking to nobody."""
+        model = ScriptedModel([REPLY_R1])  # never sends response.done
+        agent = RealtimeAgent("Friday", "be brief", model)
+        async with agent:
+            summary = await self._collect(agent, FakeTransport(frames=1))
+
+        self.assertListEqual(
+            summary,
+            [("user", "Tell me a story"), ("reply_end", "interrupted")],
+        )
+        self.assertIn("cancel", model.calls)
+
+    async def test_text_rejected_by_audio_only_model(self) -> None:
+        """A provider without text input refuses typed turns."""
+        agent = RealtimeAgent("Friday", "be brief", ScriptedModel([[]]))
+        with self.assertRaises(NotImplementedError):
+            await agent.send("hi")
+
+    async def test_backchannel_is_dropped(self) -> None:
+        """A bare acknowledgement never becomes a turn."""
+        model = ScriptedModel(
+            [[me.InputTranscriptionEvent(item_id="u1", text="okay.")]],
+        )
+        agent = RealtimeAgent(
+            "Friday",
+            "be brief",
+            model,
+            aggregator=TurnAggregator(backchannels=frozenset({"okay"})),
+        )
+        async with agent:
+            summary = await self._collect(agent, FakeTransport(frames=1))
+
+        self.assertListEqual(summary, [])
+        self.assertListEqual(agent.state.context, [])
+
+
+class RealtimeAgentReconnectTest(RealtimeAgentTestCase):
+    """Session recovery, history replay and failed delivery."""
+
     async def test_provider_timeout_reconnects_on_next_audio(self) -> None:
         """When the provider closes the session, nothing reconnects until
         the next user audio, which reconnects with the current context."""
@@ -826,11 +719,14 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
         async with agent:
             # No transport, no audio: the provider times the session out
             # and nothing reconnects.
-            await asyncio.sleep(0.1)
+            await asyncio.wait_for(model.played.wait(), timeout=5)
             self.assertFalse(agent._connected)  # pylint: disable=W0212
             self.assertEqual(model.sessions, 1)
 
-            summary = await self._collect(agent, FakeTransport(frames=2))
+            summary = await self._collect(
+                agent,
+                FakeTransport(frames=2, until=model.played),
+            )
 
         self.assertEqual(model.sessions, 2)
         # Reconnection starts with the context available when the previous
@@ -859,6 +755,48 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
                 ("assistant", "Once "),
                 ("user", "Hello"),
                 ("assistant", "Hi there."),
+            ],
+        )
+
+    async def test_crashed_downlink_pump_is_replaced_on_reconnect(
+        self,
+    ) -> None:
+        """A downlink pump that dies from a provider stream error must be
+        replaced: after the crash the next audio reconnects, and the new
+        session's events must be pumped instead of silently dropped."""
+        model = CrashingSessionModel([[], REPLY_R2])
+        agent = RealtimeAgent("Friday", "be brief", model)
+
+        async with agent:
+            # The first session's event stream raises and kills the pump.
+            for _ in range(500):
+                if agent._connected:
+                    await asyncio.sleep(0.01)
+                    continue
+                if agent._downlink is None or agent._downlink.done():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertFalse(agent._connected)  # pylint: disable=W0212
+            # The crashed task is no longer the live pump.
+            self.assertTrue(
+                agent._downlink is None or agent._downlink.done(),
+            )  # pylint: disable=W0212
+
+            summary = await self._collect(
+                agent,
+                FakeTransport(frames=2, until=model.played),
+            )
+
+            # The pump must be live again: not the finished, crashed task.
+            self.assertIsNotNone(agent._downlink)  # pylint: disable=W0212
+            self.assertFalse(agent._downlink.done())  # pylint: disable=W0212
+
+        self.assertEqual(model.sessions, 2)
+        self.assertListEqual(
+            summary,
+            [
+                ("user", "Hello"),
+                ("reply_end", "completed"),
             ],
         )
 
@@ -1209,727 +1147,35 @@ class RealtimeAgentTest(IsolatedAsyncioTestCase):
 
         self.assertListEqual(agent.state.context, [])
 
-    async def test_local_vad_owns_turns(self) -> None:
-        """Passing a VAD disables provider turn detection, reports the
-        user's speech as events and commits the turn when the VAD reports
-        the user stopped."""
-        model = ScriptedModel([[]])
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            vad=EndOnSecondFrameVAD(),
-        )
-        speech = []
-        async with agent:
-            transport = FakeTransport(frames=3)
-            async with transport:
-                async for event in agent.reply_stream(transport):
-                    if isinstance(event, ReplyStartEvent):
-                        speech.append((event.type, event.role, event.reply_id))
-                    elif isinstance(event, ReplyEndEvent):
-                        speech.append(
-                            (
-                                event.type,
-                                event.finished_reason,
-                                event.reply_id,
-                            ),
-                        )
-
-        # The user's turn is a reply of its own, with a locally generated id
-        # since no provider item exists yet.
-        self.assertListEqual(
-            speech,
-            [
-                ("REPLY_START", "user", AnyString()),
-                ("REPLY_END", "completed", AnyString()),
-            ],
-        )
-        self.assertEqual(speech[0][2], speech[1][2])
-        self.assertListEqual(
-            model.calls,
-            [
-                "connect(session=1,td_off=True)",
-                "push_audio",
-                "commit_turn",
-                "request_response",
-                "push_audio",
-                "push_audio",
-                "close",
-            ],
-        )
-
-    async def test_run_exit_cancels_reply_in_flight(self) -> None:
-        """The transport ending mid-reply cancels the reply so the model
-        does not keep talking to nobody."""
-        model = ScriptedModel([REPLY_R1])  # never sends response.done
-        agent = RealtimeAgent("Friday", "be brief", model)
-        async with agent:
-            summary = await self._collect(agent, FakeTransport(frames=1))
-
-        self.assertListEqual(
-            summary,
-            [("user", "Tell me a story"), ("reply_end", "interrupted")],
-        )
-        self.assertIn("cancel", model.calls)
-
-    async def test_text_rejected_by_audio_only_model(self) -> None:
-        """A provider without text input refuses typed turns."""
-        agent = RealtimeAgent("Friday", "be brief", ScriptedModel([[]]))
-        with self.assertRaises(NotImplementedError):
-            await agent.send("hi")
-
-    async def test_backchannel_is_dropped(self) -> None:
-        """A bare acknowledgement never becomes a turn."""
-        model = ScriptedModel(
-            [[me.InputTranscriptionEvent(item_id="u1", text="okay.")]],
-        )
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            aggregator=TurnAggregator(backchannels=frozenset({"okay"})),
-        )
-        async with agent:
-            summary = await self._collect(agent, FakeTransport(frames=1))
-
-        self.assertListEqual(summary, [])
-        self.assertListEqual(agent.state.context, [])
-
-
-class RealtimeAgentTranscriptionTest(IsolatedAsyncioTestCase):
-    """Verify user reply boundaries around delayed transcription."""
-
-    @staticmethod
-    def _drain(agent: RealtimeAgent) -> list[tuple]:
-        """Read all queued user lifecycle and text events."""
-        events: list[tuple] = []
-        while not agent._out.empty():
-            event = agent._out.get_nowait().event
-            if isinstance(event, ReplyStartEvent):
-                events.append(("start", event.reply_id))
-            elif isinstance(event, ReplyEndEvent):
-                events.append(("end", event.reply_id))
-            elif isinstance(event, TextBlockDeltaEvent):
-                events.append(("text", event.reply_id, event.delta))
-        return events
-
-    def _make_agent(self) -> RealtimeAgent:
-        """Build an agent with independent, provider-transcribed user turns."""
-        # Space transcripts beyond the merge window without changing asyncio.
-        self.enterContext(
-            patch(
-                "agentscope.agent._realtime._aggregator.time",
-                SimpleNamespace(monotonic=count(step=1.0).__next__),
-            ),
-        )
-        return RealtimeAgent(
-            "Friday",
-            "be brief",
-            ScriptedModel([[]], input_audio_transcription=True),
-        )
-
-    async def test_text_and_usage_after_transcript_update_existing_reply(
-        self,
-    ) -> None:
-        """Even deltas within one response can follow user transcription."""
-        agent = self._make_agent()
-        for event in [
-            me.ResponseCreatedEvent(item_id="r1"),
-            me.TranscriptDeltaEvent(item_id="r1", delta="Hello"),
-            me.InputTranscriptionEvent(item_id="u1", text="Hi"),
-            me.TranscriptDeltaEvent(item_id="r1", delta=" there"),
-            me.ResponseDoneEvent(
-                item_id="r1",
-                input_tokens=7,
-                output_tokens=3,
-            ),
-        ]:
-            await agent._on_model_event(event)
-        self.assertEqual(
-            [(msg.id, msg.get_text_content()) for msg in agent.state.context],
-            [("r1", "Hello there"), ("u1", "Hi")],
-        )
-        self.assertEqual(
-            agent.state.context[0].usage,
-            Usage(input_tokens=7, output_tokens=3),
-        )
-
-    async def test_old_transcript_after_resume_does_not_end_new_turn(
-        self,
-    ) -> None:
-        """Exercise success, failure and dropped text after a disconnect."""
-        for old_event, old_text in [
-            (me.InputTranscriptionEvent(item_id="u1", text="first"), "first"),
-            (me.InputTranscriptionFailedEvent(item_id="u1"), None),
-            (me.InputTranscriptionEvent(item_id="u1", text=""), None),
-        ]:
-            with self.subTest(event=old_event):
-                agent = self._make_agent()
-                await agent._on_model_event(
-                    me.SpeechStartedEvent(item_id="u1"),
-                )
-                await agent._on_model_event(
-                    me.SpeechEndedEvent(item_id="u1"),
-                )
-                _ = [
-                    event
-                    async for event in agent.reply_stream(FakeTransport(0))
-                ]
-                await agent._on_model_event(
-                    me.SpeechStartedEvent(item_id="u2"),
-                )
-                self._drain(agent)
-                await agent._on_model_event(old_event)
-                old_events = self._drain(agent)
-                await agent._on_model_event(
-                    me.InputTranscriptionEvent(item_id="u2", text="second"),
-                )
-                self.assertEqual(
-                    {
-                        "old_events": old_events,
-                        "new_events": self._drain(agent),
-                        "context": [
-                            (msg.id, msg.get_text_content())
-                            for msg in agent.state.context
-                        ],
-                    },
-                    {
-                        "old_events": (
-                            [("text", "u1", "first")] if old_text else []
-                        ),
-                        "new_events": [
-                            ("text", "u2", "second"),
-                            ("end", "u2"),
-                        ],
-                        "context": ([("u1", "first")] if old_text else [])
-                        + [("u2", "second")],
-                    },
-                )
-
-    async def test_transcripts_can_arrive_in_reverse_order(self) -> None:
-        """Provider IDs disambiguate two pending turns without reconnect."""
-        agent = self._make_agent()
-        for item_id in ["u1", "u2"]:
-            await agent._on_model_event(
-                me.SpeechStartedEvent(item_id=item_id),
-            )
-            await agent._on_model_event(
-                me.SpeechEndedEvent(item_id=item_id),
-            )
-        self._drain(agent)
-        for item_id in ["u2", "u1"]:
-            await agent._on_model_event(
-                me.InputTranscriptionEvent(item_id=item_id, text=item_id),
-            )
-        self.assertEqual(
-            self._drain(agent),
-            [
-                ("text", "u2", "u2"),
-                ("end", "u2"),
-                ("text", "u1", "u1"),
-                ("end", "u1"),
-            ],
-        )
-        self.assertEqual(
-            [(msg.id, msg.get_text_content()) for msg in agent.state.context],
-            [("u2", "u2"), ("u1", "u1")],
-        )
-
-    async def test_overlapping_turns_close_on_transport_end_or_reset(
-        self,
-    ) -> None:
-        """Close all pending replies while keeping only reusable IDs."""
-        for reset in [False, True]:
-            with self.subTest(reset=reset):
-                agent = self._make_agent()
-                for item_id in ["u1", "u2"]:
-                    await agent._on_model_event(
-                        me.SpeechStartedEvent(item_id=item_id),
-                    )
-                    await agent._on_model_event(
-                        me.SpeechEndedEvent(item_id=item_id),
-                    )
-                self.assertEqual(
-                    self._drain(agent),
-                    [("start", "u1"), ("start", "u2")],
-                )
-                if reset:
-                    agent._reset_user_turns()
-                    ended = self._drain(agent)
-                else:
-                    ended = [
-                        ("end", event.reply_id)
-                        async for event in agent.reply_stream(
-                            FakeTransport(0),
-                        )
-                        if isinstance(event, ReplyEndEvent)
-                    ]
-                self.assertEqual(
-                    {
-                        "ended": ended,
-                        "pending": list(agent._pending_user_turns),
-                        "open": [
-                            turn.reply_id
-                            for turn in agent._pending_user_turns.values()
-                            if turn.open
-                        ],
-                    },
-                    {
-                        "ended": [("end", "u1"), ("end", "u2")],
-                        "pending": [] if reset else ["u1", "u2"],
-                        "open": [],
-                    },
-                )
-
-    async def test_local_vad_turns_keep_their_generated_reply_ids(
-        self,
-    ) -> None:
-        """Unbound local turns match settled transcripts in commit order."""
-        agent = self._make_agent()
-        agent._connected = True
-        ids = []
-        for _ in range(2):
-            await agent._forward_audio(b"", SpeechTransition.STARTED)
-            ids.append(
-                next(
-                    event[1]
-                    for event in self._drain(agent)
-                    if event[0] == "start"
-                ),
-            )
-            await agent._forward_audio(b"", SpeechTransition.ENDED)
-        self._drain(agent)
-        for item_id, text in [("u1", "first"), ("u2", "second")]:
-            await agent._on_model_event(
-                me.InputTranscriptionEvent(item_id=item_id, text=text),
-            )
-        self.assertEqual(
-            [(msg.id, msg.get_text_content()) for msg in agent.state.context],
-            [(ids[0], "first"), (ids[1], "second")],
-        )
-
-    async def test_provider_id_binds_to_local_turn(self) -> None:
-        """Provider speech events preserve the reply opened by local VAD."""
-        agent = self._make_agent()
-        agent._connected = True
-        await agent._forward_audio(b"", SpeechTransition.STARTED)
-        reply_id = self._drain(agent)[0][1]
-        for event in [
-            me.SpeechStartedEvent(item_id="u1"),
-            me.SpeechStartedEvent(item_id="u1"),
-            me.SpeechEndedEvent(item_id="u1"),
-            me.InputTranscriptionEvent(item_id="u1", text="hello"),
-        ]:
-            await agent._on_model_event(event)
-        self.assertEqual(
-            self._drain(agent),
-            [("text", reply_id, "hello"), ("end", reply_id)],
-        )
-
-    async def test_unmatched_transcript_does_not_end_active_turn(self) -> None:
-        """A transcript without a speech event gets an independent reply."""
-        agent = self._make_agent()
-        await agent._on_model_event(me.SpeechStartedEvent(item_id="u2"))
-        self._drain(agent)
-        for item_id in ["u1", "u2"]:
-            await agent._on_model_event(
-                me.InputTranscriptionEvent(item_id=item_id, text=item_id),
-            )
-        self.assertEqual(
-            self._drain(agent),
-            [
-                ("start", "u1"),
-                ("text", "u1", "u1"),
-                ("end", "u1"),
-                ("text", "u2", "u2"),
-                ("end", "u2"),
-            ],
-        )
-
-    async def test_model_error_clears_pending_local_turns(self) -> None:
-        """A model error retires the old unbound transcript identities."""
-        agent = self._make_agent()
-        async with agent:
-            await agent._forward_audio(b"", SpeechTransition.STARTED)
-            old_id = self._drain(agent)[0][1]
-            await agent._on_model_event(
-                me.ModelErrorEvent(code="failed", message="failed"),
-            )
-            self.assertEqual(self._drain(agent), [("end", old_id)])
-            await agent._on_model_event(
-                me.InputTranscriptionEvent(item_id="u2", text="new"),
-            )
-        self.assertEqual(
-            [(msg.id, msg.get_text_content()) for msg in agent.state.context],
-            [("u2", "new")],
-        )
-
-    async def test_transport_end_retires_unbound_local_turns(self) -> None:
-        """A transcript after reconnect lands on the new turn, not the
-        dead one ended by the transport teardown."""
-        model = ScriptedModel([[]], input_audio_transcription=True)
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            vad=EndOnSecondFrameVAD(),
-        )
-
-        async with agent:
-            # Run 1: the only audio frame starts a local (unbound) user
-            # turn; the transport then dies before any transcript for it
-            # can settle.
-            transport = FakeTransport(frames=1)
-            run1: list[tuple[Any, ...]] = []
-            async with transport:
-                async for event in agent.reply_stream(transport):
-                    if isinstance(event, ReplyStartEvent):
-                        run1.append(("start", event.reply_id))
-                    elif isinstance(event, ReplyEndEvent):
-                        run1.append(("end", event.reply_id))
-            self.assertEqual(
-                [kind for kind, *_ in run1],
-                ["start", "end"],
-                "the dead transport must hand back the turn's end",
-            )
-            dead_id = run1[0][1]
-
-            # Run 2: a fresh transport on the same model session. The
-            # user starts speaking again — a new local turn opens.
-            await agent._forward_audio(b"", SpeechTransition.STARTED)
-            run2_start = self._drain(agent)
-            self.assertEqual(run2_start, [("start", run2_start[0][1])])
-            new_id = run2_start[0][1]
-            self.assertNotEqual(new_id, dead_id)
-
-            # The provider settles the new turn's transcript. It must
-            # land on the new turn — not be captured by the dead one.
-            await agent._on_model_event(
-                me.InputTranscriptionEvent(item_id="u9", text="hello"),
-            )
-            settled = self._drain(agent)
-
-        self.assertEqual(
-            settled,
-            [("text", new_id, "hello"), ("end", new_id)],
-            "the transcript must attach to the new turn",
-        )
-        self.assertEqual(
-            [
-                (message.id, message.get_text_content())
-                for message in agent.state.context
-                if message.role == "user"
-            ],
-            [(new_id, "hello")],
-            "context must hold the transcript under the new turn's id",
-        )
-
-    async def test_early_stream_exit_cleans_up_local_turns(self) -> None:
-        """Closing or cancelling retires only unfinished local turns."""
-        for exit_mode in ["close", "cancel"]:
-            for committed in [False, True]:
-                with self.subTest(exit_mode=exit_mode, committed=committed):
-                    agent = self._make_agent()
-                    async with agent:
-                        await agent._forward_audio(
-                            b"",
-                            SpeechTransition.STARTED,
-                        )
-                        old_turn = agent._user_turn
-                        old_id = old_turn.reply_id
-                        if committed:
-                            await agent._forward_audio(
-                                b"",
-                                SpeechTransition.ENDED,
-                            )
-                        tasks_before = asyncio.all_tasks()
-                        stream = agent.reply_stream(GatedTransport([]))
-                        first = await anext(stream)
-                        self.assertEqual(
-                            (first.type, first.reply_id),
-                            ("REPLY_START", old_id),
-                        )
-                        if exit_mode == "close":
-                            await stream.aclose()
-                        else:
-                            consumer = asyncio.create_task(anext(stream))
-                            await asyncio.sleep(0)
-                            consumer.cancel()
-                            with self.assertRaises(asyncio.CancelledError):
-                                await consumer
-                        await asyncio.sleep(0)
-                        self.assertEqual(
-                            {
-                                "transport": agent._transport,
-                                "old_open": old_turn.open,
-                                "pending": list(agent._pending_user_turns),
-                                "events": self._drain(agent),
-                                "tasks": asyncio.all_tasks() - tasks_before,
-                            },
-                            {
-                                "transport": None,
-                                "old_open": False,
-                                "pending": [old_id] if committed else [],
-                                "events": [("end", old_id)],
-                                "tasks": set(),
-                            },
-                        )
-                        await agent._forward_audio(
-                            b"",
-                            SpeechTransition.STARTED,
-                        )
-                        new_id = self._drain(agent)[0][1]
-                        self.assertNotEqual(new_id, old_id)
-                        resumed = agent.reply_stream(GatedTransport([]))
-                        if committed:
-                            await agent._on_model_event(
-                                me.InputTranscriptionEvent(
-                                    item_id="u1",
-                                    text="first",
-                                ),
-                            )
-                            self.assertEqual(
-                                self._drain(agent),
-                                [("text", old_id, "first")],
-                            )
-                            self.assertTrue(agent._user_turn.open)
-                        await agent._on_model_event(
-                            me.InputTranscriptionEvent(
-                                item_id="u2",
-                                text="second",
-                            ),
-                        )
-                        try:
-                            events = []
-                            for _ in range(4):
-                                event = await asyncio.wait_for(
-                                    anext(resumed),
-                                    timeout=1,
-                                )
-                                events.append((event.type, event.reply_id))
-                        finally:
-                            await resumed.aclose()
-                        self.assertEqual(
-                            {
-                                "events": events,
-                                "context": [
-                                    (msg.id, msg.get_text_content())
-                                    for msg in agent.state.context
-                                ],
-                            },
-                            {
-                                "events": [
-                                    ("TEXT_BLOCK_START", new_id),
-                                    ("TEXT_BLOCK_DELTA", new_id),
-                                    ("TEXT_BLOCK_END", new_id),
-                                    ("REPLY_END", new_id),
-                                ],
-                                "context": (
-                                    [(old_id, "first")] if committed else []
-                                )
-                                + [(new_id, "second")],
-                            },
-                        )
-
-    async def test_transport_end_keeps_committed_local_turns(self) -> None:
-        """A late local transcription must not settle the resumed turn."""
-        for old_event, old_context in [
-            (me.InputTranscriptionEvent(item_id="u1", text="first"), True),
-            (me.InputTranscriptionFailedEvent(item_id="u1"), False),
-            (me.InputTranscriptionEvent(item_id="u1", text=""), False),
-        ]:
-            with self.subTest(event=old_event):
-                agent = self._make_agent()
-                async with agent:
-                    await agent._forward_audio(b"", SpeechTransition.STARTED)
-                    old_id = self._drain(agent)[0][1]
-                    await agent._forward_audio(b"", SpeechTransition.ENDED)
-                    self.assertIn("commit_turn", agent.model.calls)
-
-                    ended = [
-                        (event.type, event.reply_id)
-                        async for event in agent.reply_stream(FakeTransport(0))
-                    ]
-                    self.assertEqual(ended, [("REPLY_END", old_id)])
-
-                    await agent._forward_audio(b"", SpeechTransition.STARTED)
-                    new_id = self._drain(agent)[0][1]
-                    await agent._on_model_event(old_event)
-                    self.assertEqual(
-                        {
-                            "events": self._drain(agent),
-                            "pending": [
-                                (turn.reply_id, turn.item_id, turn.open)
-                                for turn in agent._pending_user_turns.values()
-                            ],
-                            "context": [
-                                (msg.id, msg.get_text_content())
-                                for msg in agent.state.context
-                            ],
-                        },
-                        {
-                            "events": (
-                                [("text", old_id, "first")]
-                                if old_context
-                                else []
-                            ),
-                            "pending": [(new_id, "", True)],
-                            "context": (
-                                [(old_id, "first")] if old_context else []
-                            ),
-                        },
-                    )
-                    await agent._on_model_event(
-                        me.InputTranscriptionEvent(
-                            item_id="u2",
-                            text="second",
-                        ),
-                    )
-                    self.assertEqual(
-                        {
-                            "events": self._drain(agent),
-                            "pending": list(agent._pending_user_turns),
-                            "current": agent._user_turn,
-                            "context": [
-                                (msg.id, msg.get_text_content())
-                                for msg in agent.state.context
-                            ],
-                        },
-                        {
-                            "events": [
-                                ("text", new_id, "second"),
-                                ("end", new_id),
-                            ],
-                            "pending": [],
-                            "current": None,
-                            "context": (
-                                [(old_id, "first")] if old_context else []
-                            )
-                            + [(new_id, "second")],
-                        },
-                    )
-
-    async def test_transcription_after_transport_end_keeps_turn(self) -> None:
-        """A late transcript stays in the user reply already closed."""
-        model = ScriptedModel(
-            [
-                [
-                    me.SpeechStartedEvent(item_id="u1"),
-                    me.SpeechEndedEvent(item_id="u1"),
-                ],
-            ],
-            input_audio_transcription=True,
-        )
-        agent = RealtimeAgent("Friday", "be brief", model)
-
-        async def _collect() -> list[tuple[Any, ...]]:
-            transport = FakeTransport(frames=1)
-            async with transport:
-                return [
-                    (
-                        event.type,
-                        getattr(event, "role", None),
-                        getattr(event, "delta", None),
-                        getattr(event, "finished_reason", None),
-                    )
-                    async for event in agent.reply_stream(transport)
-                    if getattr(event, "reply_id", None) == "u1"
-                ]
-
-        async with agent:
-            first_events = await _collect()
-            await agent._on_model_event(
-                me.InputTranscriptionEvent(item_id="u1", text="hello"),
-            )
-            next_events = await _collect()
-
-        self.assertEqual(
-            {
-                "first_events": first_events,
-                "next_events": next_events,
-                "context": [
-                    (message.role, message.id, message.get_text_content())
-                    for message in agent.state.context
-                ],
-            },
-            {
-                "first_events": [
-                    ("REPLY_START", "user", None, None),
-                    ("REPLY_END", None, None, "completed"),
-                ],
-                "next_events": [
-                    ("TEXT_BLOCK_START", None, None, None),
-                    ("TEXT_BLOCK_DELTA", None, "hello", None),
-                    ("TEXT_BLOCK_END", None, None, None),
-                ],
-                "context": [("user", "u1", "hello")],
-            },
-        )
-
-    async def test_user_reply_ends_after_transcription_result(self) -> None:
-        """Success and failure both close their delayed user replies."""
-        model = ScriptedModel(
-            [
-                [
-                    me.SpeechStartedEvent(item_id="u1"),
-                    me.SpeechEndedEvent(item_id="u1"),
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.InputTranscriptionEvent(item_id="u1", text="hello"),
-                    me.ResponseDoneEvent(item_id="r1"),
-                    me.SpeechStartedEvent(item_id="u2"),
-                    me.SpeechEndedEvent(item_id="u2"),
-                    me.InputTranscriptionFailedEvent(item_id="u2"),
-                ],
-            ],
-            input_audio_transcription=True,
-        )
-        agent = RealtimeAgent("Friday", "be brief", model)
-        user_events = []
-
-        async with agent:
-            transport = FakeTransport(frames=3)
-            async with transport:
-                async for event in agent.reply_stream(transport):
-                    if getattr(event, "role", None) == "user" or getattr(
-                        event,
-                        "reply_id",
-                        None,
-                    ) in {"u1", "u2"}:
-                        user_events.append(
-                            (
-                                event.type,
-                                getattr(event, "role", None),
-                                getattr(event, "delta", None),
-                                getattr(event, "finished_reason", None),
-                            ),
-                        )
-
-        self.assertEqual(
-            {
-                "events": user_events,
-                "context": [
-                    (message.role, message.get_text_content())
-                    for message in agent.state.context
-                ],
-            },
-            {
-                "events": [
-                    ("REPLY_START", "user", None, None),
-                    ("TEXT_BLOCK_START", None, None, None),
-                    ("TEXT_BLOCK_DELTA", None, "hello", None),
-                    ("TEXT_BLOCK_END", None, None, None),
-                    ("REPLY_END", None, None, "completed"),
-                    ("REPLY_START", "user", None, None),
-                    ("REPLY_END", None, None, "completed"),
-                ],
-                "context": [("user", "hello")],
-            },
-        )
-
 
 class RealtimeAgentLifecycleTest(IsolatedAsyncioTestCase):
     """Verify interruption and terminal events are synchronized."""
+
+    async def test_model_event_identity(self) -> None:
+        """Keep the name captured at the start of each realtime call."""
+        for live in (False, True):
+            with self.subTest(live=live):
+                model = ScriptedModel([])
+                agent = RealtimeAgent("Friday", "be brief", model)
+                self.addAsyncCleanup(agent.close)
+                if live:
+                    agent._start_live_reply("assistant")
+                else:
+                    agent._start_reply("response")
+                model.model = "next"
+                if live:
+                    agent._finish_live_replies(ReplyFinishedReason.COMPLETED)
+                else:
+                    agent._finish_reply(ReplyFinishedReason.COMPLETED)
+                kinds = (ModelCallStartEvent, ModelCallEndEvent)
+                self.assertEqual(
+                    [
+                        (type(e), e.model_name)
+                        for e in agent.drain_events()
+                        if isinstance(e, kinds)
+                    ],
+                    [(kind, "scripted") for kind in kinds],
+                )
 
     async def test_model_error_waits_for_barge_in_reconciliation(self) -> None:
         """A terminal error waits for an in-progress interruption."""
@@ -1996,808 +1242,6 @@ class RealtimeAgentLifecycleTest(IsolatedAsyncioTestCase):
                     "close",
                 ],
             },
-        )
-
-
-class StreamTool(ToolBase):
-    """Streams two chunks, then the completed result."""
-
-    name: str = "stream_tool"
-    description: str = "streams"
-    input_schema: dict[str, Any] = {
-        "type": "object",
-        "properties": {"q": {"type": "string"}},
-        "required": ["q"],
-    }
-    is_concurrency_safe: bool = True
-    is_read_only: bool = True
-    is_external_tool: bool = False
-    is_mcp: bool = False
-
-    async def check_permissions(
-        self,
-        tool_input: dict[str, Any],
-        context: PermissionContext,
-    ) -> PermissionDecision:
-        """Run freely."""
-        return PermissionDecision(
-            behavior=PermissionBehavior.ALLOW,
-            decision_reason="test",
-            message="test",
-        )
-
-    async def __call__(self, q: str, **kwargs: Any) -> Any:
-        """Yield chunks then the final response."""
-        yield ToolChunk(content=[TextBlock(text=f"{q}-a")])
-        yield ToolChunk(content=[TextBlock(text=f"{q}-b")])
-        yield ToolResponse(content=[TextBlock(text=f"{q}-final")])
-
-
-class BlockingTool(StreamTool):
-    """Wait until the test releases a tool already in progress."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.release = asyncio.Event()
-
-    async def __call__(self, q: str, **kwargs: Any) -> Any:
-        """Hold the tool result until a barge-in has completed."""
-        await self.release.wait()
-        yield ToolResponse(content=[TextBlock(text=f"{q}-final")])
-
-
-class AskTool(StreamTool):
-    """Requires user confirmation before running. Not read-only, or the
-    permission engine's read-only fast path would allow it unasked."""
-
-    name: str = "ask_tool"
-    is_read_only: bool = False
-
-    async def check_permissions(
-        self,
-        tool_input: dict[str, Any],
-        context: PermissionContext,
-    ) -> PermissionDecision:
-        """Always ask."""
-        return PermissionDecision(
-            behavior=PermissionBehavior.ASK,
-            decision_reason="test",
-            message="test",
-        )
-
-
-class BrokenTool(StreamTool):
-    """Raises while running."""
-
-    name: str = "broken_tool"
-
-    async def __call__(self, q: str, **kwargs: Any) -> Any:
-        """Fail."""
-        raise RuntimeError("boom")
-        yield  # pylint: disable=unreachable
-
-
-def _tool_script(name: str) -> list[me.ModelEvent]:
-    """A reply that only calls *name* and completes."""
-    return [
-        me.ResponseCreatedEvent(item_id="r1"),
-        me.ToolCallEvent(
-            item_id="r1",
-            tool_call=ToolCallBlock(id="c1", name=name, input='{"q": "x"}'),
-        ),
-        me.ResponseDoneEvent(item_id="r1"),
-    ]
-
-
-class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
-    """Tool calls: permission, execution, result delivery."""
-
-    async def _run_tool_scenario(
-        self,
-        tool: ToolBase,
-        confirm: bool | None = None,
-    ) -> tuple[list[tuple[Any, ...]], ScriptedModel]:
-        """Run one tool-calling reply; answer a permission prompt with
-        *confirm* if one appears. Returns the tool-related events."""
-        model = ScriptedModel([_tool_script(tool.name)])
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            toolkit=Toolkit(tools=[tool]),
-        )
-
-        def _checkpoint_tool_state(event: Any) -> str:
-            checkpoint = agent.checkpoint_snapshot(event)
-            if checkpoint is None:
-                self.fail("The tool lifecycle event has no checkpoint.")
-            tool_calls = checkpoint.context[-1].get_content_blocks(
-                "tool_call",
-            )
-            self.assertEqual([call.id for call in tool_calls], ["c1"])
-            return str(tool_calls[0].state)
-
-        events: list[tuple[Any, ...]] = []
-        async with agent:
-            transport = FakeTransport(frames=4)
-            async with transport:
-                async for event in agent.reply_stream(transport):
-                    match event:
-                        case ToolCallStartEvent():
-                            events.append(("call_start", event.tool_call_name))
-                        case ToolCallEndEvent():
-                            events.append(("call_end", event.tool_call_id))
-                        case RequireUserConfirmEvent():
-                            events.append(
-                                (
-                                    "ask",
-                                    [c.name for c in event.tool_calls],
-                                    _checkpoint_tool_state(event),
-                                ),
-                            )
-                            await agent.send(
-                                UserConfirmResultEvent(
-                                    reply_id=event.reply_id,
-                                    confirm_results=[
-                                        ConfirmResult(
-                                            tool_call=event.tool_calls[0],
-                                            confirmed=bool(confirm),
-                                        ),
-                                    ],
-                                ),
-                            )
-                        case ToolResultStartEvent():
-                            events.append(
-                                ("result_start", event.tool_call_name),
-                            )
-                        case ToolResultTextDeltaEvent():
-                            events.append(("delta", event.delta))
-                        case ToolResultEndEvent():
-                            events.append(
-                                (
-                                    "result_end",
-                                    event.state,
-                                    _checkpoint_tool_state(event),
-                                ),
-                            )
-        return events, model
-
-    async def test_streamed_tool_result_is_not_duplicated(self) -> None:
-        """Chunks are shown as they come; the provider gets only the
-        completed result, once."""
-        events, model = await self._run_tool_scenario(StreamTool())
-
-        self.assertListEqual(
-            events,
-            [
-                ("call_start", "stream_tool"),
-                ("call_end", "c1"),
-                ("result_start", "stream_tool"),
-                ("delta", "x-a"),
-                ("delta", "x-b"),
-                ("result_end", "success", "finished"),
-            ],
-        )
-        self.assertListEqual(
-            [c for c in model.calls if not c.startswith("push_audio")],
-            [
-                "connect(session=1,td_off=False)",
-                "tool_result(c1,'x-final')",
-                "request_response",
-                "close",
-            ],
-        )
-
-    async def test_confirmed_tool_runs(self) -> None:
-        """A confirmed permission prompt lets the tool run."""
-        events, model = await self._run_tool_scenario(AskTool(), confirm=True)
-
-        self.assertListEqual(
-            events,
-            [
-                ("call_start", "ask_tool"),
-                ("call_end", "c1"),
-                ("ask", ["ask_tool"], "asking"),
-                ("result_start", "ask_tool"),
-                ("delta", "x-a"),
-                ("delta", "x-b"),
-                ("result_end", "success", "finished"),
-            ],
-        )
-        self.assertIn("tool_result(c1,'x-final')", model.calls)
-
-    async def test_denied_tool_reports_denial(self) -> None:
-        """A refused prompt sends a denial to the provider, runs nothing."""
-        events, model = await self._run_tool_scenario(AskTool(), confirm=False)
-
-        self.assertListEqual(
-            events,
-            [
-                ("call_start", "ask_tool"),
-                ("call_end", "c1"),
-                ("ask", ["ask_tool"], "asking"),
-                ("result_start", "ask_tool"),
-                ("delta", 'Tool "ask_tool" denied by user.'),
-                ("result_end", "denied", "finished"),
-            ],
-        )
-        self.assertIn(
-            "tool_result(c1,'Tool \"ask_tool\" denied by user.')",
-            model.calls,
-        )
-
-    async def test_failing_tool_reports_error(self) -> None:
-        """The toolkit turns an exception into an error response, which
-        is forwarded as-is."""
-        events, model = await self._run_tool_scenario(BrokenTool())
-
-        self.assertListEqual(
-            events,
-            [
-                ("call_start", "broken_tool"),
-                ("call_end", "c1"),
-                ("result_start", "broken_tool"),
-                ("delta", "boom"),
-                ("result_end", "error", "finished"),
-            ],
-        )
-        self.assertIn("tool_result(c1,'boom')", model.calls)
-
-    async def test_tool_call_arguments_reach_the_event_stream(self) -> None:
-        """A client rebuilding the reply from the event stream sees the
-        tool call's arguments, not an empty input."""
-        model = ScriptedModel([_tool_script("stream_tool")])
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            toolkit=Toolkit(tools=[StreamTool()]),
-        )
-        rebuilt = Msg(id="r1", role="assistant", name="Friday", content=[])
-        async with agent:
-            transport = FakeTransport(frames=4)
-            async with transport:
-                async for event in agent.reply_stream(transport):
-                    if getattr(event, "reply_id", None) == "r1":
-                        rebuilt.append_event(event)
-
-        self.assertListEqual(
-            [b.model_dump() for b in rebuilt.content],
-            [
-                {
-                    "type": "tool_call",
-                    "id": "c1",
-                    "name": "stream_tool",
-                    "input": '{"q": "x"}',
-                    "state": "finished",
-                    "suggested_rules": [],
-                    "created_at": AnyString(),
-                    "finished_at": AnyString(),
-                },
-                {
-                    "type": "tool_result",
-                    "id": "c1",
-                    "name": "stream_tool",
-                    "output": [
-                        {
-                            "type": "text",
-                            "text": "x-ax-b",
-                            "id": AnyString(),
-                            "created_at": AnyString(),
-                            "finished_at": None,
-                        },
-                    ],
-                    "state": "success",
-                    "metadata": {},
-                    "created_at": AnyString(),
-                    "finished_at": AnyString(),
-                },
-            ],
-        )
-
-
-class RealtimeAgentFullStreamTest(IsolatedAsyncioTestCase):
-    """The complete event stream of a turn that calls a tool and then
-    answers with speech, asserted as one structure."""
-
-    async def test_tool_call_then_spoken_reply(self) -> None:
-        """User asks → model speaks, calls a tool → tool runs → model
-        speaks the answer. Every event, in order."""
-        model = ScriptedModel(
-            [
-                [
-                    me.SpeechEndedEvent(item_id="u1"),
-                    me.InputTranscriptionEvent(
-                        item_id="u1",
-                        text="What is the weather?",
-                    ),
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=b"\x01\x00",
-                        sample_rate=24000,
-                    ),
-                    me.ResponseCreatedEvent(item_id="r2"),
-                    me.ToolCallEvent(
-                        item_id="r2",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(
-                        item_id="r2",
-                        input_tokens=5,
-                        output_tokens=2,
-                    ),
-                    "WAIT",
-                    me.ResponseCreatedEvent(item_id="r3"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r3",
-                        delta="It is sunny.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r3",
-                        pcm=b"\x01\x00",
-                        sample_rate=24000,
-                    ),
-                    me.ResponseDoneEvent(
-                        item_id="r3",
-                        input_tokens=9,
-                        output_tokens=3,
-                    ),
-                ],
-            ],
-        )
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            toolkit=Toolkit(tools=[StreamTool()]),
-        )
-        events = []
-        async with agent:
-            transport = FakeTransport(frames=6)
-            async with transport:
-                async for event in agent.reply_stream(transport):
-                    events.append(
-                        (
-                            event.type,
-                            getattr(event, "reply_id", None),
-                            getattr(event, "role", None),
-                            getattr(event, "delta", None),
-                            getattr(event, "tool_call_id", None),
-                            getattr(event, "finished_reason", None),
-                        ),
-                    )
-
-        self.assertListEqual(
-            events,
-            [
-                ("REPLY_START", "u1", "user", None, None, None),
-                ("TEXT_BLOCK_START", "u1", None, None, None, None),
-                (
-                    "TEXT_BLOCK_DELTA",
-                    "u1",
-                    None,
-                    "What is the weather?",
-                    None,
-                    None,
-                ),
-                ("TEXT_BLOCK_END", "u1", None, None, None, None),
-                ("REPLY_END", "u1", None, None, None, "completed"),
-                ("REPLY_START", "r1", "assistant", None, None, None),
-                ("MODEL_CALL_START", "r1", None, None, None, None),
-                ("TEXT_BLOCK_START", "r1", None, None, None, None),
-                (
-                    "TEXT_BLOCK_DELTA",
-                    "r1",
-                    None,
-                    "Let me check.",
-                    None,
-                    None,
-                ),
-                ("DATA_BLOCK_START", "r1", None, None, None, None),
-                ("DATA_BLOCK_DELTA", "r1", None, None, None, None),
-                ("TEXT_BLOCK_END", "r1", None, None, None, None),
-                ("DATA_BLOCK_END", "r1", None, None, None, None),
-                ("MODEL_CALL_END", "r1", None, None, None, "completed"),
-                ("MODEL_CALL_START", "r1", None, None, None, None),
-                ("MODEL_CALL_END", "r1", None, None, None, "completed"),
-                ("TOOL_CALL_START", "r1", None, None, "c1", None),
-                (
-                    "TOOL_CALL_DELTA",
-                    "r1",
-                    None,
-                    '{"q": "x"}',
-                    "c1",
-                    None,
-                ),
-                ("TOOL_CALL_END", "r1", None, None, "c1", None),
-                ("TOOL_RESULT_START", "r1", None, None, "c1", None),
-                (
-                    "TOOL_RESULT_TEXT_DELTA",
-                    "r1",
-                    None,
-                    "x-a",
-                    "c1",
-                    None,
-                ),
-                (
-                    "TOOL_RESULT_TEXT_DELTA",
-                    "r1",
-                    None,
-                    "x-b",
-                    "c1",
-                    None,
-                ),
-                ("TOOL_RESULT_END", "r1", None, None, "c1", None),
-                ("MODEL_CALL_START", "r1", None, None, None, None),
-                ("TEXT_BLOCK_START", "r1", None, None, None, None),
-                (
-                    "TEXT_BLOCK_DELTA",
-                    "r1",
-                    None,
-                    "It is sunny.",
-                    None,
-                    None,
-                ),
-                ("DATA_BLOCK_START", "r1", None, None, None, None),
-                ("DATA_BLOCK_DELTA", "r1", None, None, None, None),
-                ("TEXT_BLOCK_END", "r1", None, None, None, None),
-                ("DATA_BLOCK_END", "r1", None, None, None, None),
-                ("MODEL_CALL_END", "r1", None, None, None, "completed"),
-                ("REPLY_END", "r1", None, None, None, "completed"),
-            ],
-        )
-        # The context records the whole turn as one assistant message: the
-        # first words, the tool call and its result, then the spoken answer.
-        self.assertEqual(
-            [_message_summary(message) for message in agent.state.context],
-            [
-                {
-                    "role": "user",
-                    "id": "u1",
-                    "content": [
-                        {"type": "text", "text": "What is the weather?"},
-                    ],
-                    "usage": None,
-                    "finished_reason": None,
-                },
-                {
-                    "role": "assistant",
-                    "id": "r1",
-                    "content": [
-                        {"type": "text", "text": "Let me check."},
-                        {
-                            "type": "tool_call",
-                            "name": "stream_tool",
-                            "input": '{"q": "x"}',
-                            "state": "finished",
-                            "id": "c1",
-                        },
-                        {
-                            "type": "tool_result",
-                            "name": "stream_tool",
-                            "output": "x-final",
-                            "state": "success",
-                            "id": "c1",
-                        },
-                        {"type": "text", "text": "It is sunny."},
-                    ],
-                    "usage": {
-                        "input_tokens": 14,
-                        "output_tokens": 5,
-                        "cache_input_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                    },
-                    "finished_reason": "completed",
-                },
-            ],
-        )
-        self.assertListEqual(
-            [c for c in model.calls if c != "push_audio"],
-            [
-                "connect(session=1,td_off=False)",
-                "tool_result(c1,'x-final')",
-                "request_response",
-                "close",
-            ],
-        )
-
-    async def test_barge_in_during_followup_keeps_generated_text(
-        self,
-    ) -> None:
-        """Barge-in keeps text from every response in the reply."""
-        model = ScriptedModel(
-            [
-                [
-                    me.SpeechEndedEvent(item_id="u1"),
-                    me.InputTranscriptionEvent(
-                        item_id="u1",
-                        text="What is the weather?",
-                    ),
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
-                    "WAIT",
-                    me.ResponseCreatedEvent(item_id="r2"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r2",
-                        delta="It is sunny.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r2",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                ],
-            ],
-        )
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            toolkit=Toolkit(tools=[StreamTool()]),
-        )
-        audio_deltas = 0
-        async with agent:
-            transport = FakeTransport(frames=10)
-            async with transport:
-                async for event in agent.reply_stream(transport):
-                    if isinstance(event, DataBlockDeltaEvent):
-                        audio_deltas += 1
-                        if audio_deltas == 2:
-                            await agent.interrupt()
-
-        assistant = [
-            message
-            for message in agent.state.context
-            if message.role == "assistant"
-        ][-1]
-        self.assertEqual(
-            _message_summary(assistant),
-            {
-                "role": "assistant",
-                "id": "r1",
-                "content": [
-                    {"type": "text", "text": "Let me check."},
-                    {
-                        "type": "tool_call",
-                        "name": "stream_tool",
-                        "input": '{"q": "x"}',
-                        "state": "finished",
-                        "id": "c1",
-                    },
-                    {
-                        "type": "tool_result",
-                        "name": "stream_tool",
-                        "output": "x-final",
-                        "state": "success",
-                        "id": "c1",
-                    },
-                    {"type": "text", "text": "It is sunny."},
-                ],
-                "usage": {
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "cache_input_tokens": 0,
-                    "cache_creation_input_tokens": 0,
-                },
-                "finished_reason": "interrupted",
-            },
-        )
-        self.assertListEqual(
-            [call for call in model.calls if call != "push_audio"],
-            [
-                "connect(session=1,td_off=False)",
-                "tool_result(c1,'x-final')",
-                "request_response",
-                "cancel",
-                "close",
-            ],
-        )
-
-    async def test_barge_in_after_completed_followup_keeps_reply(
-        self,
-    ) -> None:
-        """Stopping queued audio does not alter a completed reply."""
-        model = ScriptedModel(
-            [
-                [
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
-                    "WAIT",
-                    me.ResponseCreatedEvent(item_id="r2"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r2",
-                        delta="It is sunny.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r2",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ResponseDoneEvent(item_id="r2"),
-                    me.SpeechStartedEvent(item_id="u2"),
-                ],
-            ],
-        )
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            toolkit=Toolkit(tools=[StreamTool()]),
-        )
-        transport = FakeTransport(frames=10)
-
-        async with agent, transport:
-            async for _ in agent.reply_stream(transport):
-                pass
-
-        self.assertEqual(
-            [_message_summary(message) for message in agent.state.context],
-            [
-                {
-                    "role": "assistant",
-                    "id": "r1",
-                    "content": [
-                        {"type": "text", "text": "Let me check."},
-                        {
-                            "type": "tool_call",
-                            "name": "stream_tool",
-                            "input": '{"q": "x"}',
-                            "state": "finished",
-                            "id": "c1",
-                        },
-                        {
-                            "type": "tool_result",
-                            "name": "stream_tool",
-                            "output": "x-final",
-                            "state": "success",
-                            "id": "c1",
-                        },
-                        {"type": "text", "text": "It is sunny."},
-                    ],
-                    "usage": {
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_input_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                    },
-                    "finished_reason": "completed",
-                },
-            ],
-        )
-        self.assertListEqual(
-            [call for call in model.calls if call != "push_audio"],
-            [
-                "connect(session=1,td_off=False)",
-                "tool_result(c1,'x-final')",
-                "request_response",
-                "close",
-            ],
-        )
-
-    async def test_barge_in_while_tool_runs_clears_first_audio(self) -> None:
-        """A reply waiting on a tool still clears its queued audio."""
-        tool = BlockingTool()
-        model = ScriptedModel(
-            [
-                [
-                    me.ResponseCreatedEvent(item_id="r1"),
-                    me.TranscriptDeltaEvent(
-                        item_id="r1",
-                        delta="Let me check.",
-                    ),
-                    me.AudioDeltaEvent(
-                        item_id="r1",
-                        pcm=PCM_100MS,
-                        sample_rate=24000,
-                    ),
-                    me.ToolCallEvent(
-                        item_id="r1",
-                        tool_call=ToolCallBlock(
-                            id="c1",
-                            name="stream_tool",
-                            input='{"q": "x"}',
-                        ),
-                    ),
-                    me.ResponseDoneEvent(item_id="r1"),
-                ],
-            ],
-        )
-        agent = RealtimeAgent(
-            "Friday",
-            "be brief",
-            model,
-            toolkit=Toolkit(tools=[tool]),
-        )
-        transport = FakeTransport(frames=10)
-
-        async with agent, transport:
-            async for event in agent.reply_stream(transport):
-                if isinstance(event, ToolResultStartEvent):
-                    await agent.interrupt()
-                    tool.release.set()
-
-        self.assertEqual(transport.cleared, 1)
-        self.assertNotIn("truncate", " ".join(model.calls))
-        assistant_messages = [
-            _message_summary(message)
-            for message in agent.state.context
-            if message.role == "assistant"
-        ]
-        self.assertEqual(
-            assistant_messages,
-            [
-                {
-                    "role": "assistant",
-                    "id": "r1",
-                    "content": [
-                        {"type": "text", "text": "Let me check."},
-                        {
-                            "type": "tool_call",
-                            "name": "stream_tool",
-                            "input": '{"q": "x"}',
-                            "state": "finished",
-                            "id": "c1",
-                        },
-                        {
-                            "type": "tool_result",
-                            "name": "stream_tool",
-                            "output": "x-final",
-                            "state": "success",
-                            "id": "c1",
-                        },
-                    ],
-                    "usage": {
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_input_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                    },
-                    "finished_reason": "interrupted",
-                },
-            ],
         )
 
 
