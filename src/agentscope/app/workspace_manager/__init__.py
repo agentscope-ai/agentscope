@@ -14,6 +14,7 @@ from ._applecontainer_workspace_manager import (
     AppleContainerWorkspaceManager,
 )
 from ._bubblewrap_workspace_manager import BubblewrapWorkspaceManager
+from ._finshield_workspace_manager import FinShieldWorkspaceManager
 
 __all__ = [
     "IsolationPolicy",
@@ -21,6 +22,7 @@ __all__ = [
     "WorkspaceManagerBase",
     "LocalWorkspaceManager",
     "BubblewrapWorkspaceManager",
+    "FinShieldWorkspaceManager",
     "DockerWorkspaceManager",
     "E2BWorkspaceManager",
     "DaytonaWorkspaceManager",
