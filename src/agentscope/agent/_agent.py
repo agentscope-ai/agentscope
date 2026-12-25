@@ -31,6 +31,10 @@ import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
+from ._compression import (
+    _append_truncation_notice,
+    _should_stop_compression,
+)
 from ._tool_dispatch import (
     check_dispatch_inputs,
     dispatch_stream,
@@ -108,7 +112,6 @@ from ..exception import (
     ModelGenerationError,
 )
 from ..exception._classification import _classify_error
-from ..exception._model import _IncompleteStructuredOutputError
 from ..model import (
     ChatResponse,
     ChatUsage,
@@ -162,18 +165,6 @@ if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
 else:
     MiddlewareBase = Any
-
-
-def _should_stop_compression(error: Exception) -> bool:
-    """Protect history when a summary request cannot be replayed."""
-    if isinstance(error, ContentBlockedError):
-        return not error.can_recover
-    if isinstance(error, _IncompleteStructuredOutputError):
-        return True
-    return (
-        isinstance(error, ModelGenerationError)
-        and not error.can_retry_and_fallback
-    )
 
 
 class Agent:
@@ -1951,6 +1942,60 @@ class Agent:
                     started_tools[evt.tool_call_id] = evt.tool_call_name
                 yield evt
 
+        # Commit a completed response before any end event can suspend the
+        # generator: a consumer may close the stream on one of those events.
+        reason = (
+            completed_response.finished_reason
+            if completed_response is not None
+            else None
+        )
+        interrupted = reason == FinishedReason.INTERRUPTED
+        truncated = reason == FinishedReason.LENGTH
+        content: list = []
+        calls: list = []
+        metadata: dict[str, Any] = {}
+        diagnostics: list = []
+        if stream_error is None and completed_response is not None:
+            if truncated or interrupted:
+                content = [
+                    b
+                    for b in completed_response.content
+                    if not isinstance(b, ToolCallBlock)
+                ]
+                calls = [
+                    b
+                    for b in completed_response.content
+                    if isinstance(b, ToolCallBlock)
+                ]
+                self._save_to_context(content, completed_response.usage)
+                if calls:
+                    # Even a tool-only response without usage needs
+                    # diagnostics.
+                    self.state.append_context(self.name, [])
+                    reply = self.state.get_reply_message(self.name)
+                    assert reply is not None
+                    diagnostics = [
+                        call.model_dump(include={"id", "name", "input"})
+                        for call in calls
+                    ]
+                    key = (
+                        "interrupted_tool_calls"
+                        if interrupted
+                        else "truncated_tool_calls"
+                    )
+                    reply.metadata.setdefault(key, []).extend(diagnostics)
+                    metadata[key] = diagnostics
+            elif reason in (
+                FinishedReason.CONTENT_FILTER,
+                FinishedReason.COMPLETED,
+            ):
+                content = list(completed_response.content)
+                if reason == FinishedReason.CONTENT_FILTER:
+                    content = [
+                        b for b in content if not isinstance(b, ToolCallBlock)
+                    ]
+                self._save_to_context(content, completed_response.usage)
+
         # Send the ended events for the remaining active blocks
         for text_id in block_ids["text"].values():
             yield TextBlockEndEvent(
@@ -2022,56 +2067,26 @@ class Agent:
             finished_reason=completed_response.finished_reason,
         )
 
-        reason = completed_response.finished_reason
-        if reason in (FinishedReason.LENGTH, FinishedReason.INTERRUPTED):
-            interrupted = reason == FinishedReason.INTERRUPTED
-            content = [
-                b
-                for b in completed_response.content
-                if not isinstance(b, ToolCallBlock)
-            ]
-            calls = [
-                b
-                for b in completed_response.content
-                if isinstance(b, ToolCallBlock)
-            ]
-            self._save_to_context(content, usage)
-            metadata = {}
-            if calls:
-                # Even a tool-only response without usage needs diagnostics.
-                self.state.append_context(self.name, [])
-                reply = self.state.get_reply_message(self.name)
-                assert reply is not None
-                diagnostics = [
-                    call.model_dump(include={"id", "name", "input"})
-                    for call in calls
-                ]
-                key = (
-                    "interrupted_tool_calls"
-                    if interrupted
-                    else "truncated_tool_calls"
-                )
-                reply.metadata.setdefault(key, []).extend(diagnostics)
-                metadata[key] = diagnostics
-                detail = (
-                    "Tool call interrupted by the user."
-                    if interrupted
-                    else "Tool call truncated at the model output limit."
-                )
-                for call, diagnostic in zip(calls, diagnostics):
-                    for event in interrupted_tool_events(
-                        self.state.reply_id,
-                        call,
-                        detail,
+        if truncated or interrupted:
+            detail = (
+                "Tool call interrupted by the user."
+                if interrupted
+                else "Tool call truncated at the model output limit."
+            )
+            for call, diagnostic in zip(calls, diagnostics):
+                for event in interrupted_tool_events(
+                    self.state.reply_id,
+                    call,
+                    detail,
+                ):
+                    if interrupted and isinstance(
+                        event,
+                        ToolResultEndEvent,
                     ):
-                        if interrupted and isinstance(
-                            event,
-                            ToolResultEndEvent,
-                        ):
-                            event.metadata.update(
-                                interrupted_tool_call=diagnostic,
-                            )
-                        yield event
+                        event.metadata.update(
+                            interrupted_tool_call=diagnostic,
+                        )
+                    yield event
             if interrupted:
                 # The outer cancellation handler emits the reply end.
                 return
@@ -2085,14 +2100,8 @@ class Agent:
             )
             return
 
-        content = list(completed_response.content)
-        if filtered:
-            # Middleware can change the status after ChatResponse creation.
-            content = [b for b in content if not isinstance(b, ToolCallBlock)]
-        elif reason != FinishedReason.COMPLETED:
+        if not filtered and reason != FinishedReason.COMPLETED:
             raise RuntimeError("Unrecognized model completion status.")
-
-        self._save_to_context(content, usage)
 
         # A thinking-only response is an intermediate reasoning step rather
         # than a user-visible final answer. Keep the ReAct loop running so the
@@ -3839,37 +3848,13 @@ class Agent:
             if reserved is None:
                 reserved = result.model_copy(update={"output": []})
             reserved.state = ToolResultState.RUNNING
-            self._append_truncation_notice(reserved, None)
+            _append_truncation_notice(reserved, None)
             self._save_to_context([reserved])
             raise
 
         if remainder is not None:
-            self._append_truncation_notice(reserved, path)
+            _append_truncation_notice(reserved, path)
         self._save_to_context([reserved])
-
-    @staticmethod
-    def _append_truncation_notice(
-        result: ToolResultBlock,
-        path: str | None,
-    ) -> None:
-        """Point to the omitted output only after a successful offload."""
-        location = (
-            f" You can refer to the file in '{path}' "
-            "for the truncated content if needed."
-            if path
-            else ""
-        )
-        notice = (
-            "\n<<<TRUNCATED>>>\n<system-reminder>The remaining content "
-            f"has been omitted for limited context.{location}"
-            "</system-reminder>"
-        )
-        if isinstance(result.output, str):
-            result.output += notice
-        elif result.output and isinstance(result.output[-1], TextBlock):
-            result.output[-1].text += notice
-        else:
-            result.output.append(TextBlock(text=notice))
 
     async def _split_tool_result_for_compression(
         self,

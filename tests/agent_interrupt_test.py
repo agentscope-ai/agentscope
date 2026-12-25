@@ -23,6 +23,7 @@ from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.event import (
     EventBase,
     ExternalExecutionResultEvent,
+    ModelCallEndEvent,
     ReplyEndEvent,
     ToolResultEndEvent,
     RequireExternalExecutionEvent,
@@ -431,6 +432,52 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             agent.state.context[-1].model_dump()["content"],
             at_end,
         )
+
+    async def test_closing_stream_at_model_call_end_keeps_reply(self) -> None:
+        """Closing at MODEL_CALL_END keeps the reply in context."""
+        for label, responses in (
+            (
+                "non-stream",
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="Hello")],
+                        is_last=True,
+                    ),
+                ],
+            ),
+            (
+                "stream",
+                [
+                    [
+                        ChatResponse(
+                            content=[TextBlock(text="Hello")],
+                            is_last=False,
+                        ),
+                        ChatResponse(
+                            content=[TextBlock(text="Hello")],
+                            is_last=True,
+                        ),
+                    ],
+                ],
+            ),
+        ):
+            with self.subTest(response_kind=label):
+                agent, model = self._make_agent([])
+                model.set_responses(responses)
+
+                stream = agent.reply_stream(UserMsg(name="user", content="Hi"))
+                async for event in stream:
+                    if isinstance(event, ModelCallEndEvent):
+                        await stream.aclose()
+                        break
+                else:
+                    self.fail("Expected a model call end event")
+
+                msg = agent.state.get_reply_message(agent.name)
+                self.assertIsNotNone(msg)
+                assert msg is not None
+                self.assertEqual(msg.get_text_content(), "Hello")
+                self.assertEqual(agent.state.context[-1].id, msg.id)
 
     async def test_retry_after_partial_tool_batch_failure(self) -> None:
         """Keep the successful result and close only the failed call."""
