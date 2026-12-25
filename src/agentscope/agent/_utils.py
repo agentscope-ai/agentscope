@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from ..tool import ToolChoice
 from ..message import ToolCallBlock, HintBlock, Msg
-from ..event import AgentEvent
+from ..event import AgentEvent, ReplyEndEvent
 from ..exception import (
     ContentBlockedError,
     ContentBlockedPhase,
@@ -19,6 +19,7 @@ from ..exception import (
 )
 from ..model import ChatResponse
 from .._logging import logger
+from ..types import ReplyFinishedReason
 
 
 _ModelAttempts = AsyncGenerator[
@@ -222,3 +223,21 @@ async def _stream_through_middleware(
         async with aclosing(hook(next_handler)) as own:
             async for item in own:
                 yield item
+
+
+def _apply_reply_end(msg: Msg, end_event: ReplyEndEvent | None) -> None:
+    """Align the final message with the ``ReplyEndEvent`` that escaped the
+    middleware chain, which a middleware may have rewritten.
+
+    Args:
+        msg (`Msg`):
+            The final message of the reply, updated in place.
+        end_event (`ReplyEndEvent | None`):
+            The escaped event, or ``None`` when the reply has not finished,
+            e.g. it is parked on a user confirmation.
+    """
+    if end_event is None:
+        return
+    # The event stores a bare string (EventBase sets ``use_enum_values``)
+    msg.finished_reason = ReplyFinishedReason(end_event.finished_reason)
+    msg.error = end_event.error

@@ -27,6 +27,7 @@ from agentscope.message import (
     ToolCallState,
 )
 from agentscope.tool import Toolkit, ToolBase, ToolChunk, ToolResponse
+from agentscope.types import ErrorInfo, ErrorType, ReplyFinishedReason
 from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
@@ -419,6 +420,94 @@ class TestMiddleware(IsolatedAsyncioTestCase):
                 ],
             },
         )
+
+    async def test_final_msg_matches_the_released_reply_end(self) -> None:
+        """A rewritten ``ReplyEndEvent`` also decides the final message, for
+        the caller and for the middlewares on both sides of the rewrite."""
+        seen: dict[str, tuple] = {}
+        error = ErrorInfo(type=ErrorType.INTERNAL, message="rejected")
+
+        class RecordMiddleware(MiddlewareBase):
+            """Record the status of the final message passing by."""
+
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                """Forward everything unchanged."""
+                async for item in next_handler():
+                    if isinstance(item, Msg):
+                        seen[self.name] = (item.finished_reason, item.error)
+                    yield item
+
+        class RewriteEndMiddleware(MiddlewareBase):
+            """End the first reply as an error, leave later ones alone."""
+
+            def __init__(self) -> None:
+                self.rewritten = False
+
+            async def on_reply(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                """Replace the first ``ReplyEndEvent``."""
+                async for item in next_handler():
+                    if isinstance(item, ReplyEndEvent) and not self.rewritten:
+                        self.rewritten = True
+                        item = ReplyEndEvent(
+                            session_id=item.session_id,
+                            reply_id=item.reply_id,
+                            finished_reason=ReplyFinishedReason.ERROR,
+                            error=error,
+                        )
+                    yield item
+
+        self.mock_model.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ("rejected answer", "accepted answer")
+            ],
+        )
+        agent = Agent(
+            name="test_agent",
+            system_prompt="test prompt",
+            model=self.mock_model,
+            toolkit=self.toolkit,
+            middlewares=[
+                RecordMiddleware("outer"),
+                RewriteEndMiddleware(),
+                RecordMiddleware("inner"),
+            ],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+        # The second reply checks that the first ending does not leak into it
+        for text, expected in (
+            ("rejected answer", (ReplyFinishedReason.ERROR, error)),
+            ("accepted answer", (ReplyFinishedReason.COMPLETED, None)),
+        ):
+            with self.subTest(text):
+                seen.clear()
+                msg = await agent.reply(UserMsg("user", "test message"))
+                self.assertEqual(msg.get_text_content(), text)
+                self.assertDictEqual(
+                    {
+                        **seen,
+                        "caller": (msg.finished_reason, msg.error),
+                    },
+                    {
+                        "outer": expected,
+                        "inner": expected,
+                        "caller": expected,
+                    },
+                )
 
     async def test_on_reasoning_middleware_pre_yield(self) -> None:
         """Test on_reasoning middleware pre and yield positions."""

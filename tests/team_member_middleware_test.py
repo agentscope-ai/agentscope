@@ -16,8 +16,13 @@ from utils import MockModel
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.app.middleware import TeamMemberLoopMiddleware
 from agentscope.event import ReplyEndEvent
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
-from agentscope.message import UserMsg
+from agentscope.message import (
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultState,
+    UserMsg,
+)
 from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import (
     PermissionBehavior,
@@ -143,7 +148,10 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
         items = []
-        async for item in agent.reply_stream(UserMsg("user", "do it")):
+        async for item in agent.reply_stream(
+            UserMsg("user", "do it"),
+            yield_final_msg=True,
+        ):
             items.append(item)
         return items
 
@@ -251,9 +259,13 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
             max_nudges=2,
         )
         ends = self._end_events(items)
+        final_msg = items[-1]
+        self.assertIsInstance(final_msg, Msg)
+        self.assertEqual(final_msg.error, ends[-1].error)
         self.assertDictEqual(
             {
                 "reasons": [_.finished_reason for _ in ends],
+                "final_reason": final_msg.finished_reason,
                 "error_type": ends[-1].error.type if ends[-1].error else None,
                 "team_say_calls": self.team_say.calls,
                 # 1 initial reply + 2 nudged retries, then give up
@@ -261,6 +273,7 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
             },
             {
                 "reasons": [ReplyFinishedReason.ERROR],
+                "final_reason": ReplyFinishedReason.ERROR,
                 "error_type": "internal",
                 "team_say_calls": [],
                 "model_calls": 3,
