@@ -5,16 +5,65 @@ various protocols."""
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import AsyncGenerator, Callable
+from typing import Any, AsyncGenerator, Awaitable, Callable
 
 from fastapi import Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from agentscope.event import AgentEvent
 
 _SSE_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+
+
+class _ManagedStreamingResponse(StreamingResponse):
+    """StreamingResponse that guarantees stream cleanup across ASGI versions.
+
+    Starlette skips ``background`` when ASGI >= 2.4 raises ``ClientDisconnect``
+    (from ``OSError``) or when the response task is cancelled before
+    completion. Running cleanup in ``stream_response`` and ``__call__``
+    ``finally`` blocks closes wrapped streams once while preserving Starlette's
+    exception propagation and any inner ``background`` task.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        on_close: Callable[[], Awaitable[None]],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+        self._closed = False
+
+    async def _run_on_close(self) -> None:
+        """Run the registered cleanup callback at most once."""
+        if self._closed:
+            return
+        self._closed = True
+        import anyio
+
+        with anyio.CancelScope(shield=True):
+            await self._on_close()
+
+    async def stream_response(self, send: Send) -> None:
+        """Stream response chunks and ensure wrapped streams close."""
+        try:
+            await super().stream_response(send)
+        finally:
+            await self._run_on_close()
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._run_on_close()
 
 
 class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
@@ -72,18 +121,116 @@ class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
             content_type.startswith("text/event-stream")
             and body_iterator is not None
         ):
-            # Wrap the original stream with our conversion logic
-            converted_stream = self._convert_stream(body_iterator)
+            close_original = self._make_once_closer(body_iterator)
 
-            # Create a new StreamingResponse with the converted stream
-            return StreamingResponse(
+            # Wrap the original stream with our conversion logic while sharing
+            # a single-close guard when using the default converter loop.
+            if (
+                getattr(type(self), "_convert_stream")
+                is ProtocolMiddlewareBase._convert_stream
+            ):
+                converted_stream = self._iter_converted_stream(
+                    body_iterator,
+                    close_original,
+                )
+            else:
+                converted_stream = self._convert_stream(body_iterator)
+
+            close_converted = self._make_once_closer(converted_stream)
+
+            async def _close_streams() -> None:
+                try:
+                    await close_converted()
+                finally:
+                    await close_original()
+
+            return _ManagedStreamingResponse(
                 content=converted_stream,
                 status_code=response.status_code,
                 headers=dict(response.headers),
                 media_type=response.media_type,
+                background=response.background,
+                on_close=_close_streams,
             )
 
         return response
+
+    @staticmethod
+    async def _close_stream(stream: object) -> None:
+        """Close an async iterator/generator safely under cancellation."""
+        aclose = getattr(stream, "aclose", None)
+        if not callable(aclose):
+            return
+        import anyio
+
+        with anyio.CancelScope(shield=True):
+            await aclose()
+
+    @classmethod
+    def _make_once_closer(
+        cls,
+        stream: object,
+    ) -> Callable[[], Awaitable[None]]:
+        """Return an idempotent async closer that closes ``stream`` once."""
+        closed = False
+
+        async def _close() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            await cls._close_stream(stream)
+
+        return _close
+
+    def _create_stream_converter(self) -> Callable[[AgentEvent], dict]:
+        """Create a per-stream event converter callable.
+
+        Stateless subclasses inherit the default (``self._convert_to_protocol``
+        ). Stateful subclasses should override this hook to allocate isolated
+        per-stream state so concurrent requests cannot interfere and aborted
+        streams release their buffers automatically.
+        """
+        return self._convert_to_protocol
+
+    async def _iter_converted_stream(
+        self,
+        original_stream: AsyncGenerator,
+        close_original: Callable[[], Awaitable[None]],
+    ) -> AsyncGenerator[bytes, None]:
+        """Yield converted chunks and close ``original_stream`` once."""
+        converter = self._create_stream_converter()
+        try:
+            async for chunk in original_stream:
+                if isinstance(chunk, bytes):
+                    chunk_str = chunk.decode("utf-8")
+                else:
+                    chunk_str = chunk
+
+                converted = self._convert_sse_frame(
+                    chunk_str,
+                    converter=converter,
+                )
+                if converted is not None:
+                    yield converted
+                    continue
+
+                # Fallback for subclasses that may override dispatch() to
+                # handle non-SSE streams while still reusing this converter.
+                converted = self._convert_event_json(
+                    chunk_str,
+                    converter=converter,
+                )
+                if converted is not None:
+                    yield converted
+                    continue
+
+                if isinstance(chunk, bytes):
+                    yield chunk
+                else:
+                    yield chunk.encode("utf-8")
+        finally:
+            await close_original()
 
     async def _convert_stream(
         self,
@@ -98,30 +245,23 @@ class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
         Yields:
             Bytes in protocol format.
         """
-        async for chunk in original_stream:
-            if isinstance(chunk, bytes):
-                chunk_str = chunk.decode("utf-8")
-            else:
-                chunk_str = chunk
-
-            converted = self._convert_sse_frame(chunk_str)
-            if converted is not None:
-                yield converted
-                continue
-
-            # Fallback for subclasses that may override dispatch() to handle
-            # non-SSE streams while still reusing this converter.
-            converted = self._convert_event_json(chunk_str)
-            if converted is not None:
-                yield converted
-                continue
-
-            if isinstance(chunk, bytes):
+        close_original = self._make_once_closer(original_stream)
+        inner = self._iter_converted_stream(original_stream, close_original)
+        try:
+            async for chunk in inner:
                 yield chunk
-            else:
-                yield chunk.encode("utf-8")
+        finally:
+            try:
+                await self._close_stream(inner)
+            finally:
+                await close_original()
 
-    def _convert_sse_frame(self, frame: str) -> bytes | None:
+    def _convert_sse_frame(
+        self,
+        frame: str,
+        *,
+        converter: Callable[[AgentEvent], dict] | None = None,
+    ) -> bytes | None:
         """Convert AgentEvent payloads inside an SSE frame.
 
         Note:
@@ -133,6 +273,8 @@ class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
 
         Args:
             frame: A server-sent event frame.
+            converter: Optional per-stream converter callable. Defaults to
+                ``self._convert_to_protocol``.
 
         Returns:
             Converted frame bytes if at least one ``data:`` payload was
@@ -152,7 +294,10 @@ class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
             if payload.startswith(" "):
                 payload = payload[1:]
 
-            converted = self._convert_event_json(payload)
+            converted = self._convert_event_json(
+                payload,
+                converter=converter,
+            )
             if converted is None:
                 converted_lines.append(line)
                 continue
@@ -194,20 +339,28 @@ class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
             return line[:-1], "\r"
         return line, ""
 
-    def _convert_event_json(self, chunk_str: str) -> bytes | None:
+    def _convert_event_json(
+        self,
+        chunk_str: str,
+        *,
+        converter: Callable[[AgentEvent], dict] | None = None,
+    ) -> bytes | None:
         """Convert a serialized AgentEvent JSON string.
 
         Args:
             chunk_str: Serialized AgentEvent JSON.
+            converter: Optional per-stream converter callable. Defaults to
+                ``self._convert_to_protocol``.
 
         Returns:
             Converted protocol JSON bytes with trailing newline, or ``None``
             when ``chunk_str`` is not a valid AgentEvent payload.
         """
+        convert_event = converter or self._convert_to_protocol
         try:
             event_dict = json.loads(chunk_str)
             agent_event = self._deserialize_event(event_dict)
-            protocol_data = self._convert_to_protocol(agent_event)
+            protocol_data = convert_event(agent_event)
             return (
                 json.dumps(protocol_data, ensure_ascii=False).encode(
                     "utf-8",
