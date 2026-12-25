@@ -8,6 +8,7 @@ without the real package.  The stub objects support __eq__ and __repr__ so
 full assertListEqual comparisons work.
 """
 import base64
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -1252,3 +1253,26 @@ class TestXAIFormatter(  # pylint: disable=too-many-public-methods
             ],
             res,
         )
+
+    async def test_channel_hint_preserves_sender_name(self) -> None:
+        """Issue #5006: channel HintBlock keeps the sender prefix."""
+        source = json.dumps({"label": "channel", "sublabel": "Dana"})
+        hint_text = "Use the east hall for the meeting."
+        expected = [user(f"Dana: {hint_text}")]
+        for formatter in (XAIChatFormatter(), XAIMultiAgentFormatter()):
+            for hint in (hint_text, [TextBlock(text=hint_text)]):
+                with self.subTest(
+                    formatter=type(formatter).__name__,
+                    hint="str" if isinstance(hint, str) else "blocks",
+                ):
+                    res = await formatter.format(
+                        [
+                            AssistantMsg(
+                                name="assistant",
+                                content=[
+                                    HintBlock(hint=hint, source=source),
+                                ],
+                            ),
+                        ],
+                    )
+                    self.assertListEqual(expected, res)

@@ -337,18 +337,19 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                         tool_calls = []
                         thinking_parts = []
 
-                    if isinstance(block.hint, str):
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
                         formatted_msgs.append(
                             {
                                 "role": "user",
                                 "content": [
-                                    {"type": "text", "text": block.hint},
+                                    {"type": "text", "text": hint},
                                 ],
                             },
                         )
                     else:
                         hint_parts: list[dict] = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 hint_parts.append(
                                     {"type": "text", "text": sub.text},

@@ -2,6 +2,7 @@
 """The formatter module."""
 import base64
 import hashlib
+import json
 import mimetypes
 import os
 import tempfile
@@ -428,6 +429,58 @@ class FormatterBase(BaseModel):
 
         if group_type:
             yield group_type, group
+
+    @staticmethod
+    def _hint_sender_prefix(source: str | None) -> str:
+        """Return ``"{sublabel}: "`` from HintBlock ``source`` JSON.
+
+        Channel and team gateways store ``source`` as
+        ``{"label": "channel", "sublabel": "Dana"}``. Empty, missing,
+        or non-JSON sources produce no prefix.
+        """
+        if not source:
+            return ""
+        try:
+            parsed = json.loads(source)
+        except json.JSONDecodeError:
+            return ""
+        if not isinstance(parsed, dict):
+            return ""
+        sublabel = parsed.get("sublabel")
+        if not isinstance(sublabel, str):
+            return ""
+        sublabel = sublabel.strip()
+        if not sublabel:
+            return ""
+        return f"{sublabel}: "
+
+    @staticmethod
+    def _hint_content_with_sender(
+        block: HintBlock,
+    ) -> str | list[TextBlock | DataBlock]:
+        """Prefix hint content with the sender name from ``source``.
+
+        A non-empty JSON ``sublabel`` is prepended as ``"Dana: "``.
+        Missing, empty, or non-JSON sources leave the hint unchanged.
+        """
+        prefix = FormatterBase._hint_sender_prefix(block.source)
+        if not prefix:
+            return block.hint
+        if isinstance(block.hint, str):
+            return prefix + block.hint
+        prefixed: list[TextBlock | DataBlock] = []
+        applied = False
+        for sub in block.hint:
+            if not applied and isinstance(sub, TextBlock):
+                prefixed.append(
+                    sub.model_copy(update={"text": prefix + sub.text}),
+                )
+                applied = True
+            else:
+                prefixed.append(sub)
+        if not applied:
+            prefixed.insert(0, TextBlock(text=prefix))
+        return prefixed
 
     @staticmethod
     def _split_agent_messages_at_hints(

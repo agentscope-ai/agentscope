@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Regression tests for HintBlock handling in multi-agent formatters."""
+import json
+from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from agentscope.formatter import (
@@ -23,6 +25,8 @@ from agentscope.formatter import (
     OpenAIResponseMultiAgentFormatter,
     VolcengineChatFormatter,
     VolcengineMultiAgentFormatter,
+    ZhipuChatFormatter,
+    ZhipuMultiAgentFormatter,
 )
 from agentscope.message import (
     AssistantMsg,
@@ -46,6 +50,50 @@ FORMATTER_PAIRS = (
     (OpenAIResponseMultiAgentFormatter, OpenAIResponseFormatter),
     (VolcengineMultiAgentFormatter, VolcengineChatFormatter),
 )
+
+SENDER_FORMATTER_PAIRS = (
+    *FORMATTER_PAIRS,
+    (ZhipuMultiAgentFormatter, ZhipuChatFormatter),
+)
+
+_CHANNEL_HINT_TEXT = "Use the east hall for the meeting."
+_CHANNEL_SOURCE = json.dumps({"label": "channel", "sublabel": "Dana"})
+_CHANNEL_PREFIXED = f"Dana: {_CHANNEL_HINT_TEXT}"
+
+_SOURCE_WITHOUT_SENDER = (
+    None,
+    "",
+    "not-json",
+    json.dumps({"label": "channel"}),
+    json.dumps({"label": "channel", "sublabel": ""}),
+    json.dumps({"label": "channel", "sublabel": "   "}),
+    json.dumps(["Dana"]),
+)
+
+
+def _formatted_text(obj: Any) -> str:
+    """Flatten a provider payload into concatenated text."""
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, dict):
+        return "".join(_formatted_text(value) for value in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return "".join(_formatted_text(item) for item in obj)
+    args = getattr(obj, "args", None)
+    if args is not None:
+        return _formatted_text(list(args))
+    return ""
+
+
+def _channel_hint_msg(
+    hint: str | list[TextBlock | DataBlock],
+    source: str | None,
+) -> AssistantMsg:
+    """Build the in-flight channel HintBlock message from issue #5006."""
+    return AssistantMsg(
+        name="assistant",
+        content=[HintBlock(hint=hint, source=source)],
+    )
 
 
 class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
@@ -182,3 +230,55 @@ class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
                         for t in texts
                     ]
                 self.assertEqual(await formatter.format([mixed_msg]), expected)
+
+    async def test_channel_hint_preserves_sender_name(self) -> None:
+        """Issue #5006: channel HintBlock keeps the sender prefix."""
+        hints: tuple[str | list[TextBlock | DataBlock], ...] = (
+            _CHANNEL_HINT_TEXT,
+            [TextBlock(text=_CHANNEL_HINT_TEXT)],
+        )
+        for multi_agent_cls, chat_cls in SENDER_FORMATTER_PAIRS:
+            for hint in hints:
+                hint_kind = "str" if isinstance(hint, str) else "blocks"
+                with self.subTest(
+                    formatter=multi_agent_cls.__name__,
+                    hint=hint_kind,
+                ):
+                    msg = _channel_hint_msg(hint, _CHANNEL_SOURCE)
+                    for formatter in (multi_agent_cls(), chat_cls()):
+                        text = _formatted_text(await formatter.format([msg]))
+                        self.assertIn(_CHANNEL_PREFIXED, text)
+                        self.assertNotIn(
+                            f": {_CHANNEL_PREFIXED}",
+                            text,
+                        )
+
+    async def test_hint_source_without_sender_is_unchanged(self) -> None:
+        """Missing or invalid source metadata must not add a prefix."""
+        hints: tuple[str | list[TextBlock | DataBlock], ...] = (
+            _CHANNEL_HINT_TEXT,
+            [TextBlock(text=_CHANNEL_HINT_TEXT)],
+        )
+        for multi_agent_cls, chat_cls in SENDER_FORMATTER_PAIRS:
+            for hint in hints:
+                for source in _SOURCE_WITHOUT_SENDER:
+                    hint_kind = "str" if isinstance(hint, str) else "blocks"
+                    with self.subTest(
+                        formatter=multi_agent_cls.__name__,
+                        hint=hint_kind,
+                        source=source,
+                    ):
+                        baseline_msg = _channel_hint_msg(hint, None)
+                        sourced_msg = _channel_hint_msg(hint, source)
+                        for formatter_cls in (multi_agent_cls, chat_cls):
+                            formatter = formatter_cls()
+                            baseline = await formatter.format([baseline_msg])
+                            actual = await formatter.format([sourced_msg])
+                            self.assertEqual(baseline, actual)
+                            text = _formatted_text(actual)
+                            self.assertIn(_CHANNEL_HINT_TEXT, text)
+                            self.assertNotIn("Dana:", text)
+                            self.assertNotIn(
+                                f": {_CHANNEL_HINT_TEXT}",
+                                text,
+                            )
