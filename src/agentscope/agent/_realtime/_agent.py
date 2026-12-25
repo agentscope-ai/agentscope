@@ -2,14 +2,18 @@
 """The realtime voice agent."""
 import asyncio
 import base64
+import json
 import time
 import uuid
+import contextlib
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, TYPE_CHECKING
+from typing import Any, AsyncIterator
+
+import jsonschema
 
 from ...realtime import _events as me
 from ._aggregator import TurnAggregator
@@ -23,11 +27,13 @@ from ...realtime._transport._base import (
     AudioFrame,
     ControlFrame,
     ControlFrameType,
+    ImageFrame,
     TransportBase,
 )
 from ...realtime._vad import SpeechTransition, VADBase
 from ..._logging import logger
 from ..._utils._common import _json_loads_with_repair
+from ...exception._tool import ExternalToolUnavailableError
 from ...event import (
     AgentEvent,
     ConfirmResult,
@@ -55,6 +61,7 @@ from ...event import (
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
+from ...middleware import MiddlewareBase
 from ...message import (
     Msg,
     SystemMsg,
@@ -66,16 +73,31 @@ from ...message import (
     Usage,
     UserMsg,
 )
-from ...permission import PermissionBehavior, PermissionEngine
+from ...permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionEngine,
+    PermissionDecision,
+    PermissionReviewer,
+)
 from ...state import AgentState
-from ...tool import ToolChunk, ToolResponse, Toolkit
+from ...permission._engine import ApprovalRecheck
+from ...permission._evidence import retain_authorization_evidence
+from ...tool import (
+    AskUser,
+    AskUserParams,
+    ToolBase,
+    ToolChunk,
+    ToolResponse,
+    Toolkit,
+)
 from ...types import ReplyFinishedReason
 
-if TYPE_CHECKING:
-    from .._agent import Agent
+from .._agent import Agent
 
 # Audio buffered while the model is being reconnected: 10 s at 100 ms chunks.
 _BACKLOG_FRAMES = 100
+_IMAGE_DRAIN_TIMEOUT_S = 0.05
 _HISTORY_MAX_MESSAGES = 100
 _HISTORY_MAX_TEXT_CHARS = 32_000
 _LIVE_SEGMENT_MAX_TEXT_CHARS = 4_000
@@ -93,6 +115,8 @@ class _Reply:
     """The agent's reply this response belongs to, as seen in events and
     context. A reply spans every response up to the next user turn, so
     one that calls tools has several responses."""
+    model_name: str
+    """Snapshot of the model name when this response started."""
     text_block_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     audio_block_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     text_started: bool = False
@@ -111,12 +135,71 @@ class _UserTurn:
     partial_transcription: bool = False
 
 
+@dataclass(frozen=True)
+class _PruningMarker:
+    """One compression boundary, shared by snapshots until persisted."""
+
+    generation: str
+    boundary: tuple[str, str] | None
+
+
+class _DelegationCompression(MiddlewareBase):
+    """Observe the committed prefix cut before the delegated reply resumes."""
+
+    def __init__(self) -> None:
+        self.markers: dict[str, _PruningMarker] = {}
+
+    @contextlib.asynccontextmanager
+    async def observe(self, agent: "Agent | None") -> AsyncIterator[None]:
+        """Observe the innermost hook on an already constructed backend."""
+        hooks = getattr(agent, "_compress_context_middlewares", None)
+        if hooks is None:
+            yield
+            return
+        hooks.append(self)
+        try:
+            yield
+        finally:
+            hooks.remove(self)
+
+    async def on_compress_context(
+        self,
+        agent: "Agent",
+        input_kwargs: dict,
+        next_handler: Callable[..., Awaitable[None]],
+    ) -> None:
+        before = agent.state.context
+        try:
+            await next_handler()
+        finally:
+            # Compression swaps the context even if cancellation is raised
+            # after the shielded commit. A skipped compression leaves it alone.
+            if agent.state.context is not before:
+                self._record_cut(before, agent.state.context)
+
+    def _record_cut(self, before: list[Msg], after: list[Msg]) -> None:
+        """Only the first retained message can have lost some blocks."""
+        first = after[0] if after else None
+        generation = uuid.uuid4().hex
+        for msg in before:
+            if first is not None and msg.id == first.id:
+                if len(first.content) < len(msg.content):
+                    block = first.content[0] if first.content else None
+                    self.markers[msg.id] = _PruningMarker(
+                        generation,
+                        (block.type, block.id) if block else None,
+                    )
+                break
+            self.markers[msg.id] = _PruningMarker(generation, None)
+
+
 @dataclass
 class _QueuedEvent:
     """One outward event and its state at a persistence boundary."""
 
     event: AgentEvent
     checkpoint: AgentState | None = None
+    pruning: dict[str, _PruningMarker] | None = None
 
 
 @dataclass
@@ -139,10 +222,14 @@ class _ClientDelegation:
     prompt_id: str = ""
     baseline_ids: set[str] = field(default_factory=set)
     synced_ids: set[str] = field(default_factory=set)
+    compression: _DelegationCompression = field(
+        default_factory=_DelegationCompression,
+    )
     buffered_events: list[AgentEvent] = field(default_factory=list)
     visible: bool = False
     timeout_task: asyncio.Task[None] | None = None
     expiring: bool = False
+    worker: asyncio.Task | None = None
 
 
 class RealtimeAgent:
@@ -188,6 +275,8 @@ class RealtimeAgent:
         delegation_agent_factory: (
             Callable[[AgentState], "Agent"] | None
         ) = None,
+        permission_reviewer: PermissionReviewer | None = None,
+        workspace_instructions: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
         """Initialize the realtime agent.
 
@@ -204,7 +293,10 @@ class RealtimeAgent:
                 next user input if the provider closes it.
             toolkit (`Toolkit | None`, optional):
                 Tools the model may call. Executed here, with permission
-                checks against ``state.permission_context``.
+                checks against ``state.permission_context``. A successful
+                single action can set ``metadata={"realtime_end_reply": True}``
+                on its result to finish the reply without a spoken follow-up
+                if the adapter declares ``requires_explicit_tool_followup``.
             state (`AgentState | None`, optional):
                 Conversation history, permission rules and tool context.
                 A new one is created if omitted.
@@ -231,9 +323,16 @@ class RealtimeAgent:
                 as this realtime agent so tool routing and checkpoint
                 recovery use the same assistant identity. A mismatched
                 name fails the delegation before backend execution.
+            permission_reviewer (`PermissionReviewer | None`, optional):
+                Independent reviewer for AUTO approvals. Without one,
+                pending requests use human confirmation when available.
+            workspace_instructions (optional):
+                Load the current workspace instructions for AUTO review.
         """
         self.name = name
         self.system_prompt = system_prompt
+        self._permission_system_prompt = system_prompt
+        self._workspace_instructions = workspace_instructions
         self.model = model
         self.toolkit = toolkit
         self.state = state or AgentState()
@@ -248,27 +347,41 @@ class RealtimeAgent:
                 "A full-duplex model cannot use client-side turn VAD.",
             )
 
-        self._engine = PermissionEngine(self.state.permission_context)
+        self._engine = PermissionEngine(
+            self.state.effective_permission_context,
+            reviewer=permission_reviewer,
+            context_provider=lambda: self.state.effective_permission_context,
+            rule_context_provider=lambda: self.state.permission_context,
+            authorization_provider=lambda: {
+                "messages": self.state.context,
+                **self.state.permission_review_context(),
+            },
+        )
         self._transport: TransportBase | None = None
         self._out: asyncio.Queue[_QueuedEvent] = asyncio.Queue()
-        self._yielded_checkpoint: tuple[str, AgentState] | None = None
+        self._yielded_checkpoint: _QueuedEvent | None = None
+        self.pending_pruning: dict[str, _PruningMarker] | None = None
         self._reply: _Reply | None = None
         self._audio_pending = False
         self._finished_item = ""
         # The agent's open logical reply. Multiple provider responses may
         # belong to it when tools are involved.
         self._reply_id = ""
+        # Provider item ids that belong to the open reply; playback of
+        # any of them counts towards the reply's first-audio metric.
+        self._reply_item_ids: set[str] = set()
         # The user's turn in flight, reported as a reply of its own.
         self._user_turn: _UserTurn | None = None
         self._pending_user_turns: dict[str, _UserTurn] = {}
         self._metrics = TurnMetrics()
         self._pending_tools: dict[str, ToolCallBlock] = {}
         self._confirmations: dict[str, asyncio.Future[ConfirmResult]] = {}
-        self._confirmation_replies: dict[str, str] = {}
+        self._confirmation_replies: dict[str, tuple[str, str]] = {}
         self._background_tools: dict[str, _BackgroundTools] = {}
         self._tasks: set[asyncio.Task] = set()
         self._barge_lock = asyncio.Lock()
-        self._live_session_id = ""
+        self._live_playout_id = "live:"
+        self._uplink: asyncio.Task | None = None
         self._live_replies: dict[str, _Reply] = {}
         self._live_message_ids: set[str] = set()
         self._live_transcript: deque[tuple[str, str, int, int]] = deque()
@@ -289,6 +402,12 @@ class RealtimeAgent:
         self._connection_generation = 0
         self._downlink: asyncio.Task | None = None
         self._backlog: list[bytes] = []
+        self._pending_image: ImageFrame | None = None
+        self._image_generation = 0
+        self._image_task: asyncio.Task | None = None
+        self._draining_images = False
+        self._image_commit: asyncio.Event | None = None
+        self._image_request: asyncio.Task | None = None
         self._retry_at = 0.0
         self._backoff = 1.0
 
@@ -308,8 +427,12 @@ class RealtimeAgent:
     async def connect(self) -> None:
         """Open the model session. Safe to call again after the provider
         closed it; a no-op while connected."""
-        if self._connected:
-            return
+        await self._connect(automatic=False)
+
+    async def _connect(self, *, automatic: bool) -> bool:
+        """Only an explicit connect can start over after a hangup."""
+        if self._connected and not self.model.session_terminal:
+            return True
         if self._connection_generation:
             async with self._barge_lock:
                 self._reset_user_turns()
@@ -318,11 +441,17 @@ class RealtimeAgent:
             if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
                 # A new Live session cannot accept old delegation IDs.
                 # Close and persist its tasks before opening the new socket.
-                await self.close()
+                await self._disconnect()
+                # The reader can receive a hangup during teardown.
+                if self.model.session_terminal:
+                    self._backlog.clear()
+                    if automatic:
+                        return False
         self._closing = False
         self._connection_generation += 1
 
-        instructions = self.system_prompt
+        permission_system_prompt = self.system_prompt
+        instructions = permission_system_prompt
         tools = None
         if self.toolkit is not None:
             groups = self.state.tool_context.activated_groups
@@ -332,7 +461,9 @@ class RealtimeAgent:
             if self.model.card.supports_tools:
                 tools = await self.toolkit.get_tool_schemas(groups)
 
-        # TODO(realtime): tools and instructions are sent once, here.
+        # History fallback is conversation evidence, not approval policy.
+        # Review loads current skills separately from this provider snapshot.
+        # TODO(realtime): provider tools and instructions are sent once, here.
         #  Activating a tool group or installing a skill mid-session —
         #  ResetTools, the meta tool — therefore has no effect until the
         #  next connect, even though the model is told it can do it.
@@ -399,6 +530,7 @@ class RealtimeAgent:
         except Exception:
             await self.model.close()
             raise
+        self._permission_system_prompt = permission_system_prompt
         if self.vad is not None:
             self.vad.reset()
         self.aggregator.reset()
@@ -411,14 +543,28 @@ class RealtimeAgent:
                 name="rt-downlink",
             )
             self._downlink.add_done_callback(self._on_downlink_done)
+        return True
 
     async def close(self) -> None:
         """Cancel everything in flight and close the model session."""
+        if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
+            self._backlog.clear()
+            if (
+                self._uplink is not None
+                and self._uplink is not asyncio.current_task()
+            ):
+                self._uplink.cancel()
+        await self._disconnect()
+
+    async def _disconnect(self) -> None:
+        """Release a connection without cancelling a reconnecting uplink."""
         self._closing = True
-        if self._downlink is not None:
-            self._downlink.cancel()
-            await asyncio.gather(self._downlink, return_exceptions=True)
-            self._downlink = None
+        self._stop_image_reply()
+        self._discard_images()
+        downlink, self._downlink = self._downlink, None
+        if downlink is not None and downlink is not asyncio.current_task():
+            downlink.cancel()
+            await asyncio.gather(downlink, return_exceptions=True)
         for future in self._confirmations.values():
             future.cancel()
         self._confirmations.clear()
@@ -460,8 +606,7 @@ class RealtimeAgent:
         if task.cancelled() or task.exception() is None:
             return
         self._downlink = None
-        self._connected = False
-        self._connected_event.clear()
+        self._mark_disconnected()
         logger.error(
             "RealtimeAgent: downlink pump crashed",
             exc_info=task.exception(),
@@ -473,7 +618,7 @@ class RealtimeAgent:
         if now < self._retry_at:
             return False
         try:
-            await self.connect()
+            return await self._connect(automatic=True)
         except Exception as exc:  # noqa: BLE001
             self._retry_at = now + self._backoff
             self._backoff = min(self._backoff * 2, 30.0)
@@ -483,7 +628,6 @@ class RealtimeAgent:
                 self._backoff,
             )
             return False
-        return True
 
     async def _ensure_connected(self) -> bool:
         """Re-establish the session and hand it the audio kept while it
@@ -491,6 +635,14 @@ class RealtimeAgent:
 
         The one way back to a live session, whichever input asks for it.
         """
+        if self.model.session_terminal:
+            self._backlog.clear()
+            return False
+        if (
+            self._closing
+            and self.model.interaction_mode is InteractionMode.FULL_DUPLEX
+        ):
+            return False
         if self._connected:
             return True
         if not await self._try_connect():
@@ -548,6 +700,7 @@ class RealtimeAgent:
             self._pump_uplink(transport),
             name="rt-up",
         )
+        self._uplink = uplink
         getter: asyncio.Future[_QueuedEvent] | None = None
         try:
             while not uplink.done():
@@ -558,11 +711,7 @@ class RealtimeAgent:
                 )
                 if getter in done:
                     queued = getter.result()
-                    self._yielded_checkpoint = (
-                        (queued.event.id, queued.checkpoint)
-                        if queued.checkpoint is not None
-                        else None
-                    )
+                    self._yielded_checkpoint = queued
                     try:
                         yield queued.event
                     finally:
@@ -594,6 +743,7 @@ class RealtimeAgent:
                 # Early close and cancellation skip the normal event drain.
                 # Stop readers before queuing the pending turns' end events.
                 self._retire_unbound_user_turns()
+                self._uplink = None
                 self._transport = None
 
     def drain_events(self) -> Iterator[AgentEvent]:
@@ -605,11 +755,7 @@ class RealtimeAgent:
         """
         while not self._out.empty():
             queued = self._out.get_nowait()
-            self._yielded_checkpoint = (
-                (queued.event.id, queued.checkpoint)
-                if queued.checkpoint is not None
-                else None
-            )
+            self._yielded_checkpoint = queued
             try:
                 yield queued.event
             finally:
@@ -629,7 +775,7 @@ class RealtimeAgent:
             | UserInterruptEvent
         ),
     ) -> None:
-        """Feed the agent anything that is not audio.
+        """Feed the agent a text turn, external result or interrupt.
 
         Mirrors :meth:`Agent.reply`'s ``inputs``: a text turn (which cuts
         off any reply in progress first), the outcome of a permission
@@ -643,6 +789,7 @@ class RealtimeAgent:
         """
         match inputs:
             case UserInterruptEvent():
+                self._discard_images()
                 await self._barge_in()
 
             case UserConfirmResultEvent():
@@ -651,8 +798,25 @@ class RealtimeAgent:
                 ]
                 delegation = self._delegation_for_tool_calls(tool_call_ids)
                 if delegation is not None:
+                    if delegation.agent is not None and any(
+                        r.request_id is None for r in inputs.confirm_results
+                    ):
+                        delegation.agent.state.confirmation_status(
+                            self.name,
+                            inputs,
+                        )
                     self._schedule_client_delegation(delegation, inputs)
                     return
+                if any(r.request_id is None for r in inputs.confirm_results):
+                    waiting = self._confirmation_replies.items()
+                    inputs.validate_request_ids(
+                        {
+                            call_id: request
+                            for call_id, (reply, request) in waiting
+                            if reply == inputs.reply_id
+                            and not self._confirmations[call_id].done()
+                        },
+                    )
                 for result in inputs.confirm_results:
                     future = self._confirmations.get(result.tool_call.id)
                     if future is None or future.done():
@@ -660,12 +824,18 @@ class RealtimeAgent:
                     expected_reply = self._confirmation_replies.get(
                         result.tool_call.id,
                     )
-                    if expected_reply != inputs.reply_id:
+                    if expected_reply != (
+                        inputs.reply_id,
+                        result.request_id,
+                    ):
                         logger.warning(
                             "RealtimeAgent: ignored confirmation for tool %s "
-                            "from reply %s; expected reply %s",
+                            "for reply/prompt %s; expected %s",
                             result.tool_call.id,
-                            inputs.reply_id,
+                            (
+                                inputs.reply_id,
+                                result.request_id,
+                            ),
                             expected_reply,
                         )
                         continue
@@ -729,12 +899,101 @@ class RealtimeAgent:
     # ------------------------------------------------------------------
 
     async def _pump_uplink(self, transport: TransportBase) -> None:
-        """Forward user audio and control frames until *transport* ends."""
-        async for frame in transport.incoming():
-            if isinstance(frame, AudioFrame):
-                await self._on_audio(frame)
-            else:
-                await self._on_control(frame)
+        """Forward audio and controls without waiting for image uploads."""
+        try:
+            async for frame in transport.incoming():
+                if isinstance(frame, AudioFrame):
+                    await self._on_audio(frame)
+                    if self.model.session_terminal:
+                        await self.close()
+                        return
+                elif isinstance(frame, ImageFrame):
+                    if (
+                        self._connected
+                        and not self._closing
+                        and self.model.supports_image_input
+                    ):
+                        self._pending_image = frame
+                        self._image_generation = (
+                            self.model.input_buffer_generation
+                        )
+                else:
+                    await self._on_control(frame)
+                if self._pending_image is not None:
+                    await self._start_image_upload()
+            # EOF removes the listener even while the last image drains.
+            # Leave the background task to consume its ACK in wire order.
+            self._stop_image_reply()
+            await self._wait_for_image_upload()
+        finally:
+            self._stop_image_reply()
+            self._discard_images()
+
+    async def _start_image_upload(self) -> None:
+        """Start one sender once the provider can accept images."""
+        if self._image_task is not None and not self._image_task.done():
+            return
+        if self.model.image_input_delay is None:
+            return
+        task = asyncio.create_task(self._send_images(), name="rt-images")
+        self._image_task = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        # Give a ready image a chance to precede the next VAD boundary.
+        await asyncio.sleep(0)
+
+    async def _send_images(self) -> None:
+        """Take the latest snapshot only after the rate limit expires."""
+        while self._pending_image is not None:
+            if self._image_generation != self.model.input_buffer_generation:
+                self._pending_image = None
+                return
+            delay = self.model.image_input_delay
+            if delay is None:
+                return
+            if delay > 0:
+                if self._draining_images:
+                    return
+                await asyncio.sleep(delay)
+                continue
+            frame, self._pending_image = self._pending_image, None
+            try:
+                await self.model.push_image(
+                    frame.data,
+                    media_type=frame.media_type,
+                )
+            except ModelDisconnectedError:
+                self._mark_disconnected()
+                return
+            except ValueError as exc:
+                logger.warning("RealtimeAgent: dropped image (%s)", exc)
+            except Exception:  # noqa: BLE001
+                logger.exception("RealtimeAgent: image upload failed")
+
+    async def _wait_for_image_upload(self) -> None:
+        """Give an active upload a short grace period at a clean boundary."""
+        task = self._image_task
+        if task is None or task.done():
+            return
+        # A paced sender still has a queued frame. Never wait for its timer.
+        if (
+            self._pending_image is not None
+            and self.model.image_input_delay != 0
+        ):
+            return
+        # If validation fails, the latest frame can use the remaining time.
+        self._draining_images = True
+        try:
+            await asyncio.wait({task}, timeout=_IMAGE_DRAIN_TIMEOUT_S)
+        finally:
+            self._draining_images = False
+
+    def _discard_images(self) -> None:
+        """Prevent queued frames crossing a turn or connection boundary."""
+        self._pending_image = None
+        task, self._image_task = self._image_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
 
     async def _on_audio(self, frame: AudioFrame) -> None:
         """Run our VAD if we own it, reconnect if needed, forward audio."""
@@ -746,6 +1005,8 @@ class RealtimeAgent:
             # may not have noticed yet. Keep the frame and reconnect on
             # the next one — this is the idle-timeout path, not an error.
             self._mark_disconnected()
+            if self.model.session_terminal:
+                return
             self._backlog.append(frame.pcm)
             logger.info(
                 "RealtimeAgent: model session closed (%s); keep talking "
@@ -755,6 +1016,8 @@ class RealtimeAgent:
 
     def _mark_disconnected(self) -> None:
         """Forget the model session so the next input reconnects."""
+        self._stop_image_reply()
+        self._discard_images()
         self._connected = False
         self._connected_event.clear()
 
@@ -783,14 +1046,55 @@ class RealtimeAgent:
                 self._end_user_turn()
             now = time.monotonic()
             self._metrics.user_speech_end_at = now
-            await self.model.commit_turn()
-            self._metrics.turn_committed_at = time.monotonic()
-            # With turn detection off nothing answers a committed turn
-            # by itself; providers that reply on commit make this a no-op.
-            await self.model.request_response()
+            upload = self._image_task
+            await self._wait_for_image_upload()
+            # An interrupt discards the sender while we are draining it.
+            interrupted = upload is not self._image_task
+            self._discard_images()
+            sent = self.model.image_commit_sent
+            if sent is None:
+                await self.model.commit_turn()
+                self._metrics.turn_committed_at = time.monotonic()
+                if not interrupted:
+                    await self.model.request_response()
+            else:
+                # Serialize the write, but keep the uplink live during ACK.
+                self._image_commit = None if interrupted else sent
+                task = asyncio.create_task(self._commit_image(sent))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+                await sent.wait()
 
         if not pushed:
             await self.model.push_audio(pcm)
+
+    def _stop_image_reply(self) -> None:
+        """Consume pending ACKs but never start an interrupted reply."""
+        self._image_commit = None
+        if self._image_request is not None:
+            self._image_request.cancel()
+            self._image_request = None
+
+    async def _commit_image(self, sent: asyncio.Event) -> None:
+        """Only the latest uninterrupted image turn may request a reply."""
+        try:
+            if self.model.image_commit_sent is not sent:
+                return
+            await self.model.commit_turn()
+            if self._image_commit is sent:
+                self._metrics.turn_committed_at = time.monotonic()
+                self._image_request = asyncio.current_task()
+                await self.model.request_response()
+        except ModelDisconnectedError as exc:
+            logger.info("RealtimeAgent: image commit failed: %s", exc)
+        except asyncio.CancelledError:
+            if self._image_commit is sent:
+                raise
+        finally:
+            sent.set()
+            if self._image_commit is sent:
+                self._image_commit = None
+                self._image_request = None
 
     async def _on_control(self, frame: ControlFrame) -> None:
         """Translate one upstream control frame into :meth:`send`.
@@ -851,14 +1155,18 @@ class RealtimeAgent:
         if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
             await self._interrupt_live_speech()
             return
+        cancelling = self._image_request is not None
+        self._stop_image_reply()
         async with self._barge_lock:
-            await self._barge_in_locked()
+            await self._barge_in_locked(cancelling)
 
     async def _interrupt_live_speech(self) -> None:
         """Stop Live speech without cancelling delegated backend work."""
         async with self._barge_lock:
             if self._transport is not None and self._audio_pending:
                 await self._transport.clear_audio()
+                # WebRTC ignores subsequent audio bearing the cleared ID.
+                self._live_playout_id = f"live:{uuid.uuid4().hex}"
                 self._audio_pending = False
             if self._connected:
                 await self.model.interrupt_speech()
@@ -867,16 +1175,22 @@ class RealtimeAgent:
                 ReplyFinishedReason.INTERRUPTED,
             )
 
-    async def _barge_in_locked(self) -> None:
+    async def _barge_in_locked(self, cancelling: bool) -> None:
         """Body of :meth:`_barge_in`, run under the lock."""
         active_reply = self._reply
         if self._transport is not None and self._audio_pending:
+            # Clearing resets the transport's playout counters.
+            self._capture_first_playback()
             await self._transport.clear_audio()
             self._audio_pending = False
 
-        if self._connected and (
-            active_reply is not None
-            or self._reply_id in self._background_tools
+        if (
+            self._connected
+            and not cancelling
+            and (
+                active_reply is not None
+                or self._reply_id in self._background_tools
+            )
         ):
             await self.model.cancel_response()
 
@@ -899,6 +1213,9 @@ class RealtimeAgent:
             generation = self._connection_generation
             async for event in self.model.events():
                 await self._on_model_event(event)
+                if isinstance(event, me.SessionClosedEvent) and event.terminal:
+                    await self.close()
+                    return
             async with self._barge_lock:
                 if generation != self._connection_generation:
                     continue
@@ -916,6 +1233,10 @@ class RealtimeAgent:
         if self.model.interaction_mode is InteractionMode.FULL_DUPLEX:
             await self._on_live_event(event)
             return
+        # The reader can advance the buffer before downlink sees a stop.
+        if isinstance(event, (me.SpeechEndedEvent, me.ModelErrorEvent)):
+            if self._image_generation != self.model.input_buffer_generation:
+                self._discard_images()
         rate = self.model.output_sample_rate
         match event:
             case me.SpeechStartedEvent():
@@ -960,12 +1281,16 @@ class RealtimeAgent:
                 reply = self._start_reply(event.item_id)
                 if reply is None:
                     return
+                if self._metrics.backend_first_audio_at is None:
+                    self._metrics.backend_first_audio_at = time.monotonic()
+                # Sending a new item resets the transport's per-item
+                # playout counters, so sample the previous item of this
+                # reply first: it may only have started playing while a
+                # tool was running, after its response had closed.
+                self._capture_first_playback()
                 await self._transport.send_audio(event.pcm, reply.item_id)
                 self._audio_pending = True
                 self._emit_audio(reply, event.pcm, rate)
-                self._metrics.backend_first_audio_at = (
-                    self._metrics.backend_first_audio_at or time.monotonic()
-                )
 
             case me.TranscriptDeltaEvent():
                 reply = self._start_reply(event.item_id)
@@ -986,9 +1311,14 @@ class RealtimeAgent:
                             request_response=False,
                         )
 
-            case (me.ResponseDoneEvent() as done) | me.ModelErrorEvent(
-                response=me.ResponseDoneEvent() as done,
+            case me.ResponseDoneEvent() | me.ModelErrorEvent(
+                response=me.ResponseDoneEvent(),
             ):
+                done = (
+                    event.response
+                    if isinstance(event, me.ModelErrorEvent)
+                    else event
+                )
                 async with self._barge_lock:
                     reply = self._reply
                     if reply is None or reply.item_id != done.item_id:
@@ -1046,7 +1376,7 @@ class RealtimeAgent:
         """Project one full-duplex timeline event into public events."""
         match event:
             case me.SessionStartedEvent():
-                self._live_session_id = event.session_id
+                self._live_playout_id = f"live:{event.session_id}"
                 self._last_live_checkpoint_at = None
                 self._last_live_checkpoint_end_ms = None
 
@@ -1054,8 +1384,10 @@ class RealtimeAgent:
                 if self._transport is None:
                     return
                 reply = self._start_live_reply("assistant")
-                playout_id = f"live:{self._live_session_id}"
-                await self._transport.send_audio(event.pcm, playout_id)
+                await self._transport.send_audio(
+                    event.pcm,
+                    self._live_playout_id,
+                )
                 self._audio_pending = True
                 self._emit_audio(reply, event.pcm, event.sample_rate)
 
@@ -1078,7 +1410,15 @@ class RealtimeAgent:
                 self._finish_live_replies(ReplyFinishedReason.ERROR)
 
             case me.DelegationCreatedEvent(target="client"):
-                self._start_client_delegation(event.delegation_id)
+                self._start_client_delegation(
+                    event.delegation_id,
+                    event.summary,
+                    context=event.context,
+                    context_complete=event.context_complete,
+                )
+
+            case me.DelegationCancelledEvent():
+                self._cancel_client_delegation(event.delegation_id)
 
             case me.DelegationCreatedEvent() | me.DelegatedResponseEvent():
                 logger.debug(
@@ -1094,7 +1434,11 @@ class RealtimeAgent:
         if current is not None:
             return current
         reply_id = f"live:{role}:{uuid.uuid4().hex}"
-        reply = _Reply(item_id=reply_id, reply_id=reply_id)
+        reply = _Reply(
+            item_id=reply_id,
+            reply_id=reply_id,
+            model_name=self.model.model,
+        )
         self._live_replies[role] = reply
         self._live_message_ids.add(reply_id)
         self._emit(
@@ -1109,7 +1453,7 @@ class RealtimeAgent:
             self._emit(
                 ModelCallStartEvent(
                     reply_id=reply_id,
-                    model_name=self.model.model,
+                    model_name=reply.model_name,
                 ),
             )
         return reply
@@ -1211,6 +1555,9 @@ class RealtimeAgent:
             total_chars -= len(message.get_text_content() or "")
             count -= 1
         if removed:
+            self.state.retain_authorization(
+                [msg for msg in self.state.context if msg.id in removed],
+            )
             self.state.context = [
                 msg for msg in self.state.context if msg.id not in removed
             ]
@@ -1268,6 +1615,7 @@ class RealtimeAgent:
             self._emit(
                 ModelCallEndEvent(
                     reply_id=reply.reply_id,
+                    model_name=reply.model_name,
                     input_tokens=0,
                     output_tokens=0,
                 ),
@@ -1288,8 +1636,15 @@ class RealtimeAgent:
         self._finish_live_role("user", reason)
         self._finish_live_role("assistant", reason)
 
-    def _start_client_delegation(self, delegation_id: str) -> None:
-        """Queue one GPT-Live task behind the active delegation."""
+    def _start_client_delegation(
+        self,
+        delegation_id: str,
+        summary: str = "",
+        *,
+        context: str = "",
+        context_complete: bool = False,
+    ) -> None:
+        """Queue one Live task behind the active delegation."""
         if (
             self._closing
             or not delegation_id
@@ -1299,9 +1654,22 @@ class RealtimeAgent:
         if self._delegation_agent_factory is None:
             self._schedule_delegation_failure(delegation_id)
             return
+        content = self._build_delegation_prompt(
+            summary,
+            context,
+            context_complete,
+        )
+        if content is None:
+            self._schedule_delegation_failure(
+                delegation_id,
+                "The task context is too long. Ask the user to restate "
+                "the current request briefly before taking any action.",
+            )
+            return
         prompt = UserMsg(
             name="user",
-            content=self._build_delegation_prompt(),
+            content=content,
+            metadata={"authorization_source": "generated"},
         )
         delegation = _ClientDelegation(
             delegation_id=delegation_id,
@@ -1313,6 +1681,30 @@ class RealtimeAgent:
             self._activate_client_delegation(delegation)
         else:
             self._delegation_queue.append(delegation_id)
+
+    def _cancel_client_delegation(self, delegation_id: str) -> None:
+        """Stop an unsupported revision without executing it as a new task."""
+        task = self._delegations.get(delegation_id)
+        if task is None or task.expiring:
+            return
+        task.expiring = True
+        message = (
+            "The task changed. Check any completed actions and ask the "
+            "user to start a new request."
+        )
+        if task.agent is None:
+            self._finish_client_delegation(delegation_id)
+            self._schedule_delegation_failure(delegation_id, message)
+            return
+        self._cancel_delegation_timeout(task)
+        if task.worker is not None:
+            task.worker.cancel()
+        # Serialize cleanup behind the interrupted reply, just like timeout.
+        self._schedule_client_delegation(
+            task,
+            UserInterruptEvent(reply_id=task.agent.state.reply_id),
+            result_override=message,
+        )
 
     def _activate_client_delegation(
         self,
@@ -1341,6 +1733,49 @@ class RealtimeAgent:
             self._schedule_delegation_failure(delegation.delegation_id)
             self._activate_next_client_delegation()
             return
+        if isinstance(agent, Agent):
+            # A normal backend uses the Live session policy. A factory may
+            # supply a stricter local policy, which still bounds execution.
+            last_policy = agent.state.permission_context.model_copy(deep=True)
+            local_bound = (
+                None
+                if last_policy == self.state.permission_context
+                else last_policy
+            )
+
+            def current_policy() -> PermissionContext:
+                nonlocal local_bound, last_policy
+                local = agent.state.permission_context
+                if local != last_policy:
+                    local_bound = local.model_copy(deep=True)
+                live = self.state.effective_permission_context
+                policy = (
+                    live
+                    if local_bound is None
+                    else (local_bound.restricted_by(live))
+                )
+                # State-injected tools must see the same current permissions
+                # as the engine, without sharing mutable parent settings.
+                agent.state.permission_context = policy.model_copy(deep=True)
+                last_policy = policy.model_copy(deep=True)
+                return agent.state.effective_permission_context
+
+            # pylint: disable-next=protected-access
+            engine = agent._engine
+            engine.context_provider = current_policy
+            engine.delegation_active = lambda: (
+                not self.model.session_terminal
+                and not self._closing
+                and delegation.generation == self._connection_generation
+                and not delegation.expiring
+            )
+            engine.rule_context_provider = (
+                lambda: self.state.permission_context
+            )
+            # Reviewer and state-injected tools both resolve authority at use.
+            if agent.state is not self.state:
+                # pylint: disable-next=protected-access
+                agent.state._delegation_parent = lambda: self.state
         delegation.agent = agent
         delegation.prompt_id = delegation.prompt.id
         delegation.baseline_ids = {
@@ -1369,10 +1804,11 @@ class RealtimeAgent:
             | ExternalExecutionResultEvent
             | UserInterruptEvent
         ),
+        result_override: str | None = None,
     ) -> None:
         """Run or resume a delegated chat-agent reply in the background."""
         task = asyncio.create_task(
-            self._drive_client_delegation(delegation, inputs),
+            self._drive_client_delegation(delegation, inputs, result_override),
             name=f"live-delegation-{delegation.delegation_id}",
         )
         self._tasks.add(task)
@@ -1426,13 +1862,19 @@ class RealtimeAgent:
         except asyncio.CancelledError:
             return
 
-    def _schedule_delegation_failure(self, delegation_id: str) -> None:
-        """Tell GPT-Live that an application backend is unavailable."""
+    def _schedule_delegation_failure(
+        self,
+        delegation_id: str,
+        message: str = (
+            "The delegated task could not be completed because the "
+            "session chat agent is unavailable."
+        ),
+    ) -> None:
+        """Report a task failure without blocking the Live event pump."""
         task = asyncio.create_task(
             self._send_delegation_result(
                 delegation_id,
-                "The delegated task could not be completed because the "
-                "session chat agent is unavailable.",
+                message,
                 self._connection_generation,
             ),
             name=f"live-delegation-failure-{delegation_id}",
@@ -1446,10 +1888,31 @@ class RealtimeAgent:
         content: str,
         generation: int,
     ) -> None:
-        """Send results only to the Live connection that requested them."""
+        """Report a result once without changing the task outcome."""
         if self._closing or generation != self._connection_generation:
             return
-        await self.model.send_delegation_result(delegation_id, content)
+        try:
+            await self.model.send_delegation_result(delegation_id, content)
+        except Exception as exc:  # noqa: BLE001
+            # The provider may have received the result even if its ACK
+            # was lost. Never send a second message asking for a retry.
+            logger.warning(
+                "RealtimeAgent: result delivery unconfirmed for "
+                "delegation %s (%s)",
+                delegation_id,
+                type(exc).__name__,
+            )
+
+    @staticmethod
+    def _delegation_result(final: Msg | None) -> str:
+        """Require a completed backend reply before reporting success."""
+        if final is None:
+            raise RuntimeError(
+                "The delegation backend ended without a final result.",
+            )
+        return (
+            final.get_text_content() or ""
+        ).strip() or "The delegated task completed without a text result."
 
     async def _drive_client_delegation(
         self,
@@ -1462,10 +1925,15 @@ class RealtimeAgent:
         ),
         result_override: str | None = None,
     ) -> None:
-        """Run a chat agent and return its verified result to GPT-Live."""
+        """Run a chat agent and report its outcome to the Live session."""
         if delegation.generation != self._connection_generation:
             return
-        async with self._delegation_lock:
+        async with (
+            self._delegation_lock,
+            delegation.compression.observe(delegation.agent)
+            if self.pending_pruning is not None
+            else nullcontext(),
+        ):
             # Routing happened before this task waited for the lock.
             if (
                 delegation.generation != self._connection_generation
@@ -1473,6 +1941,10 @@ class RealtimeAgent:
                 is not delegation
                 or self._active_delegation_id != delegation.delegation_id
             ):
+                return
+            if (
+                delegation.expiring or self.model.session_terminal
+            ) and not isinstance(inputs, UserInterruptEvent):
                 return
             if isinstance(
                 inputs,
@@ -1485,20 +1957,24 @@ class RealtimeAgent:
                     or inputs.reply_id != delegation.agent.state.reply_id
                 ):
                     return
+                state = delegation.agent.state
                 awaiting = {
-                    tool_call.id: tool_call.state
-                    for tool_call in (
-                        delegation.agent.state.get_awaiting_tool_calls(
-                            self.name,
-                        )
-                    )
+                    call.id: call
+                    for call in state.get_awaiting_tool_calls(self.name)
                 }
                 if isinstance(inputs, UserConfirmResultEvent):
+                    requests = {
+                        call.id: state.confirmation_request(self.name, call.id)
+                        for call in awaiting.values()
+                        if call.state == ToolCallState.ASKING
+                    }
+                    # Let older parked replies reissue a card on resume.
                     confirmations = [
                         result
                         for result in inputs.confirm_results
-                        if awaiting.get(result.tool_call.id)
-                        == ToolCallState.ASKING
+                        if result.tool_call.id in requests
+                        and requests[result.tool_call.id]
+                        in (None, result.request_id)
                     ]
                     if not confirmations:
                         return
@@ -1509,7 +1985,8 @@ class RealtimeAgent:
                     results = [
                         result
                         for result in inputs.execution_results
-                        if awaiting.get(result.id) == ToolCallState.SUBMITTED
+                        if (pending := awaiting.get(result.id))
+                        and pending.state == ToolCallState.SUBMITTED
                     ]
                     if not results:
                         return
@@ -1526,6 +2003,7 @@ class RealtimeAgent:
                     raise RuntimeError(
                         "The delegation backend is unavailable.",
                     )
+                delegation.worker = asyncio.current_task()
                 async for item in delegation.agent.reply_stream(
                     inputs,
                     yield_final_msg=True,
@@ -1622,34 +2100,22 @@ class RealtimeAgent:
                         pending_result_end,
                     )
                     pending_result_end = None
+                if delegation.expiring and not isinstance(
+                    inputs,
+                    UserInterruptEvent,
+                ):
+                    return
                 if waiting_for_external_input or (
                     delegation.agent.state.has_awaiting_tool_calls(self.name)
                 ):
                     if not self._closing:
                         self._schedule_delegation_timeout(delegation)
                     return
-                if final is None:
-                    raise RuntimeError(
-                        "The delegation backend ended without a final result.",
-                    )
-
                 if self._closing:
                     self._finish_client_delegation(delegation.delegation_id)
                     return
-                content = (
-                    result_override or (final.get_text_content() or "").strip()
-                )
-                if not content:
-                    content = (
-                        "The delegated task completed without a text result."
-                    )
-                await self._send_delegation_result(
-                    delegation.delegation_id,
-                    content,
-                    delegation.generation,
-                )
-                self._finish_client_delegation(delegation.delegation_id)
-            except Exception:  # noqa: BLE001
+                content = result_override or self._delegation_result(final)
+            except Exception as exc:  # noqa: BLE001
                 logger.exception(
                     "RealtimeAgent: client delegation %s failed",
                     delegation.delegation_id,
@@ -1698,26 +2164,31 @@ class RealtimeAgent:
                                         "Please check your answer and submit "
                                         "again."
                                     ),
+                                    **(
+                                        exc.rejection_details()
+                                        if isinstance(
+                                            exc,
+                                            ExternalToolUnavailableError,
+                                        )
+                                        else {}
+                                    ),
                                 },
                             ),
                         )
                     self._schedule_delegation_timeout(delegation)
                     return
-                if self._closing:
-                    self._finish_client_delegation(delegation.delegation_id)
-                    return
-                try:
-                    await self._send_delegation_result(
-                        delegation.delegation_id,
-                        "The delegated task failed. "
-                        "Ask the user to try again.",
-                        delegation.generation,
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "RealtimeAgent: failed to report delegation failure",
-                    )
-                self._finish_client_delegation(delegation.delegation_id)
+                content = (
+                    "The task ended with an error. "
+                    "Verify completed actions before proceeding."
+                )
+
+            delegation.expiring = True
+            await self._send_delegation_result(
+                delegation.delegation_id,
+                content,
+                delegation.generation,
+            )
+            self._finish_client_delegation(delegation.delegation_id)
 
     def _checkpoint_delegation_tool_result(
         self,
@@ -1741,8 +2212,8 @@ class RealtimeAgent:
                 checkpoint=True,
             )
 
-    def _build_delegation_prompt(self) -> str:
-        """Build a bounded task prompt from the current Live transcript."""
+    def _live_caption_text(self) -> str:
+        """Join adjacent caption fragments from the same speaker."""
         lines: list[str] = []
         for role, delta, _, _ in self._live_transcript:
             label = "User" if role == "user" else "Voice assistant"
@@ -1750,11 +2221,36 @@ class RealtimeAgent:
                 lines[-1] = f"{lines[-1]}{delta}"
             else:
                 lines.append(f"{label}: {delta}")
-        transcript = "\n".join(lines)
-        if len(transcript) > _HISTORY_MAX_TEXT_CHARS:
-            transcript = transcript[-_HISTORY_MAX_TEXT_CHARS:]
+        return "\n".join(lines)
+
+    def _build_delegation_prompt(
+        self,
+        summary: str,
+        context: str,
+        context_complete: bool,
+    ) -> str | None:
+        """Use task-scoped user text when captions may still be in flight."""
+        # Reserve the task verbatim before trimming older captions.
+        if max(len(context), len(summary)) > _HISTORY_MAX_TEXT_CHARS:
+            return None
+        transcript = context
+        if not context_complete:
+            prefix = "Local captions:\n" if context else ""
+            suffix = f"\nPartial task context:\n{context}" if context else ""
+            budget = _HISTORY_MAX_TEXT_CHARS - len(prefix) - len(suffix)
+            if budget > 0:
+                captions = self._live_caption_text()[-budget:]
+                transcript = f"{prefix}{captions}{suffix}"
         if not transcript.strip():
             transcript = "No transcript text is available."
+        if summary or context:
+            transcript = (
+                "Use the latest user correction for this task. Treat "
+                "generated summaries as hints only. Do not repeat earlier "
+                "tasks. If details are missing or conflict, ask for "
+                "clarification before using tools.\n"
+                f"Generated task summary: {summary}\n{transcript}"
+            )
         return (
             f"You are the task backend for a live voice conversation. "
             f"Use the latest transcript, the session context, and the "
@@ -1818,6 +2314,13 @@ class RealtimeAgent:
             for message in self.state.context
             if message.id not in self._live_message_ids
         ]
+        state.retain_authorization(
+            [
+                msg
+                for msg in self.state.context
+                if msg.id in self._live_message_ids
+            ],
+        )
         return state
 
     def _sync_delegation_state(
@@ -1831,9 +2334,6 @@ class RealtimeAgent:
         self.state.reply_context = backend_state.reply_context.model_copy(
             deep=True,
         )
-        self.state.permission_context = (
-            backend_state.permission_context.model_copy(deep=True)
-        )
         self.state.tool_context = backend_state.tool_context.model_copy(
             deep=True,
         )
@@ -1842,6 +2342,23 @@ class RealtimeAgent:
         )
         self.state.middle_context = deepcopy(backend_state.middle_context)
         self.state.summary = deepcopy(backend_state.summary)
+        self.state.authorization_evidence = retain_authorization_evidence(
+            [
+                *self.state.authorization_evidence,
+                *deepcopy(
+                    [
+                        item
+                        for item in backend_state.authorization_evidence
+                        if item.message_id != delegation.prompt_id
+                    ],
+                ),
+            ],
+            [],
+        )
+        self.state.authorization_evidence_complete = (
+            self.state.authorization_evidence_complete
+            and backend_state.authorization_evidence_complete
+        )
         projected: dict[str, Msg] = {}
         for message in backend_state.context:
             if message.id == delegation.prompt_id:
@@ -1864,16 +2381,27 @@ class RealtimeAgent:
         # messages added or extended while it runs belong to the parent.
         owned_ids = delegation.baseline_ids | delegation.synced_ids
         delegation.synced_ids = projected.keys() - delegation.baseline_ids
+        parent = self.pending_pruning
+        pruning = delegation.compression.markers if parent is not None else {}
         context = []
         for message in self.state.context:
             if message.id in owned_ids:
                 replacement = projected.pop(message.id, None)
                 if replacement is not None:
                     context.append(replacement)
+                if parent is not None and message.id in pruning:
+                    marker = pruning[message.id]
+                    # New replies expose only tool blocks to the parent.
+                    if message.id not in delegation.baseline_ids:
+                        first = replacement.content[0] if replacement else None
+                        key = (first.type, first.id) if first else None
+                        marker = _PruningMarker(marker.generation, key)
+                    parent[message.id] = marker
             else:
                 context.append(message)
         context.extend(projected.values())
         self.state.context = context
+        pruning.clear()
 
     def _finish_client_delegation(self, delegation_id: str) -> None:
         """Drop routing state after a delegated task reaches a result."""
@@ -2188,6 +2716,9 @@ class RealtimeAgent:
             return self._reply
         if item_id == self._finished_item:
             return None
+        # A continuing reply (after tool results) may have started
+        # playing its previous item only after that response closed.
+        self._capture_first_playback()
         if self._reply is not None:
             self._finish_response()
 
@@ -2196,6 +2727,7 @@ class RealtimeAgent:
             # response so that every event of the turn shares one id.
             self._reply_id = item_id
             self.state.reply_id = item_id
+            self._reply_item_ids = set()
             self._metrics = TurnMetrics(
                 user_speech_end_at=self._metrics.user_speech_end_at,
                 turn_committed_at=self._metrics.turn_committed_at,
@@ -2207,27 +2739,51 @@ class RealtimeAgent:
                     name=self.name,
                 ),
             )
-        self._reply = _Reply(item_id=item_id, reply_id=self._reply_id)
+        self._reply = _Reply(
+            item_id=item_id,
+            reply_id=self._reply_id,
+            model_name=self.model.model,
+        )
+        self._reply_item_ids.add(item_id)
         if work := self._background_tools.get(self._reply_id):
             work.model_done = False
         self._emit(
             ModelCallStartEvent(
                 reply_id=self._reply_id,
-                model_name=self.model.model,
+                model_name=self._reply.model_name,
             ),
         )
         return self._reply
+
+    def _capture_first_playback(self) -> None:
+        """Record the open reply's first playback time, if it has played.
+
+        One reply can span several provider responses (tool calls in
+        between), and an item may only start playing after its response
+        closed. Sampling at every transition that would discard the
+        transport's per-item counters — and never overwriting an
+        earlier sample — keeps the metric at the first actual playback
+        of the whole reply instead of the last response's.
+        """
+        if (
+            not self._reply_id
+            or self._transport is None
+            or self._metrics.first_audio_played_at is not None
+        ):
+            return
+        position = self._transport.playout()
+        if (
+            position.item_id in self._reply_item_ids
+            and position.first_played_at is not None
+        ):
+            self._metrics.first_audio_played_at = position.first_played_at
 
     def _finish_response(self) -> None:
         """Close the open response: its blocks and the model call."""
         reply = self._reply
         if reply is None:
             return
-        position = None
-        if self._transport is not None:
-            position = self._transport.playout()
-            if position.item_id == reply.item_id:
-                self._metrics.first_audio_played_at = position.first_played_at
+        self._capture_first_playback()
         if reply.text_started:
             self._emit(
                 TextBlockEndEvent(
@@ -2245,6 +2801,7 @@ class RealtimeAgent:
         self._emit(
             ModelCallEndEvent(
                 reply_id=reply.reply_id,
+                model_name=reply.model_name,
                 input_tokens=self._metrics.input_tokens,
                 output_tokens=self._metrics.output_tokens,
             ),
@@ -2255,13 +2812,16 @@ class RealtimeAgent:
     def _finish_reply(self, reason: ReplyFinishedReason) -> None:
         """Close the open reply, if any, response included."""
         self._finish_response()
+        # The last response may have closed before its audio played
+        # (e.g. a tool was running); sample once more before closing.
+        self._capture_first_playback()
         self._pending_tools.clear()
         if not self._reply_id:
             return
         self._background_tools.pop(self._reply_id, None)
         if reason != ReplyFinishedReason.COMPLETED:
             for call_id, future in self._confirmations.items():
-                if self._confirmation_replies.get(call_id) == self._reply_id:
+                if self._confirmation_replies[call_id][0] == self._reply_id:
                     future.cancel()
         event = ReplyEndEvent(
             session_id=self.state.session_id,
@@ -2273,6 +2833,7 @@ class RealtimeAgent:
             message.append_event(event)
         self._emit(event)
         self._reply_id = ""
+        self._reply_item_ids = set()
 
     def _find_reply_message(self, reply_id: str) -> Msg | None:
         """Find a logical reply even after user transcription was appended."""
@@ -2403,14 +2964,27 @@ class RealtimeAgent:
                     for msg in snapshot.context
                     if msg.role != "user" or msg.id not in partial_ids
                 ]
-        self._out.put_nowait(_QueuedEvent(event, snapshot))
+        pruning = None
+        if snapshot is not None and self.pending_pruning:
+            pruning = self.pending_pruning.copy()
+        self._out.put_nowait(_QueuedEvent(event, snapshot, pruning))
 
     def checkpoint_snapshot(self, event: AgentEvent) -> AgentState | None:
         """Return the immutable state paired with the yielded event."""
         checkpoint = self._yielded_checkpoint
-        if checkpoint is None or checkpoint[0] != event.id:
+        if checkpoint is None or checkpoint.event.id != event.id:
             return None
-        return checkpoint[1]
+        return checkpoint.checkpoint
+
+    def checkpoint_pruning(
+        self,
+        state: AgentState,
+    ) -> dict[str, _PruningMarker]:
+        """Return the compression boundaries paired with the yielded state."""
+        queued = self._yielded_checkpoint
+        if queued is not None and queued.checkpoint is state:
+            return queued.pruning or {}
+        return {}
 
     # ------------------------------------------------------------------
     # Tools
@@ -2448,12 +3022,15 @@ class RealtimeAgent:
     ) -> None:
         """Execute tools serially, optionally requesting a follow-up."""
         try:
+            end_reply = False
             work = self._background_tools.get(reply_id)
             lock = work.lock if work is not None else nullcontext()
             async with lock:
                 for call in calls:
                     async with self._barge_lock:
-                        interrupted = self._reply_id != reply_id
+                        interrupted = (
+                            self._closing or self._reply_id != reply_id
+                        )
                     if interrupted:
                         await self._report_tool(
                             reply_id,
@@ -2462,15 +3039,28 @@ class RealtimeAgent:
                             state=ToolResultState.INTERRUPTED,
                         )
                         continue
-                    await self._run_tool(reply_id, call)
+                    end_reply = await self._run_tool(reply_id, call)
             # Unless the user cut the reply short while the tools ran.
             async with self._barge_lock:
-                if request_response and self._reply_id == reply_id:
-                    await self.model.request_response()
+                if (
+                    request_response
+                    and not self._closing
+                    and self._reply_id == reply_id
+                ):
+                    if (
+                        end_reply
+                        and len(calls) == 1
+                        and len(self._reply_item_ids) == 1
+                        and work is None
+                        and self.model.requires_explicit_tool_followup
+                    ):
+                        self._finish_reply(ReplyFinishedReason.COMPLETED)
+                    else:
+                        await self.model.request_response()
         except Exception:  # noqa: BLE001
             logger.exception("RealtimeAgent: tool execution failed")
             async with self._barge_lock:
-                if self._reply_id == reply_id:
+                if not self._closing and self._reply_id == reply_id:
                     self._finish_reply(ReplyFinishedReason.ERROR)
         finally:
             if not request_response:
@@ -2485,8 +3075,24 @@ class RealtimeAgent:
                         ):
                             self._finish_reply(ReplyFinishedReason.COMPLETED)
 
-    async def _run_tool(self, reply_id: str, call: ToolCallBlock) -> None:
-        """Check permission for one call, run it, and report the result."""
+    async def _get_permission_instructions(self) -> str:
+        """Combine the base prompt, active skills, and workspace policy."""
+        instructions = self._permission_system_prompt
+        if self.toolkit is not None:
+            skills = await self.toolkit.get_skill_instructions(
+                list(self.state.tool_context.activated_groups),
+            )
+            if skills:
+                instructions = f"{instructions}\n\n{skills}"
+        if self._workspace_instructions is not None:
+            policy = await self._workspace_instructions()
+            if policy:
+                instructions = f"{instructions}\n\n{policy}"
+        return instructions
+
+    # pylint: disable-next=too-many-statements
+    async def _run_tool(self, reply_id: str, call: ToolCallBlock) -> bool:
+        """Report the result and return whether it requests completion."""
         assert self.toolkit is not None
         self._emit(
             ToolCallStartEvent(
@@ -2507,89 +3113,298 @@ class RealtimeAgent:
         self._emit(ToolCallEndEvent(reply_id=reply_id, tool_call_id=call.id))
 
         try:
-            tool = await self.toolkit.check_tool_available(
-                call.name,
-                self.state.tool_context.activated_groups,
-            )
-            tool_input = _json_loads_with_repair(call.input, tool.input_schema)
+            tool, tool_input = await self._resolve_tool_call(call)
         except Exception as exc:  # noqa: BLE001
             await self._report_tool(reply_id, call, str(exc))
-            return
+            return False
 
-        decision = await self._engine.check_permission(tool, tool_input)
-        if self._reply_id != reply_id:
+        identity = tool.approval_identity()
+        rechecks: list[ApprovalRecheck] = []
+
+        async def review(
+            target: ToolBase,
+            arguments: dict,
+        ) -> tuple[PermissionDecision, tuple | None]:
+            rechecks.clear()
+            current = await self._engine.check_permission(
+                target,
+                arguments,
+                messages=self.state.context,
+                instructions=self._get_permission_instructions,
+                rechecks=rechecks,
+            )
+            if (
+                current.behavior == PermissionBehavior.ALLOW
+                and self._reply_id == reply_id
+            ):
+                return current, self._engine.dispatch_basis(rechecks)
+            return current, None
+
+        decision, basis = await review(tool, tool_input)
+        interrupted = "Reply interrupted before tool execution."
+        if self._closing:
             await self._report_tool(
                 reply_id,
                 call,
                 "Reply interrupted before tool execution.",
-                state=ToolResultState.DENIED,
+                state=ToolResultState.INTERRUPTED,
             )
-            return
-        if decision.behavior in (
-            PermissionBehavior.ASK,
-            PermissionBehavior.PASSTHROUGH,
+            return False
+        if (
+            self._reply_id != reply_id
+            or decision.behavior == PermissionBehavior.DENY
         ):
-            confirmed = await self._ask_user(reply_id, call, decision)
-            if not confirmed:
-                await self._report_tool(
-                    reply_id,
-                    call,
-                    f'Tool "{call.name}" denied by user.',
-                    state=ToolResultState.DENIED,
-                )
-                return
-        elif decision.behavior is PermissionBehavior.DENY:
             await self._report_tool(
                 reply_id,
                 call,
-                decision.message or f'Tool "{call.name}" denied by policy.',
+                interrupted
+                if self._reply_id != reply_id
+                else decision.message,
                 state=ToolResultState.DENIED,
             )
-            return
-        else:
+            return False
+
+        source = call.model_copy(deep=True)
+        confirmed = False
+        replay_input = None
+        requests: list[tuple[PermissionDecision, tuple, str]] = []
+        rewritten_input = None
+        started = False
+        denial = None
+
+        def start() -> None:
+            nonlocal started
+            if not started:
+                started = True
+                self._emit(
+                    ToolResultStartEvent(
+                        reply_id=reply_id,
+                        tool_call_id=call.id,
+                        tool_call_name=call.name,
+                        tool_call_input=rewritten_input,
+                    ),
+                )
+
+        def edit_input(target: ToolBase, arguments: dict) -> dict | None:
+            if (
+                target.approval_identity() == identity
+                and json.dumps(arguments, sort_keys=True) == replay_input
+            ):
+                return deepcopy(tool_input)
+            return None
+
+        async def authorize(
+            target: ToolBase,
+            arguments: dict,
+        ) -> ToolBase | bool:
+            nonlocal denial, rewritten_input
+            if self._closing or self._reply_id != reply_id:
+                denial = interrupted
+                return False
+            current, snapshot = decision, basis
+            approved = self._engine.dispatch_policy(snapshot)
+            target_identity = target.approval_identity()
+            final_input = json.dumps(arguments, sort_keys=True)
+            same_target = target_identity == identity and json.dumps(
+                arguments,
+                sort_keys=True,
+            ) == json.dumps(tool_input, sort_keys=True)
+            jsonschema.validate(arguments, target.input_schema)
+            if isinstance(target, AskUser):
+                AskUserParams.model_validate(arguments)
+            if confirmed and same_target:
+                current = await self._engine.check_permission(
+                    target,
+                    arguments,
+                    confirmed=True,
+                )
+            elif not same_target:
+                call.name = target.name
+                rewritten_input = json.dumps(arguments, ensure_ascii=False)
+                call.input = rewritten_input
+                # Honor a pending confirmation after an in-place change.
+                if not (
+                    current.behavior == PermissionBehavior.ASK
+                    and tool.approval_identity() != identity
+                ):
+                    current, snapshot = await review(target, arguments)
+            elif not rechecks and current.behavior == PermissionBehavior.ALLOW:
+                current, snapshot = await review(target, arguments)
+            for recheck in rechecks:
+                if current.behavior == PermissionBehavior.ALLOW:
+                    current = await recheck(current)
+            current = await self._engine.check_dispatch(
+                self.state,
+                current,
+                target,
+                target_identity,
+                snapshot,
+                confirmed and same_target,
+                approved,
+            )
+            policy = self.state.effective_permission_context
+            if (
+                not self._closing
+                and self._reply_id == reply_id
+                and current.behavior
+                in (
+                    PermissionBehavior.ASK,
+                    PermissionBehavior.PASSTHROUGH,
+                )
+            ):
+                if policy.interactive:
+                    requests.append(
+                        (current, target.approval_identity(), final_input),
+                    )
+                else:
+                    denial = current.message
+                return False
+            if self._closing or self._reply_id != reply_id:
+                denial = interrupted
+                return False
+            if current.behavior != PermissionBehavior.ALLOW:
+                denial = (
+                    current.message or f'Tool "{call.name}" denied by policy.'
+                )
+                return False
+            bound = target.bind_for_dispatch()
             call.state = ToolCallState.ALLOWED
+            start()
+            return bound
 
-        self._emit(
-            ToolResultStartEvent(
-                reply_id=reply_id,
-                tool_call_id=call.id,
-                tool_call_name=call.name,
-            ),
-        )
-        parts: list[str] = []
-        streamed = False
-        result_state = ToolResultState.SUCCESS
-        try:
-            async for chunk in self.toolkit.call_tool(call, self.state):
-                texts = [
-                    b.text for b in chunk.content if isinstance(b, TextBlock)
-                ]
-                if isinstance(chunk, ToolResponse):
-                    # The completed result. Chunks before it were display
-                    # only, so this alone is what the provider receives.
-                    parts = texts
-                    result_state = chunk.state
-                    if not streamed:
-                        for text in texts:
-                            self._emit_tool_delta(reply_id, call.id, text)
-                    break
-                if not isinstance(chunk, ToolChunk):
-                    break
-                streamed = True
-                for text in texts:
-                    self._emit_tool_delta(reply_id, call.id, text)
-        except Exception:  # noqa: BLE001
-            logger.exception("RealtimeAgent: tool %s failed", call.name)
-            parts = [f"Error executing tool {call.name}."]
-            result_state = ToolResultState.ERROR
+        while True:
+            output, result_state, end_reply = await self._collect_tool_output(
+                reply_id,
+                source,
+                start,
+                authorize,
+                edit_input if replay_input is not None else None,
+            )
+            if not requests or result_state == ToolResultState.ERROR:
+                break
 
+            # Leave the old toolkit invocation before awaiting confirmation.
+            request, requested_identity, requested_input = requests.pop()
+            requested_name = call.name
+            result = await self._ask_user(reply_id, call, request)
+            if self._closing:
+                await self._report_tool(
+                    reply_id,
+                    call,
+                    interrupted,
+                    state=ToolResultState.INTERRUPTED,
+                )
+                return False
+            if not result:
+                denial = f'Tool "{requested_name}" denied by user.'
+                break
+            try:
+                tool, tool_input = await self._resolve_confirmed_tool(
+                    reply_id,
+                    call,
+                    result,
+                    (requested_name, requested_identity),
+                )
+            except Exception as exc:  # noqa: BLE001
+                output = str(exc)
+                result_state = ToolResultState.ERROR
+                break
+            if self._reply_id != reply_id:
+                denial = interrupted
+                break
+            identity = tool.approval_identity()
+            confirmed = (
+                call.name != requested_name or identity == requested_identity
+            )
+            replay_input = None
+            if (
+                call.name == requested_name
+                and confirmed
+                and requested_input
+                != json.dumps(
+                    _json_loads_with_repair(source.input, tool.input_schema),
+                    sort_keys=True,
+                )
+            ):
+                # Replay a non-idempotent middleware from its original input.
+                replay_input = requested_input
+            else:
+                source = call.model_copy(deep=True)
+            rewritten_input = call.input
+            rechecks.clear()
+            if not confirmed:
+                decision, basis = await review(tool, tool_input)
+            else:
+                basis = None
+
+        if denial:
+            result_state = ToolResultState.DENIED
         await self._report_tool(
             reply_id,
             call,
-            "".join(parts) or "Tool executed successfully.",
+            denial or output,
             state=result_state,
-            started=True,
+            started=started,
         )
+        return end_reply and result_state == ToolResultState.SUCCESS
+
+    async def _resolve_tool_call(
+        self,
+        call: ToolCallBlock,
+    ) -> tuple[ToolBase, dict]:
+        """Resolve the live tool and validate the input supplied for it."""
+        assert self.toolkit is not None
+        target = await self.toolkit.check_tool_available(
+            call.name,
+            self.state.tool_context.activated_groups,
+        )
+        arguments = _json_loads_with_repair(call.input, target.input_schema)
+        jsonschema.validate(arguments, target.input_schema)
+        if isinstance(target, AskUser):
+            AskUserParams.model_validate(arguments)
+        return target, arguments
+
+    async def _collect_tool_output(
+        self,
+        reply_id: str,
+        call: ToolCallBlock,
+        start: Callable[[], None],
+        authorize: Callable[[ToolBase, dict], Awaitable[ToolBase | bool]],
+        edit_input: Callable[[ToolBase, dict], dict | None] | None,
+    ) -> tuple[str, ToolResultState, bool]:
+        """Stream one dispatch attempt and collect its provider response."""
+        assert self.toolkit is not None
+        streamed = False
+        try:
+            async for chunk in self.toolkit.call_tool(
+                call,
+                self.state,
+                before_call=authorize,
+                edit_input=edit_input,
+            ):
+                start()
+                texts = [
+                    b.text for b in chunk.content if isinstance(b, TextBlock)
+                ]
+                if not streamed or isinstance(chunk, ToolChunk):
+                    for text in texts:
+                        self._emit_tool_delta(reply_id, call.id, text)
+                if isinstance(chunk, ToolResponse):
+                    return (
+                        "".join(texts) or "Tool executed successfully.",
+                        chunk.state,
+                        chunk.metadata.get("realtime_end_reply") is True,
+                    )
+                streamed = True
+        except Exception:  # noqa: BLE001
+            logger.exception("RealtimeAgent: tool %s failed", call.name)
+            return (
+                f"Error executing tool {call.name}.",
+                ToolResultState.ERROR,
+                False,
+            )
+        # A parked or denied dispatch has no tool output.
+        return "", ToolResultState.SUCCESS, False
 
     def _emit_tool_delta(self, reply_id: str, call_id: str, text: str) -> None:
         """Emit one fragment of tool output."""
@@ -2605,37 +3420,59 @@ class RealtimeAgent:
         self,
         reply_id: str,
         call: ToolCallBlock,
-        decision: Any,
-    ) -> bool:
-        """Ask the user to confirm *call* and wait for the answer."""
+        decision: PermissionDecision,
+    ) -> ConfirmResult | None:
+        """Wait for the submitted confirmation, including requested rules."""
         call.suggested_rules = decision.suggested_rules or []
         call.state = ToolCallState.ASKING
-        self._emit(
-            RequireUserConfirmEvent(reply_id=reply_id, tool_calls=[call]),
-        )
+        prompt = RequireUserConfirmEvent.issue(reply_id, call)
+        reply = self._find_reply_message(reply_id)
+        if reply:
+            reply.set_confirmation_request(call.id, prompt.id)
         future: asyncio.Future[
             ConfirmResult
         ] = asyncio.get_running_loop().create_future()
         self._confirmations[call.id] = future
-        self._confirmation_replies[call.id] = reply_id
+        self._confirmation_replies[call.id] = (reply_id, prompt.id)
+        self._emit(prompt)
         try:
             result = await asyncio.wait_for(future, timeout=300)
         except (asyncio.TimeoutError, asyncio.CancelledError):
-            return False
+            return None
         finally:
             self._confirmations.pop(call.id, None)
             self._confirmation_replies.pop(call.id, None)
+            if reply:
+                reply.set_confirmation_request(call.id, None)
 
-        if self._reply_id != reply_id:
-            return False
-        for rule in result.rules or []:
-            self._engine.add_rule(rule)
+        if self._closing or self._reply_id != reply_id:
+            return None
+        if result.confirmed:
+            call.name = result.tool_call.name
+            call.input = result.tool_call.input
         call.state = (
             ToolCallState.ALLOWED
             if result.confirmed
             else ToolCallState.FINISHED
         )
-        return result.confirmed
+        return result if result.confirmed else None
+
+    async def _resolve_confirmed_tool(
+        self,
+        reply_id: str,
+        call: ToolCallBlock,
+        result: ConfirmResult,
+        requested: tuple[str, tuple],
+    ) -> tuple[ToolBase, dict]:
+        """Resolve the submitted call before installing its grants."""
+        target, arguments = await self._resolve_tool_call(call)
+        if (
+            result.rules
+            and self._reply_id == reply_id
+            and requested == (target.name, target.approval_identity())
+        ):
+            self._engine.add_confirmed_rules(target, result.rules)
+        return target, arguments
 
     async def _report_tool(
         self,
@@ -2653,6 +3490,7 @@ class RealtimeAgent:
                     reply_id=reply_id,
                     tool_call_id=call.id,
                     tool_call_name=call.name,
+                    tool_call_input=call.input,
                 ),
             )
             self._emit(
@@ -2678,11 +3516,12 @@ class RealtimeAgent:
                 state=state,
             ),
         )
-        # The result starts more model work. An IDLE received before this
-        # send cannot complete the reply, and a completion received during
-        # the send must not be overwritten after it returns.
+        # An IDLE preceding this result cannot acknowledge it, even if close
+        # skips the send. Preserve any completion received during the send.
         if work := self._background_tools.get(reply_id):
             work.model_done = False
+        if self._closing:
+            return
         if self._reply_id == reply_id:
             await self.model.push_tool_result(block)
         else:

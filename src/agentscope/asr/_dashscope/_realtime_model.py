@@ -7,7 +7,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ...credential import DashScopeCredential
 from ...message import TextBlock
@@ -32,7 +32,7 @@ def _realtime_url(base_url: str) -> str:
 class DashScopeRealtimeASRModel(ASRModelBase):
     """Realtime ASR through DashScope's native streaming protocol."""
 
-    class Parameters(BaseModel):
+    class Parameters(ASRModelBase.Parameters):
         """Options supported by Qwen Audio streaming ASR models."""
 
         sample_rate: int = Field(

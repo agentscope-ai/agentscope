@@ -6,7 +6,16 @@ from functools import partial
 from typing import Any, Dict, Callable
 
 from docstring_parser import parse
-from pydantic import Field, create_model, ConfigDict
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PydanticSchemaGenerationError,
+    TypeAdapter,
+    create_model,
+)
+from typing_extensions import TypeAliasType
 
 
 def _get_callable_name(tool_func: Callable) -> str:
@@ -234,6 +243,7 @@ def _extract_input_schema(
     tool_func: Callable,
     include_var_positional: bool = False,
     include_var_keyword: bool = False,
+    skip_state_injected: bool = False,
 ) -> dict:
     """Extract input schema from the tool function's docstring
 
@@ -245,11 +255,84 @@ def _extract_input_schema(
             schema.
         include_var_keyword (`bool`):
             Whether to include variable keyword arguments in the JSON schema.
+        skip_state_injected (`bool`):
+            Whether to omit the toolkit-injected ``_agent_state`` parameter.
 
     Returns:
         `dict`:
             The extracted input JSON schema.
     """
+    model, _ = _build_input_model(
+        tool_func,
+        include_var_positional,
+        include_var_keyword,
+        skip_state_injected,
+    )
+    return _remove_title_field(model.model_json_schema())
+
+
+def _build_tool_inputs(
+    func: Callable,
+    skip_state_injected: bool,
+) -> tuple[dict, dict[str, tuple[str, TypeAdapter | None]], set[str]]:
+    """Build converters only for keys advertised by the inferred schema."""
+    model, names = _build_input_model(
+        func,
+        skip_state_injected=skip_state_injected,
+    )
+    schema = _remove_title_field(model.model_json_schema())
+    fields = model.model_fields
+    # A named type alias can hide a field without populating its metadata.
+    visible = schema["properties"]
+    if any(field.validation_alias is not None for field in fields.values()):
+        visible = model.model_json_schema(by_alias=False)["properties"]
+
+    arguments = {}
+    hidden = set()
+    for internal, name in names.items():
+        field = fields[internal]
+        alias = field.validation_alias
+        keys = [alias] if isinstance(alias, str) else []
+        if isinstance(alias, AliasChoices):
+            keys = [
+                path[0]
+                for path in alias.convert_to_aliases()
+                if len(path) == 1 and isinstance(path[0], str)
+            ]
+        if internal not in visible:
+            hidden.update([name, *keys])
+            continue
+        key = keys[0] if keys else name
+        if key in arguments or (skip_state_injected and key == "_agent_state"):
+            raise ValueError(f"Ambiguous tool argument '{key}'")
+
+        annotation = field.rebuild_annotation()
+        if field.discriminator is not None:
+            annotation = typing.Annotated[
+                annotation,
+                Field(discriminator=field.discriminator),
+            ]
+        try:
+            adapter = None if annotation is Any else TypeAdapter(annotation)
+        except PydanticSchemaGenerationError as exc:
+            if exc.code != "schema-for-unknown-type":
+                raise
+            # An outer alias accepts config even for a dataclass or TypedDict.
+            adapter = TypeAdapter(
+                TypeAliasType("ToolArgument", annotation),
+                config=model.model_config,
+            )
+        arguments[key] = (name, adapter)
+    return schema, arguments, hidden
+
+
+def _build_input_model(
+    tool_func: Callable,
+    include_var_positional: bool = False,
+    include_var_keyword: bool = False,
+    skip_state_injected: bool = False,
+) -> tuple[type[BaseModel], dict[str, str]]:
+    """Map internal schema fields back to the callable's parameter names."""
     docstring = parse(_get_callable_docstring(tool_func))
     params_docstring = {_.arg_name: _.description for _ in docstring.params}
 
@@ -262,16 +345,19 @@ def _extract_input_schema(
     signature = inspect.signature(tool_func)
     all_names = set(signature.parameters)
     fields = {}
+    parameter_names = {}
     for name, param in signature.parameters.items():
-        # Skip `self`, `cls` and the toolkit-injected `_agent_state`
-        if name in ["self", "cls", "_agent_state"]:
+        # Skip `self`, `cls`, and the parameter reserved for state injection.
+        if name in ["self", "cls"] or (
+            skip_state_injected and name == "_agent_state"
+        ):
             continue
 
         annotation = type_hints.get(name, param.annotation)
 
-        # Use a unique Pydantic field name and preserve the parameter as alias.
+        # Keep private names and BaseModel members out of the field namespace.
         model_name = name
-        if name.startswith("_"):
+        if name.startswith("_") or hasattr(BaseModel, name):
             model_name = f"arg{name}"
             while model_name in all_names or model_name in fields:
                 model_name += "_"
@@ -329,15 +415,11 @@ def _extract_input_schema(
                     alias=alias,
                 ),
             )
+        parameter_names[model_name] = name
 
     base_model = create_model(
         "_StructuredOutputDynamicClass",
         __config__=ConfigDict(arbitrary_types_allowed=True),
         **fields,
     )
-    params_json_schema = base_model.model_json_schema()
-
-    # Remove the title from the json schema
-    _remove_title_field(params_json_schema)
-
-    return params_json_schema
+    return base_model, parameter_names

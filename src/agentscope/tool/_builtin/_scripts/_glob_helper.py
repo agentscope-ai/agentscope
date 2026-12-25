@@ -158,6 +158,9 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
     and resolving ``..`` segments to the parent directory.
     Supports ``*`` (any characters within a segment),
     ``?`` (single character), and ``**`` (zero or more directories).
+    Absolute patterns start at the filesystem or drive root. The
+    filesystem resolves directory links in the literal prefix, but
+    wildcard traversal does not follow directory links.
 
     Args:
         pattern: Glob pattern such as ``"**/*.py"`` or
@@ -169,7 +172,10 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
         list is unsorted; callers should sort as needed (e.g. by
         modification time).
     """
-    results: list[str] = []
+    absolute = os.path.isabs(pattern)
+    if absolute:
+        drive, pattern = os.path.splitdrive(pattern)
+        base_dir = drive + os.sep
     parts = [p for p in re.split(r"[\\/]+", pattern) if p and p != "."]
     # Consecutive ``**`` segments match the same directories as one,
     # but recursing through each of them reports files repeatedly.
@@ -178,7 +184,16 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
         for index, part in enumerate(parts)
         if part != "**" or index == 0 or parts[index - 1] != "**"
     ]
-    _match_parts(parts, 0, base_dir, results)
+    start = 0
+    if absolute:
+        for part in parts[:-1]:
+            if "*" in part or "?" in part:
+                break
+            base_dir = os.path.join(base_dir, part)
+            start += 1
+
+    results: list[str] = []
+    _match_parts(parts, start, base_dir, results)
     return results
 
 

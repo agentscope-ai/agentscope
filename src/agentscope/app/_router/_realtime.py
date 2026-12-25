@@ -187,7 +187,7 @@ async def _create_realtime_offer(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 "Complete the pending Chat confirmation or "
-                "external execution before starting GPT Live."
+                "external execution before starting Live."
             ),
         )
     if (
@@ -196,7 +196,7 @@ async def _create_realtime_offer(
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Configure a chat model before starting GPT Live.",
+            detail="Configure a chat model before starting Live.",
         )
 
     lock_key = MessageBusKeys.session_lock(session_id)

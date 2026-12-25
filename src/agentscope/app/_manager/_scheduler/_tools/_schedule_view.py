@@ -34,7 +34,9 @@ class ScheduleView(ToolBase):
     description: str = (
         "View the full details of a scheduled task by its schedule ID, "
         "including cron expression, timezone, stateful flag, permission "
-        "mode, and the next scheduled run time."
+        "mode, read-only setting, workspace edit grant, and next run time. "
+        "Read-only takes precedence over workspace edits. Scheduled tasks "
+        "run unattended, so actions requiring human approval are denied."
     )
     input_schema: dict = _ScheduleViewParams.model_json_schema()
 
@@ -125,6 +127,8 @@ class ScheduleView(ToolBase):
             f"Next run:        {next_run}\n"
             f"Stateful:        {record.data.stateful}\n"
             f"Permission mode: {record.data.permission_mode.value}\n"
+            f"Read only:       {record.data.read_only}\n"
+            f"Workspace edits: {record.data.allow_workspace_edits}\n"
             f"Source:          {record.data.source.value}\n"
             f"Source session:  {record.data.source_session_id or '(none)'}\n"
             f"Agent ID:        {record.agent_id}\n"
