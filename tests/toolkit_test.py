@@ -2705,6 +2705,43 @@ The tool instructions are a collection of suggestions, rules and notifications a
 
         self.assertEqual(await toolkit.get_tool_schemas(), [])
 
+    async def test_invalid_mcp_schema_skips_only_that_tool(self) -> None:
+        """A broken descriptor must not hide its siblings or local tools."""
+        client = MCPClient(
+            name="catalog",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="http://mcp.invalid/mcp"),
+        )
+        tools = [
+            mcp.types.Tool(
+                name="bad",
+                input_schema={"type": "object", "properties": []},
+            ),
+            mcp.types.Tool(name="echo", input_schema={"type": "object"}),
+        ]
+        toolkit = Toolkit(tools=[Tool1()], mcps=[client])
+        with patch.object(
+            MCPClient,
+            "_discover_tools",
+            return_value=tools,
+        ), self.assertLogs("as", level="WARNING") as logs:
+            schemas = await toolkit.get_tool_schemas()
+            self.assertIsNotNone(await toolkit.get_tool("mcp__catalog__echo"))
+            self.assertIsNone(await toolkit.get_tool("mcp__catalog__bad"))
+
+        self.assertEqual(
+            _tool_names(schemas),
+            ["tool_1", "mcp__catalog__echo"],
+        )
+        self.assertIn("mcp__catalog__bad", logs.output[0])
+
+    async def test_invalid_local_schema_still_raises(self) -> None:
+        """An invalid locally registered tool is a configuration error."""
+        tool = Tool1()
+        tool.input_schema = {"type": "object", "properties": []}
+        with self.assertRaisesRegex(ValueError, "Invalid input_schema"):
+            await Toolkit(tools=[tool]).get_tool_schemas()
+
     async def test_disabling_mcp_tool_updates_schema_and_dispatch(
         self,
     ) -> None:
