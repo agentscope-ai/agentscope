@@ -17,3 +17,10 @@ output_types:
 # maximum answer length for doubao-seed-2-1-pro-260628.
 context_size: 256000
 output_size: 256000
+
+parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [minimal, low, medium, high]
+        type: string
+      - type: "null"

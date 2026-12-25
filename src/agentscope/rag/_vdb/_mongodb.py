@@ -405,6 +405,23 @@ class MongoDBStore(VectorStoreBase):
         ]
         await col.bulk_write(operations, ordered=False)
 
+    async def _document_positions(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> list[tuple[int, int]]:
+        """Read scoped chunk positions without fetching vectors."""
+        query = {
+            "document_id": document_id,
+            **(self._build_metadata_filter(metadata_filter) or {}),
+        }
+        projection = {"chunk.chunk_index": 1, "chunk.total_chunks": 1}
+        return [
+            (row["chunk"]["chunk_index"], row["chunk"]["total_chunks"])
+            async for row in self._col(collection).find(query, projection)
+        ]
+
     async def delete(
         self,
         collection: str,

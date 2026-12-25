@@ -1,41 +1,15 @@
 # -*- coding: utf-8 -*-
 """Health router test case — readiness reporting, without any I/O."""
 import tempfile
-from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 
 HEADERS = {"X-User-ID": "alice"}
-
-
-def _fake_backends() -> tuple:
-    """Build a fakeredis-backed storage and message bus."""
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    class _Storage(RedisStorage):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    class _Bus(RedisMessageBus):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    return _Storage(), _Bus()
 
 
 class HealthRouterTest(IsolatedAsyncioTestCase):
@@ -47,7 +21,7 @@ class HealthRouterTest(IsolatedAsyncioTestCase):
         # manager to the test's lifetime; pylint does not recognise it.
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         app = create_app(
             storage=storage,
             message_bus=bus,
@@ -93,7 +67,7 @@ class HealthRouterTest(IsolatedAsyncioTestCase):
         lifespan builds is ever attached.
         """
         with tempfile.TemporaryDirectory() as workdir:
-            storage, bus = _fake_backends()
+            storage, bus = fake_backends(self)
             app = create_app(
                 storage=storage,
                 message_bus=bus,

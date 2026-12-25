@@ -12,9 +12,9 @@ from urllib.parse import quote
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, call, patch
 
-import fakeredis.aioredis
 import mcp.types as mcp_types
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
 from agentscope.app._router import _workspace as workspace_router
@@ -28,10 +28,9 @@ from agentscope.app.hub import (
     SkillHubBase,
     SkillHubPage,
 )
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient
+from agentscope.mcp._utils import build_mcp_tool_name
 from agentscope.workspace import LocalWorkspace
 from agentscope.workspace._gateway_client import GatewayCatalogUnavailableError
 
@@ -241,29 +240,6 @@ class FakeSkillHub(SkillHubBase):
         yield _zip_bytes({"SKILL.md": SKILL_MD, "notes.md": "x"})
 
 
-def _fake_backends() -> tuple:
-    """Build a fakeredis-backed storage and message bus."""
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    class _Storage(RedisStorage):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    class _Bus(RedisMessageBus):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    return _Storage(), _Bus()
-
-
 class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
     """Provide a local workspace and an agent/session for route tests."""
 
@@ -278,7 +254,7 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
         self._workdir = workdir
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         app = create_app(
             storage=storage,
             message_bus=bus,
@@ -1277,8 +1253,9 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         "tool_catalog_available": True,
                         "tools": [
                             {
-                                "name": (
-                                    "mcp__browser__" "goxtoxxpagexxsection"
+                                "name": build_mcp_tool_name(
+                                    "browser",
+                                    raw.name,
                                 ),
                                 "raw_name": raw.name,
                                 "description": "",
@@ -2105,7 +2082,7 @@ class HubRegistrationTest(IsolatedAsyncioTestCase):
 
     def test_rejects_duplicate_hub_ids(self) -> None:
         """Two hubs sharing an id could not be told apart in the routes."""
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError) as ctx:
                 create_app(

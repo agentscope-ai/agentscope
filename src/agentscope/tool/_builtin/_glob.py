@@ -137,11 +137,7 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permissions for glob pattern matching.
-
-        Glob is a read-only tool. Return PASSTHROUGH to let the engine
-        handle EXPLORE mode and rule matching.
-        """
+        """Let the engine apply permission rules to this read-only tool."""
         return PermissionDecision(
             behavior=PermissionBehavior.PASSTHROUGH,
             message="Glob pattern matching is read-only.",

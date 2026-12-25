@@ -79,6 +79,8 @@ class _TeamAssign(ToolBase):
                 },
                 "prompt": {
                     "type": "string",
+                    "minLength": 1,
+                    "pattern": r"\S",
                     "description": (
                         "The complete task for the member. It cannot see "
                         "your context, so include everything it needs."
@@ -249,8 +251,17 @@ class TeamPipeline:
             member = self._parked_member(inputs.reply_id)
             # Reject invalid events before entering assignment execution;
             # they must not interrupt the team's pending work.
-            # pylint: disable-next=protected-access
-            await member.agent._check_incoming_event(inputs)
+            if isinstance(inputs, ExternalExecutionResultEvent):
+                inputs = member.agent.state.pending_external_results(
+                    member.agent.name,
+                    inputs,
+                )
+                if inputs is None:
+                    return
+                await member.agent.prepare_external_results(inputs)
+            else:
+                # pylint: disable-next=protected-access
+                await member.agent._check_incoming_event(inputs)
             async for evt in self._run_assignments(
                 self._assigning_calls(member),
                 results,
@@ -263,6 +274,28 @@ class TeamPipeline:
                 reply_id=self.leader.state.reply_id,
                 execution_results=results,
             )
+
+        elif (
+            isinstance(inputs, ExternalExecutionResultEvent)
+            and inputs.reply_id == self.leader.state.reply_id
+        ):
+            # External callers may resolve the leader's own external tools,
+            # but TeamAssign calls are owned by this pipeline.
+            team_call_ids = {
+                _.id
+                for _ in self.leader.state.get_awaiting_tool_calls(
+                    self.leader.name,
+                )
+                if _.name == _TeamAssign.name
+            }
+            managed = [
+                _.id for _ in inputs.execution_results if _.id in team_call_ids
+            ]
+            if managed:
+                raise ValueError(
+                    "TeamAssign tool calls are managed by TeamPipeline and "
+                    f"cannot be resolved externally: {managed}.",
+                )
 
         while True:
             assignments: list[ToolCallBlock] = []
@@ -277,8 +310,7 @@ class TeamPipeline:
                 if isinstance(evt, ReplyEndEvent) and self.reset_members:
                     # Clients may close the stream at ReplyEndEvent.
                     for member in self.members.values():
-                        member.agent.state.context.clear()
-                        member.agent.state.summary = ""
+                        self._reset_member(member.agent)
                 yield evt
 
             if not assignments:
@@ -299,6 +331,13 @@ class TeamPipeline:
                     async for evt in self.leader.reply_stream(inputs):
                         yield evt
                 return
+
+    def _reset_member(self, agent: Agent) -> None:
+        """Clear the turn and restore permissions owned by the member."""
+        state = agent.state
+        state.context.clear()
+        state.summary = ""
+        state.member_limits.pop(self.leader.state.session_id, None)
 
     async def _run_assignments(
         self,
@@ -327,12 +366,14 @@ class TeamPipeline:
             the rest stay queued until it resumes."""
             member = self.members[name]
             for tool_call in calls:
+                member.agent.state.inherit_member_scope(self.leader.state)
                 async for evt in member.agent.reply_stream(
                     resumed
                     if tool_call is tool_calls[0] and resumed
                     else UserMsg(
                         name="user",
                         content=self._parse(tool_call)["prompt"],
+                        metadata={"authorization_source": "generated"},
                     ),
                     yield_final_msg=True,
                 ):
