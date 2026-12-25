@@ -540,7 +540,12 @@ class InMemoryMessageBus(
                     continue
                 yield item
         finally:
-            self._subscribers[key].discard(q)
+            # Closing the bus may already have removed this channel.
+            subscribers = self._subscribers.get(key)
+            if subscribers is not None:
+                subscribers.discard(q)
+                if not subscribers:
+                    self._subscribers.pop(key, None)
 
     # ------------------------------------------------------------------
     # Mode E — distributed lock (process-local asyncio.Lock)
