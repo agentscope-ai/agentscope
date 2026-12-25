@@ -96,6 +96,27 @@ local id = redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1],
 return {id, tail[1] and tail[1][1] or ''}
 """
 
+# Moves a batch between streams in one script so an entry is never
+# missing from both ends; a crash mid-move would otherwise lose it
+# (#4745).
+_QUEUE_MOVE_LUA = """
+local entries = redis.call('XRANGE', KEYS[1], '-', '+', 'COUNT', ARGV[1])
+local moved = {}
+for _, entry in ipairs(entries) do
+  local fields = {}
+  for index = 1, #entry[2] do
+    fields[index] = entry[2][index]
+  end
+  local new_id = redis.call('XADD', KEYS[2], '*', unpack(fields))
+  redis.call('XDEL', KEYS[1], entry[1])
+  moved[#moved + 1] = {new_id, fields}
+end
+if #moved > 0 and tonumber(ARGV[2]) > 0 then
+  redis.call('EXPIRE', KEYS[2], ARGV[2])
+end
+return moved
+"""
+
 
 # Bound a single EVAL (including driver retries) by its receipt's lifetime.
 _QUEUE_COMMIT_TTL_SECS = 3600
@@ -570,6 +591,57 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         """
         entries = await self._client.xrange(key, count=max_count)
         return self._stream_entries(entries)
+
+    async def queue_move(
+        self,
+        source: str,
+        target: str,
+        max_count: int = 100,
+        *,
+        ttl_secs: int | None = None,
+    ) -> list[tuple[str, dict]]:
+        """Move a batch between streams in one Lua script.
+
+        ``XRANGE``, ``XADD`` and ``XDEL`` run atomically, so no reader
+        ever sees an entry on both streams or on neither.
+
+        Args:
+            source (`str`):
+                Stream to take entries from.
+            target (`str`):
+                Stream to append the entries to.
+            max_count (`int`, defaults to ``100``):
+                Upper bound on how many entries to move.
+            ttl_secs (`int | None`, optional):
+                If set, refresh ``target``'s expiry after a move that
+                actually moves entries. A same-key read or an empty
+                ``source`` ignores it; ``None`` leaves an existing
+                expiry unchanged. Must be positive when given.
+
+        Returns:
+            `list[tuple[str, dict]]`:
+                Moved ``(target_entry_id, payload)`` pairs in
+                ``source`` order.
+
+        Raises:
+            ValueError: If ``ttl_secs`` is not positive.
+        """
+        if ttl_secs is not None and ttl_secs <= 0:
+            raise ValueError("ttl_secs must be positive.")
+        if source == target:
+            return await self.queue_read(source, max_count=max_count)
+        entries = await self._client.eval(
+            _QUEUE_MOVE_LUA,
+            2,
+            source,
+            target,
+            max_count,
+            ttl_secs or 0,
+        )
+        return self._stream_entries(
+            (entry_id, dict(zip(fields[::2], fields[1::2])))
+            for entry_id, fields in entries
+        )
 
     async def queue_replace(
         self,

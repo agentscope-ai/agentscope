@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Generic middleware that drains the message bus inbox before reasoning.
+"""Generic middleware that claims the message bus inbox before reasoning.
 
 Producers push :class:`~agentscope.message.HintBlock` payloads into
 the per-session inbox via :class:`~agentscope.app._message_bus.MessageBus`.
-This middleware drains the inbox at the start of each reasoning step
+This middleware claims the inbox at the start of each reasoning step
 and injects the HintBlocks into ``agent.state.context`` — appended to
 the last assistant message's content list (same pattern as
 :class:`ToolOffloadMiddleware`).
+
+Claiming is deliberately not a drain: the payloads stay parked on the
+inflight queue until the turn that injected them is checkpointed, so a
+crash in the middle of a turn re-delivers them instead of losing them.
 
 Each injected HintBlock also yields a one-shot ``HintBlockEvent``
 so the front-end SSE stream can render it in real time.
@@ -20,6 +24,8 @@ from .._bus_ops import (
     CHANNEL_USER_INBOX_SOURCE,
     SCHEDULE_POLICY_ID,
     SCHEDULE_TRIGGER_ID,
+    _move_entries,
+    claim_inbox,
 )
 from ..message_bus import MessageBus, MessageBusKeys
 from ..._logging import logger
@@ -78,8 +84,15 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         policy: str,
         *,
         peek: bool,
-    ) -> list[tuple[str, dict]]:
-        """Skip outdated fires without consuming work for a newer run."""
+    ) -> list[dict]:
+        """Skip outdated fires without consuming work for a newer run.
+
+        In peek mode current fires are left on the inbox; a batch with no
+        current fire is dropped. In consume mode the whole inspected batch
+        moves to the session's inflight queue, so a checkpoint either acks
+        the batch (including any stale entries that were skipped) or a
+        recovery puts it back for the next run to re-evaluate.
+        """
         sid = agent.state.session_id
         key = MessageBusKeys.inbox(sid)
 
@@ -114,11 +127,31 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 if policy and guard and not await guard(trigger):
                     self.needs_refresh = True
                     return []
-                current = [e for e in entries if matches(e[1])]
-                if not peek or not current:
+                if peek:
+                    current = [
+                        payload
+                        for _entry_id, payload in entries
+                        if matches(payload)
+                    ]
+                    if current:
+                        return current
+                    # Stale fires are discarded on purpose; no checkpoint
+                    # has to cover them.
                     await self._bus.queue_drain(key, max_count=len(entries))
-                if current:
-                    return current
+                else:
+                    moved = await _move_entries(
+                        self._bus,
+                        key,
+                        MessageBusKeys.inbox_inflight(sid),
+                        max_count=len(entries),
+                    )
+                    current = [
+                        payload
+                        for _entry_id, payload in moved
+                        if matches(payload)
+                    ]
+                    if current:
+                        return current
                 logger.info("Skipped stale schedule deliveries for %s", sid)
             return []
 
@@ -237,8 +270,9 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         # pylint: disable-next=protected-access
         policy = agent.state._schedule_policy_id
         if policy is None:
-            entries = await self._bus.queue_drain(
-                MessageBusKeys.inbox(agent.state.session_id),
+            entries = await claim_inbox(
+                self._bus,
+                agent.state.session_id,
                 max_count=self._max_count,
             )
         else:
@@ -248,36 +282,56 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 raise _StaleSchedule()
 
         if entries:
-            # Only the gateway producer can attach this session-bound marker.
-            hint_blocks = [
-                HintBlock.model_validate(
-                    {
-                        **payload,
-                        "source_role": "user"
-                        if payload.get(CHANNEL_USER_INBOX_SOURCE)
-                        == agent.state.session_id
-                        else None,
-                    },
+            hint_blocks = []
+            for payload in entries:
+                try:
+                    hint_blocks.append(
+                        HintBlock.model_validate(
+                            {
+                                **payload,
+                                "source_role": "user"
+                                if payload.get(CHANNEL_USER_INBOX_SOURCE)
+                                == agent.state.session_id
+                                else None,
+                            },
+                        ),
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    # A payload this version cannot parse must not fail the
+                    # turn every time it is recovered. Skip it and keep
+                    # injecting its siblings; the entry is dropped with the
+                    # rest of the claims when this run's checkpoint acks.
+                    logger.exception(
+                        "InboxMiddleware: skipping an unparsable inbox "
+                        "payload for session %s",
+                        agent.state.session_id,
+                    )
+
+            if hint_blocks:
+                logger.info(
+                    "InboxMiddleware: injecting %d HintBlock(s) into "
+                    "context for session %s",
+                    len(hint_blocks),
+                    agent.state.session_id,
                 )
-                for _entry_id, payload in entries
-            ]
 
-            logger.info(
-                "InboxMiddleware: injecting %d HintBlock(s) into context "
-                "for session %s",
-                len(hint_blocks),
-                agent.state.session_id,
-            )
-
-            # Inject into agent context (same pattern as
-            # ToolOffloadMiddleware).
-            if len(agent.state.context) > 0:
-                last_msg = agent.state.context[-1]
-                if (
-                    last_msg.role == "assistant"
-                    and last_msg.name == agent.name
-                ):
-                    last_msg.content.extend(hint_blocks)
+                # Inject into agent context (same pattern as
+                # ToolOffloadMiddleware).
+                if len(agent.state.context) > 0:
+                    last_msg = agent.state.context[-1]
+                    if (
+                        last_msg.role == "assistant"
+                        and last_msg.name == agent.name
+                    ):
+                        last_msg.content.extend(hint_blocks)
+                    else:
+                        agent.state.context.append(
+                            AssistantMsg(
+                                id=agent.state.reply_id,
+                                name=agent.name,
+                                content=list(hint_blocks),
+                            ),
+                        )
                 else:
                     agent.state.context.append(
                         AssistantMsg(
@@ -286,25 +340,17 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                             content=list(hint_blocks),
                         ),
                     )
-            else:
-                agent.state.context.append(
-                    AssistantMsg(
-                        id=agent.state.reply_id,
-                        name=agent.name,
-                        content=list(hint_blocks),
-                    ),
-                )
 
-            # Yield one-shot events so the front-end SSE stream sees
-            # each HintBlock.
-            for hint in hint_blocks:
-                yield HintBlockEvent(
-                    reply_id=agent.state.reply_id,
-                    block_id=hint.id,
-                    source=hint.source,
-                    source_role=hint.source_role,
-                    hint=hint.hint,
-                )
+                # Yield one-shot events so the front-end SSE stream
+                # sees each HintBlock.
+                for hint in hint_blocks:
+                    yield HintBlockEvent(
+                        reply_id=agent.state.reply_id,
+                        block_id=hint.id,
+                        source=hint.source,
+                        source_role=hint.source_role,
+                        hint=hint.hint,
+                    )
 
         async for evt in next_handler(**input_kwargs):
             yield evt

@@ -231,6 +231,59 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
         """
         raise NotImplementedError("This bus does not support editable queues.")
 
+    async def queue_move(
+        self,
+        source: str,
+        target: str,
+        max_count: int = 100,
+        *,
+        ttl_secs: int | None = None,
+    ) -> list[tuple[str, dict]]:
+        """Atomically move up to ``max_count`` entries between queues.
+
+        The backend performs the read, the append to ``target`` and the
+        removal from ``source`` as one operation, so an entry is always
+        on exactly one of the two queues: a process that dies mid-way
+        cannot lose it. Splitting a move into :meth:`queue_drain` plus
+        :meth:`queue_push` has that window, which is why claiming inbox
+        entries uses this method instead (#4745).
+
+        Moved entries keep their payloads and their relative order and
+        land at the back of ``target``. Transport-level entry ids are
+        reassigned by ``target``; callers that need identity across the
+        move must keep it in the payload.
+
+        ``source == target`` is a no-op read: nothing is moved, entry
+        ids stay as they are, and a valid ``ttl_secs`` is ignored.
+
+        When ``source`` is empty nothing is moved and ``ttl_secs`` does
+        not refresh ``target``'s expiry: there is nothing to keep alive.
+        A non-positive ``ttl_secs`` raises :class:`ValueError` on every
+        backend instead of expiring the destination immediately; this
+        check runs before the same-key shortcut.
+
+        Args:
+            source (`str`):
+                Queue to take entries from.
+            target (`str`):
+                Queue to append the entries to.
+            max_count (`int`, defaults to ``100``):
+                Upper bound on how many entries to move in one call.
+            ttl_secs (`int | None`, optional):
+                If set, refresh ``target``'s expiry after the move
+                (sliding TTL). ``None`` leaves an existing expiry
+                unchanged. Must be positive when given.
+
+        Returns:
+            `list[tuple[str, dict]]`:
+                The moved entries as ``(new_entry_id, payload)`` pairs,
+                in ``source`` order. Empty when ``source`` was empty.
+
+        Raises:
+            ValueError: If ``ttl_secs`` is not positive.
+        """
+        raise NotImplementedError("This bus cannot move queue entries.")
+
     async def queue_replace(
         self,
         key: str,
@@ -967,6 +1020,7 @@ class MessageBus(ABC):  # pylint: disable=too-many-public-methods
         """Delete all per-session bus state."""
         await self.log_trim(self._SESSION_EVENTS_KEY.format(sid=session_id))
         await self.queue_delete(self._INBOX_KEY.format(sid=session_id))
+        await self.queue_delete(MessageBusKeys.inbox_inflight(session_id))
         await self.queue_delete(MessageBusKeys.chat_inputs(session_id))
         routing = await self.registry_get(
             MessageBusKeys.chat_input_pending_registry(),
