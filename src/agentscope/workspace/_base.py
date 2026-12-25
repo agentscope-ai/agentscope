@@ -1564,6 +1564,9 @@ class WorkspaceBase:
                         ).validate_python(m["last_tool_catalog"])
                     except ValidationError:
                         continue
+                    # Stored display names may predate MCP tool aliases.
+                    for tool in catalog:
+                        tool.name = spec.get_model_tool_name(tool.raw_name)
                     self._mcp_catalogs.setdefault(
                         (agent_id, session_id),
                         {},

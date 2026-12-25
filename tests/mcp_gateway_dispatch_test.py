@@ -428,6 +428,13 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             for tail in ("a", "b")
         ]
         self.assertNotEqual(*names)
+        self.assertEqual(
+            names,
+            [
+                MCPTool("s" * 64 + tail, raw, session=Mock()).name
+                for tail in ("a", "b")
+            ],
+        )
         for name in names:
             self.assertRegex(name, r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -481,10 +488,8 @@ class GatewayPermissionTest(IsolatedAsyncioTestCase):
             ),
         )
         decision = await engine.check_permission(tool, {})
-        self.assertEqual(
-            (tool.name, decision.behavior),
-            ("mcp__files__readxfile", PermissionBehavior.DENY),
-        )
+        self.assertNotEqual(tool.name, "mcp__files__readxfile")
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
 
 
 class GatewayShimTest(TestCase):

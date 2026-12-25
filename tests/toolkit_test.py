@@ -59,6 +59,7 @@ from agentscope.message import (
     URLSource,
 )
 from agentscope.tool import (
+    MCPTool,
     Toolkit,
     ToolBase,
     ToolChunk,
@@ -2799,6 +2800,45 @@ The tool instructions are a collection of suggestions, rules and notifications a
                     "id": "call",
                 },
             ],
+        )
+
+    async def test_local_mcp_aliases_dispatch_by_raw_name(self) -> None:
+        """Reordered tools keep distinct aliases and call the raw names."""
+        names = ["read.file", "read/file", "readxfile", "a" * 52, "a" * 53]
+        session = AsyncMock()
+        session.call_tool.return_value = mcp.types.CallToolResult(content=[])
+
+        def catalog(raw_names: list[str]) -> Toolkit:
+            return Toolkit(
+                tools=[
+                    MCPTool(
+                        "files",
+                        mcp.types.Tool(name=n, description=n, inputSchema={}),
+                        session=session,
+                    )
+                    for n in raw_names
+                ],
+            )
+
+        schemas = await catalog(names).get_tool_schemas()
+        aliases = {
+            s["function"]["description"]: s["function"]["name"]
+            for s in schemas
+        }
+        self.assertEqual(set(aliases), set(names))
+        self.assertEqual(len(set(aliases.values())), len(names))
+        for literal in ("readxfile", "a" * 52):
+            self.assertEqual(aliases[literal], f"mcp__files__{literal}")
+
+        toolkit = catalog(names[::-1])
+        for name in names:
+            alias = aliases[name]
+            self.assertRegex(alias, r"^[a-zA-Z0-9_-]{1,64}$")
+            tool = await toolkit.check_tool_available(alias, [])
+            await tool()
+        self.assertEqual(
+            [call.args[0] for call in session.call_tool.await_args_list],
+            names,
         )
 
     async def test_mcp_tool_order_is_deterministic(self) -> None:
