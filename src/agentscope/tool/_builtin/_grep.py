@@ -309,8 +309,10 @@ class Grep(ToolBase):
         args: list[str],
         search_path: str,
         timeout: int = 30,
+        *,
+        paths_only: bool = False,
     ) -> list[str]:
-        """Run ripgrep and return output lines.
+        """Run ripgrep and return matching paths or output lines.
 
         Builds an argument vector and dispatches it through
         ``backend.exec_shell`` (which runs the program directly, without
@@ -362,6 +364,12 @@ class Grep(ToolBase):
 
         if not raw:
             return []
+        if paths_only:
+            # A POSIX filename can contain a newline, but never a NUL.
+            # OpenSandbox may join log entries with an extra newline.
+            # The next path is absolute, so it cannot start with one.
+            raw = raw.replace("\0\n", "\0")
+            return raw.removesuffix("\0").split("\0")
         # Only the terminal separator is framing; empty records are matches.
         lines = [
             line.rstrip("\r") for line in raw.removesuffix("\n").split("\n")
@@ -454,8 +462,9 @@ class Grep(ToolBase):
             args.append("-i")
 
         # Output mode flags
-        if output_mode == "files_with_matches":
-            args.append("-l")
+        paths_only = output_mode == "files_with_matches"
+        if paths_only:
+            args.extend(["-l", "--null"])
         elif output_mode == "count":
             args.append("-c")
 
@@ -502,7 +511,11 @@ class Grep(ToolBase):
                 args.extend(["--glob", gp])
 
         try:
-            results = await self._run_ripgrep(args, search_path)
+            results = await self._run_ripgrep(
+                args,
+                search_path,
+                paths_only=paths_only,
+            )
         except RipgrepTimeoutError as e:
             return ToolChunk(
                 content=[TextBlock(text=str(e))],
