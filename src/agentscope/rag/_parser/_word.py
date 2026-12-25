@@ -30,12 +30,19 @@ from ._utils import (
 )
 
 if TYPE_CHECKING:
+    from docx.document import Document as WordDocument
     from docx.table import Table as DocxTable
     from docx.text.paragraph import Paragraph as DocxParagraph
 
 _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_RANGE_MARKERS = {
+    _W_NS + "bookmarkStart",
+    _W_NS + "bookmarkEnd",
+    _W_NS + "commentRangeStart",
+    _W_NS + "commentRangeEnd",
+}
 _ROW_TAG = _W_NS + "tr"
 _ROW_DELETION = _W_NS + "trPr/" + _W_NS + "del"
 # Text boxes are read by their outer paragraph. A row deletion lives in
@@ -67,7 +74,7 @@ def _extract_text_from_paragraph(
     ``mc:Fallback`` copy of a text box as a second occurrence of the same text.
     Each ``mc:AlternateContent`` containing a text box uses the first branch
     with readable Word text, retaining the fallback when its choices cannot
-    supply any text. Every ``w:tab``, ``w:cr``, ``w:br`` and
+    supply any text. Every ``w:tab``, ``w:ptab``, ``w:cr``, ``w:br`` and
     ``w:noBreakHyphen`` run child is preserved as its rendered character in
     both the paragraph and its text boxes. Paragraph boundaries and interior
     blank paragraphs within each text box are retained.
@@ -91,10 +98,10 @@ def _extract_text_from_paragraph(
     text_box_tag = qn("w:txbxContent")
     removed_tags = {qn("w:del"), qn("w:moveFrom")}
     run_tag = qn("w:r")
-    tab_tag = qn("w:tab")
+    tab_tags = {qn("w:tab"), qn("w:ptab")}
     carriage_return_tag = qn("w:cr")
     no_break_hyphen_tag = qn("w:noBreakHyphen")
-    separator_tags = {tab_tag, carriage_return_tag, qn("w:br")}
+    separator_tags = {*tab_tags, carriage_return_tag, qn("w:br")}
     root = para._element
 
     def iter_text(element: Any) -> Iterator[Any]:
@@ -151,7 +158,7 @@ def _extract_text_from_paragraph(
             # Word renders the non-breaking hyphen as "-", as does
             # python-docx's ``Paragraph.text``.
             value = "-"
-        elif element.tag == tab_tag:
+        elif element.tag in tab_tags:
             value = "\t"
         elif element.tag == carriage_return_tag:
             value = "\n"
@@ -220,6 +227,7 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
             "w:br",
             "w:cr",
             "w:tab",
+            "w:ptab",
             "w:lastRenderedPageBreak",
             "w:softHyphen",
         )
@@ -244,7 +252,8 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
 
 def _extract_table_data(table: DocxTable) -> list[list[str]]:
     """Extract table data from a python-docx Table, preserving line breaks
-    and run-level tabs within cells.
+    and run-level tabs within cells. Blank paragraphs between text
+    paragraphs in the same cell are preserved.
 
     Horizontal merges (``w:gridSpan``) are expanded with empty strings so
     that every row has the same number of columns. Omitted leading and
@@ -265,12 +274,15 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     from docx.text.paragraph import Paragraph
 
     text_tag = qn("w:t")
-    tab_tag = qn("w:tab")
+    tab_tags = {qn("w:tab"), qn("w:ptab")}
     run_tag = qn("w:r")
     no_break_hyphen_tag = qn("w:noBreakHyphen")
     deleted_tag = qn("w:del")
     break_tags = {qn("w:br"), qn("w:cr")}
     move_source_tag = qn("w:moveFrom")
+    cell_tag = qn("w:tc")
+    table_tag = qn("w:tbl")
+    cell_blocks = f"{_TABLE_PARAGRAPHS} | .//w:tbl[not(ancestor::w:p)]"
     table_data: list[list[str]] = []
     # Content controls (``w:sdt``) can wrap whole rows and cells; read
     # through them as ``_body_elements`` does for the document body.
@@ -282,11 +294,22 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
         if grid_before is not None:
             row_data.extend([""] * int(grid_before.get(qn("w:val"), "0")))
         for tc in _body_elements(tr):
-            if tc.tag != qn("w:tc"):
+            if tc.tag != cell_tag:
                 continue
             paragraphs: list[str] = []
-            # Include visible nested rows and content controls.
-            for p_elem in tc.xpath(_TABLE_PARAGRAPHS):
+            last_text_cell = None
+            pending_blanks = 0
+            for p_elem in tc.xpath(cell_blocks):
+                # A nested table can have no visible rows or paragraphs.
+                if p_elem.tag == table_tag:
+                    last_text_cell = None
+                    pending_blanks = 0
+                    continue
+                # Do not carry blank lines across nested cell boundaries.
+                cell = next(p_elem.iterancestors(cell_tag))
+                if cell is not last_text_cell:
+                    last_text_cell = None
+                    pending_blanks = 0
                 if p_elem.xpath(
                     ".//w:txbxContent[not(ancestor::w:del"
                     " or ancestor::w:moveFrom)]",
@@ -298,6 +321,10 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                         preserve_whitespace=True,
                     )
                     if para_text:
+                        if pending_blanks:
+                            paragraphs.extend([""] * pending_blanks)
+                            pending_blanks = 0
+                        last_text_cell = cell
                         paragraphs.append(para_text)
                     continue
                 text_parts: list[str] = []
@@ -317,7 +344,7 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                     ):
                         text_parts.append(element.text)
                     elif (
-                        element.tag == tab_tag
+                        element.tag in tab_tags
                         and element.getparent().tag == run_tag
                         and not any(
                             ancestor.tag == deleted_tag
@@ -343,7 +370,15 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                             text_parts.append("\n")
                 para_text = "".join(text_parts)
                 if para_text:
+                    if pending_blanks:
+                        paragraphs.extend([""] * pending_blanks)
+                        pending_blanks = 0
+                    last_text_cell = cell
                     paragraphs.append(para_text)
+                elif cell is last_text_cell and _is_blank_paragraph(
+                    Paragraph(p_elem, table),
+                ):
+                    pending_blanks += 1
             row_data.append("\n".join(paragraphs))
 
             tc_pr = tc.find(qn("w:tcPr"))
@@ -496,6 +531,68 @@ def _body_elements(body: Any) -> Iterator[Any]:
             yield element
 
 
+def _has_visible_drawing(element: Any) -> bool:
+    """Check whether a paragraph triggers the image extraction pass."""
+    return bool(
+        element.xpath(
+            "(.//w:drawing | .//w:pict)"
+            "[not(ancestor::w:del or ancestor::w:moveFrom)]",
+        ),
+    )
+
+
+def _merge_deleted_paragraph_marks(
+    doc: WordDocument,
+    filename: str,
+    *,
+    include_image: bool,
+) -> Iterator[tuple[Any, list[DataBlock]]]:
+    """Join body paragraphs before trimming their boundary whitespace.
+
+    Accumulate runs in the first paragraph and keep the last paragraph's
+    properties. A table or an image section ends the current text block.
+    Yield each element with the pictures that end its paragraph.
+    """
+    from docx.oxml import CT_P
+    from docx.text.paragraph import Paragraph
+
+    pending = None
+    for element in _body_elements(doc.element.body):
+        if not isinstance(element, CT_P):
+            # Range markers can sit between paragraphs without a break.
+            if pending is not None and element.tag not in _RANGE_MARKERS:
+                yield pending, []
+                pending = None
+            yield element, []
+            continue
+
+        # Inspect only the new paragraph, even in a long chain of edits.
+        pictures = []
+        if include_image and _has_visible_drawing(element):
+            # A drawing can be a text box without any pictures.
+            pictures = _extract_image_blocks(Paragraph(element, doc), filename)
+        join_next = (
+            not pictures
+            and element.pPr is not None
+            and element.xpath("./w:pPr/w:rPr/w:del")
+        )
+        if pending is not None:
+            pending.remove(pending.pPr)
+            if element.pPr is not None:
+                pending.insert(0, element.pPr)
+            pending.extend(list(element))
+            element = pending
+
+        if join_next:
+            pending = element
+        else:
+            yield element, pictures
+            pending = None
+
+    if pending is not None:
+        yield pending, []
+
+
 class WordParser(ParserBase):
     """Parser for Word ``.docx`` files.
 
@@ -622,7 +719,11 @@ class WordParser(ParserBase):
             )
             text_buffer.clear()
 
-        for element in _body_elements(doc.element.body):
+        for element, pictures in _merge_deleted_paragraph_marks(
+            doc,
+            filename,
+            include_image=self.include_image,
+        ):
             if isinstance(element, CT_P):
                 para = Paragraph(element, doc)
 
@@ -634,12 +735,9 @@ class WordParser(ParserBase):
                     # only spaces, or a run holding only <w:br/>/<w:cr/>.
                     text_buffer.append("")
 
-                if self.include_image and element.xpath(
-                    "(.//w:drawing | .//w:pict)"
-                    "[not(ancestor::w:del or ancestor::w:moveFrom)]",
-                ):
+                if pictures:
                     flush_text()
-                    for block in _extract_image_blocks(para, filename):
+                    for block in pictures:
                         sections.append(
                             Section(
                                 content=block,
