@@ -1869,27 +1869,27 @@ class RealtimeAgent:
         # messages added or extended while it runs belong to the parent.
         owned_ids = delegation.baseline_ids | delegation.synced_ids
         delegation.synced_ids = projected.keys() - delegation.baseline_ids
-        pruned_ids = backend_state.pruned_message_ids
-        pending = self.state.pruned_message_ids
+        pruning = backend_state.context_pruning or {}
+        parent = self.state.context_pruning
         context = []
         for message in self.state.context:
             if message.id in owned_ids:
                 replacement = projected.pop(message.id, None)
                 if replacement is not None:
                     context.append(replacement)
-                if (
-                    pending is not None
-                    and pruned_ids
-                    and message.id in pruned_ids
-                ):
-                    # A replacement can be just the uncompressed tail.
-                    pending.add(message.id)
+                if parent is not None and message.id in pruning:
+                    marker = pruning[message.id]
+                    # New replies expose only tool blocks to the parent.
+                    if message.id not in delegation.baseline_ids:
+                        first = replacement.content[0] if replacement else None
+                        key = (first.type, first.id) if first else None
+                        marker = marker.model_copy(update={"boundary": key})
+                    parent[message.id] = marker
             else:
                 context.append(message)
         context.extend(projected.values())
         self.state.context = context
-        if pruned_ids:
-            pruned_ids.clear()
+        pruning.clear()
 
     def _finish_client_delegation(self, delegation_id: str) -> None:
         """Drop routing state after a delegated task reaches a result."""

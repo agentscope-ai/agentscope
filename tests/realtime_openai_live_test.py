@@ -2384,9 +2384,13 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
         parent._sync_delegation_state(delegation)
         # Repeated checkpoints must not reintroduce compacted tool messages.
         parent._sync_delegation_state(delegation)
+        assert parent.state.context_pruning is not None
         self.assertEqual(
-            parent.state.pruned_message_ids,
-            {"old1", "old2", "tool_reply"},
+            {
+                key: marker.boundary
+                for key, marker in parent.state.context_pruning.items()
+            },
+            {"old1": None, "old2": None, "tool_reply": None},
         )
         self.assertEqual(
             {

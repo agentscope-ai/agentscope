@@ -194,6 +194,15 @@ class ToolContext(BaseModel):
         ]
 
 
+class _PruningMarker(BaseModel):
+    """One compression boundary captured before later edits to the tail."""
+
+    model_config = {"frozen": True}
+
+    generation: str
+    boundary: tuple[str, str] | None
+
+
 class TaskContext(BaseModel):
     """The task context."""
 
@@ -317,11 +326,13 @@ class AgentState(BaseModel):
     """The context that allow the middlewares to store/get data across
     different replies."""
 
-    _pruned_message_ids: set[str] | None = PrivateAttr(default=None)
+    _context_pruning: dict[str, _PruningMarker] | None = PrivateAttr(
+        default=None,
+    )
 
     def track_context_pruning(self) -> None:
         """Track messages affected by compression until the next checkpoint."""
-        self._pruned_message_ids = set()
+        self._context_pruning = {}
 
     def apply_compression(
         self,
@@ -329,18 +340,25 @@ class AgentState(BaseModel):
         retained: list[Msg],
     ) -> None:
         """Replace the active context and track even partially removed IDs."""
-        if self._pruned_message_ids is not None:
-            self._pruned_message_ids.update(msg.id for msg in compressed)
+        if self._context_pruning is not None:
+            # One ID per compression, independent of the delegation backend.
+            generation = _generate_id()
+            boundaries = {
+                msg.id: (msg.content[0].type, msg.content[0].id)
+                for msg in retained
+                if msg.content
+            }
+            for msg in compressed:
+                self._context_pruning[msg.id] = _PruningMarker(
+                    generation=generation,
+                    boundary=boundaries.get(msg.id),
+                )
         self.context = retained
 
     @property
-    def pruned_message_ids(self) -> set[str] | None:
-        """IDs fully or partially compressed since the last checkpoint.
-
-        This pending set follows in-memory checkpoint copies only. Reloading
-        a persisted session starts with tracking disabled.
-        """
-        return self._pruned_message_ids
+    def context_pruning(self) -> dict[str, _PruningMarker] | None:
+        """Pending markers copied into checkpoints but never serialized."""
+        return self._context_pruning
 
     def get_reply_message(self, name: str | None = None) -> Msg | None:
         """Find this agent's current reply, even after later messages.

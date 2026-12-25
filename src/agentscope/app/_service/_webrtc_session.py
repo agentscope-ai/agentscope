@@ -102,7 +102,7 @@ class WebRTCSession:
         self._finalizing = False
         self._lock_acquired = asyncio.Event()
         self._persisted_messages: dict[str, str] = {}
-        self._possible_prefix_ids: set[str] = set()
+        self._prefix_generations: dict[str, str | None] = {}
         self._open_user_replies: set[str] = set()
         self._pcm_block_ids: set[str] = set()
         self._last_entry_id: str | None = None
@@ -119,8 +119,8 @@ class WebRTCSession:
             agent.state.track_context_pruning()
             # A restored checkpoint has no in-memory compression markers.
             if agent.state.summary:
-                self._possible_prefix_ids = {
-                    msg.id
+                self._prefix_generations = {
+                    msg.id: None
                     for msg in agent.state.context
                     if not msg.id.startswith(_LIVE_PREFIXES)
                 }
@@ -401,7 +401,7 @@ class WebRTCSession:
         self,
         message: Msg,
         previous: str,
-        compressed: bool,
+        boundary: tuple[str, str] | None,
     ) -> Msg:
         """Keep the saved prefix outside the active model window."""
         saved = await self.storage.get_message(
@@ -412,19 +412,19 @@ class WebRTCSession:
         if saved is None:
             return message
 
-        # Compression moves the boundary. Later edits, including after a
-        # reconnect, replace only the previously visible part of the message.
-        visible = message if compressed else Msg.model_validate_json(previous)
+        # After a skipped checkpoint the original tail may be gone.
+        # Ordinary edits replace the last successfully written window.
         start = len(saved.content)
-        if visible.content:
-            first = visible.content[0]
-            for index, block in enumerate(saved.content):
-                if block.type == first.type and block.id == first.id:
-                    start = index
-                    break
-            else:
-                if not compressed:
-                    return message
+        if boundary is None:
+            visible = Msg.model_validate_json(previous)
+            if visible.content:
+                first = visible.content[0]
+                boundary = (first.type, first.id)
+                start = 0
+        for index, block in enumerate(saved.content):
+            if (block.type, block.id) == boundary:
+                start = index
+                break
         if not start:
             return message
         return message.model_copy(
@@ -436,35 +436,47 @@ class WebRTCSession:
         if self.agent is None:
             return
         state = state or self.agent.state
-        pruned_ids = state.pruned_message_ids or set()
+        # Checkpoints are written in cursor order. Queued snapshots can
+        # share a compression ID even when their visible tails differ.
+        pruning = (state.context_pruning or {}).copy()
+        fresh = {
+            key: marker
+            for key, marker in pruning.items()
+            if marker.generation != self._prefix_generations.get(key)
+        }
         current_messages = {
             message.id: message.model_dump_json() for message in state.context
         }
         for message in state.context:
             serialized = current_messages[message.id]
             previous = self._persisted_messages.get(message.id)
-            if previous == serialized:
+            marker = fresh.get(message.id)
+            if previous == serialized and marker is None:
                 continue
             history = message
-            compressed = message.id in pruned_ids
             if previous is not None and (
-                compressed or message.id in self._possible_prefix_ids
+                marker is not None or message.id in self._prefix_generations
             ):
                 history = await self._history_message(
                     message,
                     previous,
-                    compressed,
+                    marker.boundary if marker is not None else None,
                 )
-                if history is message:
-                    self._possible_prefix_ids.discard(message.id)
-                else:
-                    self._possible_prefix_ids.add(message.id)
             await self.storage.upsert_message(
                 self.user_id,
                 self.session_id,
                 history,
             )
             self._persisted_messages[message.id] = serialized
+            # A later session write can fail after the message was saved.
+            # Retry the checkpoint without applying this boundary twice.
+            if marker is not None:
+                self._prefix_generations[message.id] = marker.generation
+            elif (
+                history is message
+                and self._prefix_generations.get(message.id) is None
+            ):
+                self._prefix_generations.pop(message.id, None)
         await self.storage.update_session_state(
             user_id=self.user_id,
             agent_id=self.agent_id,
@@ -475,7 +487,7 @@ class WebRTCSession:
         for message_id in sorted(removed_ids):
             # Both Live segments and compacted Chat messages can leave the
             # model window without being deleted from history.
-            if message_id not in pruned_ids and not message_id.startswith(
+            if message_id not in fresh and not message_id.startswith(
                 _LIVE_PREFIXES,
             ):
                 await self.storage.delete_message(
@@ -484,6 +496,9 @@ class WebRTCSession:
                     message_id,
                 )
             self._persisted_messages.pop(message_id, None)
-            self._possible_prefix_ids.discard(message_id)
-        if self.agent.state.pruned_message_ids:
-            self.agent.state.pruned_message_ids.difference_update(pruned_ids)
+            self._prefix_generations.pop(message_id, None)
+        pending = self.agent.state.context_pruning
+        if pending:
+            for key, marker in pruning.items():
+                if pending.get(key) == marker:
+                    del pending[key]
