@@ -2241,3 +2241,103 @@ class TestAnthropicFormatTools(unittest.TestCase):
         fmt_tools, fmt_choice = self.model._format_tools(_FT_TOOLS, None)
         self.assertEqual(fmt_tools, _FT_TOOLS_ANTHROPIC)
         self.assertIsNone(fmt_choice)
+
+
+class TestAnthropicGatewayBearerHeader(unittest.TestCase):
+    """``Authorization: Bearer`` for Anthropic-compatible gateways.
+
+    The client constructor is wrapped with ``wraps=`` instead of being
+    replaced by a mock: the real ``anthropic.AsyncAnthropic`` (and its
+    auth-argument validation — ``api_key`` plus ``auth_token`` is
+    rejected on anthropic>=2.0) still runs, while the spy records the
+    keyword arguments the model actually passed.
+    """
+
+    def _make_model(
+        self,
+        **kwargs: Any,
+    ) -> tuple[AnthropicChatModel, MagicMock]:
+        defaults: dict[str, Any] = {
+            "credential": AnthropicCredential(api_key="test-key"),
+            "model": "claude-opus-4-5",
+            "context_size": 200_000,
+        }
+        defaults.update(kwargs)
+        import anthropic
+
+        with patch(
+            "anthropic.AsyncAnthropic",
+            wraps=anthropic.AsyncAnthropic,
+        ) as spy:
+            model = AnthropicChatModel(**defaults)
+        return model, spy
+
+    def test_bearer_sent_when_base_url_set(self) -> None:
+        """A custom base_url gets the key forwarded as a Bearer header.
+
+        anthropic 1.x only sends ``x-api-key`` on the wire (2.x already
+        sends ``Authorization: Bearer`` natively), so the header is
+        injected explicitly to cover both.
+        """
+        model, spy = self._make_model(
+            credential=AnthropicCredential(
+                api_key="test-key",
+                base_url="https://open.bigmodel.cn/api/anthropic",
+            ),
+        )
+        kwargs = spy.call_args.kwargs
+        self.assertEqual(
+            kwargs.get("default_headers", {}).get("Authorization"),
+            "Bearer test-key",
+        )
+        self.assertEqual(
+            model.client.default_headers.get("Authorization"),
+            "Bearer test-key",
+        )
+
+    def test_no_header_injection_without_base_url(self) -> None:
+        """Without base_url the SDK's own auth handling stays untouched."""
+        model, spy = self._make_model()
+        self.assertIsNotNone(model.client)
+        self.assertNotIn("default_headers", spy.call_args.kwargs)
+
+    def test_explicit_default_headers_win(self) -> None:
+        """A caller-provided ``Authorization`` header is never overwritten."""
+        model, spy = self._make_model(
+            credential=AnthropicCredential(
+                api_key="test-key",
+                base_url="https://gateway.example.com/anthropic",
+            ),
+            client_kwargs={
+                "default_headers": {"Authorization": "Bearer explicit"},
+            },
+        )
+        self.assertIsNotNone(model.client)
+        kwargs = spy.call_args.kwargs
+        self.assertEqual(
+            kwargs.get("default_headers", {}).get("Authorization"),
+            "Bearer explicit",
+        )
+
+    def test_explicit_lowercase_header_wins(self) -> None:
+        """Header matching is case-insensitive, as HTTP requires.
+
+        A lowercase caller-provided ``authorization`` must also win —
+        injecting a capitalized ``Authorization`` on top of it would
+        shadow it on the wire.
+        """
+        model, spy = self._make_model(
+            credential=AnthropicCredential(
+                api_key="test-key",
+                base_url="https://gateway.example.com/anthropic",
+            ),
+            client_kwargs={
+                "default_headers": {"authorization": "Bearer other"},
+            },
+        )
+        self.assertIsInstance(model, AnthropicChatModel)
+        kwargs = spy.call_args.kwargs
+        headers = kwargs.get("default_headers", {})
+        self.assertEqual(headers.get("authorization"), "Bearer other")
+        # No shadowing duplicate was injected.
+        self.assertNotIn("Authorization", headers)
