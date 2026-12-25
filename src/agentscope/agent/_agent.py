@@ -3787,7 +3787,9 @@ class Agent:
         self,
         msgs_to_reserve: list[Msg],
     ) -> None:
-        """Keep caches referenced by reserved Reads or successful Writes."""
+        """Keep caches for retained Reads without a known failure and for
+        successful Writes.
+        """
         successful_writes = {
             result.id
             for msg in msgs_to_reserve
@@ -3795,11 +3797,31 @@ class Agent:
             if result.name == "Write"
             and result.state == ToolResultState.SUCCESS
         }
+        failed_read_states = (
+            ToolResultState.ERROR,
+            ToolResultState.DENIED,
+            ToolResultState.INTERRUPTED,
+        )
         reserved_paths: set[str] = set()
         for msg in msgs_to_reserve:
-            for block in msg.get_content_blocks("tool_call"):
-                if block.name != "Read" and not (
-                    block.name == "Write" and block.id in successful_writes
+            # Read pairs share a reply message. Consume each result once so
+            # that it cannot match an earlier call that used the same ID.
+            read_results: dict[str, ToolResultState] = {}
+            for block in reversed(msg.get_content_blocks()):
+                if isinstance(block, ToolResultBlock):
+                    if block.name == "Read":
+                        read_results[block.id] = block.state
+                    continue
+
+                if not isinstance(block, ToolCallBlock):
+                    continue
+
+                if block.name == "Read":
+                    result_state = read_results.pop(block.id, None)
+                    if result_state in failed_read_states:
+                        continue
+                elif (
+                    block.name != "Write" or block.id not in successful_writes
                 ):
                     continue
 
