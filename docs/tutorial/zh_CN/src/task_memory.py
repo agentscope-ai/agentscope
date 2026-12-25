@@ -399,6 +399,50 @@ asyncio.run(redis_memory_example())
 #         await client.aclose()
 #
 #
+# 迁移旧会话中的 RedisMemory 摘要
+# -----------------------------------------
+#
+# 如果你在旧版 ``RedisMemory`` 中使用了记忆压缩，并通过 ``JSONSession``
+# 或 ``RedisSession`` 保存了会话，摘要可能只存在于快照中。
+# 升级后，首次按默认参数 ``prepend_summary=True`` 调用 ``get_memory()``
+# 会用 Redis 中的摘要覆盖本地摘要。若 Redis 中没有摘要，本地摘要会变为空字符串。
+# 智能体仍会跳过已标记为压缩的消息，因此可能看不到这部分历史。
+#
+# 请在恢复对话或保存新快照前，对每个受影响的会话执行一次迁移。
+# 迁移期间暂停该会话的所有写入。请跳过已过期、已清空或已主动删除摘要的会话。
+# 仅凭 Redis 中缺少摘要键，无法区分这些情况。
+#
+# 使用原来的会话存储，并为新建的智能体配置相同的 Redis 数据库、键前缀、
+# 用户和会话。示例中的 ID 和参数名 ``agent`` 要与保存快照时调用
+# ``save_session_state()`` 的参数一致。如果保存时省略了 ``user_id``，
+# 加载时也要省略。先取出快照摘要，再读取 Redis。
+# 以下示例会跳过没有历史消息的会话，并保留 Redis 中已有的摘要。
+#
+# .. code-block:: python
+#
+#     import asyncio
+#
+#
+#     async def migrate_summary(session, agent):
+#         await session.load_session_state(
+#             session_id="session_1",
+#             user_id="user_1",
+#             agent=agent,
+#             allow_not_exist=False,
+#         )
+#         memory = agent.memory
+#         saved = memory.state_dict()["_compressed_summary"]
+#         if not saved:
+#             return
+#
+#         messages = await memory.get_memory()
+#         if messages and not memory.state_dict()["_compressed_summary"]:
+#             await memory.update_compressed_summary(saved)
+#
+#
+#     asyncio.run(migrate_summary(session, agent))
+#
+#
 # 表格存储记忆（Tablestore Memory）
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # AgentScope 还提供了基于
