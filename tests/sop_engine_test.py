@@ -5,6 +5,7 @@ Driven with fake executors rather than a model: what is under test is
 the engine's own reasoning — order, attempt budget, parking, and the
 run state it hands out and takes back.
 """
+import asyncio
 from itertools import product
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
@@ -164,12 +165,69 @@ class _Scripted:
             yield event
 
 
+class _CleanupScripted:
+    """A participant whose cleanup is observable after its first event."""
+
+    name = "cleanup"
+
+    def __init__(self) -> None:
+        """Track whether asynchronous cleanup has finished."""
+        self.cleaned = False
+
+    async def reply_stream(self, **_kwargs: Any) -> AsyncGenerator[Any, None]:
+        """Yield once and suspend during cleanup."""
+        try:
+            yield CustomEvent(name="progress", value={})
+        finally:
+            await asyncio.sleep(0)
+            self.cleaned = True
+
+
 class SOPEngineTest(IsolatedAsyncioTestCase):
     """Test the SOP engine."""
 
     async def _drive(self, engine: SOPEngine, inputs: Any = None) -> list:
         """Consume one ``reply_stream`` call, collecting its events."""
         return [event async for event in engine.reply_stream(inputs)]
+
+    async def test_close_waits_for_active_participant_cleanup(self) -> None:
+        """Closing the SOP stream closes the participant stream first."""
+        for role in ("executor", "verifier", "interrupt"):
+            with self.subTest(role=role):
+                participant = _CleanupScripted()
+                if role != "verifier":
+                    executor = participant
+                    verifier = None
+                else:
+                    executor = _Scripted(
+                        "executor",
+                        [[_finished("executor", {"handover": "draft"})]],
+                    )
+                    verifier = participant
+                engine = SOPEngine(
+                    SOP(
+                        "demo",
+                        [SOPStep("draft", "write", executor, verifier)],
+                    ),
+                )
+                inputs: Any = UserMsg("user", "start")
+                if role == "interrupt":
+                    engine.state.steps[0].phase = SOPPhase.AWAITING
+                    inputs = UserInterruptEvent(reply_id="reply-1")
+                stream = engine.reply_stream(inputs)
+                async for event in stream:
+                    if (
+                        isinstance(event, CustomEvent)
+                        and event.name == "progress"
+                    ):
+                        break
+                else:
+                    self.fail("The active participant never yielded progress")
+
+                self.assertFalse(participant.cleaned)
+                await stream.aclose()
+
+                self.assertTrue(participant.cleaned)
 
     async def test_steps_run_in_order_and_hand_over(self) -> None:
         """A step reads what the one before handed over, and nothing else."""
