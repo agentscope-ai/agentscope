@@ -534,6 +534,22 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             `str`:
                 The prompt with filesystem memory instructions appended.
         """
+        instructions, snapshot = await self._memory_prompt_parts()
+        return f"{current_prompt}\n\n{instructions}\n## MEMORY.md\n{snapshot}"
+
+    async def on_permission_prompt(
+        self,
+        agent: "Agent",
+        current_prompt: str,
+        untrusted_context: list[str],
+    ) -> str:
+        """Expose only configured memory instructions as application policy."""
+        instructions, snapshot = await self._memory_prompt_parts()
+        untrusted_context.append(snapshot)
+        return f"{current_prompt}\n\n{instructions}"
+
+    async def _memory_prompt_parts(self) -> tuple[str, str]:
+        """Read the configured instructions and the bounded file separately."""
         await self._ensure_layout()
         memory_md_content = await self._get_memory_md_content() or ""
 
@@ -565,11 +581,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             "{memory_dir}",
             self._get_memory_dir(),
         )
-        content = (
-            f"{memory_instructions}\n" f"## MEMORY.md\n{memory_md_truncated}"
-        )
-
-        return f"{current_prompt}\n\n{content}"
+        return memory_instructions, memory_md_truncated
 
     async def on_reply(
         self,
@@ -776,7 +788,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             h = header_by_filename[filename]
             try:
                 content = (await self._backend.read_file(h.path)).decode(
-                    "utf-8",
+                    "utf-8-sig",
                     errors="replace",
                 )
             except Exception:
@@ -863,7 +875,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         return (
             await self._backend.read_file(self._get_memory_md_path())
         ).decode(
-            "utf-8",
+            "utf-8-sig",
             errors="replace",
         )
 
@@ -884,7 +896,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         """Return a dict of YAML-like key/value pairs from the first
         frontmatter block.  Only scalar ``key: value`` lines are parsed;
         nested structures are intentionally ignored.  The closing fence
-        may end the string.
+        may end the string. A leading UTF-8 BOM is ignored.
 
         Args:
             content (`str`):
@@ -895,7 +907,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 Parsed frontmatter fields, or an empty dict when no leading
                 frontmatter block is present.
         """
-        m = cls._FRONTMATTER_RE.match(content)
+        m = cls._FRONTMATTER_RE.match(content.removeprefix("\ufeff"))
         if not m:
             return {}
         return {
@@ -909,11 +921,11 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         raw: bytes,
         max_frontmatter_bytes: int,
     ) -> str:
-        """Return the leading bytes to inspect for frontmatter.
+        """Return the leading text to inspect for frontmatter.
 
         Args:
             raw (`bytes`):
-                The full file content.
+                The full file content. A leading UTF-8 BOM is stripped.
             max_frontmatter_bytes (`int`):
                 The initial byte cap for the parsing prefix.
 
@@ -925,6 +937,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 leading frontmatter block keep the capped prefix. The
                 metadata budget is applied separately after parsing.
         """
+        raw = raw.removeprefix(b"\xef\xbb\xbf")
         snippet_end = min(len(raw), max_frontmatter_bytes)
         match = re.match(
             cls._FRONTMATTER_RE.pattern.encode("ascii"),

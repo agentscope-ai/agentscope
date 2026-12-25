@@ -1,22 +1,30 @@
 # -*- coding: utf-8 -*-
 """The toolkit class for tool calls in AgentScope."""
 import asyncio
-import inspect
+import builtins
+import json
 from collections import OrderedDict
+from copy import deepcopy
 from typing import (
+    Any,
     AsyncGenerator,
+    Awaitable,
+    Callable,
     Type,
     Generator,
     Sequence,
 )
 
+import anyio
 import mcp
 from jinja2 import Template
 from pydantic import (
     BaseModel,
     Field,
+    ValidationError,
     create_model,
 )
+from pydantic_core import to_jsonable_python
 
 from ._builtin import ResetTools, SkillViewer
 from ._base import ToolBase
@@ -26,6 +34,7 @@ from ._types import RegisteredTool
 from .._utils._common import _describe_exception, _json_loads_with_repair
 from ..exception import (
     DeveloperOrientedException,
+    ModelGenerationError,
     ToolNotFoundError,
     ToolGroupInactiveError,
 )
@@ -38,6 +47,132 @@ from ..message import (
 from ._tool_group import ToolGroup
 from .._logging import logger
 from ..state import AgentState
+
+
+def _tool_input(
+    tool: ToolBase,
+    call: ToolCallBlock,
+    state: AgentState,
+) -> tuple[dict, bool]:
+    """Repair and validate model input before any trusted injections."""
+    kwargs = _json_loads_with_repair(call.input, tool.input_schema)
+    # pylint: disable-next=protected-access
+    tool._validate_model_input(kwargs)
+    inject_state = (
+        tool.is_state_injected
+        and not tool.is_mcp
+        and not tool.is_external_tool
+    )
+    if inject_state:
+        kwargs["_agent_state"] = state
+    return kwargs, inject_state
+
+
+def _is_native_json(value: Any) -> bool:
+    """JSON encoding can silently coerce tuples and non-string keys."""
+    kind = type(value)
+    if kind is list:
+        return all(_is_native_json(item) for item in value)
+    if kind is dict:
+        return all(
+            type(key) is str and _is_native_json(item)
+            for key, item in value.items()
+        )
+    return value is None or kind in (str, int, float, bool)
+
+
+def _dispatch_arguments(
+    tool: ToolBase,
+    final: dict,
+    state: AgentState | None,
+    *,
+    middleware: bool,
+) -> tuple[dict, dict, dict, str | None]:
+    """Snapshot execution values and project public arguments for approval."""
+    public, injected = (
+        # pylint: disable-next=protected-access
+        tool._dispatch_inputs(final)
+        if middleware
+        else (final, {})
+    )
+    if state is not None:
+        injected["_agent_state"] = state
+    # Middleware can retain references while the reviewer awaits.
+    arguments = deepcopy(
+        {k: v for k, v in public.items() if k not in injected},
+    )
+    projected = {}
+    if not middleware:
+        return arguments, injected, projected, None
+    for name, value in arguments.items():
+        if _is_native_json(value):
+            continue
+        try:
+            public = to_jsonable_python(value, by_alias=True)
+            projected[name] = value, json.dumps(public, sort_keys=True)
+            arguments[name] = public
+        except Exception:
+            raise ValueError("Invalid public tool arguments") from None
+    key = json.dumps(arguments, sort_keys=True, allow_nan=False)
+    return arguments, injected, projected, key
+
+
+def _approved_arguments(
+    tool: ToolBase,
+    arguments: dict,
+    projected: dict,
+    injected: dict,
+) -> dict:
+    """Rebuild unchanged typed inputs, respecting edits to each field."""
+    result = {**arguments, **injected}
+    for name, (original, key) in projected.items():
+        if name in arguments and key == json.dumps(
+            arguments[name],
+            sort_keys=True,
+        ):
+            # pylint: disable-next=protected-access
+            result[name] = tool._checked_argument(
+                name,
+                arguments[name],
+                original,
+            )
+    return result
+
+
+def _separate_mcp_items(tool: ToolBase, chunk: ToolChunk) -> ToolChunk:
+    """Separate complete items for both events and accumulation."""
+    if not tool.is_mcp or len(chunk.content) < 2:
+        return chunk
+
+    content = chunk.content.copy()
+    for index, block in enumerate(content):
+        if (
+            index > 0
+            and isinstance(block, TextBlock)
+            and isinstance(content[index - 1], TextBlock)
+        ):
+            content[index] = block.model_copy(
+                update={"text": f"\n{block.text}"},
+            )
+    return chunk.model_copy(update={"content": content})
+
+
+def _describe_tool_error(error: Exception) -> str:
+    """Hide lazy item errors raised inside a tool or its output stream."""
+
+    def is_item_error(exc: BaseException) -> bool:
+        # Pydantic uses this title for deferred Iterable item validation.
+        return (
+            isinstance(exc, ValidationError)
+            and exc.title == "ValidatorIterator"
+        )
+
+    if is_item_error(error) or (
+        isinstance(error, builtins.BaseExceptionGroup)
+        and error.subgroup(is_item_error)
+    ):
+        return "Invalid iterable argument"
+    return _describe_exception(error)
 
 
 # pylint: disable=line-too-long
@@ -226,6 +361,13 @@ class Toolkit:
         self,
         tool_call: ToolCallBlock,
         state: AgentState,
+        *,
+        before_call: Callable[
+            [ToolBase, dict[str, Any]],
+            Awaitable[bool | ToolBase],
+        ]
+        | None = None,
+        edit_input: Callable[[ToolBase, dict], dict | None] | None = None,
     ) -> AsyncGenerator[ToolChunk | ToolResponse, None]:
         """Call the tool function, return the incremental tool result in
         a ToolChunk stream, and finally return the complete tool result in a
@@ -238,6 +380,16 @@ class Toolkit:
                 A tool call block.
             state (`AgentState`):
                 The current agent state, used to state injection.
+            before_call:
+                Optional dispatch check on the resolved tool and repaired
+                arguments. Return a bound tool to execute it, true to use the
+                resolved tool, or false to stop before invocation. Tool
+                middleware may retry the same call after an exception
+                before the first tool or middleware output. Each attempt
+                is checked again.
+            edit_input:
+                Project a confirmed edit before checking the effective input.
+                A changed cache key restarts lookup at the serving layer.
 
         Yields:
             `ToolChunk | ToolResponse`:
@@ -246,92 +398,137 @@ class Toolkit:
         """
         tool_response = ToolResponse(id=tool_call.id)
 
-        # Check
-        available_tools = await self._get_available_tools(
-            state.tool_context.activated_groups,
-        )
-
-        if tool_call.name not in available_tools:
-            all_tools = await self._get_available_tools(
-                groups=[_.name for _ in self.tool_groups],
+        try:
+            tool_func = await self.check_tool_available(
+                tool_call.name,
+                state.tool_context.activated_groups,
             )
-            # Not activate
-            if tool_call.name in all_tools:
-                group_name = all_tools[tool_call.name].group
-                chunk = ToolChunk(
-                    content=[
-                        TextBlock(
-                            text=(
-                                "ToolGroupInactiveError: The tool "
-                                f"'{tool_call.name}' in group '{group_name}' "
-                                "is currently inactive. You should first "
-                                "activate the group by calling the "
-                                f"'{self.builtin_meta_tool.tool.name}' tool."
-                            ),
-                        ),
-                    ],
-                    state=ToolResultState.ERROR,
-                )
-                yield chunk
-                yield tool_response.append_chunk(chunk)
-                return
-
-            # Not exist
+        except (ToolGroupInactiveError, ToolNotFoundError) as exc:
             chunk = ToolChunk(
-                content=[
-                    TextBlock(
-                        text=f"ToolNotFoundError: The tool named "
-                        f"'{tool_call.name}' doesn't exist.",
-                    ),
-                ],
+                content=[TextBlock(text=exc.message)],
                 state=ToolResultState.ERROR,
             )
             yield chunk
             yield tool_response.append_chunk(chunk)
             return
 
-        # Obtain the tool function
-        tool_func = available_tools[tool_call.name].tool
-
         # Async function
         try:
-            # Prepare keyword arguments, repairing the argument types
-            # against the tool schema when the model got them wrong.
-            kwargs = _json_loads_with_repair(
-                tool_call.input,
-                tool_func.input_schema,
-            )
+            kwargs, inject_state = _tool_input(tool_func, tool_call, state)
+            middleware = getattr(tool_func, "_middlewares", [])
+            edit_applied = False
+            dispatched = None
+            permitted = None
+            published = False
 
-            # State injection
-            if (
-                tool_func.is_state_injected
-                and not tool_func.is_mcp
-                and not tool_func.is_external_tool
-            ):
-                kwargs["_agent_state"] = state
+            async def prepare(
+                final: dict,
+                cached: bool = False,
+            ) -> tuple[dict | None, ToolBase | None]:
+                nonlocal dispatched, permitted, edit_applied
+                assert before_call is not None
+                if published:
+                    raise RuntimeError("Tool already dispatched")
+                (
+                    arguments,
+                    injected,
+                    projected,
+                    input_key,
+                ) = _dispatch_arguments(
+                    tool_func,
+                    final,
+                    state if inject_state else None,
+                    middleware=bool(middleware),
+                )
+                approved_key = input_key
+                if edit_input is not None and (not edit_applied or dispatched):
+                    edited = edit_input(tool_func, arguments)
+                    if edited is not None:
+                        # pylint: disable-next=protected-access
+                        tool_func._validate_model_input(edited)
+                        edit_applied = True
+                        arguments = edited
+                        approved_key = json.dumps(arguments, sort_keys=True)
+                        if cached and input_key != approved_key:
+                            return {**arguments, **injected}, None
+                if middleware:
+                    invocation = (tool_func.approval_identity(), approved_key)
+                    if dispatched is not None and (
+                        cached or not permitted or invocation != dispatched
+                    ):
+                        raise ValueError("Cannot retry a different tool call")
+                    dispatched = invocation
+                decision = await before_call(tool_func, arguments)
+                permitted = False
+                if not isinstance(decision, ToolBase) and not decision:
+                    return None, None
+                target = (
+                    decision if isinstance(decision, ToolBase) else tool_func
+                )
+                if cached and input_key != json.dumps(
+                    arguments,
+                    sort_keys=True,
+                ):
+                    raise ValueError(
+                        "Cached result does not match the approved input.",
+                    )
+                prepared = _approved_arguments(
+                    target,
+                    arguments,
+                    projected,
+                    injected,
+                )
+                permitted = True
+                return prepared, target
 
-            if inspect.iscoroutinefunction(tool_func.__call__):
-                res = await tool_func(**kwargs)
+            if before_call is not None and middleware:
+                # pylint: disable-next=protected-access
+                res = tool_func._run_middlewares(
+                    kwargs,
+                    middleware,
+                    prepare,
+                )
             else:
-                # When `tool_func.original_func` is Async generator function or
-                # Sync function
-                res = tool_func(**kwargs)
+                if before_call is not None:
+                    prepared, target = await prepare(kwargs)
+                    if prepared is None or target is None:
+                        return
+                    tool_func, kwargs = target, prepared
+                # pylint: disable-next=protected-access
+                res = await tool_func._call_from_json(kwargs)
 
-            if isinstance(res, ToolChunk):
-                yield res
-                tool_response.append_chunk(res)
+            if isinstance(res, (ToolChunk, Generator)):
+                items = (res,) if isinstance(res, ToolChunk) else res
+                for item in items:
+                    chunk = _separate_mcp_items(tool_func, item)
+                    yield chunk
+                    tool_response.append_chunk(chunk)
 
             # If return an async generator
             elif isinstance(res, AsyncGenerator):
-                async for chunk in res:
+                buffered: list[ToolChunk] = []
+                async for item in res:
+                    chunk = _separate_mcp_items(tool_func, item)
+                    if before_call is not None and permitted is None:
+                        # Middleware may stream before reaching the tool.
+                        buffered.append(chunk)
+                        continue
+                    if permitted is False:
+                        continue
+                    # Progress emitted by middleware also commits the call.
+                    published = True
+                    for early in buffered:
+                        yield early
+                        tool_response.append_chunk(early)
+                    buffered.clear()
                     yield chunk
                     tool_response.append_chunk(chunk)
-
-            # If return a sync generator
-            elif isinstance(res, Generator):
-                for chunk in res:
-                    yield chunk
-                    tool_response.append_chunk(chunk)
+                if before_call is not None and permitted is not True:
+                    return
+                # An approved chain may have buffered only progress chunks.
+                for early in buffered:
+                    yield early
+                    tool_response.append_chunk(early)
 
             else:
                 raise DeveloperOrientedException(
@@ -354,16 +551,17 @@ class Toolkit:
             tool_response.append_chunk(chunk)
 
         except Exception as e:
-            # Raise the developer-oriented exception
-            if isinstance(e, DeveloperOrientedException):
-                raise e from None
-
-            # The exceptions should be handled by the agent
+            if isinstance(e, DeveloperOrientedException) or (
+                isinstance(e, ModelGenerationError)
+                and not e.can_retry_and_fallback
+            ):
+                raise
+            # Let the agent decide how to recover. Never rerun the tool here.
             chunk = ToolChunk(
                 content=[
                     TextBlock(
                         type="text",
-                        text=_describe_exception(e),
+                        text=_describe_tool_error(e),
                     ),
                 ],
                 state=ToolResultState.ERROR,
@@ -387,9 +585,8 @@ class Toolkit:
             yield chunk
             tool_response.append_chunk(chunk)
 
-        finally:
-            # Finally, yield the complete tool response
-            yield tool_response
+        # A propagated exception must not publish a successful result.
+        yield tool_response
 
     async def _get_available_skills(
         self,
@@ -473,18 +670,23 @@ class Toolkit:
     async def _get_available_tools(
         self,
         groups: list[str] | None,
+        *,
+        skill_groups: list[str] | None = None,
     ) -> dict[str, RegisteredTool]:
         """Return the currently available tools based on the given
         activated tool groups. Tools in the ``"basic"`` group are always
         included. When at least one tool group is registered, the built-in
         meta tool is also included.
 
-        .. note:: Each MCP client's tools are sorted by name. Tool group,
-         Python tool and MCP client order is preserved.
+        .. note:: MCP clients are queried concurrently. Each client's tools
+         are sorted by name. Tool group, Python tool and MCP client order
+         is preserved.
 
         Args:
             groups (`list[str]`):
                 The list of currently activated tool group names.
+            skill_groups (`list[str] | None`):
+                Groups with skills already discovered for this lookup.
 
         Returns:
             `dict[str, RegisteredTool]`:
@@ -493,9 +695,10 @@ class Toolkit:
         """
         available_tools = {}
 
-        # Built-in skill viewers
-        skills = await self._get_available_skills(groups)
-        if len(skills):
+        # Use the same loader results for visibility and activation hints.
+        if skill_groups is None:
+            skill_groups = await self._get_skill_group_names(groups)
+        if skill_groups:
             available_tools[
                 self.builtin_skill_viewer.tool.name
             ] = self.builtin_skill_viewer
@@ -511,56 +714,86 @@ class Toolkit:
                 self.builtin_meta_tool.tool.name
             ] = self.builtin_meta_tool
 
-        # The tools in the activated groups and the "basic" group are included
+        async def _list_mcp_tools(
+            group_name: str,
+            client: MCPClient,
+        ) -> tuple[str, list[ToolBase]]:
+            """Isolate discovery failures to the affected client."""
+            try:
+                tools = await client.list_tools()
+                return group_name, sorted(tools, key=lambda tool: tool.name)
+            except Exception as e:
+                logger.warning(
+                    "Skipping MCP '%s' in group '%s': listing its "
+                    "tools failed with %s",
+                    client.name,
+                    group_name,
+                    _describe_exception(e),
+                )
+                return group_name, []
+
         groups_filter = ["basic"] + (groups or [])
-        for group in self.tool_groups:
-            if group.name not in groups_filter:
-                continue
+        active_groups = [
+            group for group in self.tool_groups if group.name in groups_filter
+        ]
+        tools_by_group = {
+            group.name: list(group.tools) for group in active_groups
+        }
+        tasks = [
+            asyncio.create_task(_list_mcp_tools(group.name, client))
+            for group in active_groups
+            for client in group.mcps
+        ]
+        # Gather preserves client order for provider-side prompt caching.
+        batch = asyncio.gather(*tasks)
+        try:
+            # Keep repeated caller cancellation from reaching the clients.
+            listings = await asyncio.shield(batch)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            # Retrieve the batch exception and wait for every sibling,
+            # even if the caller's AnyIO scope has already expired.
+            with anyio.CancelScope(shield=True):
+                cleanup = asyncio.gather(batch, *tasks, return_exceptions=True)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        # A direct Task.cancel() bypasses AnyIO shields.
+                        continue
+            raise
+        for group_name, tools in listings:
+            tools_by_group[group_name].extend(tools)
 
-            cache_tools = []
-            # Python tools
-            for tool in group.tools:
-                cache_tools.append(tool)
-
-            # MCP tools
-            for client in group.mcps:
-                try:
-                    # Stabilize tool order for provider-side prompt caching.
-                    cache_tools.extend(
-                        sorted(
-                            await client.list_tools(),
-                            key=lambda tool: tool.name,
-                        ),
-                    )
-                except Exception as e:
-                    # One unreachable MCP must not take the reply down
-                    # with it: an expired token or a server that is
-                    # simply down would otherwise end the conversation
-                    # rather than just withdraw that server's tools.
-                    logger.warning(
-                        "Skipping MCP '%s' in group '%s': listing its "
-                        "tools failed with %s",
-                        client.name,
-                        group.name,
-                        _describe_exception(e),
-                    )
-
-            # Append cached tools into the available tools and solve the name
-            # conflict
-            for tool in cache_tools:
+        for group_name, tools in tools_by_group.items():
+            for tool in tools:
                 if tool.name in available_tools:
                     logger.warning(
                         "Duplicate tool name '%s' found in group '%s', "
                         "overwriting it.",
                         tool.name,
-                        group.name,
+                        group_name,
                     )
                 available_tools[tool.name] = RegisteredTool(
                     tool=tool,
-                    group=group.name,
+                    group=group_name,
                 )
 
         return available_tools
+
+    async def _get_skill_group_names(
+        self,
+        groups: list[str] | None,
+    ) -> list[str]:
+        """Return groups providing skills in registration order."""
+        included = {"basic", *(groups or [])}
+        return [
+            group.name
+            for group in self.tool_groups
+            if group.name in included and await group.list_skills()
+        ]
 
     async def check_tool_available(
         self,
@@ -583,30 +816,46 @@ class Toolkit:
                 error message.
         """
         tools = await self._get_available_tools(activated_groups)
-        if tool_name not in tools:
-            # The dict above is already filtered to the basic + activated
-            # groups, so a tool from an inactive group is missing from it.
-            # Look the name up across all registered groups to distinguish
-            # "inactive" from "doesn't exist" - the same fallback call_tool
-            # performs - so the agent gets the activation hint instead of a
-            # misleading not-found error.
-            all_tools = await self._get_available_tools(
-                [_.name for _ in self.tool_groups],
-            )
-            if tool_name in all_tools:
-                raise ToolGroupInactiveError(
-                    f"ToolGroupInactiveError: The tool '{tool_name}' in "
-                    f"group '{all_tools[tool_name].group}' is currently "
-                    f"inactive. You should first activate the group by "
-                    f"calling the "
-                    f"'{self.builtin_meta_tool.tool.name}' tool.",
-                )
+        if tool_name in tools:
+            return tools[tool_name].tool
+
+        # Look across all groups to distinguish inactive and missing tools.
+        all_groups = [group.name for group in self.tool_groups]
+        skill_groups = await self._get_skill_group_names(all_groups)
+        all_tools = await self._get_available_tools(
+            all_groups,
+            skill_groups=skill_groups,
+        )
+        registered_tool = all_tools.get(tool_name)
+        if registered_tool is None:
             raise ToolNotFoundError(
                 f"ToolNotFoundError: The tool named '{tool_name}' doesn't "
                 f"exist.",
             )
 
-        return tools[tool_name].tool
+        group_name = registered_tool.group
+        meta_tool_name = self.builtin_meta_tool.tool.name
+        if registered_tool is self.builtin_skill_viewer:
+            # A dynamic loader may have gained skills since the first lookup.
+            if "basic" in skill_groups or any(
+                name in activated_groups for name in skill_groups
+            ):
+                return registered_tool.tool
+            if len(skill_groups) > 1:
+                groups_str = ", ".join(f"'{name}'" for name in skill_groups)
+                raise ToolGroupInactiveError(
+                    f"ToolGroupInactiveError: The tool '{tool_name}' has "
+                    f"skills in inactive groups ({groups_str}). Use "
+                    f"'{meta_tool_name}' to activate the group that "
+                    "provides the requested skill.",
+                )
+            group_name = skill_groups[0]
+
+        raise ToolGroupInactiveError(
+            f"ToolGroupInactiveError: The tool '{tool_name}' in group "
+            f"'{group_name}' is currently inactive. You should first "
+            f"activate the group by calling the '{meta_tool_name}' tool.",
+        )
 
     async def get_tool(self, name: str) -> ToolBase | None:
         """Get tool instance by its name.
@@ -643,8 +892,14 @@ class Toolkit:
         return create_model("_DynamicModel", **fields)
 
     def clear(self) -> None:
-        """Clear the registered tools, skills and MCPs."""
-        self.tool_groups.clear()
+        """Clear the registered tools, skills and MCPs.
+
+        The reserved "basic" group is kept (empty), so the toolkit returns to
+        the state of a newly constructed one and ``add_tool`` keeps working.
+        The list is cleared in place because the built-in meta tool holds a
+        reference to it.
+        """
+        self.tool_groups[:] = [ToolGroup(name="basic")]
 
     async def add_tool(
         self,

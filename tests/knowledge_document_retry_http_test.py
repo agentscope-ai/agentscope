@@ -3,17 +3,17 @@
 """Retry over HTTP with real SQL, blobs, access policy and durable dispatch."""
 
 import io
-import tempfile
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import cast
-from unittest import IsolatedAsyncioTestCase
+from functools import wraps
+from typing import Any, AsyncIterator, IO
 from unittest.mock import AsyncMock, create_autospec, patch
 
 import fakeredis.aioredis
 import httpx
 from fastapi import FastAPI
+from knowledge_document_retry_test import RetryDatabaseTestCase
 from service_enqueue_index_task_test import _make_bus
 from storage_redis_knowledge_base_test import make_record, make_storage
 
@@ -30,10 +30,13 @@ from agentscope.app.access import (
 )
 from agentscope.app.deps import get_current_user_id, get_knowledge_base_service
 from agentscope.app.message_bus import MessageBusKeys
-from agentscope.app.rag.blob_store import LocalBlobStore
+from agentscope.app.rag.blob_store import (
+    AsyncReadable,
+    BlobStoreBase,
+    LocalBlobStore,
+)
 from agentscope.app.rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from agentscope.app.storage import (
-    AsyncSQLAlchemyStorage,
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
     StorageBase,
@@ -41,6 +44,55 @@ from agentscope.app.storage import (
 from agentscope.embedding import EmbeddingModelBase, EmbeddingResponse
 from agentscope.rag import KnowledgeBase, TextParser
 from agentscope.rag._vdb._vector_store import VectorStoreBase
+
+
+class _LegacyBucketBlobStore(BlobStoreBase):
+    """Test double simulating post-migration S3 ``size()`` vs ``exists()``.
+
+    ``size()`` reads the bucket embedded in ``s3://{bucket}/{key}`` (matching
+    ``S3BlobStore.size`` after a bucket migration), while ``exists()`` refuses
+    buckets other than the active one with ``ValueError`` (matching
+    ``S3BlobStore.exists``).
+    """
+
+    def __init__(self, current_bucket: str, objects: dict[str, int]) -> None:
+        self._current_bucket = current_bucket
+        self._objects = objects
+
+    async def write_stream(self, key: str, stream: IO[bytes]) -> str:
+        """Not exercised in retry tests."""
+        del key, stream
+        raise NotImplementedError
+
+    @asynccontextmanager
+    async def open(  # type: ignore[override]
+        self,
+        uri: str,
+    ) -> AsyncIterator[AsyncReadable]:
+        """Not exercised in retry tests."""
+        del uri
+        raise NotImplementedError
+        yield  # pragma: no cover  # pylint: disable=unreachable
+
+    async def delete(self, uri: str) -> None:
+        """Not exercised in retry tests."""
+        del uri
+        raise NotImplementedError
+
+    async def size(self, uri: str) -> int | None:
+        """Return stored byte length for any readable bucket, else None."""
+        if not uri.startswith("s3://"):
+            raise ValueError(f"Not an S3 blob URI: {uri!r}")
+        return self._objects.get(uri)
+
+    async def exists(self, uri: str) -> bool:
+        """Reject non-active buckets like ``S3BlobStore.exists``."""
+        if not uri.startswith(f"s3://{self._current_bucket}/"):
+            raise ValueError(
+                f"Bucket in URI {uri!r} does not match "
+                f"configured bucket {self._current_bucket!r}.",
+            )
+        return uri in self._objects
 
 
 class _KBPolicy(ResourceAccessPolicyBase):
@@ -73,22 +125,14 @@ class _KBPolicy(ResourceAccessPolicyBase):
         ]
 
 
-class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
+class DocumentRetryHTTPTest(RetryDatabaseTestCase):
     """Test externally visible state instead of asserting mock calls."""
 
     async def asyncSetUp(self) -> None:
-        # unittest owns cleanup across the full asynchronous test lifetime.
-        # pylint: disable-next=consider-using-with
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        await super().asyncSetUp()
         self.actor = "owner"
-        self.storage: StorageBase = await self.enterAsyncContext(
-            AsyncSQLAlchemyStorage(
-                "sqlite+aiosqlite:///"
-                + (Path(self.tmp) / "api.db").as_posix(),
-            ),
-        )
         self.blobs = await self.enterAsyncContext(
-            LocalBlobStore(Path(self.tmp) / "blobs"),
+            LocalBlobStore(self.tmp / "blobs"),
         )
         fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addAsyncCleanup(fr.aclose)
@@ -109,9 +153,13 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
 
     async def _setup_service(self, owner: str) -> None:
         """Create a failed document older than the default grace period."""
-        self.service = KnowledgeBaseService(
+        manager = create_autospec(KnowledgeBaseManagerBase, instance=True)
+        manager.get_knowledge_base.side_effect = (
+            self.storage.get_knowledge_base
+        )
+        self.service: KnowledgeBaseService = KnowledgeBaseService(
             self.storage,
-            cast(KnowledgeBaseManagerBase, object()),
+            manager,
             self.blobs,
             self.bus,
             ResourceAccessService(self.storage, _KBPolicy()),
@@ -238,6 +286,80 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(stored, self.doc)
 
+    async def test_retry_after_worker_loses_error_write_ack(self) -> None:
+        """An expired lease on a committed error allows one new dispatch."""
+        self.doc.status = "pending"
+        await self.storage.upsert_knowledge_document("owner", self.doc)
+        worker = IndexWorker(
+            self.storage,
+            self.blobs,
+            self.service._manager,
+            [TextParser()],
+            "worker",
+            message_bus=self.bus,
+        )
+        committed = asyncio.Event()
+        update = self.storage.update_knowledge_document_status
+
+        @wraps(update)
+        async def delay_ack(*args: Any, **kwargs: Any) -> None:
+            await update(*args, **kwargs)
+            committed.set()
+            await asyncio.Future()
+
+        with (
+            patch.object(worker, "_run_pipeline", side_effect=ValueError()),
+            patch.object(
+                self.storage,
+                "update_knowledge_document_status",
+                delay_ack,
+            ),
+        ):
+            task = asyncio.create_task(worker.process("owner", "kb", "doc"))
+            try:
+                await asyncio.wait_for(committed.wait(), timeout=2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        url = "/knowledge_bases/kb/documents/doc/retry"
+        self.assertEqual((await self.client.post(url)).status_code, 409)
+        row = await self.storage.get_knowledge_document("owner", "kb", "doc")
+        self.assertEqual(row.status, "error")
+        after_expiry = row.lease_expires_at + timedelta(seconds=1)
+        with (
+            patch(
+                "agentscope.app.storage._sql._storage._utcnow",
+                return_value=after_expiry,
+            ),
+            patch("agentscope.app._service._index_sweeper.datetime") as clock,
+        ):
+            clock.now.return_value = after_expiry
+            await IndexSweeper(self.storage, self.bus)._sweep_once()
+            responses = await asyncio.gather(
+                self.client.post(url),
+                self.client.post(url),
+            )
+        self.assertEqual(
+            [(r.status_code, r.json()["status"]) for r in responses],
+            [(202, "pending"), (202, "pending")],
+        )
+        await self._assert_pending()
+        jobs = await self.bus.queue_drain(
+            MessageBusKeys.index_tasks_queue(),
+            max_count=10,
+        )
+        self.assertEqual(
+            [payload for _, payload in jobs],
+            [
+                {
+                    "user_id": "owner",
+                    "knowledge_base_id": "kb",
+                    "document_id": "doc",
+                },
+            ],
+        )
+
     async def test_missing_document_and_ready_are_not_reindexed(self) -> None:
         """Missing ids stay missing and ready records are idempotent reads."""
         response = await self.client.post(
@@ -261,7 +383,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
 
     async def test_failed_dispatch_remains_recoverable(self) -> None:
         """Push or signal failure cannot undo accepted pending work."""
-        for method in ("queue_push", "publish"):
+        for method in ("queue_push_missing", "publish"):
             with self.subTest(method=method):
                 await self.storage.upsert_knowledge_document("owner", self.doc)
                 await self._check_recovery(method)
@@ -272,7 +394,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(redis._client.aclose)
         self.storage = redis
         await self._setup_service("tenant:alice")
-        await self._check_recovery("queue_push")
+        await self._check_recovery("queue_push_missing")
 
     async def _check_recovery(self, method: str) -> None:
         """Check both initial delivery and recovery after a bus failure."""
@@ -305,14 +427,15 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         queued = await self.bus.queue_drain(queue, max_count=10)
         self.assertEqual([item[1] for item in queued], expected)
 
-    async def test_late_delivery_cannot_repeat_a_failed_retry(self) -> None:
-        """Only a new manual retry can reopen a failed retry."""
+    async def test_redelivery_before_and_after_manual_retry(self) -> None:
+        """Redelivery recovers a failed upload until its first manual retry."""
         redis = make_storage()
         self.addAsyncCleanup(redis._client.aclose)
         for store in (self.storage, redis):
             with self.subTest(storage=type(store).__name__):
-                self.storage = store
-                await self._setup_service("owner")
+                if store is not self.storage:
+                    self.storage = store
+                    await self._setup_service("owner")
                 await self._check_late_delivery()
 
     async def _check_late_delivery(self) -> None:
@@ -325,6 +448,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         )
         vectors = create_autospec(VectorStoreBase, instance=True)
         vectors.has_collection.return_value = True
+        vectors.finalize_document_upload.return_value = 1
         manager = create_autospec(KnowledgeBaseManagerBase, instance=True)
         manager.get_knowledge_base.side_effect = (
             self.storage.get_knowledge_base
@@ -342,9 +466,9 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             manager,
             [TextParser()],
             "worker",
+            message_bus=self.bus,
         )
         consumer = IndexTaskConsumer(message_bus=self.bus, worker=worker)
-        args = ("owner", "kb", "doc")
         queue = MessageBusKeys.index_tasks_queue()
         url = "/knowledge_bases/kb/documents/doc/retry"
 
@@ -365,7 +489,33 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
             await self.bus.queue_push(queue, job)
             await consumer._drain_and_dispatch()
             await asyncio.gather(*consumer._inflight)
-            return await self.storage.get_knowledge_document(*args)
+            return await self.storage.get_knowledge_document(
+                job["user_id"],
+                job["knowledge_base_id"],
+                job["document_id"],
+            )
+
+        # Drive an ordinary upload through a failed attempt and redelivery.
+        upload = await self.service.register_document(
+            "owner",
+            "kb",
+            "upload.txt",
+            io.BytesIO(b"upload"),
+            6,
+            "text/plain",
+        )
+        [(_, job)] = await self.bus.queue_drain(queue, max_count=1)
+        embedding.side_effect = RuntimeError("unavailable")
+        failed = await deliver(job)
+        embedding.side_effect = None
+        ready = await deliver(job)
+        self.assertEqual(
+            (failed.id, failed.status, ready.status, ready.data.chunk_count),
+            (upload.id, "error", "ready", 1),
+        )
+        self.assertEqual(await deliver(job), ready)
+        self.assertEqual(embedding.await_count, 2)
+        embedding.reset_mock()
 
         first = await retry()
         embedding.side_effect = RuntimeError("unavailable")
@@ -386,7 +536,7 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         """Cancellation after persistence must leave pending work."""
         with patch.object(
             self.bus,
-            "queue_push",
+            "queue_push_missing",
             side_effect=asyncio.CancelledError,
         ):
             with self.assertRaises(asyncio.CancelledError):
@@ -406,3 +556,86 @@ class DocumentRetryHTTPTest(IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 503, response.text)
         saved = await self.storage.get_knowledge_document("owner", "kb", "doc")
         self.assertEqual(saved, self.doc)
+
+    async def test_foreign_or_malformed_blob_uri_returns_409(self) -> None:
+        """Foreign-scheme or malformed blob URIs yield 409 instead of 500."""
+        url = "/knowledge_bases/kb/documents/doc/retry"
+        for bad_uri in ("s3://other-bucket/kb/doc", ""):
+            with self.subTest(blob_uri=bad_uri):
+                self.doc.data.blob_uri = bad_uri
+                await self.storage.upsert_knowledge_document("owner", self.doc)
+                response = await self.client.post(url)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(
+                    response.json()["detail"],
+                    "Document source is missing.",
+                )
+                stored = await self.storage.get_knowledge_document(
+                    "owner",
+                    "kb",
+                    "doc",
+                )
+                self.assertEqual(stored, self.doc)
+                self.assertEqual(
+                    await self.bus.queue_drain(
+                        MessageBusKeys.index_tasks_queue(),
+                        max_count=10,
+                    ),
+                    [],
+                )
+
+    async def test_migrated_bucket_blob_uses_size_probe_before_exists(
+        self,
+    ) -> None:
+        """Legacy-bucket blobs retry via ``size()`` before ``exists()``."""
+        legacy_uri = "s3://legacy-bucket/kb/doc"
+        objects = {legacy_uri: 5}
+        self.service._blob_store = _LegacyBucketBlobStore(
+            current_bucket="new-bucket",
+            objects=objects,
+        )
+        self.doc.data.blob_uri = legacy_uri
+        await self.storage.upsert_knowledge_document("owner", self.doc)
+
+        url = "/knowledge_bases/kb/documents/doc/retry"
+        response = await self.client.post(url)
+        self.assertEqual(response.status_code, 202, response.text)
+        await self._assert_pending()
+        queued = await self.bus.queue_drain(
+            MessageBusKeys.index_tasks_queue(),
+            max_count=10,
+        )
+        self.assertEqual(
+            [item[1] for item in queued],
+            [
+                {
+                    "user_id": "owner",
+                    "knowledge_base_id": "kb",
+                    "document_id": "doc",
+                },
+            ],
+        )
+
+        # When the legacy blob is gone, size() returns None and exists() raises
+        # ValueError for the legacy bucket, which must map to 409.
+        objects.clear()
+        await self.storage.upsert_knowledge_document("owner", self.doc)
+        missing = await self.client.post(url)
+        self.assertEqual(missing.status_code, 409, missing.text)
+        self.assertEqual(
+            missing.json()["detail"],
+            "Document source is missing.",
+        )
+        stored = await self.storage.get_knowledge_document(
+            "owner",
+            "kb",
+            "doc",
+        )
+        self.assertEqual(stored, self.doc)
+        self.assertEqual(
+            await self.bus.queue_drain(
+                MessageBusKeys.index_tasks_queue(),
+                max_count=10,
+            ),
+            [],
+        )

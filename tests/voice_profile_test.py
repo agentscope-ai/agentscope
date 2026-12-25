@@ -701,7 +701,9 @@ class TestMiniMaxSharedPresets(IsolatedAsyncioTestCase):
             "male-qn-qingse",
             "English_Graceful_Lady",
         ]
-        for card in MiniMaxTTSModel.list_models():
+        cards = MiniMaxTTSModel.list_models()
+        self.assertTrue(cards)
+        for card in cards:
             for user in ("owner", "viewer"):
                 for voice in voices:
                     with self.subTest(model=card.name, user=user, voice=voice):
@@ -745,7 +747,9 @@ class TestMiniMaxSharedPresets(IsolatedAsyncioTestCase):
                 "api_key": "test",
             },
         )
-        for card in MiniMaxTTSModel.list_models():
+        cards = MiniMaxTTSModel.list_models()
+        self.assertTrue(cards)
+        for card in cards:
             with self.subTest(model=card.name):
                 config = TTSModelConfig(
                     type="minimax_credential",

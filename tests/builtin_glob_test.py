@@ -286,6 +286,56 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_absolute_pattern(self) -> None:
+        """An absolute pattern matches from the filesystem root, not from
+        ``path``."""
+        for pattern, path, expected in (
+            (
+                os.path.join(self.temp_dir, "*.py"),
+                None,
+                ["test1.py", "test2.py"],
+            ),
+            (
+                os.path.join(self.temp_dir, "subdir", "*.py"),
+                self.temp_dir,
+                ["subdir/test3.py"],
+            ),
+            (
+                os.path.join(self.temp_dir, "**", "test3.py"),
+                os.path.join(self.temp_dir, "subdir"),
+                ["subdir/test3.py"],
+            ),
+        ):
+            with self.subTest(pattern=pattern, path=path):
+                chunk = await self.glob_tool(pattern=pattern, path=path)
+                self.assertListEqual(
+                    sorted(chunk.content[0].text.splitlines()),
+                    [
+                        os.path.join(self.temp_dir, *name.split("/"))
+                        for name in expected
+                    ],
+                )
+
+    async def test_absolute_pattern_with_directory_symlink(self) -> None:
+        """Follow explicit directory links but not links found by wildcards."""
+        root = Path(self.temp_dir).resolve()
+        link = root / "alias"
+        target = root / "subdir"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"Directory symlinks are unavailable: {error}")
+
+        for pattern, expected in (
+            (link / "*.py", link / "test3.py"),
+            (link / "**" / "test3.py", link / "test3.py"),
+            (root / "*" / "test3.py", target / "test3.py"),
+            (root / "**" / "test3.py", target / "test3.py"),
+        ):
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(pattern=str(pattern))
+                self.assertEqual(chunk.content[0].text, str(expected))
+
     async def test_dot_prefixed_names_are_preserved(self) -> None:
         """Normalizing '.' must not strip dots from hidden names."""
         directory = os.path.join(self.temp_dir, ".config")
