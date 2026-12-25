@@ -89,6 +89,18 @@ def _mark_row_deleted(row: Any, index: int) -> None:
     )
 
 
+def _mark_cell_deleted(cell: Any, index: int) -> None:
+    """Mark a Word table cell as tracked-deleted (a deleted column)."""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    cell._tc.get_or_add_tcPr().append(  # pylint: disable=protected-access
+        parse_xml(
+            f'<w:cellDel {nsdecls("w")} w:id="{index}" w:author="Test"/>',
+        ),
+    )
+
+
 def _make_docx_with_table() -> bytes:
     """Build a DOCX with a paragraph, a 2x2 table, and a trailing
     paragraph."""
@@ -1213,6 +1225,63 @@ class WordParserTest(IsolatedAsyncioTestCase):
                     [section.model_dump() for section in sections],
                     _expected_word_sections(text),
                 )
+
+    async def test_tracked_deleted_table_cell_is_dropped(self) -> None:
+        """A column tracked-deleted cell-by-cell is omitted in both formats."""
+        from docx import Document
+
+        doc = Document()
+        table = doc.add_table(rows=2, cols=2)
+        values = [("Name", "Old price"), ("Alice", "999")]
+        for row_index, pair in enumerate(values):
+            row = table.rows[row_index]
+            row.cells[0].text, row.cells[1].text = pair
+            _mark_cell_deleted(row.cells[1], row_index)
+        content = _document_bytes(doc)
+        expected = {
+            "markdown": "| Name |\n| --- |\n| Alice |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            "</system-info>\n"
+            '[["Name"], ["Alice"]]',
+        }
+        for fmt, text in expected.items():
+            with self.subTest(table_format=fmt):
+                sections = await WordParser(
+                    include_image=False,
+                    separate_table=True,
+                    table_format=fmt,
+                ).parse(content, "demo.docx")
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(text),
+                )
+
+    async def test_tracked_deleted_cell_hides_nested_picture(self) -> None:
+        """A picture in a tracked-deleted cell is not emitted."""
+        from docx import Document
+
+        doc = Document()
+        table = doc.add_table(rows=1, cols=2)
+        table.cell(0, 0).text = "Visible"
+        visible_picture = table.cell(0, 0).paragraphs[0].add_run()
+        visible_picture.add_picture(io.BytesIO(_PNG_PIXEL))
+        deleted = table.cell(0, 1)
+        deleted.paragraphs[0].add_run().add_picture(
+            io.BytesIO(_GIF_PIXEL),
+        )
+        _mark_cell_deleted(deleted, 1)
+        content = _document_bytes(doc)
+        sections = await WordParser().parse(content, "demo.docx")
+        pictures = [
+            section
+            for section in sections
+            if isinstance(section.content, DataBlock)
+        ]
+        self.assertEqual(len(pictures), 1)
+        self.assertEqual(
+            pictures[0].content.source.data,
+            _PNG_PIXEL_B64,
+        )
 
     async def test_all_rows_deleted_keeps_text_together(self) -> None:
         """A fully deleted table emits no section or separator."""
