@@ -8,7 +8,7 @@ from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 from pydantic import Field
 
 from ..._utils._common import _generate_id
-from .._base import ChatModelBase
+from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from .._utils import _response_model
@@ -239,12 +239,17 @@ class OllamaChatModel(ChatModelBase):
         tools: list[dict] | None,
         tool_choice: ToolChoice | None,
     ) -> tuple[list[dict] | None, None]:
-        """Validate, filter tools, and warn if tool_choice is set.
+        """Validate and filter tools, emulating tool_choice with the schemas.
 
-        Ollama does not support ``tool_choice`` natively. When
-        ``tool_choice.tools`` is specified the schemas list is filtered to
-        only those tools. Any ``tool_choice.mode`` value is ignored with a
-        warning.
+        The Ollama chat API has no ``tool_choice`` field, so the mode is
+        applied through the tool schemas sent with the request:
+
+        - ``tool_choice.tools`` filters the schema list;
+        - ``"none"`` sends no schemas, so the model cannot call a tool;
+        - a tool name sends only that tool's schema, so the model cannot
+          call another tool (it may still answer in text);
+        - ``"required"`` cannot be enforced and is sent as ``"auto"`` with
+          a warning.
 
         Args:
             tools (`list[dict] | None`, optional):
@@ -263,10 +268,21 @@ class OllamaChatModel(ChatModelBase):
                 allowed = set(tool_choice.tools)
                 tools = [t for t in tools if t["function"]["name"] in allowed]
 
-        if tool_choice:
+        if not tool_choice:
+            return tools, None
+
+        mode = tool_choice.mode
+        if mode == "none":
+            return None, None
+
+        if mode not in _TOOL_CHOICE_LITERAL_MODES:
+            named = [t for t in tools or [] if t["function"]["name"] == mode]
+            return named or None, None
+
+        if mode == "required":
             logger.warning(
-                "Ollama ignores tool_choice.mode; "
-                "tool_choice.tools is still applied to filter tool schemas.",
+                "Ollama cannot force a tool call; tool_choice mode "
+                "'required' is sent as 'auto'.",
             )
 
         return tools, None
