@@ -14,12 +14,103 @@ Two entry points are provided:
   already holds the KB owner's :class:`CredentialRecord`) and by
   :func:`get_embedding_model` under the hood.
 """
+from typing import Type
+
 from fastapi import HTTPException, status
+from pydantic import BaseModel
 
 from ._access import ResourceAccessService
 from ..storage import CredentialRecord, EmbeddingModelConfig
-from ...credential import CredentialFactory
+from ...credential import CredentialBase, CredentialFactory
 from ...embedding import EmbeddingModelBase
+
+
+def _resolve_embedding_model_class(
+    credential_record: CredentialRecord,
+    config: EmbeddingModelConfig,
+) -> tuple[CredentialBase, Type[EmbeddingModelBase]]:
+    """Resolve the credential and embedding class selected by ``config``."""
+    credential = CredentialFactory.from_dict(credential_record.data)
+
+    credential_cls = CredentialFactory.get_credential_class(config.type)
+    if credential_cls is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Provider {config.type!r} not found.",
+        )
+
+    # The config selects the model class; a different credential may send
+    # its API key to the wrong provider.
+    if credential.type != config.type:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Credential type does not match embedding model provider.",
+        )
+
+    embedding_cls = credential_cls.get_embedding_model_class()
+    if embedding_cls is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Provider {config.type!r} does not support "
+                f"embedding models."
+            ),
+        )
+    return credential, embedding_cls
+
+
+def _embedding_parameters(
+    embedding_cls: Type[EmbeddingModelBase],
+    config: EmbeddingModelConfig,
+) -> BaseModel | None:
+    """Parse provider parameters without constructing a model client."""
+    if not config.parameters:
+        return None
+    try:
+        return embedding_cls.Parameters(**config.parameters)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid embedding model parameters.",
+        ) from exc
+
+
+async def validate_embedding_model_config(
+    user_id: str,
+    config: EmbeddingModelConfig | None,
+    access: ResourceAccessService,
+) -> None:
+    """Validate an embedding model config at knowledge-base write time.
+
+    Resolve the credential through the access policy and validate the
+    provider and parameters without constructing a provider client.
+    Skip omitted configurations.
+
+    Args:
+        user_id (`str`):
+            The viewer's user id.
+        config (`EmbeddingModelConfig | None`):
+            The embedding model configuration to validate.
+        access (`ResourceAccessService`):
+            Injected access service.
+
+    Raises:
+        `HTTPException`:
+            400 when the provider is unknown, does not support embedding,
+            does not match the credential, or the parameters are invalid;
+            404 when the credential is not visible to ``user_id``.
+    """
+    if config is None:
+        return
+    credential_record = await access.resolve_credential(
+        user_id,
+        config.credential_id,
+    )
+    _, embedding_cls = _resolve_embedding_model_class(
+        credential_record,
+        config,
+    )
+    _embedding_parameters(embedding_cls, config)
 
 
 def build_embedding_model(
@@ -50,32 +141,10 @@ def build_embedding_model(
             400 if the provider does not support embedding or the selected
             credential belongs to a different provider.
     """
-    credential = CredentialFactory.from_dict(credential_record.data)
-
-    credential_cls = CredentialFactory.get_credential_class(config.type)
-    if credential_cls is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Provider {config.type!r} not found.",
-        )
-
-    # The config selects the model class; a different credential may send
-    # its API key to the wrong provider.
-    if credential.type != config.type:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Credential type does not match embedding model provider.",
-        )
-
-    embedding_cls = credential_cls.get_embedding_model_class()
-    if embedding_cls is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Provider {config.type!r} does not support "
-                f"embedding models."
-            ),
-        )
+    credential, embedding_cls = _resolve_embedding_model_class(
+        credential_record,
+        config,
+    )
 
     context_size: int | None = None
     for card in embedding_cls.list_models():
@@ -83,11 +152,7 @@ def build_embedding_model(
             context_size = card.context_size
             break
 
-    parameters = (
-        embedding_cls.Parameters(**config.parameters)
-        if config.parameters
-        else None
-    )
+    parameters = _embedding_parameters(embedding_cls, config)
 
     kwargs: dict = {
         "credential": credential,
