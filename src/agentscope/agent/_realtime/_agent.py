@@ -1926,8 +1926,8 @@ class RealtimeAgent:
         # messages added or extended while it runs belong to the parent.
         owned_ids = delegation.baseline_ids | delegation.synced_ids
         delegation.synced_ids = projected.keys() - delegation.baseline_ids
-        pruning = delegation.compression.markers
         parent = self.pending_pruning
+        pruning = delegation.compression.markers if parent is not None else {}
         context = []
         for message in self.state.context:
             if message.id in owned_ids:
