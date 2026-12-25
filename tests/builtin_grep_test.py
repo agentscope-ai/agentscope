@@ -308,6 +308,33 @@ class GrepToolTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_offset_beyond_results_is_reported(self) -> None:
+        """Distinguish an empty page from no matches."""
+        for offset in (3, 99):
+            with self.subTest(offset=offset):
+                chunk = await self.grep_tool(
+                    pattern="def",
+                    path=self.temp_dir,
+                    output_mode="files_with_matches",
+                    offset=offset,
+                )
+                self.assertEqual(chunk.state, ToolResultState.SUCCESS)
+                self.assertEqual(
+                    chunk.content[0].text,
+                    f"[Offset {offset} is beyond the 3 result(s); "
+                    "no results on this page.]",
+                )
+
+        chunk = await self.grep_tool(
+            pattern="NEVER_PRESENT",
+            path=self.temp_dir,
+            offset=99,
+        )
+        self.assertEqual(
+            chunk.content[0].text,
+            "No matches found for pattern: NEVER_PRESENT",
+        )
+
     async def test_search_ignores_user_ripgrep_config(self) -> None:
         """A user ripgrep config must not change the tool's regex semantics.
 
