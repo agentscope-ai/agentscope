@@ -221,6 +221,7 @@ def _make_docx_with_text_box(
     before: str = "Paragraph text",
     inside: str = "Callout",
     text_box_count: int = 1,
+    blank_after: bool = False,
 ) -> bytes:
     """Build a paragraph anchoring independently created text boxes."""
     import docx
@@ -238,11 +239,10 @@ def _make_docx_with_text_box(
         # Each template ends with the run that anchors its text box.
         paragraph.append(etree.fromstring(xml)[-1])
     body.insert(len(body) - 1, paragraph)
+    if blank_after:
+        document.add_paragraph()
     document.add_paragraph("After")
-
-    buffer = io.BytesIO()
-    document.save(buffer)
-    return buffer.getvalue()
+    return _document_bytes(document)
 
 
 def _make_docx_with_table_text_box(
@@ -872,6 +872,27 @@ class WordParserTest(IsolatedAsyncioTestCase):
                 *_expected_word_sections("After"),
             ],
         )
+
+    async def test_deleted_paragraph_mark_after_text_box(self) -> None:
+        """A text-only drawing must not prevent a paragraph join."""
+        from docx import Document
+
+        for name, template in (
+            ("modern", _DOCX_MODERN_TEXT_BOX),
+            ("with_fallback", _DOCX_TEXT_BOX_WITH_VML_FALLBACK),
+        ):
+            doc = Document(io.BytesIO(_make_docx_with_text_box(template)))
+            _delete_paragraph_mark(doc.paragraphs[0])
+            data = _document_bytes(doc)
+            expected = _expected_word_sections("Paragraph textAfter\nCallout")
+            for include_image in (True, False):
+                with self.subTest(shape=name, include_image=include_image):
+                    parser = WordParser(include_image=include_image)
+                    sections = await parser.parse(data, "demo.docx")
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        expected,
+                    )
 
     async def test_deleted_paragraph_mark_after_picture(self) -> None:
         """Only an emitted picture separates the surrounding text."""
@@ -1932,15 +1953,18 @@ class WordParserParagraphTest(IsolatedAsyncioTestCase):
             ("modern", _DOCX_MODERN_TEXT_BOX),
             ("with_fallback", _DOCX_TEXT_BOX_WITH_VML_FALLBACK),
         ):
-            with self.subTest(shape=name):
-                sections = await WordParser(include_image=False).parse(
-                    _make_docx_with_text_box(template),
-                    "demo.docx",
-                )
-                self.assertEqual(
-                    [section.model_dump() for section in sections],
-                    _expected_word_sections("Paragraph text\nCallout\nAfter"),
-                )
+            payload = _make_docx_with_text_box(template, blank_after=True)
+            expected = _expected_word_sections(
+                "Paragraph text\nCallout\n\nAfter",
+            )
+            for include_image in (True, False):
+                with self.subTest(shape=name, include_image=include_image):
+                    parser = WordParser(include_image=include_image)
+                    sections = await parser.parse(payload, "demo.docx")
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        expected,
+                    )
 
     async def test_text_box_paragraph_boundaries_are_preserved(self) -> None:
         """Separate text-box paragraphs while joining runs within each."""

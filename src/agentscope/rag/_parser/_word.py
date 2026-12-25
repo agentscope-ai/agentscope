@@ -30,6 +30,7 @@ from ._utils import (
 )
 
 if TYPE_CHECKING:
+    from docx.document import Document as WordDocument
     from docx.table import Table as DocxTable
     from docx.text.paragraph import Paragraph as DocxParagraph
 
@@ -541,32 +542,39 @@ def _has_visible_drawing(element: Any) -> bool:
 
 
 def _merge_deleted_paragraph_marks(
-    elements: Iterator[Any],
+    doc: WordDocument,
+    filename: str,
     *,
     include_image: bool,
-) -> Iterator[Any]:
+) -> Iterator[tuple[Any, list[DataBlock]]]:
     """Join body paragraphs before trimming their boundary whitespace.
 
     Accumulate runs in the first paragraph and keep the last paragraph's
     properties. A table or an image section ends the current text block.
+    Yield each element with the pictures that end its paragraph.
     """
     from docx.oxml import CT_P
+    from docx.text.paragraph import Paragraph
 
     pending = None
-    for element in elements:
+    for element in _body_elements(doc.element.body):
         if not isinstance(element, CT_P):
             # Range markers can sit between paragraphs without a break.
             if pending is not None and element.tag not in _RANGE_MARKERS:
-                yield pending
+                yield pending, []
                 pending = None
-            yield element
+            yield element, []
             continue
 
         # Inspect only the new paragraph, even in a long chain of edits.
+        pictures = []
+        if include_image and _has_visible_drawing(element):
+            # A drawing can be a text box without any pictures.
+            pictures = _extract_image_blocks(Paragraph(element, doc), filename)
         join_next = (
-            element.pPr is not None
+            not pictures
+            and element.pPr is not None
             and element.xpath("./w:pPr/w:rPr/w:del")
-            and not (include_image and _has_visible_drawing(element))
         )
         if pending is not None:
             pending.remove(pending.pPr)
@@ -578,11 +586,11 @@ def _merge_deleted_paragraph_marks(
         if join_next:
             pending = element
         else:
-            yield element
+            yield element, pictures
             pending = None
 
     if pending is not None:
-        yield pending
+        yield pending, []
 
 
 class WordParser(ParserBase):
@@ -711,8 +719,9 @@ class WordParser(ParserBase):
             )
             text_buffer.clear()
 
-        for element in _merge_deleted_paragraph_marks(
-            _body_elements(doc.element.body),
+        for element, pictures in _merge_deleted_paragraph_marks(
+            doc,
+            filename,
             include_image=self.include_image,
         ):
             if isinstance(element, CT_P):
@@ -726,9 +735,9 @@ class WordParser(ParserBase):
                     # only spaces, or a run holding only <w:br/>/<w:cr/>.
                     text_buffer.append("")
 
-                if self.include_image and _has_visible_drawing(element):
+                if pictures:
                     flush_text()
-                    for block in _extract_image_blocks(para, filename):
+                    for block in pictures:
                         sections.append(
                             Section(
                                 content=block,
