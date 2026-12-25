@@ -20,6 +20,7 @@ from ...._utils._common import _estimate_tokens, _estimate_bytes
 from ....message import Msg, SystemMsg, UserMsg, HintBlock
 from ....model import ChatModelBase
 from ....tool import BackendBase, LocalBackend
+from ....tool._builtin._backend import _normalize_newlines
 
 if TYPE_CHECKING:
     from ....agent import Agent
@@ -657,7 +658,8 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         next_handler: Callable[..., AsyncGenerator],
     ) -> AsyncGenerator:
         """Check if the retrieval finished and if yes, insert a hint block to
-        the content.
+        the content. Also record ``MEMORY.md`` as read, since the prompt of
+        this step shows it.
 
         Args:
             agent (`Agent`):
@@ -690,6 +692,8 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                         ),
                     ],
                 )
+
+        await self._record_memory_md_as_read(agent)
 
         async for event in next_handler(**input_kwargs):
             yield event
@@ -859,6 +863,46 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         return self._backend.join_path(
             self._get_memory_dir(),
             self.FILENAME_MEMORY_MD,
+        )
+
+    async def _record_memory_md_as_read(self, agent: "Agent") -> None:
+        """Add ``MEMORY.md`` to the agent's read cache, as ``Read`` would.
+
+        The system prompt already shows the file, so ``Write`` and ``Edit``
+        shouldn't ask the model to read it again. The file isn't recorded
+        when the prompt doesn't show its exact content, i.e. when it is
+        truncated or isn't valid UTF-8.
+
+        This runs before a reasoning step rather than in
+        ``on_system_prompt``, because the system prompt is also built when
+        the context is compressed. The model doesn't see that one, so a
+        change made by another session must not be recorded there.
+
+        Args:
+            agent (`Agent`):
+                The agent whose prompt shows ``MEMORY.md``.
+        """
+        path = self._get_memory_md_path()
+        tool_context = agent.state.tool_context
+
+        # Take the mtime before reading. If the file changes afterwards, the
+        # entry is outdated and the tools ask for a ``Read``.
+        mtime = await self._backend.stat_mtime(path)
+        if mtime is None or await tool_context.get_cache(path, mtime=mtime):
+            return
+
+        content = await self._get_memory_md_content()
+        if content is None or "\ufffd" in content:
+            return
+
+        max_tokens = self._parameters.memory_max_tokens
+        if self._truncate_if_needed(content, max_tokens) != content:
+            return
+
+        await tool_context.cache_file(
+            file_path=path,
+            lines=_normalize_newlines(content).splitlines(keepends=True),
+            mtime=mtime,
         )
 
     async def _get_memory_md_content(self) -> str | None:
