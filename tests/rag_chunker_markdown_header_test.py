@@ -97,6 +97,30 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
                     "# B\n### Usage\n\nClose",
                     {"markdown_header_1": "B", "markdown_header_3": "Usage"},
                 ),
+                ("# Empty", {"markdown_header_1": "Empty"}),
+            ],
+        )
+
+        await self._check(
+            "# Intro\nBody\n\n# Companies\n## Amazon\n\n"
+            "## Google\nSearch.\n\n# Microsoft\n",
+            [
+                ("# Intro\n\nBody", {"markdown_header_1": "Intro"}),
+                (
+                    "## Amazon",
+                    {
+                        "markdown_header_1": "Companies",
+                        "markdown_header_2": "Amazon",
+                    },
+                ),
+                (
+                    "# Companies\n## Google\n\nSearch.",
+                    {
+                        "markdown_header_1": "Companies",
+                        "markdown_header_2": "Google",
+                    },
+                ),
+                ("# Microsoft", {"markdown_header_1": "Microsoft"}),
             ],
         )
 
@@ -311,6 +335,21 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
             "###### A\nbody",
             [("###### A\n\nbody", {"markdown_header_6": "A"})],
             max_header_level=6,
+        )
+
+        await self._check(
+            "# Intro\nBody\n\nAmazon\n------\n",
+            [
+                ("Body", {"markdown_header_1": "Intro"}),
+                (
+                    "Amazon\n------",
+                    {
+                        "markdown_header_1": "Intro",
+                        "markdown_header_2": "Amazon",
+                    },
+                ),
+            ],
+            include_headers=False,
         )
 
     async def test_body_overlap_and_prefix_budget(self) -> None:
