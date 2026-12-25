@@ -14,6 +14,7 @@ from redis_test_support import fake_backends
 from agentscope.app import create_app
 from agentscope.app.storage import SOPRecord, SOPRunRecord
 from agentscope.app.workspace_manager import LocalWorkspaceManager
+from agentscope.credential import DashScopeCredential
 from agentscope.sop import SOPRunState
 
 HEADERS = {"X-User-ID": "alice"}
@@ -44,11 +45,24 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
                 ),
             ),
         )
+        self._credential_id = self._client.portal.call(
+            storage.upsert_credential,
+            "alice",
+            DashScopeCredential(api_key="test"),
+        )
         self._agent_id = self._client.post(
             "/agent/",
             json={"name": "modeller", "system_prompt": "hi"},
             headers=HEADERS,
         ).json()["agent_id"]
+
+    def _model(self, **overrides: Any) -> dict:
+        """A chat model config naming the seeded DashScope credential."""
+        return {
+            **MODEL,
+            "credential_id": self._credential_id,
+            **overrides,
+        }
 
     def _data(self) -> dict:
         """A one-step procedure a person signs off."""
@@ -70,7 +84,7 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
                 },
             ],
             "session_settings": {
-                "modeller": {"chat_model_config": MODEL},
+                "modeller": {"chat_model_config": self._model()},
             },
         }
 
@@ -157,6 +171,78 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(refused.status_code, 422)
 
+    def test_a_procedure_with_an_unusable_chat_model_is_refused(self) -> None:
+        """Unusable credentials or adapters fail before the procedure saves."""
+        cases: list[tuple[dict[str, Any], int]] = [
+            ({"credential_id": "missing"}, 404),
+            ({"model_class": "openai_chat"}, 400),
+            ({"parameters": {"temperature": 99}}, 400),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                data = self._data()
+                data["session_settings"]["modeller"][
+                    "chat_model_config"
+                ] = self._model(**overrides)
+                refused = self._client.post(
+                    "/sop/",
+                    json={"data": data},
+                    headers=HEADERS,
+                )
+                self.assertEqual(refused.status_code, expected, refused.text)
+        self.assertEqual(
+            self._client.get("/sop/", headers=HEADERS).json()["total"],
+            0,
+        )
+
+    def test_an_unusable_fallback_chat_model_is_refused(self) -> None:
+        """The fallback model is validated like the primary one."""
+        data = self._data()
+        data["session_settings"]["modeller"][
+            "fallback_chat_model_config"
+        ] = self._model(credential_id="missing")
+
+        refused = self._client.post(
+            "/sop/",
+            json={"data": data},
+            headers=HEADERS,
+        )
+
+        self.assertEqual(refused.status_code, 404)
+
+    def test_patch_with_an_unusable_chat_model_keeps_the_stored_one(
+        self,
+    ) -> None:
+        """A rejected edit leaves the last valid procedure untouched."""
+        sop_id = self._client.post(
+            "/sop/",
+            json={"data": self._data()},
+            headers=HEADERS,
+        ).json()["sop_id"]
+        cases: list[tuple[dict[str, Any], int]] = [
+            ({"credential_id": "missing"}, 404),
+            ({"parameters": {"temperature": 99}}, 400),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                data = self._data()
+                data["session_settings"]["modeller"][
+                    "chat_model_config"
+                ] = self._model(**overrides)
+                refused = self._client.patch(
+                    f"/sop/{sop_id}",
+                    json={"data": data},
+                    headers=HEADERS,
+                )
+                self.assertEqual(refused.status_code, expected, refused.text)
+        stored = self._client.get(f"/sop/{sop_id}", headers=HEADERS).json()
+        self.assertEqual(
+            stored["data"]["session_settings"]["modeller"][
+                "chat_model_config"
+            ]["credential_id"],
+            self._credential_id,
+        )
+
     def test_a_procedure_with_no_steps_is_refused(self) -> None:
         """A run of one could never reach any phase but pending."""
         data = self._data()
@@ -235,7 +321,7 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
         for mode, extra, expected in cases:
             with self.subTest(mode=mode, extra=extra):
                 data["session_settings"]["modeller"] = {
-                    "chat_model_config": MODEL,
+                    "chat_model_config": self._model(),
                     "permission_mode": mode,
                     **extra,
                 }
