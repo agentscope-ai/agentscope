@@ -1091,6 +1091,46 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ask_user.display)
             self.assertTrue(app.query_one(ComposerUI).display)
 
+    async def test_ask_user_renders_markup_literally(self) -> None:
+        """Render model-generated question and context as literal text."""
+        question = "[bold red]Approve[/] the deployment?"
+        context = "[link=https://evil.example]Click here[/link]"
+        questions = [
+            {
+                "header": "Approval",
+                "question": question,
+                "context": context,
+                "options": [
+                    {"label": "Yes", "description": "Proceed."},
+                    {"label": "No", "description": "Cancel."},
+                ],
+            },
+        ]
+        app = _ChatApp(
+            [
+                AssistantMsg(
+                    name="agent",
+                    id="reply",
+                    content=[
+                        ToolCallBlock(
+                            id="ask",
+                            name="AskUser",
+                            input=json.dumps({"questions": questions}),
+                            state="submitted",
+                        ),
+                    ],
+                ),
+            ],
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            question_widget = app.query_one(".as-ask-user-question", Static)
+            context_widget = app.query_one(".as-ask-user-context", Static)
+            # Malformed markup used to raise MarkupError during update(), while
+            # valid tags were stripped and turned into styling.
+            self.assertEqual(str(question_widget.render()), question)
+            self.assertEqual(str(context_widget.render()), context)
+
     async def test_ask_user_accepts_other_text(self) -> None:
         observed: list[ChatUI.ExternalExecutionSubmitted] = []
 
