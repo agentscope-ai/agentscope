@@ -31,6 +31,10 @@ import anyio
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
+from ._compression import (
+    _append_truncation_notice,
+    _should_stop_compression,
+)
 from ._tool_dispatch import (
     check_dispatch_inputs,
     dispatch_stream,
@@ -108,7 +112,6 @@ from ..exception import (
     ModelGenerationError,
 )
 from ..exception._classification import _classify_error
-from ..exception._model import _IncompleteStructuredOutputError
 from ..model import (
     ChatResponse,
     ChatUsage,
@@ -162,18 +165,6 @@ if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
 else:
     MiddlewareBase = Any
-
-
-def _should_stop_compression(error: Exception) -> bool:
-    """Protect history when a summary request cannot be replayed."""
-    if isinstance(error, ContentBlockedError):
-        return not error.can_recover
-    if isinstance(error, _IncompleteStructuredOutputError):
-        return True
-    return (
-        isinstance(error, ModelGenerationError)
-        and not error.can_retry_and_fallback
-    )
 
 
 class Agent:
@@ -2349,7 +2340,12 @@ class Agent:
         if event is None or last_msg is None:
             return
 
+        round_counted = False
         if isinstance(event, UserConfirmResultEvent):
+            # Apply every decision before emitting any event: a consumer may
+            # stop at the first denied result, and later confirmations must
+            # still be committed to the context and tool call states.
+            denied_results: list[tuple[ToolCallBlock, str]] = []
             for tool_call, confirmation in event.matching_results(last_msg):
                 if confirmation.confirmed:
                     approval = self.state.reply_context.approval_for(
@@ -2385,21 +2381,49 @@ class Agent:
                     tool_call.input = confirmation.tool_call.input
 
                 else:
+                    message = (
+                        "<system-reminder>The execution of tool "
+                        f'"{tool_call.name}" is denied by user!'
+                        "</system-reminder>"
+                    )
+                    self._save_to_context(
+                        [
+                            ToolResultBlock(
+                                id=tool_call.id,
+                                name=tool_call.name,
+                                output=message,
+                                state=ToolResultState.DENIED,
+                            ),
+                        ],
+                    )
                     self._update_tool_call_state(
                         tool_call.id,
                         ToolCallState.FINISHED,
                     )
-                    # Record the denied result.
-                    async for evt in self._handle_error_tool_call(
-                        tool_call,
-                        message=(
-                            "<system-reminder>The execution of tool "
-                            f'"{tool_call.name}" is denied by user!'
-                            "</system-reminder>"
-                        ),
-                        state=ToolResultState.DENIED,
-                    ):
-                        yield evt
+                    denied_results.append((tool_call, message))
+
+            # Count the round before any event too: closing the stream at a
+            # denied result must not lose the iteration accounting.
+            if not self.state.get_unfinished_tool_calls(self.name):
+                self.state.cur_iter += 1
+                round_counted = True
+
+            for tool_call, message in denied_results:
+                yield ToolResultStartEvent(
+                    reply_id=self.state.reply_id,
+                    tool_call_id=tool_call.id,
+                    tool_call_name=tool_call.name,
+                )
+                async for evt in self._convert_tool_chunk_to_event(
+                    tool_call.id,
+                    [TextBlock(text=message)],
+                ):
+                    yield evt
+                yield ToolResultEndEvent(
+                    reply_id=self.state.reply_id,
+                    tool_call_id=tool_call.id,
+                    state=ToolResultState.DENIED,
+                )
 
         elif isinstance(event, ExternalExecutionResultEvent):
             receipt = self._prepared_receipt
@@ -2463,6 +2487,8 @@ class Agent:
             yield evt
 
         # Count the round if this event completed its last tool call.
+        if round_counted:
+            return
         if not self.state.get_unfinished_tool_calls(self.name):
             self.state.cur_iter += 1
 
@@ -3839,37 +3865,13 @@ class Agent:
             if reserved is None:
                 reserved = result.model_copy(update={"output": []})
             reserved.state = ToolResultState.RUNNING
-            self._append_truncation_notice(reserved, None)
+            _append_truncation_notice(reserved, None)
             self._save_to_context([reserved])
             raise
 
         if remainder is not None:
-            self._append_truncation_notice(reserved, path)
+            _append_truncation_notice(reserved, path)
         self._save_to_context([reserved])
-
-    @staticmethod
-    def _append_truncation_notice(
-        result: ToolResultBlock,
-        path: str | None,
-    ) -> None:
-        """Point to the omitted output only after a successful offload."""
-        location = (
-            f" You can refer to the file in '{path}' "
-            "for the truncated content if needed."
-            if path
-            else ""
-        )
-        notice = (
-            "\n<<<TRUNCATED>>>\n<system-reminder>The remaining content "
-            f"has been omitted for limited context.{location}"
-            "</system-reminder>"
-        )
-        if isinstance(result.output, str):
-            result.output += notice
-        elif result.output and isinstance(result.output[-1], TextBlock):
-            result.output[-1].text += notice
-        else:
-            result.output.append(TextBlock(text=notice))
 
     async def _split_tool_result_for_compression(
         self,
