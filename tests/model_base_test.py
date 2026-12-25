@@ -44,6 +44,11 @@ from agentscope.tts import TTSModelBase
 class ModelParametersTest(TestCase):
     """Check the parameter policy shared by model adapters."""
 
+    def test_negative_max_retries(self) -> None:
+        """Reject negative retry counts."""
+        with self.assertRaisesRegex(ValueError, "max_retries"):
+            MockModel(max_retries=-1)
+
     def test_unknown_parameter_rejected(self) -> None:
         """Report the misspelled field when constructing parameters."""
         for cls in (
