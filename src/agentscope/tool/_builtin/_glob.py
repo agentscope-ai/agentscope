@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 import sys
 from typing import TYPE_CHECKING, Any, List
 
@@ -366,7 +367,7 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
             if effective_limit
             else matches[offset:]
         )
-        output = "\n".join(limited)
+        output = re.sub("[\\ud800-\\udfff]", "\ufffd", "\n".join(limited))
         if effective_limit and len(matches) - offset > effective_limit:
             output += (
                 f"\n\n[Showing results with pagination = "

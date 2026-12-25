@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Glob tool test case."""
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -115,6 +116,38 @@ class GlobToolTest(IsolatedAsyncioTestCase):
                         "metadata": {},
                     },
                 )
+
+    async def test_non_utf8_names_are_replaced(self) -> None:
+        """File names that are not valid UTF-8 must stay serialisable."""
+        backend = LocalBackend()
+        backend.is_dir = AsyncMock(return_value=True)
+        names = ["/data/\ud800caf\udce9.txt", "/data/caf\u00e9.txt"]
+        backend.exec_shell = AsyncMock(
+            return_value=ExecResult(0, json.dumps(names).encode(), b""),
+        )
+        chunk = await Glob(backend=backend)(pattern="*.txt", path="/data")
+        dumped = chunk.model_dump_json(
+            exclude={
+                "id": True,
+                "content": {"__all__": {"id", "created_at"}},
+            },
+        )
+        self.assertEqual(
+            json.loads(dumped),
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "/data/\ufffdcaf\ufffd.txt\n"
+                        "/data/caf\u00e9.txt",
+                        "finished_at": None,
+                    },
+                ],
+                "state": "running",
+                "is_last": True,
+                "metadata": {},
+            },
+        )
 
     async def test_simple_pattern(self) -> None:
         """Test simple glob pattern."""
