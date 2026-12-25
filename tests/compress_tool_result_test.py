@@ -173,6 +173,25 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
         self.assertEqual(reserved, tool_result)
         self.assertIsNone(offload)
 
+    async def test_failed_offload_keeps_truncated_result(self) -> None:
+        """A failed save costs the path, not the result."""
+        self.agent.offloader = AsyncMock()
+        self.agent.offloader.offload_tool_result.side_effect = RuntimeError
+
+        result = await self.agent.truncate_tool_result(
+            ToolResultBlock(
+                id="test_offload",
+                name="test_tool",
+                output=[TextBlock(text="A" * 1000)],
+            ),
+        )
+
+        self.assertEqual(
+            result.output[0].text,
+            "A" * 400 + "\n<<<TRUNCATED>>>\n<system-reminder>The remaining "
+            "content has been omitted for limited context.</system-reminder>",
+        )
+
     async def test_equal_to_limit(self) -> None:
         """Test when tool result is exactly at the token limit."""
         tool_result = ToolResultBlock(

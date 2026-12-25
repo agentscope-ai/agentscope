@@ -4,6 +4,7 @@
 import asyncio
 import gc
 import json
+import tempfile
 import weakref
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -14,7 +15,7 @@ from pydantic import BaseModel
 
 from utils import AnyString, MockModel
 
-from agentscope.agent import Agent
+from agentscope.agent import Agent, ContextConfig
 from agentscope.app.message_bus import (
     InMemoryMessageBus,
     MessageBus,
@@ -39,6 +40,7 @@ from agentscope.permission import (
     PermissionBehavior,
 )
 from agentscope.tool import ToolBase, ToolChunk, Toolkit, ToolResponse
+from agentscope.workspace import LocalWorkspace
 
 
 class _SlowToolParams(BaseModel):
@@ -679,17 +681,22 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         self.assertEqual(payload["agent_id"], "a")
 
     async def test_deleted_session_discards_background_result(self) -> None:
-        """A completion after deletion never writes an inbox or wakeup."""
+        """A completion after deletion writes no inbox, wakeup or file."""
         agent, middleware = self._make_agent(
             Toolkit(tools=[SlowTool()]),
             timeout_secs=0.01,
         )
+        agent.context_config = ContextConfig(tool_result_limit=0)
+        agent.offloader = AsyncMock()
         finish = asyncio.Event()
         delivery_attempted = asyncio.Event()
 
         async def handler(**_kwargs: Any) -> AsyncGenerator:
             await finish.wait()
-            yield ToolResponse(id="call_deleted", content=[])
+            yield ToolResponse(
+                id="call_deleted",
+                content=[TextBlock(text="oversized")],
+            )
 
         async def get_session(*_args: str) -> None:
             delivery_attempted.set()
@@ -717,11 +724,53 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         finish.set()
         await asyncio.wait_for(delivery_attempted.wait(), 2)
         middleware._message_bus.queue_push.assert_not_awaited()
+        agent.offloader.offload_tool_result.assert_not_awaited()
         middleware._storage.get_session.assert_awaited_once_with(
             "u",
             "a",
             agent.state.session_id,
         )
+
+    async def test_oversized_background_result_is_truncated(self) -> None:
+        """The inbox gets the head of the result and the path of the rest."""
+        output = "".join(f"record-{i:04d}\n" for i in range(500))
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[SlowTool()]),
+            timeout_secs=0.01,
+        )
+        agent.context_config = ContextConfig(tool_result_limit=100)
+        delivered = asyncio.Event()
+        bus = middleware._message_bus
+        bus.publish.side_effect = lambda *_args, **_kwargs: delivered.set()
+
+        async def handler(**_kwargs: Any) -> AsyncGenerator:
+            await asyncio.sleep(0.05)
+            yield ToolResponse(id="call_big", content=[TextBlock(text=output)])
+
+        with tempfile.TemporaryDirectory() as workdir:
+            async with LocalWorkspace(workdir=workdir) as workspace:
+                agent.offloader = workspace
+                call = ToolCallBlock(id="call_big", name="slow_tool", input="")
+                async for _ in middleware.on_acting(
+                    agent,
+                    {"tool_call": call},
+                    handler,
+                ):
+                    pass
+                await asyncio.wait_for(delivered.wait(), timeout=5)
+                [text] = [
+                    push.args[1]["hint"][0]["text"]
+                    for push in bus.queue_push.call_args_list
+                    if push.args[0]
+                    == MessageBusKeys.inbox(agent.state.session_id)
+                ]
+                head, reminder = text.split("\n<<<TRUNCATED>>>\n")
+                path = reminder.split("file in '")[1].split("'")[0]
+                rest = await workspace.get_backend().read_file(path)
+
+        kept = head.split("Result:\n\n")[1]
+        self.assertLessEqual(len(kept), 100 * 4)
+        self.assertEqual(kept + rest.decode("utf-8"), output)
 
     async def test_background_failures_retain_error_status(self) -> None:
         """Error responses and raised exceptions both retain failed state."""

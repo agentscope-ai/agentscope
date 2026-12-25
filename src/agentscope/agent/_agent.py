@@ -3816,6 +3816,49 @@ class Agent:
             reserved_file_paths=reserved_paths,
         )
 
+    async def truncate_tool_result(
+        self,
+        tool_result: ToolResultBlock,
+    ) -> ToolResultBlock:
+        """Fit a tool result delivered outside a reply within
+        ``ContextConfig.tool_result_limit``.
+
+        The part that exceeds the limit is saved with the offloader (if any)
+        and replaced by a notice. No reply is waiting to report a failed
+        save, so the notice then has no path and the result is still returned.
+
+        Args:
+            tool_result (`ToolResultBlock`):
+                The tool result block.
+
+        Returns:
+            `ToolResultBlock`:
+                The given block if it is within the limit, otherwise a
+                truncated copy that ends with the notice.
+        """
+        reserved, omitted = await self._split_tool_result_for_compression(
+            tool_result,
+        )
+        if omitted is None:
+            return reserved
+
+        path = None
+        if self.offloader:
+            try:
+                path = await self.offloader.offload_tool_result(
+                    self.state.session_id,
+                    omitted,
+                )
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "Failed to save the omitted output of tool '%s'",
+                    tool_result.name,
+                    exc_info=True,
+                )
+
+        self._append_truncation_notice(reserved, path)
+        return reserved
+
     async def _save_tool_result(self, result: ToolResultBlock) -> None:
         """Save the bounded output before the reply adds failure notices."""
         reserved = None

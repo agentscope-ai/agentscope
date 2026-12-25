@@ -27,7 +27,14 @@ import json
 import time
 from contextlib import AsyncExitStack, aclosing, nullcontext
 from copy import deepcopy
-from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    TYPE_CHECKING,
+    cast,
+)
 
 from .._manager import BackgroundTaskManager
 from ...middleware import MiddlewareBase
@@ -36,6 +43,7 @@ from ...message import (
     DataBlock,
     HintBlock,
     TextBlock,
+    ToolResultBlock,
     ToolResultState,
 )
 from ...agent import Agent
@@ -241,8 +249,16 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         self._storage = storage
         self._session_generation = session_generation
 
-    async def _deliver_result(self, session_id: str, hint: HintBlock) -> None:
-        """Serialize the session check and inbox write with deletion."""
+    async def _deliver_result(
+        self,
+        session_id: str,
+        build_hint: Callable[[], Awaitable[HintBlock]],
+    ) -> None:
+        """Serialize the session check and inbox write with deletion.
+
+        Building the hint may save a file that only the session's deletion
+        cleans up, so it waits for the check.
+        """
         async with (
             self._message_bus.acquire_lock(
                 MessageBusKeys.session_config_lock(session_id),
@@ -261,6 +277,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                     and session.generation != self._session_generation
                 ):
                     return
+            hint = await build_hint()
             await deliver_to_inbox(
                 self._message_bus,
                 user_id=self._user_id,
@@ -481,22 +498,33 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 ensure_ascii=False,
             )
 
-            if response is None or len(response.content) == 0:
-                hint = HintBlock(
-                    hint=(
-                        f"<system-notification>"
-                        f"Tool '{tool_name}' running in background "
-                        f"(id={notification_id}) has {outcome} with no output."
-                        f"</system-notification>"
-                    ),
-                    source=hint_source,
-                )
+            async def _build_hint() -> HintBlock:
+                """Describe the outcome with the result within the limit."""
+                if response is None or len(response.content) == 0:
+                    return HintBlock(
+                        hint=(
+                            f"<system-notification>"
+                            f"Tool '{tool_name}' running in background "
+                            f"(id={notification_id}) has {outcome} "
+                            f"with no output."
+                            f"</system-notification>"
+                        ),
+                        source=hint_source,
+                    )
 
-            else:
-                # Preserve all content blocks (text + multimodal) from
-                # the tool response so nothing is lost.
-                content_blocks: list[TextBlock | DataBlock] = deepcopy(
-                    response.content,
+                result = await agent.truncate_tool_result(
+                    ToolResultBlock(
+                        id=tool_call_id,
+                        name=tool_name,
+                        output=response.content,
+                        state=response.state,
+                        metadata=response.metadata,
+                    ),
+                )
+                # A list stays a list when it is truncated.
+                content_blocks = cast(
+                    list[TextBlock | DataBlock],
+                    deepcopy(result.output),
                 )
 
                 prefix = (
@@ -521,7 +549,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                         TextBlock(text=suffix),
                     )
 
-                hint = HintBlock(
+                return HintBlock(
                     hint=content_blocks,
                     source=hint_source,
                 )
@@ -532,7 +560,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 outcome,
                 session_id,
             )
-            await self._deliver_result(session_id, hint)
+            await self._deliver_result(session_id, _build_hint)
 
         try:
             task_id = await self._bg_manager.register_task(
