@@ -575,13 +575,7 @@ class MCPTool(ToolBase):
         self.stream_progress = stream_progress
         self._check_enabled = check_enabled
 
-        # LLM providers enforce ^[a-zA-Z0-9_-]{1,64}$ on tool names.
-        # mcp_name is validated in MCPClient.model_post_init;
-        # tool.name comes from the MCP server and may contain dots,
-        # colons, etc., or push the composed name over the limit.
-        # build_mcp_tool_name aliases those names without merging
-        # distinct tools; self._tool.name retains the original for
-        # server-side calls.
+        # Use the alias for the model and the original name for MCP calls.
         self.name = build_mcp_tool_name(mcp_name, tool.name)
         legacy_name = legacy_mcp_tool_name(mcp_name, tool.name)
         if legacy_name != self.name:

@@ -30,6 +30,7 @@ from agentscope.app.hub import (
 )
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient
+from agentscope.mcp._utils import build_mcp_tool_name
 from agentscope.workspace import LocalWorkspace
 from agentscope.workspace._gateway_client import GatewayCatalogUnavailableError
 
@@ -1252,9 +1253,9 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         "tool_catalog_available": True,
                         "tools": [
                             {
-                                "name": (
-                                    "mcp__browser-go-to--page--secti-"
-                                    "41ea219c82f76c4b396f9e3777c0c787"
+                                "name": build_mcp_tool_name(
+                                    "browser",
+                                    raw.name,
                                 ),
                                 "raw_name": raw.name,
                                 "description": "",
