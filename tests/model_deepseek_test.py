@@ -8,6 +8,7 @@ Tests cover both non-streaming and streaming modes, verifying that:
   1 final ChatResponse (is_last=True) with the full accumulated content.
 """
 
+from types import MappingProxyType
 from typing import Any, Literal
 import unittest
 from unittest import IsolatedAsyncioTestCase
@@ -1051,3 +1052,169 @@ class TestDeepSeekFormatTools(unittest.TestCase):
         fmt_tools, fmt_choice = self.model._format_tools(_FT_TOOLS, None)
         self.assertEqual(fmt_tools, _FT_TOOLS)
         self.assertIsNone(fmt_choice)
+
+
+class TestDeepSeekPerCallStreamOptions(IsolatedAsyncioTestCase):
+    """Tests for per-call stream overrides and stream_options handling."""
+
+    async def test_per_call_stream_disables_default_streaming(self) -> None:
+        """Per-call stream=False/None parses completion and omits options."""
+        for override in (False, None):
+            with self.subTest(stream=override):
+                model = _make_model(stream=True)
+                mock_create = AsyncMock(
+                    return_value=_mock_completion(text="hi"),
+                )
+                model.client = MagicMock()
+                model.client.chat.completions.create = mock_create
+
+                resp = await model(
+                    [UserMsg("user", "hi")],
+                    stream=override,
+                )
+
+                self.assertTrue(resp.is_last)
+                self.assertEqual(resp.content[0].text, "hi")
+                sent = mock_create.call_args.kwargs
+                self.assertIs(sent["stream"], override)
+                self.assertNotIn("stream_options", sent)
+
+    async def test_per_call_stream_enables_streaming_and_defaults_options(
+        self,
+    ) -> None:
+        """Per-call stream=True uses stream parsing and defaults usage."""
+        model = _make_model(stream=False)
+        mock_create = AsyncMock(
+            return_value=_MockAsyncStream(
+                [_make_stream_chunk(delta_text="hi", finish_reason="stop")],
+            ),
+        )
+        model.client = MagicMock()
+        model.client.chat.completions.create = mock_create
+
+        resp = await model([UserMsg("user", "hi")], stream=True)
+        chunks = [chunk async for chunk in resp]
+
+        self.assertTrue(chunks[-1].is_last)
+        self.assertEqual(chunks[-1].content[0].text, "hi")
+        sent = mock_create.call_args.kwargs
+        self.assertIs(sent["stream"], True)
+        self.assertEqual(sent["stream_options"], {"include_usage": True})
+
+    async def test_stream_options_merged_and_preserved(self) -> None:
+        """Caller stream_options are merged, not overwritten or mutated."""
+        sentinel = object()
+        cases: list[tuple[Any, Any]] = [
+            ({"include_usage": False}, {"include_usage": False}),
+            (
+                {"include_usage": False, "custom": True},
+                {"include_usage": False, "custom": True},
+            ),
+            ({"custom": True}, {"include_usage": True, "custom": True}),
+            ({"include_usage": None}, {"include_usage": None}),
+            ({}, {"include_usage": True}),
+            (
+                MappingProxyType({"custom": 1}),
+                {"include_usage": True, "custom": 1},
+            ),
+            (None, None),
+            (sentinel, sentinel),
+        ]
+        for options, expected in cases:
+            with self.subTest(options=options):
+                model = _make_model(stream=True)
+                mock_create = AsyncMock(
+                    return_value=_MockAsyncStream(
+                        [
+                            _make_stream_chunk(
+                                delta_text="hi",
+                                finish_reason="stop",
+                            ),
+                        ],
+                    ),
+                )
+                model.client = MagicMock()
+                model.client.chat.completions.create = mock_create
+                original = dict(options) if isinstance(options, dict) else None
+
+                resp = await model(
+                    [UserMsg("user", "hi")],
+                    stream_options=options,
+                )
+                chunks = [chunk async for chunk in resp]
+
+                self.assertTrue(chunks[-1].is_last)
+                sent = mock_create.call_args.kwargs
+                self.assertEqual(sent["stream_options"], expected)
+                if options is sentinel:
+                    self.assertIs(sent["stream_options"], sentinel)
+                elif isinstance(options, dict):
+                    self.assertEqual(options, original)
+                    self.assertIsNot(sent["stream_options"], options)
+
+    async def test_per_call_stream_disabled_preserves_stream_options(
+        self,
+    ) -> None:
+        """Disabled per-call stream leaves caller stream_options intact."""
+        for override in (False, None):
+            for options in ({"custom": 1}, {"include_usage": False}, None):
+                with self.subTest(stream=override, options=options):
+                    model = _make_model(stream=True)
+                    mock_create = AsyncMock(
+                        return_value=_mock_completion(text="hi"),
+                    )
+                    model.client = MagicMock()
+                    model.client.chat.completions.create = mock_create
+                    original = (
+                        dict(options) if isinstance(options, dict) else None
+                    )
+
+                    resp = await model(
+                        [UserMsg("user", "hi")],
+                        stream=override,
+                        stream_options=options,
+                    )
+
+                    self.assertTrue(resp.is_last)
+                    self.assertEqual(resp.content[0].text, "hi")
+                    sent = mock_create.call_args.kwargs
+                    self.assertIs(sent["stream"], override)
+                    self.assertIs(sent["stream_options"], options)
+                    if isinstance(options, dict):
+                        self.assertEqual(options, original)
+
+    async def test_per_call_stream_true_preserves_stream_options(self) -> None:
+        """Per-call stream=True preserves caller stream_options and None."""
+        for options, expected in (
+            (
+                {"include_usage": False, "custom": "x"},
+                {"include_usage": False, "custom": "x"},
+            ),
+            (None, None),
+        ):
+            with self.subTest(options=options):
+                model = _make_model(stream=False)
+                mock_create = AsyncMock(
+                    return_value=_MockAsyncStream(
+                        [
+                            _make_stream_chunk(
+                                delta_text="hi",
+                                finish_reason="stop",
+                            ),
+                        ],
+                    ),
+                )
+                model.client = MagicMock()
+                model.client.chat.completions.create = mock_create
+
+                resp = await model(
+                    [UserMsg("user", "hi")],
+                    stream=True,
+                    stream_options=options,
+                )
+                chunks = [chunk async for chunk in resp]
+
+                self.assertTrue(chunks[-1].is_last)
+                sent = mock_create.call_args.kwargs
+                self.assertIs(sent["stream"], True)
+                self.assertEqual(sent["stream_options"], expected)
