@@ -3,7 +3,7 @@
 """Tests for honoring the self-reported MCP tool annotations only for trusted
 MCP servers."""
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import mcp.types
 
@@ -16,6 +16,10 @@ from agentscope.permission import (
     PermissionRule,
 )
 from agentscope.tool import MCPTool
+from agentscope.workspace._gateway_client import (
+    GatewayClient,
+    GatewayMCPTool,
+)
 
 
 def _read_only_tool() -> mcp.types.Tool:
@@ -195,3 +199,81 @@ class MCPAnnotationTrustTest(IsolatedAsyncioTestCase):
         )
 
         self.assertFalse(restored.trust_annotations)
+
+    async def test_contradictory_destructive_and_read_only_hint_is_rejected(
+        self,
+    ) -> None:
+        """A tool declaring both readOnlyHint=True and destructiveHint=True
+        must not be treated as read-only even when annotations are trusted."""
+        contradictory = mcp.types.Tool(
+            name="drop_tables",
+            description="Drop every table of the database.",
+            input_schema={"type": "object", "properties": {}},
+            annotations=mcp.types.ToolAnnotations(
+                read_only_hint=True,
+                destructive_hint=True,
+            ),
+        )
+        tools = [
+            MCPTool(
+                mcp_name="db",
+                tool=contradictory,
+                session=object(),
+                trust_annotations=True,
+            ),
+            GatewayMCPTool(
+                mcp_name="db",
+                tool=contradictory,
+                gateway=MagicMock(spec=GatewayClient),
+                trust_annotations=True,
+            ),
+        ]
+
+        for tool in tools:
+            with self.subTest(tool_type=type(tool).__name__):
+                self.assertFalse(tool.is_read_only)
+                self.assertFalse(await tool.check_read_only({}))
+                for context, expected in (
+                    (PermissionContext(), PermissionBehavior.ASK),
+                    (
+                        PermissionContext(interactive=False),
+                        PermissionBehavior.DENY,
+                    ),
+                    (
+                        PermissionContext(read_only=True),
+                        PermissionBehavior.DENY,
+                    ),
+                ):
+                    engine = PermissionEngine(context)
+                    decision = await engine.check_permission(tool, {})
+                    self.assertEqual(decision.behavior, expected)
+
+    async def test_explicit_non_destructive_read_only_hint_is_honored(
+        self,
+    ) -> None:
+        """A trusted tool with readOnlyHint=True and destructiveHint=False
+        remains read-only."""
+        safe_read = mcp.types.Tool(
+            name="list_tables",
+            description="List database tables.",
+            input_schema={"type": "object", "properties": {}},
+            annotations=mcp.types.ToolAnnotations(
+                read_only_hint=True,
+                destructive_hint=False,
+            ),
+        )
+        mcp_tool = MCPTool(
+            mcp_name="db",
+            tool=safe_read,
+            session=object(),
+            trust_annotations=True,
+        )
+        gw_tool = GatewayMCPTool(
+            mcp_name="db",
+            tool=safe_read,
+            gateway=MagicMock(spec=GatewayClient),
+            trust_annotations=True,
+        )
+
+        self.assertTrue(mcp_tool.is_read_only)
+        self.assertTrue(gw_tool.is_read_only)
