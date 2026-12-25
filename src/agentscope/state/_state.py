@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     Field,
     PrivateAttr,
+    TypeAdapter,
     field_serializer,
     model_validator,
 )
@@ -289,8 +290,38 @@ class ReplyContext(BaseModel):
         self,
         value: Type[BaseModel] | dict | None,
     ) -> dict | None:
-        """Serialize a schema class into its JSON schema dict."""
-        return value.model_json_schema() if isinstance(value, type) else value
+        """Serialize a schema class into its JSON schema dict.
+
+        ``model_json_schema()`` omits ``default`` for fields declared
+        with ``default_factory``, so fill those defaults in here;
+        otherwise they vanish from the structured output once the
+        state is reloaded and only the schema dict remains. Factories
+        that need the validated data cannot run yet and are skipped.
+        """
+        if not isinstance(value, type):
+            return value
+        schema = value.model_json_schema()
+        properties = schema.get("properties", {})
+        for name, field in value.model_fields.items():
+            if (
+                field.default_factory is None
+                or field.default_factory_takes_validated_data
+                or field.exclude
+            ):
+                continue
+            prop = properties.get(field.alias or name)
+            if prop is None or "default" in prop:
+                continue
+            try:
+                prop["default"] = TypeAdapter(
+                    field.annotation,
+                ).dump_python(field.default_factory(), mode="json")
+            except Exception:  # pylint: disable=broad-exception-caught
+                # A factory that cannot run standalone, or whose value
+                # is not JSON-serializable, keeps the old behaviour
+                # instead of breaking state serialization.
+                continue
+        return schema
 
     structured_output: dict | None = None
     """The structured output generated within this reply."""
