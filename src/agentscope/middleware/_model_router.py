@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Route each reply to a chat model chosen by a classifier."""
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import AsyncGenerator, Callable, Sequence, TYPE_CHECKING
@@ -106,19 +107,30 @@ class ModelRouterMiddleware(MiddlewareBase):
                 ExternalExecutionResultEvent,
             ),
         )
-        routed = agent.state.middle_context.get(key, {})
-        agent.model = self._models.get(
-            None if new_reply else routed.get(agent.state.reply_id),
-            original_model,
-        )
+        if not new_reply:
+            routed = agent.state.middle_context.get(key, {})
+            name = routed.get(agent.state.reply_id)
+        elif agent.state.has_awaiting_tool_calls(agent.name):
+            # The agent won't start a new reply while one is parked.
+            name = None
+        else:
+            # Route before the agent takes in the input: it replaces the media
+            # that its current model doesn't support with a text placeholder,
+            # so the selected model has to be in place by then.
+            try:
+                name = await self._route(
+                    self._latest_user_text(input_kwargs["inputs"]),
+                )
+            except asyncio.CancelledError:
+                # Keep the input for the next reply, as the agent does when
+                # it's interrupted after taking the input in.
+                await agent.observe(input_kwargs["inputs"])
+                raise
+        agent.model = self._models.get(name, original_model)
         try:
             async for event in next_handler(**input_kwargs):
                 if isinstance(event, ReplyStartEvent):
-                    name = await self._route(
-                        self._latest_user_text(input_kwargs["inputs"]),
-                    )
                     agent.state.middle_context[key] = {event.reply_id: name}
-                    agent.model = self._models.get(name, original_model)
                 yield event
         finally:
             agent.model = original_model
