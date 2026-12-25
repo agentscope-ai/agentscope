@@ -86,6 +86,14 @@ class GeminiCardsTest(unittest.TestCase):
 class GeminiSetupTest(unittest.TestCase):
     """The setup message sent on connect."""
 
+    def test_setup_timeout_parameter(self) -> None:
+        """Setup waits default to 15 seconds and require a positive limit."""
+        defaults = GeminiRealtimeModel.Parameters()
+        self.assertEqual(defaults.setup_timeout_s, 15.0)
+        for limit in (0, -1):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                GeminiRealtimeModel.Parameters(setup_timeout_s=limit)
+
     def test_gemini_38_setup(self) -> None:
         """The new Live model reuses the supported audio session setup."""
         expected = GeminiRealtimeModel(MODEL, CRED)._setup(
@@ -1439,6 +1447,64 @@ class GeminiDisconnectTest(IsolatedAsyncioTestCase):
                     )
                     await model.close()
                     socket.close.assert_awaited_once_with()
+
+    async def test_setup_timeout_allows_reconnect(self) -> None:
+        """A silent server times out without preventing another setup."""
+        model = GeminiRealtimeModel(
+            MODEL,
+            CRED,
+            parameters=GeminiRealtimeModel.Parameters(setup_timeout_s=0.1),
+        )
+        silent, ready = AsyncMock(), AsyncMock()
+
+        async def read() -> None:
+            """Only the second connection receives an acknowledgement."""
+            if model._ws is ready:
+                model._parse({"setupComplete": {}})
+            await asyncio.Event().wait()
+
+        with patch(
+            "websockets.connect",
+            new_callable=AsyncMock,
+            side_effect=[silent, ready],
+        ), patch.object(model, "_read", read):
+            async with asyncio.timeout(2):
+                with self.assertRaises(ModelDisconnectedError) as ctx:
+                    await model.connect("hi")
+            self.assertIsInstance(ctx.exception.__cause__, TimeoutError)
+            self.assertEqual(
+                (silent.close.await_count, model._ws, model._reader),
+                (1, None, None),
+            )
+            await model.connect("again")
+            self.assertIs(model._ws, ready)
+            await model.close()
+            ready.close.assert_awaited_once_with()
+
+    async def test_cancel_as_setup_is_acknowledged(self) -> None:
+        """An acknowledgement must not swallow concurrent cancellation."""
+        model = GeminiRealtimeModel(MODEL, CRED)
+        socket = AsyncMock()
+
+        async def acknowledge_and_cancel() -> None:
+            """Cancel before connect resumes from the acknowledgement."""
+            model._parse({"setupComplete": {}})
+            task.cancel()
+            await asyncio.Event().wait()
+
+        with patch(
+            "websockets.connect",
+            new_callable=AsyncMock,
+            return_value=socket,
+        ), patch.object(model, "_read", acknowledge_and_cancel):
+            task = asyncio.create_task(model.connect("hi"))
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(
+            (socket.close.await_count, model._ws, model._reader),
+            (1, None, None),
+        )
 
     async def test_cancel_during_setup_releases_the_socket(self) -> None:
         """A cancelled setup does not keep the socket or the reader."""

@@ -187,12 +187,9 @@ class GeminiRealtimeModel(RealtimeModelBase):
             # reconnect, ``async with`` torn down) must not keep the socket
             # and the reader alive, so release them on the way out.
             try:
-                await asyncio.wait_for(
-                    self._ready.wait(),
-                    timeout=self.parameters.setup_timeout_s,
-                )
-            except asyncio.TimeoutError as exc:
-                await self.close()
+                async with asyncio.timeout(self.parameters.setup_timeout_s):
+                    await self._ready.wait()
+            except TimeoutError as exc:
                 raise ModelDisconnectedError(
                     "Timed out waiting for Gemini session setup.",
                 ) from exc
