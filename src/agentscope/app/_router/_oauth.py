@@ -2,7 +2,7 @@
 """Dedicated session-bound ChatGPT routes. Do not echo submitted URLs."""
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .._service._oauth import OAuthService, failure
@@ -176,17 +176,19 @@ async def logout(cid: str, service: Service) -> dict:
     return {"local_signed_out": True, "revocation_confirmed": confirmed}
 
 
-@router.delete("/{cid}", status_code=204)
-async def delete(cid: str, service: Service) -> None:
+@router.delete("/{cid}")
+async def delete(cid: str, service: Service) -> dict[str, bool]:
     """Remove only disconnected records, after checking stored tokens."""
     async with service.use(cid, exclusive=True) as credential:
         try:
             info = await credential.status()
-            if not info["signed_in"]:
-                # An uncertain refresh may still hold a renewable token.
-                await credential.logout()
+            if info["signed_in"]:
+                raise failure("logout_required")
+            # An uncertain refresh may still hold a renewable token.
+            confirmed = await credential.logout()
+        except HTTPException:
+            raise
         except Exception:
             raise failure("storage_unavailable", 503) from None
-        if info["signed_in"]:
-            raise failure("logout_required")
         await service.storage.delete_credential(service.config.user_id, cid)
+    return {"deleted": True, "revocation_confirmed": confirmed}

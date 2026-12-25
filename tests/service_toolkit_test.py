@@ -188,24 +188,18 @@ class _StubTool(ToolBase):
 class TestGetToolkitBaseAssembly(IsolatedAsyncioTestCase):
     """User-owned agent (``source="user"``) gets the full set."""
 
-    async def test_user_agent_gets_all_sources(self) -> None:
-        """A user-owned agent receives workspace, planning, scheduling,
-        ToolStop, and the four leader-side team tools."""
+    async def _user_tools(
+        self,
+        workspace: _FakeWorkspace,
+        *,
+        oauth_turn: bool = False,
+    ) -> list[str]:
         agent = _make_agent(source="user")
         session = _make_session(
             user_id="u",
             agent_id=agent.id,
             with_model=True,
         )
-
-        class _WsTool(_StubTool):
-            """Stub workspace tool registered through ``_FakeWorkspace``."""
-
-            name: str = "ws-bash"
-            description: str = "stub workspace tool"
-
-        ws_tool = _WsTool()
-        workspace = _FakeWorkspace(tools=[ws_tool])
 
         toolkit = await get_toolkit(
             storage=_NoOpStorage(),  # type: ignore[arg-type]
@@ -223,12 +217,26 @@ class TestGetToolkitBaseAssembly(IsolatedAsyncioTestCase):
             user_id="u",
             agent_record=agent,
             session_record=session,
-            extra_factory=None,
+            oauth_turn=oauth_turn,
             middlewares=[],
             resource_access_service=_make_access(_NoOpStorage()),
         )
+        return _tool_names(toolkit)
 
-        names = set(_tool_names(toolkit))
+    async def test_user_agent_gets_all_sources(self) -> None:
+        """A user-owned agent receives workspace, planning, scheduling,
+        ToolStop, and the four leader-side team tools."""
+
+        class _WsTool(_StubTool):
+            """Stub workspace tool registered through ``_FakeWorkspace``."""
+
+            name: str = "ws-bash"
+            description: str = "stub workspace tool"
+
+        ws_tool = _WsTool()
+        workspace = _FakeWorkspace(tools=[ws_tool])
+
+        names = set(await self._user_tools(workspace))
         # Workspace tool present.
         self.assertIn("ws-bash", names)
         # Planning tools present.
@@ -252,6 +260,24 @@ class TestGetToolkitBaseAssembly(IsolatedAsyncioTestCase):
         # Leader-side team tools (4 of them).
         self.assertTrue(
             {"TeamCreate", "AgentCreate", "TeamSay", "TeamDelete"} <= names,
+        )
+
+    async def test_queued_oauth_uses_personal_tools(self) -> None:
+        """Keep the queued turn restricted after switching to an API key."""
+        workspace = _FakeWorkspace(tools=[_StubTool()])
+        self.assertCountEqual(
+            await self._user_tools(workspace, oauth_turn=True),
+            [
+                "stub",
+                "TaskCreate",
+                "TaskList",
+                "TaskGet",
+                "TaskUpdate",
+                "ToolStop",
+                "ScheduleList",
+                "ScheduleView",
+                "ScheduleDelete",
+            ],
         )
 
     async def test_client_external_tool_is_scoped_to_declaring_run(

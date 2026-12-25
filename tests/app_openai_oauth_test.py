@@ -396,7 +396,18 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
             ).status_code,
             409,
         )
-        self.assertEqual(self.client.delete(self.url).status_code, 204)
+        self.check_delete(confirmed=True)
+
+    def check_delete(self, *, confirmed: bool) -> None:
+        """Return the revocation outcome even after removing the record."""
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"deleted": True, "revocation_confirmed": confirmed},
+        )
+        status = self.client.get(f"{self.url}/status")
+        self.assertEqual(status.status_code, 404)
 
     def test_commit_cannot_be_cancelled(self) -> None:
         """Prevent a second submission or logout during token exchange."""
@@ -511,7 +522,25 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
                     "revocation_confirmed": False,
                 },
             )
-        self.assertEqual(self.client.delete(self.url).status_code, 204)
+        self.check_delete(confirmed=False)
+
+    async def test_delete_after_uncertain_refresh(self) -> None:
+        """A disconnected profile can still hold a renewable grant."""
+        self.setup_app()
+        self.begin()
+        await self.authorize()
+        credential = self.client.portal.call(
+            self.app.state.oauth.credential,
+            self.cid,
+        )
+        store = _storage.storage(credential.profile)
+        assert store is not None
+        with store.locked() as record:
+            record["refreshing"] = True
+            store.save(record)
+        with patch.object(_session, "discover", side_effect=ValueError):
+            self.check_delete(confirmed=False)
+        self.assertNotIn("tokens", store.read())
 
     async def test_interactive_reply(self) -> None:
         """Drive a queued user message through SSE with no title request."""

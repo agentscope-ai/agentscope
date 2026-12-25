@@ -11,7 +11,7 @@ from typing import AsyncIterator, TYPE_CHECKING
 
 from fastapi import HTTPException
 
-from .._oauth import OpenAIOAuthConfig
+from .._oauth import OAUTH, OpenAIOAuthConfig
 from ..storage import StorageBase
 from ...credential import OpenAIOAuthCredential
 from ...message import Msg
@@ -20,8 +20,6 @@ from ...credential._openai_oauth._credential import _runtime
 if TYPE_CHECKING:
     from ...credential._openai_oauth._auth import Authorization
     from ...credential._openai_oauth._session import PendingLogin
-
-OAUTH = "openai_oauth_credential"
 
 
 def failure(code: str, status: int = 409) -> HTTPException:

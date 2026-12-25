@@ -11,6 +11,9 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
+OAUTH = "openai_oauth_credential"
+
+
 @dataclass(frozen=True)
 class OpenAIOAuthConfig:
     """Require loopback or an authenticated same-origin HTTPS gateway."""

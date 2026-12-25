@@ -1969,6 +1969,7 @@ class ChatService:
                         user_id=user_id,
                         agent_record=agent_record,
                         session_record=session_record,
+                        oauth_turn=oauth_turn,
                         resource_access_service=self._access,
                         extra_factory=self._extra_agent_tools,
                         sub_agent_templates=self._sub_agent_templates,

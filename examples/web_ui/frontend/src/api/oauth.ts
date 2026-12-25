@@ -43,7 +43,12 @@ export const oauthApi = {
 			undefined,
 			silent,
 		),
-	remove: (id: string) => client.delete(root + '/' + id, undefined, silent),
+	remove: (id: string) =>
+		client.delete<{ deleted: boolean; revocation_confirmed: boolean }>(
+			root + '/' + id,
+			undefined,
+			silent,
+		),
 };
 
 export function useOAuthMode() {

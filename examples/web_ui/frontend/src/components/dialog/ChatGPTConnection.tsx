@@ -295,7 +295,9 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 							onClick={() =>
 								void run(async () => {
 									if (!window.confirm(t('oauth.confirmRemove'))) return;
-									await oauthApi.remove(id);
+									const result = await oauthApi.remove(id);
+									if (!result.revocation_confirmed)
+										toast.warning(t('oauth.unconfirmed'));
 									setId(undefined);
 									setExpected('');
 									await refresh();
