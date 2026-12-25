@@ -21,9 +21,9 @@ _SCHEMA_MAP_KEYWORDS = frozenset(
     {"properties", "patternProperties", "dependentSchemas", "dependencies"},
 )
 _NAMED_SCHEMA_MAPS = _SCHEMA_MAP_KEYWORDS | {"$defs", "definitions"}
-# These keywords hold instance data, which must be kept verbatim.
-_INSTANCE_VALUE_KEYWORDS = frozenset(
-    {"default", "const", "enum", "example", "examples"},
+# These keywords hold instance data or literal property-name maps.
+_NON_SCHEMA_VALUE_KEYWORDS = frozenset(
+    {"default", "const", "enum", "example", "examples", "dependentRequired"},
 )
 
 _BARE_VALUE = re.compile(r"[A-Za-z_][\w.-]*(?=[ \t\r\n]*[,}\]])")
@@ -392,7 +392,7 @@ def _schema_objects(node: Any) -> Iterator[dict]:
     if isinstance(node, dict):
         yield node
         for key, value in node.items():
-            if key in _INSTANCE_VALUE_KEYWORDS or key == "discriminator":
+            if key in _NON_SCHEMA_VALUE_KEYWORDS or key == "discriminator":
                 continue
             if key in _NAMED_SCHEMA_MAPS and isinstance(value, dict):
                 for sub in value.values():
@@ -465,7 +465,7 @@ def _points_into_definition_block(tokens: tuple[str, ...]) -> bool:
     for key in parts:
         if key in _SCHEMA_MAP_KEYWORDS:
             next(parts, None)
-        elif key in _INSTANCE_VALUE_KEYWORDS or key == "discriminator":
+        elif key in _NON_SCHEMA_VALUE_KEYWORDS or key == "discriminator":
             return False
         elif key in ("$defs", "definitions"):
             return True
@@ -540,7 +540,7 @@ def _flatten_json_schema(schema: dict) -> dict:
         for key, value in obj.items():
             if key in ("$ref", "$defs", "definitions"):
                 continue
-            if key in _INSTANCE_VALUE_KEYWORDS:
+            if key in _NON_SCHEMA_VALUE_KEYWORDS:
                 siblings[key] = copy.deepcopy(value)
             elif key == "discriminator" and isinstance(value, dict):
                 mapping = value.get("mapping")
