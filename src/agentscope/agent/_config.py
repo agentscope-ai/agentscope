@@ -63,10 +63,25 @@ class ContextConfig(BaseModel):
     """The ratio of the tokens to reserve in context compression, which should
     be smaller than the trigger ratio."""
 
+    context_buffer_ratio: float = Field(
+        title="Context Buffer",
+        default=0.2,
+        ge=0,
+        le=1,
+        description=(
+            "The buffer ahead of the 'trigger_ratio', within which the agent "
+            "is told that a compression is near, and can compress by itself "
+            "if the compression tool is enabled. It must be smaller than the "
+            "'trigger_ratio'."
+        ),
+    )
+    """The buffer ahead of the compression threshold, e.g. with a trigger ratio
+    of 0.8 and a buffer of 0.2, the context length is injected once the input
+    tokens exceed 60% of the model context size."""
+
     compression_prompt: str = Field(
         default=(
-            "<system-hint>You have been working on the task described above "
-            "but have not yet completed it. "
+            "<system-hint>You have been working on the task described above. "
             "Now write a continuation summary that will allow you to resume "
             "work efficiently in a future context window where the "
             "conversation history will be replaced with this summary. "
@@ -131,12 +146,36 @@ class ContextConfig(BaseModel):
     tool_result_limit: int = Field(
         title="Tool Result Limit",
         default=50000,
+        ge=0,
         description=(
             "The maximum length of the tool results in tokens. "
             "If exceeded, the tool result will be truncated."
         ),
     )
     """The tool result limit to avoid tool result bursting."""
+
+    compression_fallback_to_truncation: bool = Field(
+        default=True,
+        description=(
+            "Whether to truncate the oldest context when the compression "
+            "summary cannot be generated. Turning it off raises the error "
+            "instead, keeping the context intact at the cost of exceeding "
+            "the context length."
+        ),
+    )
+    """Whether to fall back to context truncation when the summary generation
+    fails."""
+
+    compression_tool_enabled: bool = Field(
+        default=False,
+        description=(
+            "Whether to expose a context compression tool to the agent. "
+            "When runtime-state injection is enabled, the agent is prompted "
+            "to use the tool between tasks as the context approaches the "
+            "hard compression threshold."
+        ),
+    )
+    """Whether the agent can explicitly request context compression."""
 
     max_image_num: int = Field(
         title="Max Image Number",
@@ -152,6 +191,35 @@ class ContextConfig(BaseModel):
     workspace (if an offloader is provided) and replaced by a hint that
     records the offloaded path; otherwise they are dropped and replaced by a
     hint without path information."""
+
+
+def _validate_context_config_ratios(
+    context_config: ContextConfig,
+    inject_runtime_state: bool,
+) -> None:
+    """Validate that context compression thresholds leave room to operate."""
+    if context_config.reserve_ratio >= context_config.trigger_ratio:
+        raise ValueError(
+            "The 'reserve_ratio' of the context config must be smaller "
+            "than its 'trigger_ratio', got "
+            f"{context_config.reserve_ratio} and "
+            f"{context_config.trigger_ratio}.",
+        )
+
+    # The buffer is only consumed by runtime-state injection and the
+    # compression tool, so it is checked only when one of them is enabled.
+    if (
+        (inject_runtime_state or context_config.compression_tool_enabled)
+        and context_config.context_buffer_ratio >= context_config.trigger_ratio
+    ):
+        raise ValueError(
+            "The 'context_buffer_ratio' of the context config must be "
+            "smaller than its 'trigger_ratio', so that the context "
+            "length is injected and the compression tool takes effect "
+            "before the hard compression, got "
+            f"{context_config.context_buffer_ratio} and "
+            f"{context_config.trigger_ratio}.",
+        )
 
 
 class InjectionConfig(BaseModel):
@@ -205,20 +273,47 @@ class InjectionConfig(BaseModel):
     """The minimum elapsed time in **hours** from the recorded time to trigger
     a new time injection."""
 
-    context_buffer_ratio: float = Field(
+    context_buffer_ratio: float | None = Field(
         title="Context Buffer",
-        default=0.2,
+        default=None,
         ge=0,
         le=1,
         description=(
-            "The buffer that will activate context length injection before "
-            "context compression, which should be smaller than the "
-            "'trigger_ratio' of the context config."
+            "Deprecated, use the 'context_buffer_ratio' of the context "
+            "config instead. When provided, it overrides the one in the "
+            "context config."
         ),
     )
-    """The buffer ahead of the compression threshold, e.g. with a trigger ratio
-    of 0.8 and a buffer of 0.2, the context length is injected once the input
-    tokens exceed 60% of the model context size."""
+    """Deprecated in favor of ``ContextConfig.context_buffer_ratio``, which
+    is also consumed by the context compression tool."""
+
+    tool_retries_limit: int = Field(
+        title="Tool Retries Limit",
+        default=3,
+        ge=3,
+        description=(
+            "The number of consecutive failures of the same tool call that "
+            "triggers the tool error injection."
+        ),
+    )
+    """The number of consecutive failures of the same tool call, i.e. the same
+    tool name and arguments, that triggers the tool error injection."""
+
+    tool_retries_hint: str = Field(
+        title="Tool Retries Hint",
+        default=(
+            "The last {count} calls to '{tool_name}' with the same arguments "
+            "all failed. Stop retrying the same call as-is, check the error "
+            "message and try a different approach."
+        ),
+        description=(
+            "The hint injected when the same tool call keeps failing, where "
+            "the '{tool_name}' and '{count}' placeholders will be replaced "
+            "by the failing tool name and the number of consecutive failures."
+        ),
+    )
+    """The hint injected when the same tool call keeps failing, which supports
+    the ``{tool_name}`` and ``{count}`` placeholders."""
 
     template: str = Field(
         title="Template",
@@ -300,6 +395,7 @@ class ReActConfig(BaseModel):
     max_iters: int = Field(
         title="Max Iterations",
         default=50,
+        ge=0,
         description="The maximum number of reasoning-acting iterations in "
         "one reply",
     )
@@ -359,15 +455,23 @@ class ModelConfig(BaseModel):
         ge=0,
         description=(
             "Number of retries on top of the initial call before falling "
-            "over to the fallback model. ``0`` means call the model exactly "
-            "once and immediately move to the fallback on failure. Same "
-            "semantics as ``ChatModelBase.max_retries``. Defaults to 0 to "
-            "avoid compounding with the model's own inner retry loop."
+            "over to the fallback model. Request setup and retryable "
+            "generation failures before the first stream chunk share this "
+            "budget. Zero disables Agent retries but still allows eligible "
+            "fallback. Defaults to 0 to avoid compounding with the model's "
+            "own inner retry loop."
         ),
     )
     """Number of retries on top of the initial call before falling over to
     the fallback model. ``0`` means a single attempt with no retries.
-    Mirrors the semantics of ``ChatModelBase.max_retries``."""
+    Each model has its own budget, separate from ``ChatModelBase.max_retries``.
+
+    Request setup and first-chunk failures share this budget. During stream
+    consumption, only a ``ModelGenerationError`` before the first chunk with
+    ``partial_output=False`` permits recovery. The agent respects ``retryable``
+    and ``fallback_allowed`` independently. With zero retries it can still
+    switch directly to the configured fallback model.
+    """
 
     fallback_model: ChatModelBase | None = Field(
         default=None,

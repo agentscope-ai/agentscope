@@ -19,9 +19,10 @@ from unittest import IsolatedAsyncioTestCase
 
 import fakeredis.aioredis
 
-from utils import AnyString, FakeWorkspaceManager
+from service_scheduler_test import _make_record as make_schedule
+from utils import AnyString, FakeWorkspaceManager, MockModel
 
-from agentscope.agent import ContextConfig, ReActConfig
+from agentscope.agent import Agent, ContextConfig, ReActConfig
 from agentscope.app._tool import (
     AgentCreate,
     AgentInvite,
@@ -31,13 +32,29 @@ from agentscope.app._tool import (
     TeamSay,
 )
 from agentscope.app._types import SubAgentTemplate
+from agentscope.app._router._schema import UpdateSessionRequest
+from agentscope.app._router._session import _build_team_detail, update_session
+from agentscope.app._service._session_permissions import (
+    refresh_session_permissions,
+)
+from agentscope.app._service import ResourceAccessService
+from agentscope.app.access import (
+    ResourceAccessPolicyBase,
+    ResourceKind,
+    ResourceRef,
+)
 from agentscope.app.message_bus import RedisMessageBus
 from agentscope.app.storage import (
+    TeamOrigin,
+    UserOrigin,
     AgentData,
     AgentRecord,
     RedisStorage,
     SessionConfig,
+    StorageBase,
 )
+from agentscope.event import ToolResultEndEvent
+from agentscope.message import ToolCallBlock, ToolCallState, ToolResultState
 from agentscope.permission import (
     AdditionalWorkingDirectory,
     PermissionBehavior,
@@ -46,6 +63,7 @@ from agentscope.permission import (
     PermissionRule,
 )
 from agentscope.state import AgentState
+from agentscope.tool import FunctionTool, Toolkit
 
 
 def _make_storage(
@@ -98,6 +116,31 @@ def _make_agent_record(
             react_config=ReActConfig(),
         ),
     )
+
+
+class _SharedAgentPolicy(ResourceAccessPolicyBase):
+    """Mutable sharing policy used to exercise grant revocation."""
+
+    def __init__(self, owner_id: str, agent_id: str) -> None:
+        self.owner_id = owner_id
+        self.agent_id = agent_id
+        self.allowed = True
+
+    async def list_accessible(
+        self,
+        viewer_id: str,
+        kind: ResourceKind,
+        storage: StorageBase,
+    ) -> list[ResourceRef]:
+        if not self.allowed or kind != ResourceKind.AGENT:
+            return []
+        return [
+            ResourceRef(
+                kind=ResourceKind.AGENT,
+                owner_id=self.owner_id,
+                resource_id=self.agent_id,
+            ),
+        ]
 
 
 class _TeamToolsTestBase(IsolatedAsyncioTestCase):
@@ -301,6 +344,10 @@ class TestAgentCreate(_TeamToolsTestBase):
         )
         self.assertEqual(len(worker_sessions), 1)
         self.assertEqual(worker_sessions[0].team_id, sess.team_id)
+        # The team minted this session, and the record says so — the
+        # leader's own session stays user-sourced.
+        self.assertEqual(worker_sessions[0].origin, TeamOrigin())
+        self.assertEqual(sess.origin, UserOrigin())
 
         # The initial prompt is in the worker's inbox as a HintBlock
         # wrapped in a <team-message> tag.
@@ -343,9 +390,8 @@ class TestAgentCreate(_TeamToolsTestBase):
         leader_state: AgentState,
         template: SubAgentTemplate,
         worker_name: str = "worker",
-    ) -> PermissionContext:
-        """Run ``AgentCreate`` with the given template + leader state
-        and return the worker session's :class:`PermissionContext`."""
+    ) -> AgentState:
+        """Create a worker and reload its persisted session state."""
         tool = AgentCreate(
             storage=self.storage,
             message_bus=self.bus,
@@ -375,7 +421,7 @@ class TestAgentCreate(_TeamToolsTestBase):
             self.user_id,
             worker_agent_id,
         )
-        return worker_sessions[0].state.permission_context
+        return worker_sessions[0].state
 
     def _make_leader_state(self) -> AgentState:
         """Build a leader :class:`AgentState` with one of every kind of
@@ -383,7 +429,7 @@ class TestAgentCreate(_TeamToolsTestBase):
         each flag."""
         return AgentState(
             permission_context=PermissionContext(
-                mode=PermissionMode.ACCEPT_EDITS,
+                allow_workspace_edits=True,
                 working_directories={
                     "/tmp/as-workspace": AdditionalWorkingDirectory(
                         path="/tmp/as-workspace",
@@ -409,16 +455,34 @@ class TestAgentCreate(_TeamToolsTestBase):
         :attr:`permission_context` is empty, so the worker effectively
         mirrors the leader."""
         leader_state = self._make_leader_state()
-        worker_context = await self._spawn_worker_with_template(
+        worker = await self._spawn_worker_with_template(
             leader_state,
             DEFAULT_SUB_AGENT_TEMPLATE,
         )
-        self.assertEqual(worker_context.mode, PermissionMode.ACCEPT_EDITS)
+        worker_context = worker.effective_permission_context
+        self.assertEqual(worker_context.mode, PermissionMode.ASK)
+        self.assertEqual(worker_context, leader_state.permission_context)
         self.assertIn("/tmp/as-workspace", worker_context.working_directories)
         self.assertEqual(
             worker_context.allow_rules["Bash"][0].rule_content,
             "git status",
         )
+
+    async def test_inherited_approval_preserves_migrated_read_only(
+        self,
+    ) -> None:
+        """A leader's mode and edit grant cannot lift template read-only."""
+        state = AgentState.model_validate(
+            {"permission_context": {"mode": "explore"}},
+        )
+        template = DEFAULT_SUB_AGENT_TEMPLATE.model_copy(
+            update={"permission_context": state.permission_context},
+        )
+        worker = await self._spawn_worker_with_template(
+            self._make_leader_state(),
+            template,
+        )
+        self.assertTrue(worker.effective_permission_context.read_only)
 
     async def test_override_leader_mode_pins_template_mode(self) -> None:
         """When ``override_leader_mode=True`` the template's mode wins."""
@@ -430,23 +494,23 @@ class TestAgentCreate(_TeamToolsTestBase):
                 DEFAULT_SUB_AGENT_TEMPLATE.system_prompt_template
             ),
             permission_context=PermissionContext(
-                mode=PermissionMode.EXPLORE,
+                read_only=True,
             ),
             override_leader_mode=True,
         )
-        worker_context = await self._spawn_worker_with_template(
+        worker = await self._spawn_worker_with_template(
             leader_state,
             explorer,
         )
-        self.assertEqual(worker_context.mode, PermissionMode.EXPLORE)
+        worker_context = worker.effective_permission_context
+        self.assertEqual(worker_context.mode, PermissionMode.ASK)
+        self.assertTrue(worker_context.read_only)
         # Rules and dirs still inherited (defaults).
         self.assertIn("/tmp/as-workspace", worker_context.working_directories)
         self.assertIn("Bash", worker_context.allow_rules)
 
     async def test_extend_flags_off_isolate_template(self) -> None:
-        """``extend_*=False`` keeps the leader's rules and dirs out of
-        the worker; the template's own entries are the worker's
-        complete set."""
+        """Optional grants and directories stay isolated with flags off."""
         leader_state = self._make_leader_state()
         sandbox = SubAgentTemplate(
             type="sandbox",
@@ -471,10 +535,11 @@ class TestAgentCreate(_TeamToolsTestBase):
             extend_leader_permission_rules=False,
             extend_leader_working_directories=False,
         )
-        worker_context = await self._spawn_worker_with_template(
+        worker = await self._spawn_worker_with_template(
             leader_state,
             sandbox,
         )
+        worker_context = worker.effective_permission_context
         self.assertEqual(worker_context.mode, PermissionMode.BYPASS)
         self.assertEqual(worker_context.working_directories, {})
         self.assertNotIn("Bash", worker_context.allow_rules)
@@ -484,13 +549,255 @@ class TestAgentCreate(_TeamToolsTestBase):
             "template",
         )
 
+    async def test_worker_refreshes_leader_limits_on_follow_up(self) -> None:
+        """A later team message must respect newly restricted writes."""
+        args = {
+            "storage": self.storage,
+            "message_bus": self.bus,
+            "user_id": self.user_id,
+            "agent_id": self.leader_agent.id,
+            "session_id": self.leader_session.id,
+        }
+        await update_session(
+            body=UpdateSessionRequest(permission_mode="bypass"),
+            **args,
+        )
+        leader = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        await self._spawn_worker_with_template(
+            leader.state,
+            DEFAULT_SUB_AGENT_TEMPLATE,
+        )
+        team = await self.storage.get_team(self.user_id, leader.team_id)
+        (member,) = team.data.members
+        worker = await self.storage.get_session(
+            self.user_id,
+            member.agent_id,
+            member.session_id,
+        )
+        await refresh_session_permissions(self.storage, self.user_id, worker)
+        self.assertFalse(worker.state.effective_permission_context.read_only)
+        await update_session(
+            body=UpdateSessionRequest(read_only=True),
+            **args,
+        )
+        say = TeamSay(
+            **args,
+            workspace_manager=self.workspace_manager,
+            role="leader",
+        )
+        await say(to="worker", content="Follow up")
+        resumed = await self.storage.get_session(
+            self.user_id,
+            member.agent_id,
+            member.session_id,
+        )
+        await refresh_session_permissions(self.storage, self.user_id, resumed)
+        self.assertEqual(
+            (
+                resumed.state.permission_context.read_only,
+                resumed.state.effective_permission_context.read_only,
+            ),
+            (False, True),
+        )
+        calls = []
+
+        def write() -> str:
+            calls.append(True)
+            return "done"
+
+        for state in (worker.state, resumed.state):
+            agent = Agent(
+                "worker",
+                "Help",
+                MockModel(),
+                toolkit=Toolkit(tools=[FunctionTool(write)]),
+                state=state,
+            )
+            call = ToolCallBlock(id="write", name="write", input="{}")
+            state.append_context(agent.name, [call])
+            results = [
+                e.state
+                async for e in agent._execute_tool_call(call)
+                if isinstance(e, ToolResultEndEvent)
+            ]
+            self.assertEqual((results, calls), (["denied"], []))
+
+    async def test_worker_refreshes_inherited_grants(self) -> None:
+        """Revoking inherited grants must not change a pinned template."""
+        args = {
+            "storage": self.storage,
+            "message_bus": self.bus,
+            "user_id": self.user_id,
+            "agent_id": self.leader_agent.id,
+            "session_id": self.leader_session.id,
+        }
+        grant = UpdateSessionRequest(
+            permission_mode="bypass",
+            allow_workspace_edits=True,
+        )
+        await update_session(body=grant, **args)
+        leader = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        pinned = DEFAULT_SUB_AGENT_TEMPLATE.model_copy(
+            update={
+                "override_leader_mode": True,
+                "permission_context": leader.state.permission_context,
+            },
+        )
+        await self._spawn_worker_with_template(
+            leader.state,
+            DEFAULT_SUB_AGENT_TEMPLATE,
+        )
+        await self._spawn_worker_with_template(leader.state, pinned, "pinned")
+        team = await self.storage.get_team(self.user_id, leader.team_id)
+        workers = [
+            await self.storage.get_session(
+                self.user_id,
+                member.agent_id,
+                member.session_id,
+            )
+            for member in team.data.members
+        ]
+        for body, expected in (
+            (
+                UpdateSessionRequest(
+                    permission_mode="ask",
+                    allow_workspace_edits=False,
+                ),
+                (PermissionMode.ASK, False),
+            ),
+            (grant, (PermissionMode.BYPASS, True)),
+        ):
+            await update_session(body=body, **args)
+            policies = []
+            for worker in workers:
+                await refresh_session_permissions(
+                    self.storage,
+                    self.user_id,
+                    worker,
+                )
+                ctx = worker.state.effective_permission_context
+                policies.append((ctx.mode, ctx.allow_workspace_edits))
+            self.assertEqual(
+                policies,
+                [expected, (PermissionMode.BYPASS, True)],
+            )
+
+        # Relaxing the leader must never widen local worker settings.
+        worker = workers[0]
+        worker.state.permission_context = PermissionContext()
+        await refresh_session_permissions(self.storage, self.user_id, worker)
+        self.assertEqual(
+            worker.state.effective_permission_context,
+            PermissionContext(),
+        )
+
+    async def test_created_worker_enforces_parent_denials(self) -> None:
+        """Direct, team, and scheduled restrictions survive template flags."""
+        calls = []
+
+        def inspect_fixture() -> str:
+            calls.append(True)
+            return "fixture"
+
+        tool = FunctionTool(inspect_fixture, is_read_only=True)
+        deny = PermissionRule(
+            tool_name=tool.name,
+            rule_content=None,
+            behavior=PermissionBehavior.DENY,
+            source="session",
+        )
+        grant = deny.model_copy(update={"behavior": PermissionBehavior.ALLOW})
+        ask = deny.model_copy(
+            update={
+                "behavior": PermissionBehavior.ASK,
+                "tool_name": "other",
+            },
+        )
+        denials = {tool.name: [deny]}
+        direct = self._make_leader_state()
+        direct.permission_context.deny_rules = denials
+        team = self._make_leader_state()
+        team.inherit_member_scope(direct)
+        scheduled = self._make_leader_state()
+        schedule = make_schedule()
+        schedule.data.deny_rules = denials
+        schedule.apply_to_session(scheduled, new_session=True)
+
+        for source, parent in (
+            ("direct", direct),
+            ("team", team),
+            ("schedule", scheduled),
+        ):
+            parent.permission_context.ask_rules = {"other": [ask]}
+            for extend in (False, True):
+                with self.subTest(source=source, extend=extend):
+                    calls.clear()
+                    local = PermissionContext(
+                        mode=PermissionMode.BYPASS,
+                        allow_rules={tool.name: [grant]},
+                    )
+                    template = DEFAULT_SUB_AGENT_TEMPLATE.model_copy(
+                        update={
+                            "permission_context": local,
+                            "override_leader_mode": True,
+                            "extend_leader_permission_rules": extend,
+                        },
+                    )
+                    worker = await self._spawn_worker_with_template(
+                        parent,
+                        template,
+                        worker_name=f"{source}-{int(extend)}",
+                    )
+                    agent = Agent(
+                        "worker",
+                        "Help",
+                        MockModel(),
+                        state=worker,
+                        toolkit=Toolkit(tools=[tool]),
+                    )
+                    call = ToolCallBlock(id="call", name=tool.name, input="{}")
+                    results = [
+                        event.state
+                        async for event in agent._execute_tool_call(call)
+                        if isinstance(event, ToolResultEndEvent)
+                    ]
+                    policy = worker.effective_permission_context
+                    self.assertEqual(
+                        (results, calls),
+                        ([ToolResultState.DENIED], []),
+                    )
+                    self.assertEqual(policy.deny_rules, denials)
+                    self.assertEqual(
+                        policy.ask_rules,
+                        {"other": [ask]} if extend else {},
+                    )
+                    expected_grants = dict(local.allow_rules)
+                    if extend:
+                        expected_grants.update(
+                            parent.permission_context.allow_rules,
+                        )
+                    self.assertEqual(policy.allow_rules, expected_grants)
+                    worker.permission_context = PermissionContext()
+                    self.assertEqual(
+                        worker.effective_permission_context.deny_rules,
+                        denials,
+                    )
+
     async def test_extend_rules_keeps_template_rules_first(self) -> None:
         """When merging rules for the same tool, the template's rules
         appear first in the list so the engine evaluates them before
         the leader's."""
         leader_state = AgentState(
             permission_context=PermissionContext(
-                mode=PermissionMode.DEFAULT,
+                mode=PermissionMode.ASK,
                 allow_rules={
                     "Bash": [
                         PermissionRule(
@@ -522,10 +829,11 @@ class TestAgentCreate(_TeamToolsTestBase):
                 },
             ),
         )
-        worker_context = await self._spawn_worker_with_template(
+        worker = await self._spawn_worker_with_template(
             leader_state,
             template,
         )
+        worker_context = worker.effective_permission_context
         bash_rules = worker_context.allow_rules["Bash"]
         self.assertEqual(
             [r.source for r in bash_rules],
@@ -560,10 +868,11 @@ class TestAgentCreate(_TeamToolsTestBase):
                 },
             ),
         )
-        worker_context = await self._spawn_worker_with_template(
+        worker = await self._spawn_worker_with_template(
             leader_state,
             template,
         )
+        worker_context = worker.effective_permission_context
         self.assertEqual(
             worker_context.working_directories["/tmp/shared"].source,
             "template",
@@ -866,12 +1175,12 @@ class TestAgentCreateTemplates(_TeamToolsTestBase):
             team.data.member_ids[1],
         )
         self.assertIsNot(
-            a1.data.context_config,
-            a2.data.context_config,
+            a1.data.chat_config.context_config,
+            a2.data.chat_config.context_config,
         )
         self.assertIsNot(
-            a1.data.react_config,
-            a2.data.react_config,
+            a1.data.chat_config.react_config,
+            a2.data.chat_config.react_config,
         )
 
 
@@ -1210,6 +1519,33 @@ class TestTeamDelete(_TeamToolsTestBase):
             agent_id=self.leader_agent.id,
         )(name="team", description="d")
 
+    async def test_read_only_leader_cannot_dissolve_team(self) -> None:
+        """The read-only gate must run before any team deletion."""
+        tool = TeamDelete(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=self.workspace_manager,
+            user_id=self.user_id,
+            session_id=self.leader_session.id,
+            agent_id=self.leader_agent.id,
+        )
+        agent = Agent(
+            "leader",
+            "Help",
+            MockModel(),
+            toolkit=Toolkit(tools=[tool]),
+            state=AgentState(
+                permission_context=PermissionContext(read_only=True),
+            ),
+        )
+        call = ToolCallBlock(id="delete", name=tool.name, input="{}")
+        results = [
+            event.state
+            async for event in agent._execute_tool_call(call)
+            if isinstance(event, ToolResultEndEvent)
+        ]
+        self.assertEqual(results, ["denied"])
+
     async def test_dissolves_team_from_leader(self) -> None:
         """``TeamDelete`` removes the team and clears the leader's
         ``team_id``."""
@@ -1334,8 +1670,11 @@ class TestAgentDataInvitableValidator(IsolatedAsyncioTestCase):
                 invite_description="draft",
             ),
         )
-        self.assertEqual(data.invite_config.invite_description, "draft")
-        self.assertFalse(data.invite_config.invitable)
+        self.assertEqual(
+            data.chat_config.invite_config.invite_description,
+            "draft",
+        )
+        self.assertFalse(data.chat_config.invite_config.invitable)
 
 
 class _AgentInviteTestBase(_TeamToolsTestBase):
@@ -1383,6 +1722,79 @@ class TestAgentInviteSuccess(_AgentInviteTestBase):
     """Happy-path: leader borrows Monday; borrowed session is minted
     on top of Monday's existing AgentRecord and joins the team as an
     invited member."""
+
+    async def test_worker_starts_with_live_leader_limits(self) -> None:
+        """A worker can run before the leader checkpoints its restrictions."""
+        leader = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        rule = PermissionRule(
+            tool_name="inspect_fixture",
+            rule_content=None,
+            behavior=PermissionBehavior.DENY,
+            source="session",
+        )
+        policy = PermissionContext(
+            read_only=True,
+            interactive=False,
+            deny_rules={rule.tool_name: [rule]},
+        )
+        leader.state.permission_context = policy
+        args = {
+            "storage": self.storage,
+            "message_bus": self.bus,
+            "workspace_manager": self.workspace_manager,
+            "user_id": self.user_id,
+            "session_id": leader.id,
+            "agent_id": leader.agent_id,
+        }
+        await AgentCreate(**args)(
+            name="worker",
+            description="Research",
+            prompt="Inspect",
+            _agent_state=leader.state,
+        )
+        await AgentInvite(**args, invitable_pool=[self.monday_agent])(
+            target=f"Monday@{self.monday_agent.id[:8]}",
+            prompt="Inspect",
+            _agent_state=leader.state,
+        )
+        team = await self.storage.get_team(self.user_id, leader.team_id)
+        self.assertEqual(len(team.data.members), 2)
+        for member in team.data.members:
+            with self.subTest(role=member.role):
+                worker = await self.storage.get_session(
+                    self.user_id,
+                    member.agent_id,
+                    member.session_id,
+                )
+                state = worker.state
+                refresh = (self.storage, self.user_id, worker)
+                await refresh_session_permissions(*refresh)
+                self.assertEqual(state.effective_permission_context, policy)
+                self.assertEqual(
+                    state.permission_context,
+                    PermissionContext(),
+                )
+                call = ToolCallBlock(
+                    id="one",
+                    name="external",
+                    input="{}",
+                    state=ToolCallState.SUBMITTED,
+                )
+                state.append_context("worker", [call])
+                await refresh_session_permissions(*refresh)
+                self.assertEqual(state.effective_permission_context, policy)
+
+                # A later assignment follows the persisted leader again.
+                call.state = ToolCallState.FINISHED
+                await refresh_session_permissions(*refresh)
+                self.assertEqual(
+                    state.effective_permission_context,
+                    PermissionContext(),
+                )
 
     async def test_invites_existing_agent(self) -> None:
         """A successful ``AgentInvite`` mints a fresh session on the
@@ -1449,12 +1861,24 @@ class TestAgentInviteSuccess(_AgentInviteTestBase):
         )
         self.assertEqual(borrowed.config.workspace_id, "ws-monday")
         self.assertEqual(borrowed.team_id, team.id)
+        self.assertEqual(borrowed.origin, TeamOrigin())
 
         # Borrowed session starts with a fresh PermissionContext —
         # no leader / Monday state carried over.
         self.assertEqual(
             borrowed.state.permission_context,
             PermissionContext(),
+        )
+
+        # An invited session uses its own grants, even after a refresh.
+        borrowed.state.permission_context = PermissionContext(
+            mode=PermissionMode.BYPASS,
+            allow_workspace_edits=True,
+        )
+        await refresh_session_permissions(self.storage, self.user_id, borrowed)
+        self.assertEqual(
+            borrowed.state.effective_permission_context,
+            borrowed.state.permission_context,
         )
 
         # Initial prompt was delivered to the borrowed session only.
@@ -1467,6 +1891,178 @@ class TestAgentInviteSuccess(_AgentInviteTestBase):
             max_count=10,
         )
         self.assertEqual(primary_inbox, [])
+
+
+class TestAgentInviteCrossOwner(_AgentInviteTestBase):
+    """A viewer can invite an agent exposed by the access policy."""
+
+    async def _make_shared_agent(
+        self,
+    ) -> tuple[AgentRecord, _SharedAgentPolicy, ResourceAccessService]:
+        """Store a shared agent and expose it through a mutable policy."""
+        from agentscope.app.storage._model._agent import InviteConfig
+
+        shared_owner = "platform-owner"
+        shared_agent = AgentRecord(
+            user_id=shared_owner,
+            source="user",
+            data=AgentData(
+                name="Shared Specialist",
+                system_prompt="I am a shared specialist.",
+                context_config=ContextConfig(),
+                react_config=ReActConfig(),
+                invite_config=InviteConfig(
+                    invitable=True,
+                    invite_description="Shared expert.",
+                ),
+            ),
+        )
+        await self.storage.upsert_agent(shared_owner, shared_agent)
+        await self.storage.upsert_session(
+            user_id=shared_owner,
+            agent_id=shared_agent.id,
+            config=SessionConfig(workspace_id="owner-private-workspace"),
+        )
+        policy = _SharedAgentPolicy(shared_owner, shared_agent.id)
+        access = ResourceAccessService(self.storage, policy)
+        return shared_agent, policy, access
+
+    async def test_invites_shared_agent(self) -> None:
+        """The borrowed session belongs to the viewer, while the team
+        roster preserves the shared agent definition's real owner."""
+        shared_agent, _policy, access = await self._make_shared_agent()
+        pool = await access.list_resource(self.user_id, ResourceKind.AGENT)
+
+        tool = AgentInvite(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=self.workspace_manager,
+            user_id=self.user_id,
+            session_id=self.leader_session.id,
+            agent_id=self.leader_agent.id,
+            invitable_pool=pool,
+            resource_access_service=access,
+        )
+
+        chunk = await tool(
+            target=f"Shared Specialist@{shared_agent.id[:8]}",
+            prompt="Please handle this.",
+        )
+
+        self.assertNotEqual(
+            chunk.state,
+            ToolResultState.ERROR,
+            chunk.content[0].text,
+        )
+
+        leader = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        team = await self.storage.get_team(self.user_id, leader.team_id)
+        member = team.data.members[0]
+        self.assertEqual(member.owner_id, shared_agent.user_id)
+
+        borrowed = await self.storage.get_session(
+            self.user_id,
+            shared_agent.id,
+            member.session_id,
+        )
+        self.assertIsNotNone(borrowed)
+        self.assertNotEqual(
+            borrowed.config.workspace_id,
+            "owner-private-workspace",
+        )
+        self.assertIsNone(
+            await self.storage.get_session(
+                shared_agent.user_id,
+                shared_agent.id,
+                member.session_id,
+            ),
+        )
+
+        await TeamDelete(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=self.workspace_manager,
+            user_id=self.user_id,
+            session_id=self.leader_session.id,
+            agent_id=self.leader_agent.id,
+        )()
+        self.assertIsNone(
+            await self.storage.get_session(
+                self.user_id,
+                shared_agent.id,
+                member.session_id,
+            ),
+        )
+        self.assertIsNotNone(
+            await self.storage.get_agent(
+                shared_agent.user_id,
+                shared_agent.id,
+            ),
+        )
+
+    async def test_rejects_shared_agent_after_access_revoked(self) -> None:
+        """Invocation rechecks a share captured in the toolkit snapshot."""
+        shared_agent, policy, access = await self._make_shared_agent()
+        pool = await access.list_resource(self.user_id, ResourceKind.AGENT)
+        tool = AgentInvite(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=self.workspace_manager,
+            user_id=self.user_id,
+            session_id=self.leader_session.id,
+            agent_id=self.leader_agent.id,
+            invitable_pool=pool,
+            resource_access_service=access,
+        )
+        policy.allowed = False
+
+        chunk = await tool(
+            target=f"Shared Specialist@{shared_agent.id[:8]}",
+            prompt="Please handle this.",
+        )
+
+        self.assertEqual(chunk.state, ToolResultState.ERROR)
+        self.assertIn("no longer invitable", chunk.content[0].text)
+
+    async def test_revoked_agent_is_hidden_from_team_detail(self) -> None:
+        """A stale roster must not bypass a revoked cross-owner grant."""
+        shared_agent, policy, access = await self._make_shared_agent()
+        pool = await access.list_resource(self.user_id, ResourceKind.AGENT)
+        invite = AgentInvite(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=self.workspace_manager,
+            user_id=self.user_id,
+            session_id=self.leader_session.id,
+            agent_id=self.leader_agent.id,
+            invitable_pool=pool,
+            resource_access_service=access,
+        )
+        result = await invite(
+            target=f"Shared Specialist@{shared_agent.id[:8]}",
+            prompt="Please handle this.",
+        )
+        self.assertNotEqual(result.state, ToolResultState.ERROR)
+
+        leader = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        team = await self.storage.get_team(self.user_id, leader.team_id)
+        policy.allowed = False
+
+        detail = await _build_team_detail(
+            self.storage,
+            access,
+            self.user_id,
+            team,
+        )
+        self.assertEqual(detail.members, [])
 
 
 class TestAgentInviteRejections(_AgentInviteTestBase):
@@ -1518,8 +2114,8 @@ class TestAgentInviteRejections(_AgentInviteTestBase):
         """Snapshot said invitable but fresh read shows the toggle off."""
         # Flip the toggle off in storage while pool snapshot still has it.
         stale = self.monday_agent
-        stale.data.invite_config.invitable = False
-        stale.data.invite_config.invite_description = None
+        stale.data.chat_config.invite_config.invitable = False
+        stale.data.chat_config.invite_config.invite_description = None
         await self.storage.upsert_agent(self.user_id, stale)
 
         chunk = await self._tool(pool=[stale])(

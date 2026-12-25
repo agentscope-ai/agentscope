@@ -21,7 +21,7 @@ from enum import Enum
 from types import SimpleNamespace
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from _daytona_live_utils import (
     DAYTONA_API_KEY,
@@ -30,6 +30,8 @@ from _daytona_live_utils import (
     live_daytona_kwargs,
     live_daytona_workspace_id,
 )
+
+from sandbox_test_support import CheckoutWheelTestCase
 
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app._manager import BackgroundTaskManager, SchedulerManager
@@ -41,7 +43,8 @@ from agentscope.app.storage import (
     SessionConfig,
     SessionRecord,
 )
-from agentscope.mcp import MCPClient, StdioMCPConfig
+from agentscope.app.workspace_manager import DaytonaWorkspaceManager
+from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
 from agentscope.message import (
     Base64Source,
     DataBlock,
@@ -60,7 +63,10 @@ from agentscope.workspace._daytona._constants import (
     DEFAULT_GATEWAY_PORT,
     METADATA_WORKSPACE_ID_KEY,
 )
-from agentscope.workspace._utils import _GATEWAY_BASE_REQUIREMENTS
+from agentscope.workspace._utils import (
+    _GATEWAY_BASE_REQUIREMENTS,
+    _read_glob_helper_bytes,
+)
 
 
 class _NullBus:
@@ -103,6 +109,19 @@ class _FakeProcess:
         elif self.fs is not None and args[:2] == ["test", "-d"]:
             path = args[2]
             exit_code = 0 if path in self.fs.dirs else 1
+        elif (
+            self.fs is not None
+            and args[:2] == ["python3", "-c"]
+            and "os.replace(src, dst)" in args[2]
+        ):
+            source, target = args[3:5]
+            if source in self.fs.files:
+                self.fs.files[target] = self.fs.files.pop(source)
+            else:
+                exit_code = 1
+        elif self.fs is not None and args[:2] == ["rm", "-rf"]:
+            self.fs.files.pop(args[2], None)
+            self.fs.dirs.discard(args[2])
         return SimpleNamespace(
             exit_code=exit_code,
             result="",
@@ -165,6 +184,8 @@ class _FakeSandbox:
         self.recovered = False
         self.stopped: list[dict[str, object]] = []
         self.waited_for_stop = False
+        self.auto_stop_interval = 15
+        self.lifecycle_events: list[str] = []
 
     async def get_work_dir(self) -> str:
         """Return SDK-derived workdir."""
@@ -177,12 +198,14 @@ class _FakeSandbox:
     async def start(self, timeout: float | None = 60) -> None:
         """Mark sandbox started."""
         del timeout
+        self.lifecycle_events.append("start")
         self.started = True
         self.state = "started"
 
     async def recover(self, timeout: float | None = 60) -> None:
         """Mark sandbox recovered."""
         del timeout
+        self.lifecycle_events.append("recover")
         self.recovered = True
         self.state = "started"
 
@@ -199,8 +222,10 @@ class _FakeSandbox:
         self,
         timeout: float | None = 60,
     ) -> None:
-        """No-op wait hook."""
+        """Mark start wait complete."""
         del timeout
+        self.lifecycle_events.append("wait_start")
+        self.state = "started"
 
     async def wait_for_sandbox_stop(
         self,
@@ -208,11 +233,20 @@ class _FakeSandbox:
     ) -> None:
         """Mark stop wait."""
         del timeout
+        self.lifecycle_events.append("wait_stop")
         self.waited_for_stop = True
         self.state = "stopped"
 
     async def refresh_data(self) -> None:
-        """No-op refresh hook."""
+        """Record provider data refresh."""
+        self.lifecycle_events.append("refresh")
+        if self.state == "pausing":
+            self.state = "paused"
+
+    async def set_autostop_interval(self, interval: int) -> None:
+        """Update the provider auto-stop policy."""
+        self.lifecycle_events.append("set_autostop")
+        self.auto_stop_interval = interval
 
 
 class _MappedProcess:
@@ -390,6 +424,14 @@ class _FakeDaytonaConfig:
         self.kwargs = kwargs
 
 
+class _FakeDaytonaError(Exception):
+    """Provider error with an HTTP status."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(status_code)
+        self.status_code = status_code
+
+
 class _FakeDaytonaNotFoundError(Exception):
     """Fake Daytona structured not-found exception."""
 
@@ -438,8 +480,9 @@ class _FakeGateway:
         self.closed = False
         _FakeGateway.instances.append(self)
 
-    async def health(self) -> bool:
+    async def health(self, *, require_compatible: bool = False) -> bool:
         """Always healthy."""
+        del require_compatible
         return True
 
     async def list_mcps(
@@ -477,10 +520,13 @@ class _FakeGateway:
 class _FakeGatewayMCPClient:
     """Small gateway MCP client fake for add/remove tests."""
 
+    registration_pending = False
+
     def __init__(self, spec: dict[str, object]) -> None:
         self._spec = spec
         self.name = str(spec["name"])
         self.is_stateful = bool(spec.get("is_stateful"))
+        self.enabled = bool(spec.get("enabled", True))
         self.connected = False
         self.closed = False
 
@@ -512,7 +558,7 @@ def _install_fake_daytona_module() -> types.ModuleType:
     mod.CreateSandboxFromSnapshotParams = _FakeCreateSandboxFromSnapshotParams
     mod.ListSandboxesQuery = _FakeListSandboxesQuery
     mod.SandboxState = _FakeSandboxState
-    mod.DaytonaError = RuntimeError
+    mod.DaytonaError = _FakeDaytonaError
     mod.DaytonaNotFoundError = _FakeDaytonaNotFoundError
     sys.modules["daytona"] = mod
     return mod
@@ -617,6 +663,280 @@ class _DaytonaWorkspaceMockBase(IsolatedAsyncioTestCase):
         self.bootstrap_patch.stop()
         self.gateway_patch.stop()
         sys.modules.pop("daytona", None)
+
+
+class TestDaytonaAutoStopInterval(_DaytonaWorkspaceMockBase):
+    """Provider auto-stop policy configuration and validation."""
+
+    async def test_create_passes_configured_auto_stop_interval(self) -> None:
+        """Zero and positive intervals reach the sandbox creation API."""
+        for interval in (0, 45):
+            with self.subTest(interval=interval):
+                workspace = DaytonaWorkspace(
+                    auto_stop_interval=interval,
+                )
+
+                await workspace.initialize()
+
+                params = _FakeDaytona.created_params[-1]
+                self.assertEqual(params.kwargs["auto_stop_interval"], interval)
+                self.assertEqual(workspace._sandbox.lifecycle_events, [])
+                await workspace.close()
+
+    async def test_create_omits_unconfigured_auto_stop_interval(self) -> None:
+        """``None`` leaves the provider's creation policy untouched."""
+        workspace = DaytonaWorkspace(auto_stop_interval=None)
+
+        await workspace.initialize()
+
+        self.addAsyncCleanup(workspace.close)
+        params = _FakeDaytona.created_params[-1]
+        self.assertNotIn("auto_stop_interval", params.kwargs)
+
+    async def test_reattach_preserves_unconfigured_auto_stop_interval(
+        self,
+    ) -> None:
+        """``None`` does not overwrite an existing sandbox's policy."""
+        candidate = _FakeSandbox("sandbox-default-policy")
+        candidate.labels = {METADATA_WORKSPACE_ID_KEY: "wid-default-policy"}
+        _FakeDaytona.list_result[:] = [candidate]
+        workspace = DaytonaWorkspace(
+            workspace_id="wid-default-policy",
+            auto_stop_interval=None,
+        )
+
+        await workspace.initialize()
+
+        self.addAsyncCleanup(workspace.close)
+        self.assertEqual(candidate.auto_stop_interval, 15)
+        self.assertEqual(candidate.lifecycle_events, ["refresh"])
+        self.assertEqual(_FakeDaytona.created_params, [])
+
+    async def test_reattach_applies_auto_stop_interval_after_ready(
+        self,
+    ) -> None:
+        """Reattached sandboxes become ready before their policy updates."""
+        cases = (
+            ("started", ["refresh", "set_autostop"]),
+            ("stopped", ["start", "refresh", "set_autostop"]),
+            ("paused", ["start", "refresh", "set_autostop"]),
+            ("error", ["recover", "refresh", "set_autostop"]),
+            (
+                "stopping",
+                ["wait_stop", "start", "refresh", "set_autostop"],
+            ),
+            (
+                "pausing",
+                ["refresh", "start", "refresh", "set_autostop"],
+            ),
+            ("starting", ["wait_start", "refresh", "set_autostop"]),
+            ("resuming", ["wait_start", "refresh", "set_autostop"]),
+        )
+        for interval in (0, 45):
+            for state, expected_events in cases:
+                with self.subTest(interval=interval, state=state):
+                    candidate = _FakeSandbox(
+                        "sandbox-policy",
+                        state=state,
+                        recoverable=state == "error",
+                    )
+                    candidate.labels = {
+                        METADATA_WORKSPACE_ID_KEY: "wid-policy",
+                    }
+                    _FakeDaytona.list_result[:] = [candidate]
+                    workspace = DaytonaWorkspace(
+                        workspace_id="wid-policy",
+                        auto_stop_interval=interval,
+                    )
+
+                    await workspace.initialize()
+
+                    self.assertIs(workspace._sandbox, candidate)
+                    self.assertEqual(candidate.auto_stop_interval, interval)
+                    self.assertEqual(
+                        candidate.lifecycle_events,
+                        expected_events,
+                    )
+                    self.assertEqual(_FakeDaytona.created_params, [])
+                    await workspace.close()
+
+    async def test_refresh_failure_stops_restarted_sandbox(self) -> None:
+        """Stop the sandbox if its readiness refresh fails after start."""
+        candidate = _FakeSandbox("sandbox-ready", state="stopped")
+        candidate.labels = {METADATA_WORKSPACE_ID_KEY: "wid-ready"}
+        _FakeDaytona.list_result[:] = [candidate]
+        manager = DaytonaWorkspaceManager(timeout_seconds=1)
+        unavailable = _FakeDaytonaError(503)
+
+        with (
+            patch.object(candidate, "refresh_data", side_effect=unavailable),
+            patch.object(
+                _FakeDaytona,
+                "delete",
+                create=True,
+                new_callable=AsyncMock,
+            ) as delete,
+            self.assertRaises(_FakeDaytonaError) as raised,
+        ):
+            await manager.get_workspace("u", "a", "s", "wid-ready")
+
+        self.assertIs(raised.exception, unavailable)
+        self.assertEqual(candidate.lifecycle_events, ["start"])
+        self.assertEqual(candidate.stopped, [{"timeout": 1, "force": False}])
+        self.assertEqual(candidate.state, "stopped")
+        delete.assert_not_awaited()
+        self.assertTrue(_FakeDaytona.instances[-1].closed)
+        self.assertEqual(manager._cache, {})
+
+    async def test_policy_failure_stops_reattached_sandbox(self) -> None:
+        """Policy failures stop the resumed sandbox and preserve the error."""
+
+        async def stalled(_interval: int) -> None:
+            await asyncio.Event().wait()
+
+        denied = _FakeDaytonaError(403)
+        for state, failure, expected in (
+            ("stopped", denied, _FakeDaytonaError),
+            ("paused", stalled, TimeoutError),
+        ):
+            with self.subTest(expected=expected):
+                candidate = _FakeSandbox("sandbox-policy", state=state)
+                candidate.labels = {METADATA_WORKSPACE_ID_KEY: "wid-policy"}
+                _FakeDaytona.list_result[:] = [candidate]
+                manager = DaytonaWorkspaceManager(
+                    auto_stop_interval=0,
+                    timeout_seconds=1,
+                )
+                with (
+                    patch.object(
+                        candidate,
+                        "set_autostop_interval",
+                        side_effect=failure,
+                    ),
+                    patch.object(
+                        _FakeDaytona,
+                        "delete",
+                        create=True,
+                        new_callable=AsyncMock,
+                    ) as delete,
+                    self.assertRaises(expected) as raised,
+                ):
+                    await manager.get_workspace("u", "a", "s", "wid-policy")
+                if failure is denied:
+                    self.assertIs(raised.exception, denied)
+                self.assertEqual(
+                    raised.exception.__notes__,
+                    [
+                        "Applying auto_stop_interval=0 to Daytona sandbox "
+                        "'sandbox-policy' during reattachment.",
+                    ],
+                )
+                self.assertEqual(
+                    candidate.lifecycle_events,
+                    ["start", "refresh"],
+                )
+                self.assertEqual(
+                    candidate.stopped,
+                    [{"timeout": 1, "force": False}],
+                )
+                self.assertEqual(candidate.state, "stopped")
+                delete.assert_not_awaited()
+                self.assertTrue(_FakeDaytona.instances[-1].closed)
+                self.assertEqual(manager._cache, {})
+                self.assertEqual(_FakeDaytona.created_params, [])
+
+    async def test_pause_refresh_retries_only_transient_errors(self) -> None:
+        """Polling backs off for temporary errors and propagates denial."""
+        candidate = _FakeSandbox("sandbox-pausing", state="pausing")
+        workspace = DaytonaWorkspace()
+        attempts = [429, 502, 503, 504, 503]
+
+        async def refresh() -> None:
+            if attempts:
+                raise _FakeDaytonaError(attempts.pop(0))
+            candidate.state = "paused"
+
+        with (
+            patch.object(candidate, "refresh_data", side_effect=refresh),
+            patch.object(asyncio, "sleep") as sleep,
+        ):
+            self.assertEqual(
+                await workspace._wait_for_pause(candidate),
+                "paused",
+            )
+            self.assertEqual(
+                [args.args for args in sleep.await_args_list],
+                [(0.2,), (0.4,), (0.8,), (1.6,), (2.0,)],
+            )
+
+        denied = _FakeDaytonaError(403)
+        with patch.object(candidate, "refresh_data", side_effect=denied):
+            with self.assertRaises(_FakeDaytonaError) as raised:
+                await workspace._wait_for_pause(candidate)
+        self.assertIs(raised.exception, denied)
+
+    async def test_failed_lookup_does_not_create_a_sandbox(self) -> None:
+        """An incomplete list cannot establish that the sandbox is gone."""
+        workspace = DaytonaWorkspace(workspace_id="wid-existing")
+        denied = _FakeDaytonaError(403)
+        with patch.object(_FakeDaytona, "list", side_effect=denied):
+            with self.assertRaises(_FakeDaytonaError) as raised:
+                await workspace.initialize()
+        self.assertIs(raised.exception, denied)
+        self.assertEqual(_FakeDaytona.created_params, [])
+
+    async def test_deleted_candidate_reuses_next_or_creates(self) -> None:
+        """A deleted candidate yields to another match or a fresh sandbox."""
+        for has_backup in (True, False):
+            with self.subTest(has_backup=has_backup):
+                gone = _FakeSandbox("z-gone", state="pausing")
+                gone.labels = {METADATA_WORKSPACE_ID_KEY: "wid-gone"}
+                backup = _FakeSandbox("a-backup")
+                backup.labels = gone.labels.copy()
+                _FakeDaytona.list_result[:] = (
+                    [backup, gone] if has_backup else [gone]
+                )
+
+                async def mark_destroyed(sandbox: _FakeSandbox = gone) -> None:
+                    sandbox.state = "destroyed"
+
+                refresh = (
+                    _FakeDaytonaNotFoundError()
+                    if has_backup
+                    else mark_destroyed
+                )
+
+                workspace = DaytonaWorkspace(workspace_id="wid-gone")
+                with patch.object(gone, "refresh_data", side_effect=refresh):
+                    await workspace.initialize()
+                self.assertEqual(
+                    workspace.sandbox_id,
+                    backup.id if has_backup else "sandbox-created-1",
+                )
+                self.assertEqual(
+                    len(_FakeDaytona.created_params),
+                    0 if has_backup else 1,
+                )
+                await workspace.close()
+
+    def test_auto_stop_interval_rejects_invalid_values(self) -> None:
+        """Invalid policies fail before creating a provider client."""
+        cases = (
+            (-1, ValueError),
+            (True, TypeError),
+            (False, TypeError),
+            (1.5, TypeError),
+            ("15", TypeError),
+        )
+        for interval, expected_error in cases:
+            with self.subTest(interval=interval):
+                with self.assertRaisesRegex(
+                    expected_error,
+                    "^auto_stop_interval must",
+                ):
+                    DaytonaWorkspace(auto_stop_interval=interval)
+
+        self.assertEqual(_FakeDaytona.instances, [])
 
 
 class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
@@ -738,20 +1058,26 @@ class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
         self.assertTrue(candidate.waited_for_stop)
         self.assertTrue(candidate.started)
 
-    async def test_initialize_waits_for_pausing_candidate_then_starts_it(
+    async def test_pausing_candidate_times_out_before_policy_update(
         self,
     ) -> None:
-        """Pausing candidates are waited to stopped before start."""
+        """A stalled pause must not start the sandbox or change its policy."""
         candidate = _FakeSandbox("sandbox-pausing", state="pausing")
         candidate.labels = {METADATA_WORKSPACE_ID_KEY: "wid-pausing"}
         _FakeDaytona.list_result[:] = [candidate]
+        workspace = DaytonaWorkspace(
+            workspace_id="wid-pausing",
+            auto_stop_interval=0,
+            timeout_seconds=1,
+        )
 
-        workspace = DaytonaWorkspace(workspace_id="wid-pausing")
-        await workspace.initialize()
+        with patch.object(candidate, "refresh_data") as refresh:
+            with self.assertRaises(TimeoutError):
+                await workspace.initialize()
 
-        self.assertIs(workspace._sandbox, candidate)
-        self.assertTrue(candidate.waited_for_stop)
-        self.assertTrue(candidate.started)
+        self.assertGreater(refresh.await_count, 1)
+        self.assertEqual(candidate.lifecycle_events, [])
+        self.assertEqual(candidate.auto_stop_interval, 15)
         self.assertEqual(_FakeDaytona.created_params, [])
 
     async def test_initialize_derives_all_paths_from_sdk_values(self) -> None:
@@ -904,6 +1230,39 @@ class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
             ["default"],
         )
 
+    async def test_named_lookup_registers_only_the_target_proxy(self) -> None:
+        """A cold lookup registers one proxy and reuses it on later lists."""
+        specs = [
+            MCPClient(
+                name=name,
+                mcp_config=StdioMCPConfig(command="python", args=["app.py"]),
+                is_stateful=True,
+            )
+            for name in ("first", "target")
+        ]
+        workspace = DaytonaWorkspace(default_mcps=specs)
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        gateway = _FakeGateway.instances[-1]
+        scope = {"agent_id": "agent", "session_id": "session"}
+        with patch.object(
+            gateway,
+            "make_client",
+            wraps=gateway.make_client,
+        ) as factory:
+            target = await workspace.get_mcp_client("target", **scope)
+            factory.assert_called_once_with(
+                specs[1].model_dump(mode="json"),
+                **scope,
+            )
+            self.assertTrue(target.is_connected)
+            clients = await workspace.list_mcps(**scope)
+            self.assertEqual(
+                [client.name for client in clients],
+                ["first", "target"],
+            )
+            self.assertIs(clients[1], target)
+
     async def test_invalid_mcp_file_falls_back_to_default_mcps(self) -> None:
         """Invalid persisted MCP JSON falls back to configured defaults."""
         candidate = _FakeSandbox("sandbox-invalid-mcp")
@@ -1036,18 +1395,23 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
         sandbox.labels = {METADATA_WORKSPACE_ID_KEY: "wid-tools"}
         _FakeDaytona.list_result[:] = [sandbox]
 
+        async def attach_gateway(workspace: DaytonaWorkspace) -> None:
+            await workspace.get_backend().write_file(
+                workspace._glob_helper_path,
+                _read_glob_helper_bytes(),
+            )
+            workspace._gateway = _FakeGateway(
+                backend=workspace.get_backend(),
+                gateway_port=workspace.gateway_port,
+            )
+
         self.gateway_patch = patch.object(
-            sandboxed_mod,
-            "GatewayClient",
-            _FakeGateway,
+            DaytonaWorkspace,
+            "_setup_mcp_gateway",
+            attach_gateway,
         )
         self.gateway_patch.start()
-        self.bootstrap_patch = patch.object(
-            DaytonaWorkspace,
-            "_bootstrap_commands",
-            return_value=[],
-        )
-        self.bootstrap_patch.start()
+        self.addCleanup(self.gateway_patch.stop)
 
         self.workspace = DaytonaWorkspace(workspace_id="wid-tools")
         await self.workspace.initialize()
@@ -1058,8 +1422,6 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Close workspace and cleanup patches/temp files."""
         await self.workspace.close()
-        self.bootstrap_patch.stop()
-        self.gateway_patch.stop()
         sys.modules.pop("daytona", None)
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
@@ -1111,18 +1473,23 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
         )
         self.assertIn("/home/daytona/src/app.py", glob_text)
 
-    async def test_mcp_add_remove_persists_mcp_file(self) -> None:
-        """Dynamic MCP changes are reflected in the sandbox ``.mcp`` file."""
+    async def test_mcp_add_returns_proxy_and_persists_mcp_file(self) -> None:
+        """Adding an MCP returns the stored gateway proxy and persists it."""
         mcp = MCPClient(
             name="demo",
             mcp_config=StdioMCPConfig(command="node", args=["server.js"]),
             is_stateful=True,
         )
 
-        await self.workspace.add_mcp(mcp, agent_id="a", session_id="s")
+        registered = await self.workspace.add_mcp(
+            mcp,
+            agent_id="a",
+            session_id="s",
+        )
 
         live = self.workspace._mcp_instances[("a", "s")]
-        self.assertIn("demo", live)
+        self.assertIs(registered, live["demo"])
+        self.assertIsNot(registered, mcp)
         raw = await self.workspace._backend.read_file("/home/daytona/.mcp")
         data = json.loads(raw.decode("utf-8"))
         self.assertEqual(data["mcps"]["a"]["s"][0]["name"], "demo")
@@ -1135,6 +1502,53 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
         raw = await self.workspace._backend.read_file("/home/daytona/.mcp")
         data = json.loads(raw.decode("utf-8"))
         self.assertEqual(data["mcps"]["a"]["s"], [])
+
+    async def test_stateless_mcp_remove_then_readd(self) -> None:
+        """Removing a stateless MCP deregisters it from the gateway."""
+        mcp = MCPClient(
+            name="demo",
+            mcp_config=HttpMCPConfig(url="http://mcp.example/mcp"),
+            is_stateful=False,
+        )
+        await self.workspace.add_mcp(mcp, agent_id="a", session_id="s")
+        first = self.workspace._mcp_instances[("a", "s")]["demo"]
+
+        await self.workspace.remove_mcp("demo", agent_id="a", session_id="s")
+        await self.workspace.add_mcp(mcp, agent_id="a", session_id="s")
+
+        self.assertTrue(first.closed)
+        live = self.workspace._mcp_instances[("a", "s")]
+        self.assertListEqual(list(live), ["demo"])
+        self.assertIsNot(live["demo"], first)
+        raw = await self.workspace._backend.read_file("/home/daytona/.mcp")
+        self.assertDictEqual(
+            json.loads(raw.decode("utf-8")),
+            {
+                "version": 2,
+                "mcps": {
+                    "a": {
+                        "s": [
+                            {
+                                "name": "demo",
+                                "mcp_config": {
+                                    "type": "http_mcp",
+                                    "url": "http://mcp.example/mcp",
+                                    "headers": None,
+                                    "timeout": 30.0,
+                                },
+                                "is_stateful": False,
+                                "enabled": True,
+                                "enable_tools": None,
+                                "disable_tools": None,
+                                "execution_timeout": None,
+                                "stream_progress": False,
+                                "trust_annotations": True,
+                            },
+                        ],
+                    },
+                },
+            },
+        )
 
     async def test_remove_missing_mcp_is_noop(self) -> None:
         """Removing an unknown MCP leaves persisted config unchanged."""
@@ -1208,6 +1622,10 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             await self.workspace.add_skill(skill_dir)
 
+    @unittest.skipIf(
+        shutil.which("test") is None,
+        "host-backed Daytona fake relies on POSIX sandbox commands",
+    )
     async def test_offload_context_tool_result_and_reset(self) -> None:
         """Offload writes sessions/data and reset clears persistent state."""
         data_block = DataBlock(
@@ -1277,10 +1695,10 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
 
 
 def _mcp_server_script() -> bytes:
-    """Minimal FastMCP stdio server used by live reattach tests."""
-    return b"""from mcp.server import FastMCP
+    """Minimal MCPServer stdio server used by live reattach tests."""
+    return b"""from mcp.server import MCPServer
 
-mcp = FastMCP("Persist")
+mcp = MCPServer("Persist")
 
 
 @mcp.tool()
@@ -1351,8 +1769,10 @@ def _response_text(response: ToolResponse) -> str:
 
 
 @unittest.skipUnless(DAYTONA_API_KEY, SKIP_REASON)
-class TestDaytonaWorkspaceLive(IsolatedAsyncioTestCase):
+class TestDaytonaWorkspaceLive(CheckoutWheelTestCase):
     """Live Daytona workspace coverage, skipped without credentials."""
+
+    workspace_type = DaytonaWorkspace
 
     @asynccontextmanager
     async def _live_workspace(

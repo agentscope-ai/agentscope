@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=too-many-public-methods
 """The storage base class."""
+import asyncio
 from abc import ABC, abstractmethod
+from collections import Counter
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta
 from typing import Any, Self
-
 
 from ._model import (
     AgentRecord,
@@ -17,13 +19,23 @@ from ._model import (
     ScheduleRecord,
     SessionRecord,
     SessionConfig,
-    SessionSource,
+    SessionOrigin,
     SkillRecord,
+    SOPRecord,
+    SOPRunRecord,
     TeamRecord,
+    VoiceProfileRecord,
 )
+from ._model._session_list import SessionListItem
+from ._model._message_window import MessageWindow
 from ...credential import CredentialBase
 from ...message import Msg
+from ...sop import SOPPhase, SOPRunState
 from ...state import AgentState
+
+
+class ReindexTransactionRequired(RuntimeError):
+    """A chunker change and its batch must commit together."""
 
 
 class StorageBase(ABC):
@@ -370,7 +382,8 @@ class StorageBase(ABC):
         config: SessionConfig,
         state: AgentState | None = None,
         session_id: str | None = None,
-        source: SessionSource = SessionSource.USER,
+        origin: SessionOrigin | None = None,
+        source: str | None = None,
         source_schedule_id: str | None = None,
         source_chat_id: str | None = None,
         source_chat_name: str | None = None,
@@ -389,16 +402,14 @@ class StorageBase(ABC):
             session_id (`str | None`, optional): If provided, update the
                 existing session with this id. If ``None``, create a new
                 session.
-            source (`SessionSource`, optional): The source that created this
-                session. Defaults to ``SessionSource.USER``.
-            source_schedule_id (`str | None`, optional): The schedule that
-                created this session. When set, the session is indexed under
-                the schedule for execution history queries.
-            source_chat_id (`str | None`, optional): The platform chat this
-                session serves.
-            source_chat_name (`str | None`, optional): That chat's title, as
-                supplied by the inbound message.
-            source_channel_id (`str | None`, optional): The owning channel.
+            origin (`SessionOrigin | None`, optional): How the session came
+                to exist — a :class:`ScheduleOrigin` also indexes it under
+                its schedule. Defaults to :class:`UserOrigin`.
+            source / source_schedule_id / source_chat_id /
+                source_chat_name / source_channel_id: **Deprecated** —
+                the flat shape ``origin`` replaced. Passing any of them
+                still builds the matching origin, so callers written
+                against the old signature keep working.
 
         Returns:
             `SessionRecord`: The created or updated record.
@@ -464,6 +475,37 @@ class StorageBase(ABC):
         Returns:
             `list[SessionRecord]`: List of all sessions for the (user, agent).
         """
+
+    async def list_sessions_page(
+        self,
+        user_id: str,
+        agent_id: str,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[SessionListItem], int]:
+        """Return read-only summaries and the total matching count.
+
+        Omit ``limit`` to return every remaining session. Existing storage
+        backends inherit this fallback; SQL projects and pages in the DB.
+        Complete records remain available through ``list_sessions``.
+        """
+        if offset < 0 or (limit is not None and limit < 1):
+            raise ValueError("offset must be >= 0 and limit must be >= 1")
+        records = await self.list_sessions(user_id, agent_id)
+        records = sorted(
+            records,
+            key=lambda record: (record.created_at, record.id),
+            reverse=True,
+        )
+        end = None if limit is None else offset + limit
+        return (
+            [
+                SessionListItem.from_record(record)
+                for record in records[offset:end]
+            ],
+            len(records),
+        )
 
     @abstractmethod
     async def delete_session(
@@ -566,6 +608,19 @@ class StorageBase(ABC):
         Returns:
             `ScheduleRecord | None`: The record, or ``None`` if not found.
         """
+
+    async def get_schedules(
+        self,
+        user_id: str,
+        schedule_ids: list[str],
+    ) -> dict[str, ScheduleRecord]:
+        """Fetch the requested schedules, skipping missing records."""
+        records = {}
+        for schedule_id in schedule_ids:
+            record = await self.get_schedule(user_id, schedule_id)
+            if record is not None:
+                records[schedule_id] = record
+        return records
 
     @abstractmethod
     async def list_schedules(
@@ -741,14 +796,31 @@ class StorageBase(ABC):
     ) -> None:
         """Persist a message to the session's message list.
 
-        If the last message in the list has the same ``id`` as *msg*, it is
-        replaced (merge/overwrite for the same reply_id across continuation
-        calls).  Otherwise, *msg* is appended as a new entry.
+        If a message in the list has the same ``id`` as *msg*, it is replaced
+        in place. Otherwise, *msg* is appended as a new entry.
 
         Args:
             user_id (`str`): The owner user id.
             session_id (`str`): The session id.
             msg (`Msg`): The message to persist.
+        """
+
+    @abstractmethod
+    async def delete_message(
+        self,
+        user_id: str,
+        session_id: str,
+        message_id: str,
+    ) -> bool:
+        """Delete one message from a session.
+
+        Args:
+            user_id (`str`): The owner user id.
+            session_id (`str`): The session id.
+            message_id (`str`): The message id to delete.
+
+        Returns:
+            `bool`: Whether a matching message was deleted.
         """
 
     @abstractmethod
@@ -798,6 +870,251 @@ class StorageBase(ABC):
             chronological order, has_more). ``has_more`` is ``True``
             when older messages exist before the returned page.
         """
+
+    async def iter_message_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        page_size: int,
+    ) -> AsyncIterator[list[Msg]]:
+        """Yield chronological pages starting with the newest page."""
+        before = None
+        while True:
+            page, more = await self.list_messages(
+                user_id,
+                session_id,
+                before=before,
+                limit=page_size,
+            )
+            yield page
+            if not more or not page:
+                return
+            before = page[0].id
+
+    async def iter_search_text_pages(
+        self,
+        user_id: str,
+        session_id: str,
+        pattern: str,
+    ) -> AsyncIterator[Iterable[tuple[str, str]]]:
+        """Yield newest-first ID/text candidates, optionally prefiltered."""
+        _ = pattern  # The generic backend leaves filtering to the caller.
+        async for page in self.iter_message_pages(user_id, session_id, 100):
+            yield (
+                (msg.id, msg.get_text_content())
+                for msg in reversed(page)
+                if msg.role in ("user", "assistant")
+            )
+
+    # ------------------------------------------------------------------
+    # Anchored history
+    # ------------------------------------------------------------------
+
+    async def read_message_window(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        anchor: str,
+        older: int,
+        newer: int,
+    ) -> MessageWindow | None:
+        """Read around an ID using a custom backend's existing cursors."""
+        session = await self.get_session(user_id, agent_id, session_id)
+        if not session or (session.user_id, session.agent_id) != (
+            user_id,
+            agent_id,
+        ):
+            return None
+        following: list[Msg] = []
+        cursor = None
+        while True:
+            page, more = await self.list_messages(
+                user_id,
+                session_id,
+                before=cursor,
+                limit=100,
+            )
+            for index, msg in enumerate(page):
+                if msg.id == anchor:
+                    preceding, _ = await self.list_messages(
+                        user_id,
+                        session_id,
+                        before=anchor,
+                        limit=older + 1,
+                    )
+                    return MessageWindow.from_page(
+                        preceding + page[index:] + following,
+                        len(preceding),
+                        older,
+                        newer,
+                    )
+            if not page or not more:
+                return None
+            following = (page + following)[: newer + 1]
+            cursor = page[0].id
+
+    # ------------------------------------------------------------------
+    # SOP persistence
+    # ------------------------------------------------------------------
+
+    async def upsert_sop(self, user_id: str, record: SOPRecord) -> SOPRecord:
+        """Create or overwrite a procedure.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            record (`SOPRecord`):
+                The procedure to store.
+
+        Returns:
+            `SOPRecord`:
+                The stored record, with its timestamps refreshed.
+        """
+        raise NotImplementedError
+
+    async def get_sop(self, user_id: str, sop_id: str) -> SOPRecord | None:
+        """Fetch one procedure; owner-scoped.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_id (`str`):
+                The procedure id.
+
+        Returns:
+            `SOPRecord | None`:
+                The record, or ``None`` if the user has no such one.
+        """
+        raise NotImplementedError
+
+    async def list_sops(self, user_id: str) -> list[SOPRecord]:
+        """List the user's procedures.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+
+        Returns:
+            `list[SOPRecord]`:
+                Every procedure the user owns.
+        """
+        raise NotImplementedError
+
+    async def delete_sop(self, user_id: str, sop_id: str) -> bool:
+        """Delete a procedure, every run of it, and their conversations.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_id (`str`):
+                The procedure id.
+
+        Returns:
+            `bool`:
+                Whether there was one to delete.
+        """
+        raise NotImplementedError
+
+    async def upsert_sop_run(
+        self,
+        user_id: str,
+        record: SOPRunRecord,
+    ) -> SOPRunRecord:
+        """Create or overwrite a run.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            record (`SOPRunRecord`):
+                The run to store.
+
+        Returns:
+            `SOPRunRecord`:
+                The stored record, with its timestamps refreshed.
+        """
+        raise NotImplementedError
+
+    async def get_sop_run(
+        self,
+        user_id: str,
+        sop_run_id: str,
+    ) -> SOPRunRecord | None:
+        """Fetch one run; owner-scoped.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_run_id (`str`):
+                The run id.
+
+        Returns:
+            `SOPRunRecord | None`:
+                The record, or ``None`` if the user has no such one.
+        """
+        raise NotImplementedError
+
+    async def list_sop_runs(
+        self,
+        user_id: str,
+        sop_id: str | None = None,
+        phase: SOPPhase | None = None,
+    ) -> list[SOPRunRecord]:
+        """List the user's runs, newest first.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_id (`str | None`, optional):
+                Only runs of this procedure. ``None`` means all of them.
+            phase (`SOPPhase | None`, optional):
+                Only runs in this phase. ``None`` means all of them.
+
+        Returns:
+            `list[SOPRunRecord]`:
+                The matching runs.
+        """
+        raise NotImplementedError
+
+    async def update_sop_run(
+        self,
+        user_id: str,
+        sop_run_id: str,
+        state: SOPRunState,
+        sessions: dict[str, str] | None = None,
+    ) -> None:
+        """Update a run's state (and sessions), leaving its definition.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_run_id (`str`):
+                The run id.
+            state (`SOPRunState`):
+                How the run is going now.
+            sessions (`dict[str, str] | None`, optional):
+                The run's conversations. ``None`` leaves them as is.
+
+        Raises:
+            `KeyError`:
+                If the user has no such run.
+        """
+        raise NotImplementedError
+
+    async def delete_sop_run(self, user_id: str, sop_run_id: str) -> bool:
+        """Delete one run and the conversations it opened.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            sop_run_id (`str`):
+                The run id.
+
+        Returns:
+            `bool`:
+                Whether there was one to delete.
+        """
+        raise NotImplementedError
 
     # ------------------------------------------------------------------
     # Team persistence
@@ -865,7 +1182,8 @@ class StorageBase(ABC):
              is fully removed because it was spawned solely for this
              team.
            - ``role == "invited"`` — call :meth:`delete_session` for
-             the borrowed team-scoped session only. The invited
+             the borrowed team-scoped session under the team owner's
+             namespace only. The invited
              agent's :class:`AgentRecord` and any other sessions it
              owns survive the team's dissolution.
         2. Clear ``team_id`` on the leader session referenced by
@@ -951,6 +1269,49 @@ class StorageBase(ABC):
                 All knowledge base records belonging to the user.
         """
 
+    supports_reindex_recovery: bool = False
+    """Opt into atomic lease-checked status updates and batch recovery.
+
+    Implement reset, completion, pending-batch discovery and reindex retry.
+    Status writes must enforce expected_lease_token and begin_replacement.
+    Upload-only backends may retain the original status API.
+    """
+
+    async def reset_document_for_reindex(
+        self,
+        user_id: str,
+        record: KnowledgeDocumentRecord,
+    ) -> bool:
+        """Save a pending reset under the KB lock without creating rows.
+
+        Return False if the document or its pending batch has disappeared.
+        Storage errors must propagate so the sweeper retries the batch.
+        """
+        raise NotImplementedError
+
+    async def complete_reindex_batch(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        reindex_id: str,
+    ) -> bool:
+        """Clear only the matching live batch's dispatch flag atomically.
+
+        Return False for a missing parent, stale or completed batch.
+        This completes dispatch, not the individual indexing tasks.
+        """
+        raise NotImplementedError
+
+    async def list_pending_knowledge_base_reindexes(
+        self,
+    ) -> list[KnowledgeBaseRecord]:
+        """Return knowledge bases with unfinished reindex dispatch.
+
+        Backends supporting chunker updates must implement this scan
+        so the index sweeper can resume dispatch after a process crash.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     async def delete_knowledge_base(
         self,
@@ -979,6 +1340,19 @@ class StorageBase(ABC):
     # Knowledge document persistence
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def mark_document_write_aborted(
+        error: Exception,
+        document_id: str,
+    ) -> None:
+        """Preserve the original exception and identify the aborted upload."""
+        vars(error)["_agentscope_aborted_document"] = document_id
+
+    @staticmethod
+    def document_write_aborted(error: Exception, document_id: str) -> bool:
+        """Only trust an explicit abort for this upload's unique ID."""
+        return vars(error).get("_agentscope_aborted_document") == document_id
+
     @abstractmethod
     async def upsert_knowledge_document(
         self,
@@ -992,6 +1366,10 @@ class StorageBase(ABC):
         need to overwrite the full record.  Phase transitions during
         indexing should go through :meth:`update_knowledge_document_status`
         instead, which is cheaper and atomic w.r.t. the lease fields.
+
+        Call :meth:`mark_document_write_aborted` before re-raising only
+        when the write cannot commit. For an uncertain outcome the caller
+        must preserve the source file.
 
         Args:
             user_id (`str`):
@@ -1025,6 +1403,33 @@ class StorageBase(ABC):
             `KnowledgeDocumentRecord | None`:
                 The record, or ``None`` if not found.
         """
+
+    async def get_knowledge_documents(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        ids: set[str],
+    ) -> list[KnowledgeDocumentRecord]:
+        """Fetch selected uploads, honoring legacy single-record lookups."""
+        rows = await asyncio.gather(
+            *(
+                self.get_knowledge_document(user_id, knowledge_base_id, key)
+                for key in ids
+            ),
+        )
+        return [row for row in rows if row is not None]
+
+    async def knowledge_document_status_counts(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+    ) -> dict[str, int]:
+        """Return counts by status, omitting statuses with no documents."""
+        documents = await self.list_knowledge_documents(
+            user_id,
+            knowledge_base_id,
+        )
+        return Counter(doc.status for doc in documents)
 
     @abstractmethod
     async def list_knowledge_documents(
@@ -1081,7 +1486,10 @@ class StorageBase(ABC):
         status: KnowledgeDocumentStatus,
         error: str | None = None,
         chunk_count: int | None = None,
-    ) -> None:
+        *,
+        expected_lease_token: str | None = None,
+        begin_replacement: bool = False,
+    ) -> bool | None:
         """Update only the status-related fields of a document record.
 
         Used by the indexing worker as it walks the lifecycle
@@ -1089,6 +1497,9 @@ class StorageBase(ABC):
         ``ready`` / ``error``).  Cheaper than a full upsert and avoids
         races with concurrent lease writes by touching only the status
         / error / chunk_count fields.
+
+        To support reindexing, check ``expected_lease_token`` atomically
+        with the status update. The original signature supports uploads.
 
         Args:
             user_id (`str`):
@@ -1106,7 +1517,53 @@ class StorageBase(ABC):
             chunk_count (`int | None`, optional):
                 The final chunk count, set when ``status == 'ready'``.
                 ``None`` leaves the existing value unchanged.
+            expected_lease_token (`str | None`, optional):
+                Atomically update only if ``processing_node`` matches
+                this token. A missing record or mismatched token is a
+                no-op. ``None`` omits the ownership condition.
+            begin_replacement (`bool`, optional):
+                Require the current lease and persist the reconciliation
+                flag before any destructive vector write. Only a terminal
+                update with a confirmed count and lease may clear it.
+
+        Returns:
+            `bool | None`:
+                Whether the transition committed. Legacy upload-only
+                backends may return ``None``.
         """
+
+    async def retry_knowledge_document(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        *,
+        reindex_id: str | None = None,
+    ) -> bool:
+        """Atomically move a failed document with a free or expired lease
+        back to pending.
+
+        Match the owner, KB, id, error status, holder and deadline. Both
+        lease fields must be absent or both present with an expired deadline.
+        Clear the lease and error, and reset the chunk count for
+        ordinary retries. Rebuilds retain the last published count. Keep
+        the document identity, upload metadata and blob_uri. Return True only
+        for the caller that performs the transition; return False for missing,
+        held or non-error records. Never implement this as an unguarded upsert.
+
+        When supplied, join reindex_id in the same atomic update.
+        Set retry_started_at in the same write and retain it through
+        subsequent status changes to guard against late redeliveries.
+
+        The default raises NotImplementedError so third-party backends remain
+        instantiable without silently providing a non-atomic implementation.
+        """
+        raise NotImplementedError("Atomic document retry is not supported")
+
+    @staticmethod
+    def knowledge_document_lease_expired(deadline: datetime) -> bool:
+        """Compare a decoded lease with the backend's local clock."""
+        return deadline <= datetime.now(deadline.tzinfo)
 
     @abstractmethod
     async def acquire_knowledge_document_lease(
@@ -1120,7 +1577,10 @@ class StorageBase(ABC):
     ) -> bool:
         """Compare-and-swap acquisition of the document processing lease.
 
-        Succeeds only if no other worker currently holds a live lease —
+        A redelivery can claim an ordinary failed upload until its first
+        manual retry. Other terminal documents must first be reset to
+        ``pending`` to start another pass. Acquisition succeeds
+        only if no other worker currently holds a live lease —
         i.e. ``processing_node`` is unset or ``lease_expires_at`` is in
         the past relative to ``now``.  On success the record's
         ``processing_node`` and ``data.lease_expires_at`` fields are
@@ -1136,9 +1596,9 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document whose lease is being acquired.
             processing_node (`str`):
-                Stable identifier of the calling worker (e.g.
-                ``hostname:pid:uuid``).  Persisted as
-                ``processing_node`` on success.
+                Unique token for this processing attempt. Persisted as
+                ``processing_node`` on success; never reuse it for a
+                later attempt, even on the same worker.
             lease_ttl (`timedelta`):
                 How long the lease should live from ``now``.
             now (`datetime | None`, optional):
@@ -1148,7 +1608,7 @@ class StorageBase(ABC):
         Returns:
             `bool`:
                 ``True`` when the lease was acquired by this caller,
-                ``False`` when another worker already holds it.
+                ``False`` when absent, terminal, or already leased.
         """
 
     @abstractmethod
@@ -1178,7 +1638,7 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document being renewed.
             processing_node (`str`):
-                The caller's processing node id; must match the
+                This attempt's lease token; must match the
                 record's current ``processing_node`` for renewal to
                 succeed.
             lease_ttl (`timedelta`):
@@ -1215,9 +1675,23 @@ class StorageBase(ABC):
             document_id (`str`):
                 The document whose lease is being released.
             processing_node (`str`):
-                The caller's processing node id; must match the
+                This attempt's lease token; must match the
                 record's current holder.
         """
+
+    async def list_index_recovery_candidates(
+        self,
+        now: datetime,
+        threshold: datetime,
+    ) -> tuple[list[KnowledgeDocumentRecord], list[KnowledgeDocumentRecord]]:
+        """Return expired leases and overdue pending documents separately."""
+        expired = await self.list_knowledge_documents_with_expired_lease(
+            now=now,
+        )
+        pending = await self.list_knowledge_documents_pending_since(
+            threshold=threshold,
+        )
+        return expired, pending
 
     @abstractmethod
     async def list_knowledge_documents_with_expired_lease(
@@ -1256,10 +1730,88 @@ class StorageBase(ABC):
 
         Args:
             threshold (`datetime`):
-                Cut-off creation time; only ``pending`` records
-                ``created_at < threshold`` are returned.
+                Cut-off for the current pending pass. Compare against
+                ``data.pending_since``, falling back to ``retry_started_at``
+                or the upload creation time.
 
         Returns:
             `list[KnowledgeDocumentRecord]`:
                 Orphan ``pending`` documents to redispatch.
+        """
+
+    # ------------------------------------------------------------------
+    # Voice profile persistence
+    # ------------------------------------------------------------------
+
+    @abstractmethod
+    async def upsert_voice_profile(
+        self,
+        user_id: str,
+        record: VoiceProfileRecord,
+    ) -> str:
+        """Create or update a voice profile record.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            record (`VoiceProfileRecord`):
+                The voice profile record to persist.
+
+        Returns:
+            `str`:
+                The id of the stored voice profile.
+        """
+
+    @abstractmethod
+    async def get_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> VoiceProfileRecord | None:
+        """Fetch a single voice profile record by id.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            profile_id (`str`):
+                The voice profile id.
+
+        Returns:
+            `VoiceProfileRecord | None`:
+                The record, or ``None`` if not found.
+        """
+
+    @abstractmethod
+    async def list_voice_profiles(
+        self,
+        user_id: str,
+    ) -> list[VoiceProfileRecord]:
+        """List all voice profiles for a given user.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+
+        Returns:
+            `list[VoiceProfileRecord]`:
+                All voice profile records for the user.
+        """
+
+    @abstractmethod
+    async def delete_voice_profile(
+        self,
+        user_id: str,
+        profile_id: str,
+    ) -> bool:
+        """Delete a voice profile record.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            profile_id (`str`):
+                The voice profile id.
+
+        Returns:
+            `bool`:
+                ``True`` if deleted, ``False`` if not found.
         """

@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """The grep tool in agentscope."""
 import fnmatch
+import os
+import shutil
+import sysconfig
 from typing import Any, List, Literal
 
 from .._base import ToolBase, ToolMiddlewareBase
@@ -12,7 +15,7 @@ from ...permission import (
 )
 from .._response import ToolChunk
 from ...message import TextBlock, ToolResultState
-from ._backend import BackendBase
+from ._backend import BackendBase, LocalBackend
 
 # Version control system directories to exclude from searches
 VCS_DIRECTORIES_TO_EXCLUDE = [
@@ -26,6 +29,35 @@ VCS_DIRECTORIES_TO_EXCLUDE = [
 
 # Default cap on grep results when head_limit is unspecified
 DEFAULT_HEAD_LIMIT = 250
+
+
+def _resolve_ripgrep_executable() -> str:
+    """Resolve ``rg`` for a host-local ripgrep installation.
+
+    The optional ``ripgrep`` wheel installs the binary into the Python
+    interpreter's scripts directory, which is not on PATH when the venv
+    is not activated. Prefer PATH so an explicitly installed ripgrep and
+    user overrides keep working, then fall back to the bundled binary.
+    """
+    if os.name != "nt":
+        return (
+            shutil.which("rg")
+            or shutil.which("rg", path=sysconfig.get_path("scripts"))
+            or "rg"
+        )
+
+    # which() can prepend the current directory and select batch files
+    # via PATHEXT. Only look for rg.exe in explicit PATH entries.
+    for directory in os.get_exec_path():
+        if not directory:
+            continue
+        candidate = os.path.join(directory, "rg.exe")
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+
+    # Keep the path explicit even when missing so CreateProcess cannot
+    # restart the search in the current directory.
+    return os.path.join(sysconfig.get_path("scripts"), "rg.exe")
 
 
 class RipgrepTimeoutError(Exception):
@@ -173,10 +205,9 @@ class Grep(ToolBase):
                 the same code path works for local, Docker, and E2B
                 backends.
         """
-        from ._backend import LocalBackend
-
         super().__init__(middlewares=middlewares)
         self._backend = backend or LocalBackend()
+        self._is_local = isinstance(self._backend, LocalBackend)
 
     async def check_permissions(
         self,
@@ -285,8 +316,20 @@ class Grep(ToolBase):
         ``backend.exec_shell`` (which runs the program directly, without
         a shell), so the same code path works for local, Docker, and E2B
         backends and needs no platform-specific argument quoting.
+
+        ``--no-config`` keeps the search isolated from the caller's own
+        ripgrep defaults (``RIPGREP_CONFIG_PATH`` and the per-user config
+        file). A config that sets e.g. ``--fixed-strings`` would otherwise
+        turn this tool's regular-expression search into a literal one and
+        silently change the results the agent sees.
+
+        For a host-local backend, ``rg`` is resolved from PATH first and
+        then from the interpreter's scripts directory, where the
+        optional ``ripgrep`` wheel installs it. Remote backends invoke
+        ``rg`` from their own environment by name.
         """
-        command = ["rg", *args, search_path]
+        rg = _resolve_ripgrep_executable() if self._is_local else "rg"
+        command = [rg, "--no-config", *args, "--", search_path]
 
         result = await self._backend.exec_shell(
             command,
@@ -306,14 +349,22 @@ class Grep(ToolBase):
                 "utf-8",
                 errors="ignore",
             ).strip()
+            if result.exit_code == 127:
+                error_msg += (
+                    "\nCheck that ripgrep (rg) is installed and on PATH "
+                    "in the workspace."
+                )
             raise RuntimeError(
                 f"ripgrep error (code {result.exit_code}): {error_msg}",
             )
 
         raw = result.stdout.decode("utf-8", errors="ignore")
 
+        if not raw:
+            return []
+        # Only the terminal separator is framing; empty records are matches.
         lines = [
-            line.rstrip("\r") for line in raw.split("\n") if line.rstrip("\r")
+            line.rstrip("\r") for line in raw.removesuffix("\n").split("\n")
         ]
         return lines
 
@@ -355,7 +406,15 @@ class Grep(ToolBase):
             n: Show line numbers (content mode only, default True)
             **kwargs: Additional parameters (-A, -B, -C)
         """
-        search_path = path or await self._backend.getcwd()
+        search_path = path or "."
+        if search_path == ".":
+            search_path = await self._backend.getcwd()
+        elif not self._backend.isabs(search_path):
+            # Preserve '..' so the filesystem can resolve symlinks first.
+            search_path = self._backend.join_path(
+                await self._backend.getcwd(),
+                search_path,
+            )
 
         if head_limit is not None and head_limit < 0:
             return ToolChunk(
@@ -375,7 +434,8 @@ class Grep(ToolBase):
                 is_last=True,
             )
 
-        args: list[str] = ["--hidden"]
+        # Sort by path: offset/head_limit paginate over a stable order
+        args: list[str] = ["--hidden", "--sort", "path"]
 
         # Exclude VCS directories
         for vcs_dir in VCS_DIRECTORIES_TO_EXCLUDE:

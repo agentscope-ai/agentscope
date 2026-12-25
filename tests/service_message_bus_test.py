@@ -10,11 +10,20 @@ that are layered on top.
 """
 import asyncio
 from contextlib import AsyncExitStack
+from typing import Any
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 import fakeredis.aioredis
+from message_bus_test_support import MessageBusContract
+from utils import AnyString
 
-from agentscope.app.message_bus import MessageBus, RedisMessageBus
+from agentscope.app.message_bus import (
+    InMemoryMessageBus,
+    MessageBus,
+    MessageBusKeys,
+    RedisMessageBus,
+)
 
 
 def _make_bus(
@@ -38,15 +47,244 @@ def _make_bus(
         """Bus subclass that returns the supplied fakeredis client on
         context entry instead of building a real one."""
 
+        def __init__(self) -> None:
+            """Initialize the bus and declare the test-owned client."""
+            super().__init__()
+            self._client: fakeredis.aioredis.FakeRedis | None = None
+
         async def __aenter__(self) -> "RedisMessageBus":
             self._client = fake_redis
             return self
 
         async def aclose(self) -> None:
-            # The fakeredis client is owned by the test, not the bus.
+            """Detach the client without closing the test-owned connection."""
             self._client = None
 
     return _FakeBus()
+
+
+class TestMessageBusContract(MessageBusContract, IsolatedAsyncioTestCase):
+    """Verify the shared message bus contract."""
+
+    async def asyncSetUp(self) -> None:
+        client = await self.enterAsyncContext(
+            fakeredis.aioredis.FakeRedis(decode_responses=True),
+        )
+        self.bus = await self.enterAsyncContext(
+            RedisMessageBus(connection_pool=client.connection_pool),
+        )
+        self.local_locks = self.bus._local_locks
+
+
+class TestConditionalQueueRemoval(IsolatedAsyncioTestCase):
+    """Both backends remove only the entries matching every predicate."""
+
+    async def asyncSetUp(self) -> None:
+        self.fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self._stack = AsyncExitStack()
+        self.buses = {
+            "memory": await self._stack.enter_async_context(
+                InMemoryMessageBus(),
+            ),
+            "redis": await self._stack.enter_async_context(_make_bus(self.fr)),
+        }
+
+    async def asyncTearDown(self) -> None:
+        await self._stack.aclose()
+        await self.fr.aclose()
+
+    async def test_push_consuming_commits_once_and_preserves_other_ids(
+        self,
+    ) -> None:
+        """A stale retry cannot append again or consume unrelated entries."""
+        for backend, bus in self.buses.items():
+            with self.subTest(backend=backend):
+                for index in range(3):
+                    await bus.queue_push("media", {"i": index}, ttl_secs=60)
+                first, middle, last = await bus.queue_read("media")
+                selected = [first[0], last[0]]
+                queued = {"caption": "look"}
+                for invalid in ([], [first[0], "0-0"], [first[0], first[0]]):
+                    self.assertFalse(
+                        await bus.queue_push_consuming(
+                            "input",
+                            queued,
+                            "media",
+                            invalid,
+                        ),
+                    )
+                self.assertEqual(
+                    (
+                        await bus.queue_read("input"),
+                        await bus.queue_read("media"),
+                    ),
+                    ([], [first, middle, last]),
+                )
+                # The caller can retry the same snapshot after a lost reply.
+                await bus.queue_push_consuming(
+                    "input",
+                    queued,
+                    "media",
+                    selected,
+                )
+                self.assertFalse(
+                    await bus.queue_push_consuming(
+                        "input",
+                        queued,
+                        "media",
+                        selected,
+                    ),
+                )
+                self.assertEqual(
+                    (
+                        [
+                            payload
+                            for _, payload in await bus.queue_read("input")
+                        ],
+                        await bus.queue_read("media"),
+                    ),
+                    ([queued], [middle]),
+                )
+
+    async def test_redis_driver_replays_a_successful_commit(self) -> None:
+        """A repeated EVAL must acknowledge the already accepted input."""
+        bus = self.buses["redis"]
+        media = await bus.queue_push("media", {"i": 1})
+        execute = self.fr.eval
+
+        async def retry(*args: Any) -> int:
+            self.assertEqual(await execute(*args), 1)
+            await self.fr.delete("dest")
+            await bus.queue_push("dest", {"input_ref": "later"})
+            return await execute(*args)
+
+        with patch.object(self.fr, "eval", retry):
+            self.assertTrue(
+                await bus.queue_push_consuming(
+                    "dest",
+                    {"input_ref": "caption"},
+                    "media",
+                    [media],
+                ),
+            )
+        (receipt,) = await self.fr.keys("dest:commit:*")
+        self.assertGreater(await self.fr.ttl(receipt), 0)
+        self.assertFalse(
+            await bus.queue_push_consuming(
+                "dest",
+                {"input_ref": "new"},
+                "media",
+                [media],
+            ),
+        )
+        self.assertEqual(
+            (
+                [payload for _, payload in await bus.queue_read("dest")],
+                await bus.queue_read("media"),
+                await self.fr.keys("dest:commit:*"),
+            ),
+            ([{"input_ref": "later"}], [], [receipt]),
+        )
+
+    async def test_failed_destination_write_preserves_source(self) -> None:
+        """A payload preparation failure leaves both queues untouched."""
+        for backend, bus in self.buses.items():
+            with self.subTest(backend=backend):
+                source_id = await bus.queue_push("media", {"i": 1})
+                # A generator is neither copyable nor JSON-serializable.
+                payload = {"invalid": (x for x in ())}
+                with self.assertRaises(TypeError):
+                    await bus.queue_push_consuming(
+                        "dest",
+                        payload,
+                        "media",
+                        [source_id],
+                    )
+                self.assertEqual(await bus.queue_read("dest"), [])
+                self.assertEqual(
+                    await bus.queue_read("media"),
+                    [(source_id, {"i": 1})],
+                )
+
+    async def test_remove_preserves_other_entries_and_expiry(self) -> None:
+        """Appends survive removal with their IDs, contents and expiry."""
+        for backend, bus in self.buses.items():
+            with self.subTest(backend=backend):
+                for item_id in ("first", "guide 一", "guide two", "last"):
+                    await bus.queue_push(
+                        "queue",
+                        {"id": item_id, "state": "steering", "reply": "r"},
+                        ttl_secs=60,
+                    )
+                matches = [
+                    {"id": item_id, "state": "steering", "reply": "r"}
+                    for item_id in ("guide 一", "guide two")
+                ]
+                await bus.queue_push(
+                    "queue",
+                    {"id": "new", "input": {"text": "keep me"}},
+                )
+                before = await bus.queue_read("queue")
+                expiry = (
+                    bus._queue_expires_at["queue"]
+                    if isinstance(bus, InMemoryMessageBus)
+                    else await self.fr.pttl("queue")
+                )
+                self.assertTrue(await bus.queue_remove_if("queue", matches))
+                expected = [before[0], before[3], before[4]]
+                self.assertEqual(await bus.queue_read("queue"), expected)
+                if isinstance(bus, InMemoryMessageBus):
+                    self.assertEqual(bus._queue_expires_at["queue"], expiry)
+                else:
+                    self.assertGreater(await self.fr.pttl("queue"), 0)
+                    self.assertLessEqual(await self.fr.pttl("queue"), expiry)
+                self.assertFalse(await bus.queue_remove_if("queue", matches))
+                self.assertTrue(await bus.queue_remove_if("queue", []))
+                self.assertEqual(await bus.queue_read("queue"), expected)
+
+    async def test_mismatched_batch_leaves_entire_queue_unchanged(
+        self,
+    ) -> None:
+        """Validate all targets before deleting even the first match."""
+        for backend, bus in self.buses.items():
+            first = {
+                "id": "one",
+                "state": "steering",
+                "reply": "r",
+                "ref": "a",
+            }
+            second = {
+                "id": "two",
+                "state": "steering",
+                "reply": "r",
+                "ref": "b",
+            }
+            await bus.queue_push("queue", first)
+            await bus.queue_push("queue", second)
+            before = await bus.queue_read("queue")
+            for field, value in (
+                ("id", "absent"),
+                ("state", "queued"),
+                ("reply", "another"),
+                ("ref", "edited"),
+            ):
+                with self.subTest(backend=backend, field=field):
+                    self.assertFalse(
+                        await bus.queue_remove_if(
+                            "queue",
+                            [first, {**second, field: value}],
+                        ),
+                    )
+                    self.assertEqual(await bus.queue_read("queue"), before)
+            for matches in ([first, first], [{"state": "steering"}]):
+                with self.subTest(backend=backend, matches=matches):
+                    self.assertFalse(
+                        await bus.queue_remove_if("queue", matches),
+                    )
+                    self.assertEqual(await bus.queue_read("queue"), before)
+            self.assertFalse(await bus.queue_remove_if("missing", [first]))
+            self.assertTrue(await bus.queue_remove_if("missing", []))
+            self.assertEqual(await bus.queue_read("missing"), [])
 
 
 class TestQueuePrimitive(IsolatedAsyncioTestCase):
@@ -61,27 +299,204 @@ class TestQueuePrimitive(IsolatedAsyncioTestCase):
         await self._stack.aclose()
         await self.fr.aclose()
 
-    async def test_push_drain_returns_payloads_in_order(self) -> None:
-        """Entries pushed in order come back out in order, once each."""
-        await self.bus.queue_push("k", {"i": 1})
-        await self.bus.queue_push("k", {"i": 2})
-        entries = await self.bus.queue_drain("k", max_count=10)
-        self.assertEqual([p for _id, p in entries], [{"i": 1}, {"i": 2}])
-
-    async def test_drain_is_destructive(self) -> None:
-        """A drained entry is gone; a second drain yields nothing."""
+    async def test_drain_reads_and_deletes_in_one_command(self) -> None:
+        """Reading and deleting as two commands lets a competing
+        consumer land in between, read the same entry and dispatch it a
+        second time (#1868)."""
         await self.bus.queue_push("k", {"x": 1})
-        await self.bus.queue_drain("k", max_count=10)
-        self.assertEqual(await self.bus.queue_drain("k", max_count=10), [])
 
-    async def test_drain_respects_max_count(self) -> None:
-        """``max_count`` caps the batch size; remaining entries persist."""
-        for i in range(5):
-            await self.bus.queue_push("k", {"i": i})
-        first = await self.bus.queue_drain("k", max_count=3)
-        rest = await self.bus.queue_drain("k", max_count=10)
-        self.assertEqual([p["i"] for _id, p in first], [0, 1, 2])
-        self.assertEqual([p["i"] for _id, p in rest], [3, 4])
+        execute_command = self.fr.execute_command
+        issued: list[str] = []
+
+        async def recording_execute_command(*args: Any, **kwargs: Any) -> Any:
+            issued.append(args[0])
+            return await execute_command(*args, **kwargs)
+
+        self.fr.execute_command = recording_execute_command
+
+        self.assertListEqual(
+            await self.bus.queue_drain("k"),
+            [(AnyString(), {"x": 1})],
+        )
+        # One command, whatever it is — the contract is that the read
+        # and the delete cannot be observed apart.
+        self.assertEqual(len(issued), 1)
+
+
+class TestRegistryConditionalPrimitives(IsolatedAsyncioTestCase):
+    """Mode F — the compare-and-set and take-once registry ops."""
+
+    async def asyncSetUp(self) -> None:
+        self.fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self._stack = AsyncExitStack()
+        self.bus = await self._stack.enter_async_context(_make_bus(self.fr))
+
+    async def asyncTearDown(self) -> None:
+        await self._stack.aclose()
+        await self.fr.aclose()
+
+    async def test_set_if_writes_only_on_the_expected_value(self) -> None:
+        """A caller whose read is stale loses, and changes nothing."""
+        await self.bus.registry_set("ns", "f", "v1")
+
+        self.assertFalse(
+            await self.bus.registry_set_if(
+                "ns",
+                "f",
+                "v2",
+                expected="stale",
+            ),
+        )
+        self.assertEqual(await self.bus.registry_get("ns", "f"), "v1")
+
+        self.assertTrue(
+            await self.bus.registry_set_if("ns", "f", "v2", expected="v1"),
+        )
+        self.assertEqual(await self.bus.registry_get("ns", "f"), "v2")
+
+    async def test_set_if_none_creates_only_missing_fields(self) -> None:
+        """Missing and empty fields differ; concurrent creators cannot win."""
+        for bus in (self.bus, InMemoryMessageBus()):
+            with self.subTest(backend=type(bus).__name__):
+                await bus.registry_set("ns", "empty", "")
+                self.assertFalse(
+                    await bus.registry_set_if(
+                        "ns",
+                        "empty",
+                        "replacement",
+                        expected=None,
+                    ),
+                )
+                results = await asyncio.gather(
+                    bus.registry_set_if("ns", "new", "v", expected=None),
+                    bus.registry_set_if("ns", "new", "v", expected=None),
+                )
+                self.assertEqual(sorted(results), [False, True])
+                self.assertTrue(
+                    await bus.registry_set_if(
+                        "ns",
+                        "empty",
+                        "updated",
+                        expected="",
+                    ),
+                )
+                self.assertFalse(
+                    await bus.registry_set_if(
+                        "ns",
+                        "missing",
+                        "v",
+                        expected="",
+                    ),
+                )
+                self.assertEqual(
+                    await bus.registry_getall("ns"),
+                    {"empty": "updated", "new": "v"},
+                )
+
+    async def test_set_if_none_refreshes_expiry_only_on_creation(self) -> None:
+        """Recovery sets hash TTL without renewing a competing outcome."""
+        self.assertTrue(
+            await self.bus.registry_set_if(
+                "ns",
+                "f",
+                "terminal",
+                expected=None,
+                ttl_secs=1000,
+            ),
+        )
+        self.assertGreater(await self.fr.ttl("ns"), 0)
+        self.assertFalse(
+            await self.bus.registry_set_if(
+                "ns",
+                "f",
+                "running",
+                expected=None,
+                ttl_secs=5000,
+            ),
+        )
+        self.assertLessEqual(await self.fr.ttl("ns"), 1000)
+        self.assertEqual(
+            await self.bus.registry_getall("ns"),
+            {"f": "terminal"},
+        )
+
+    async def test_set_if_refreshes_the_expiry_only_when_it_writes(
+        self,
+    ) -> None:
+        """A losing caller must not extend someone else's lifetime."""
+        await self.bus.registry_set("ns", "f", "v1", ttl_secs=1000)
+
+        await self.bus.registry_set_if(
+            "ns",
+            "f",
+            "v2",
+            expected="stale",
+            ttl_secs=5000,
+        )
+        self.assertLessEqual(await self.fr.ttl("ns"), 1000)
+
+        await self.bus.registry_set_if(
+            "ns",
+            "f",
+            "v2",
+            expected="v1",
+            ttl_secs=5000,
+        )
+        self.assertGreater(await self.fr.ttl("ns"), 1000)
+
+    async def test_pop_hands_the_value_to_exactly_one_caller(self) -> None:
+        """Whatever races for it, only the first take succeeds."""
+        await self.bus.registry_set("ns", "f", "v1")
+
+        self.assertEqual(await self.bus.registry_pop("ns", "f"), "v1")
+        self.assertIsNone(await self.bus.registry_pop("ns", "f"))
+        self.assertIsNone(await self.bus.registry_get("ns", "f"))
+
+    async def test_pop_of_an_absent_field_is_not_an_error(self) -> None:
+        """An expired session reads as gone, not as a failure."""
+        self.assertIsNone(await self.bus.registry_pop("missing", "f"))
+
+    async def test_conditional_delete_preserves_newer_values(self) -> None:
+        """Both backends delete exactly one unchanged field, atomically."""
+        for bus in (self.bus, InMemoryMessageBus()):
+            with self.subTest(backend=type(bus).__name__):
+                await bus.registry_set("ns", "f", "new")
+                await bus.registry_set("ns", "keep", "value")
+                self.assertFalse(
+                    await bus.registry_del_if("ns", "f", expected="old"),
+                )
+                self.assertEqual(
+                    await bus.registry_getall("ns"),
+                    {"f": "new", "keep": "value"},
+                )
+                results = await asyncio.gather(
+                    bus.registry_del_if("ns", "f", expected="new"),
+                    bus.registry_del_if("ns", "f", expected="new"),
+                )
+                self.assertEqual(sorted(results), [False, True])
+                self.assertEqual(
+                    await bus.registry_getall("ns"),
+                    {"keep": "value"},
+                )
+                self.assertFalse(
+                    await bus.registry_del_if("missing", "f", expected=""),
+                )
+
+    async def test_default_conditional_delete_leaves_data_intact(self) -> None:
+        """Existing adapters inherit a safe no-op for conditional deletion."""
+        await self.bus.registry_set("ns", "f", "value")
+        self.assertFalse(
+            await MessageBus.registry_del_if(
+                self.bus,
+                "ns",
+                "f",
+                expected="value",
+            ),
+        )
+        self.assertEqual(
+            await self.bus.registry_getall("ns"),
+            {"f": "value"},
+        )
 
 
 class TestLogPrimitive(IsolatedAsyncioTestCase):
@@ -96,29 +511,16 @@ class TestLogPrimitive(IsolatedAsyncioTestCase):
         await self._stack.aclose()
         await self.fr.aclose()
 
-    async def test_read_returns_everything_when_no_cursor(self) -> None:
-        """Without a ``since`` cursor, the whole log comes back."""
+    async def test_trim_with_before_id_keeps_newer(self) -> None:
+        """Trimming keeps the cursor entry and all newer entries."""
         await self.bus.log_append("k", {"i": 1})
-        await self.bus.log_append("k", {"i": 2})
-        entries = await self.bus.log_read("k")
-        self.assertEqual([p["i"] for _id, p in entries], [1, 2])
-
-    async def test_read_with_cursor_is_exclusive(self) -> None:
-        """``since=last_id`` skips that id and returns only newer entries."""
-        await self.bus.log_append("k", {"i": 1})
-        await self.bus.log_append("k", {"i": 2})
+        id2 = await self.bus.log_append("k", {"i": 2})
         await self.bus.log_append("k", {"i": 3})
-        all_entries = await self.bus.log_read("k")
-        cursor = all_entries[1][0]  # id of entry 2
-        rest = await self.bus.log_read("k", since=cursor)
-        self.assertEqual([p["i"] for _id, p in rest], [3])
-
-    async def test_trim_without_before_drops_entire_log(self) -> None:
-        """``log_trim(key)`` empties the log; subsequent read is empty."""
-        await self.bus.log_append("k", {"i": 1})
-        await self.bus.log_append("k", {"i": 2})
-        await self.bus.log_trim("k")
-        self.assertEqual(await self.bus.log_read("k"), [])
+        with patch.object(self.fr, "xtrim", wraps=self.fr.xtrim) as xtrim:
+            await self.bus.log_trim("k", before_id=id2)
+        xtrim.assert_called_once_with("k", minid=id2, approximate=False)
+        entries = await self.bus.log_read("k")
+        self.assertEqual([p["i"] for _id, p in entries], [2, 3])
 
 
 class TestPubSubPrimitive(IsolatedAsyncioTestCase):
@@ -133,31 +535,71 @@ class TestPubSubPrimitive(IsolatedAsyncioTestCase):
         await self._stack.aclose()
         await self.fr.aclose()
 
-    async def test_subscribe_receives_messages_published_after_ready(
-        self,
-    ) -> None:
-        """Subscribers receive payloads published after the subscription
-        is established. The ``on_ready`` hook fires once before any
-        payload is yielded."""
-        ready = asyncio.Event()
-        received: list[dict] = []
+    async def test_subscription_barrier_orders_pending_messages(self) -> None:
+        """Flushing covers the reader backlog without yielding the PONG."""
+        barrier = asyncio.get_running_loop().create_future()
+        received = []
+        gate = asyncio.Event()
 
-        async def _consumer() -> None:
-            async for payload in self.bus.subscribe(
+        async def consume() -> None:
+            async for event in self.bus.subscribe(
                 "ch",
-                on_ready=ready.set,
+                on_barrier=barrier.set_result,
             ):
-                received.append(payload)
-                if len(received) == 2:
+                await gate.wait()
+                received.append(event)
+                if event == {"frame": "next"}:
                     break
 
-        task = asyncio.create_task(_consumer())
-        await asyncio.wait_for(ready.wait(), timeout=2.0)
+        task = asyncio.create_task(consume())
+        try:
+            flush = await asyncio.wait_for(barrier, 2)
+            await self.bus.publish("ch", {"frame": "body"})
+            await self.bus.publish("ch", {"frame": "end"})
+            flushing = asyncio.create_task(flush())
+            gate.set()
+            await asyncio.wait_for(flushing, 2)
+            self.assertEqual(received, [{"frame": "body"}, {"frame": "end"}])
+            await self.bus.publish("ch", {"frame": "next"})
+            await asyncio.wait_for(task, 2)
+            self.assertEqual(
+                received,
+                [{"frame": f} for f in ("body", "end", "next")],
+            )
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
-        await self.bus.publish("ch", {"i": 1})
-        await self.bus.publish("ch", {"i": 2})
-        await asyncio.wait_for(task, timeout=2.0)
-        self.assertEqual([p["i"] for p in received], [1, 2])
+    async def test_subscribe_cleanup_survives_cancellation(self) -> None:
+        """A consumer cancelled again while closing the pubsub must not
+        abort the close, otherwise the connection leaks from the pool."""
+        ready, closing = asyncio.Event(), asyncio.Event()
+        finish, released = asyncio.Event(), asyncio.Event()
+        pubsub = self.fr.pubsub()
+        original_aclose = pubsub.aclose
+
+        async def _slow_aclose() -> None:
+            closing.set()
+            await finish.wait()
+            await original_aclose()
+            released.set()
+
+        async def _consumer() -> None:
+            async for _ in self.bus.subscribe("ch", on_ready=ready.set):
+                pass
+
+        pubsub.aclose = _slow_aclose
+        with patch.object(self.fr, "pubsub", return_value=pubsub):
+            task = asyncio.create_task(_consumer())
+            await asyncio.wait_for(ready.wait(), timeout=2.0)
+            task.cancel()
+            await asyncio.wait_for(closing.wait(), timeout=2.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        finish.set()
+        await asyncio.wait_for(released.wait(), timeout=2.0)
 
 
 class TestLockPrimitive(IsolatedAsyncioTestCase):
@@ -172,36 +614,245 @@ class TestLockPrimitive(IsolatedAsyncioTestCase):
         await self._stack.aclose()
         await self.fr.aclose()
 
-    async def test_is_locked_reflects_acquire_release(self) -> None:
-        """``is_locked`` flips to True while the body runs and back to
-        False once the context exits."""
-        self.assertFalse(await self.bus.is_locked("k"))
-        async with self.bus.acquire_lock("k", ttl_secs=10):
-            self.assertTrue(await self.bus.is_locked("k"))
-        self.assertFalse(await self.bus.is_locked("k"))
+    async def test_cancelled_local_waiter_skips_redis(self) -> None:
+        """Cancellation leaves the holder and the next waiter intact."""
+        waiting = asyncio.Event()
 
-    async def test_second_acquirer_waits_until_release(self) -> None:
-        """A second ``acquire_lock`` on the same key blocks until the
-        first releases."""
-        order: list[str] = []
+        async def enter() -> None:
+            waiting.set()
+            async with self.bus.acquire_lock("busy"):
+                self.fail("Cancelled waiter acquired the lock.")
 
-        async def _holder() -> None:
-            async with self.bus.acquire_lock("k", ttl_secs=10):
-                order.append("first-in")
-                await asyncio.sleep(0.05)
-                order.append("first-out")
+        async with self.bus.acquire_lock("busy"):
+            with patch.object(self.fr, "set", wraps=self.fr.set) as claim:
+                task = asyncio.create_task(enter())
+                await waiting.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                claim.assert_not_called()
+            async with self.bus.acquire_lock_if_available("busy") as got:
+                self.assertFalse(got)
+            async with self.bus.acquire_lock("other"):
+                self.assertTrue(await self.bus.is_locked("busy"))
+        async with self.bus.acquire_lock("busy"):
+            self.assertTrue(await self.bus.is_locked("busy"))
 
-        async def _challenger() -> None:
-            # Tiny delay so the holder grabs the lock first.
-            await asyncio.sleep(0.005)
-            async with self.bus.acquire_lock("k", ttl_secs=10):
-                order.append("second-in")
+    async def test_first_locked_checks_both_keys_in_one_pipeline(self) -> None:
+        """Return the first blocking key in document-before-guard order."""
+        keys = ("document", "guard")
+        self.assertIsNone(await self.bus.first_locked(*keys))
+        async with self.bus.acquire_lock("guard"):
+            with patch.object(
+                self.fr,
+                "pipeline",
+                wraps=self.fr.pipeline,
+            ) as pipeline:
+                self.assertEqual(await self.bus.first_locked(*keys), "guard")
+                pipeline.assert_called_once_with(transaction=False)
+            async with self.bus.acquire_lock("document"):
+                self.assertEqual(
+                    await self.bus.first_locked(*keys),
+                    "document",
+                )
 
-        await asyncio.gather(_holder(), _challenger())
-        self.assertEqual(
-            order,
-            ["first-in", "first-out", "second-in"],
+    async def test_timeout_resolves_committed_set_before_returning(
+        self,
+    ) -> None:
+        """An acquisition timeout cannot leave an unrenewed committed lock."""
+        committed = asyncio.Event()
+        release_response = asyncio.Event()
+        original = self.fr.set
+
+        async def delayed_set(*args: Any, **kwargs: Any) -> object:
+            result = await original(*args, **kwargs)
+            committed.set()
+            await release_response.wait()
+            return result
+
+        async def acquire() -> None:
+            async with self.bus.acquire_lock_bounded(
+                "delayed",
+                ttl_secs=10,
+                timeout_secs=0.01,
+            ):
+                self.fail("Timed-out acquisition entered the body.")
+
+        with patch.object(self.fr, "set", delayed_set):
+            task = asyncio.create_task(acquire())
+            await asyncio.wait_for(committed.wait(), 1)
+            await asyncio.sleep(0.03)
+            self.assertFalse(task.done())
+            release_response.set()
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(task, 1)
+        self.assertEqual(await self.fr.get("delayed"), None)
+
+    async def test_repeated_cancel_does_not_release_new_owner(self) -> None:
+        """Late SET cleanup is shielded and checks its ownership token."""
+        committed = asyncio.Event()
+        release_response = asyncio.Event()
+        original = self.fr.set
+
+        async def delayed_set(*args: Any, **kwargs: Any) -> object:
+            result = await original(*args, **kwargs)
+            committed.set()
+            await release_response.wait()
+            return result
+
+        async def acquire() -> None:
+            async with self.bus.acquire_lock("cancelled", ttl_secs=10):
+                self.fail("Cancelled acquisition entered the body.")
+
+        with patch.object(self.fr, "set", delayed_set):
+            task = asyncio.create_task(acquire())
+            await asyncio.wait_for(committed.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            await original("cancelled", "new-owner", ex=10)
+            release_response.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        self.assertEqual(await self.fr.get("cancelled"), "new-owner")
+
+    async def test_stalled_set_cleanup_has_absolute_deadline(self) -> None:
+        """Repeated cancellation cannot extend cleanup of a stuck SET."""
+        committed, release = asyncio.Event(), asyncio.Event()
+        original = self.fr.set
+
+        async def blocked_set(*args: Any, **kwargs: Any) -> object:
+            result = await original(*args, **kwargs)
+            committed.set()
+            await release.wait()
+            return result
+
+        async def acquire() -> None:
+            async with self.bus.acquire_lock("stalled", ttl_secs=10):
+                self.fail("Cancelled acquisition entered its body.")
+
+        self.bus._lock_cleanup_timeout_secs = 0.03
+        with patch.object(self.fr, "set", blocked_set):
+            task = asyncio.create_task(acquire())
+            try:
+                await asyncio.wait_for(committed.wait(), 1)
+                task.cancel()
+                for _ in range(5):
+                    await asyncio.sleep(0.01)
+                    task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=0.3)
+                self.assertEqual(done, {task})
+                self.assertTrue(task.cancelled())
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertEqual(self.bus._lock_cleanup_tasks, set())
+                self.assertGreater(await self.fr.ttl("stalled"), 0)
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_stalled_release_does_not_block_acquisition_cancellation(
+        self,
+    ) -> None:
+        """The deadline also covers release Lua, not only the SET response."""
+        committed, response, releasing, release = (
+            asyncio.Event(),
+            asyncio.Event(),
+            asyncio.Event(),
+            asyncio.Event(),
         )
+        original_set = self.fr.set
+
+        async def delayed_set(*args: Any, **kwargs: Any) -> object:
+            result = await original_set(*args, **kwargs)
+            committed.set()
+            await response.wait()
+            return result
+
+        async def blocked_eval(*_args: Any, **_kwargs: Any) -> None:
+            releasing.set()
+            await release.wait()
+
+        async def acquire() -> None:
+            async with self.bus.acquire_lock("stalled-release", ttl_secs=10):
+                self.fail("Cancelled acquisition entered its body.")
+
+        self.bus._lock_cleanup_timeout_secs = 0.03
+        with patch.object(self.fr, "set", delayed_set), patch.object(
+            self.fr,
+            "eval",
+            blocked_eval,
+        ):
+            task = asyncio.create_task(acquire())
+            try:
+                await asyncio.wait_for(committed.wait(), 1)
+                task.cancel()
+                response.set()
+                await asyncio.wait_for(releasing.wait(), 1)
+                done, _ = await asyncio.wait({task}, timeout=0.3)
+                self.assertEqual(done, {task})
+                self.assertTrue(task.cancelled())
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertEqual(self.bus._lock_cleanup_tasks, set())
+            finally:
+                response.set()
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_heartbeat_does_not_renew_another_owner(self) -> None:
+        """A stale holder cannot extend or delete a replacement lease."""
+        with self.assertRaisesRegex(RuntimeError, "Lost Redis lock"):
+            async with self.bus.acquire_lock("ownership", ttl_secs=1):
+                await self.fr.set("ownership", "replacement", ex=20)
+                await asyncio.wait_for(asyncio.Event().wait(), 2)
+        self.assertGreater(await self.fr.ttl("ownership"), 10)
+        self.assertEqual(await self.fr.get("ownership"), "replacement")
+
+    async def test_stalled_renewal_interrupts_holder_at_expiry(self) -> None:
+        """A silent Redis connection cannot prolong the confirmed lease."""
+        evaluate = self.fr.eval
+
+        async def stall(script: str, *args: Any) -> Any:
+            if "EXPIRE" in script:
+                await asyncio.Event().wait()
+            return await evaluate(script, *args)
+
+        with patch.object(self.fr, "eval", stall):
+            async with asyncio.timeout(3):
+                with self.assertRaisesRegex(RuntimeError, "Lost Redis lock"):
+                    async with self.bus.acquire_lock("stalled", ttl_secs=1):
+                        await asyncio.Event().wait()
+
+    async def test_transient_renewal_failure_retries_before_expiry(
+        self,
+    ) -> None:
+        """Keep excluding a second client across the original deadline."""
+        evaluate = self.fr.eval
+        renewed = asyncio.Event()
+        attempts = 0
+
+        async def flaky(script: str, *args: Any) -> Any:
+            nonlocal attempts
+            if "EXPIRE" in script:
+                attempts += 1
+                if attempts == 1:
+                    raise ConnectionError("lost renewal reply")
+                result = await evaluate(script, *args)
+                renewed.set()
+                return result
+            return await evaluate(script, *args)
+
+        async with _make_bus(self.fr) as peer:
+            with patch.object(self.fr, "eval", flaky):
+                async with self.bus.acquire_lock("retry", ttl_secs=1):
+                    await asyncio.wait_for(renewed.wait(), 1)
+                    await asyncio.sleep(0.55)
+                    async with peer.acquire_lock_if_available("retry") as got:
+                        self.assertFalse(got)
 
 
 class TestSessionRunAutoTrimsLog(IsolatedAsyncioTestCase):
@@ -217,18 +868,6 @@ class TestSessionRunAutoTrimsLog(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self._stack.aclose()
         await self.fr.aclose()
-
-    async def test_log_trim_happens_on_session_run_exit(self) -> None:
-        """Events published inside a ``session_run`` block are trimmed
-        once the block exits — a fresh ``session_read_events`` returns
-        an empty list."""
-        sid = "s-trim"
-        async with self.bus.session_run(sid):
-            await self.bus.session_publish_event(sid, {"i": 1})
-            await self.bus.session_publish_event(sid, {"i": 2})
-            mid = await self.bus.session_read_events(sid)
-            self.assertEqual([p["i"] for _id, p in mid], [1, 2])
-        self.assertEqual(await self.bus.session_read_events(sid), [])
 
     async def test_log_trim_runs_even_when_body_raises(self) -> None:
         """If the body raises, the log is still trimmed before the lock
@@ -278,6 +917,10 @@ class TestSessionDomainHelpers(IsolatedAsyncioTestCase):
         task = asyncio.create_task(_consumer())
         await asyncio.wait_for(ready.wait(), timeout=2.0)
 
+        await self.bus.publish(
+            MessageBusKeys.session_events(sid),
+            {MessageBusKeys.SESSION_BARRIER_FIELD: "other"},
+        )
         await self.bus.session_publish_event(sid, {"hello": "world"})
         await asyncio.wait_for(task, timeout=2.0)
 
@@ -288,88 +931,6 @@ class TestSessionDomainHelpers(IsolatedAsyncioTestCase):
 
         # Live subscriber saw it without the internal _entry_id key.
         self.assertEqual(received, [{"hello": "world"}])
-
-    async def test_session_is_running_reflects_session_run(self) -> None:
-        """``session_is_running`` returns True while inside
-        ``session_run`` and False after."""
-        sid = "s-isrun"
-        self.assertFalse(await self.bus.session_is_running(sid))
-        async with self.bus.session_run(sid):
-            self.assertTrue(await self.bus.session_is_running(sid))
-        self.assertFalse(await self.bus.session_is_running(sid))
-
-
-class TestInboxAndWakeupHelpers(IsolatedAsyncioTestCase):
-    """Inbox + wakeup domain helpers used by team / tool-offload /
-    scheduler to deliver work to idle sessions."""
-
-    async def asyncSetUp(self) -> None:
-        self.fr = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        self._stack = AsyncExitStack()
-        self.bus = await self._stack.enter_async_context(_make_bus(self.fr))
-
-    async def asyncTearDown(self) -> None:
-        await self._stack.aclose()
-        await self.fr.aclose()
-
-    async def test_inbox_push_drain_round_trip(self) -> None:
-        """``inbox_push`` payloads are returned by ``inbox_drain`` in
-        push order, exactly once."""
-        sid = "s-inbox"
-        await self.bus.inbox_push(sid, {"hint": "a"})
-        await self.bus.inbox_push(sid, {"hint": "b"})
-        entries = await self.bus.inbox_drain(sid, max_count=10)
-        self.assertEqual(
-            [p["hint"] for _id, p in entries],
-            ["a", "b"],
-        )
-        self.assertEqual(
-            await self.bus.inbox_drain(sid, max_count=10),
-            [],
-        )
-
-    async def test_enqueue_wakeup_signals_and_queues(self) -> None:
-        """``enqueue_wakeup`` puts the payload on the durable queue and
-        fires the signal channel; a subscriber and a ``dequeue_wakeups``
-        call both see it."""
-        ready = asyncio.Event()
-        received: list[dict] = []
-
-        async def _signal_consumer() -> None:
-            async for payload in self.bus.subscribe_wakeup_signal(
-                on_ready=ready.set,
-            ):
-                received.append(payload)
-                break
-
-        task = asyncio.create_task(_signal_consumer())
-        await asyncio.wait_for(ready.wait(), timeout=2.0)
-
-        await self.bus.enqueue_wakeup(
-            user_id="u",
-            session_id="s",
-            agent_id="a",
-        )
-        await asyncio.wait_for(task, timeout=2.0)
-
-        # Signal fired.
-        self.assertEqual(len(received), 1)
-
-        # Queue holds the structured entry. ``enqueue_wakeup`` is the
-        # idle-wake shortcut, so the entry carries ``kind="wake"`` and a
-        # null input alongside the routing fields.
-        entries = await self.bus.dequeue_wakeups(max_count=10)
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(
-            entries[0],
-            {
-                "user_id": "u",
-                "session_id": "s",
-                "agent_id": "a",
-                "kind": "wake",
-                "input": None,
-            },
-        )
 
 
 class TestRegistryPrimitive(IsolatedAsyncioTestCase):
@@ -384,31 +945,34 @@ class TestRegistryPrimitive(IsolatedAsyncioTestCase):
         await self._stack.aclose()
         await self.fr.aclose()
 
-    async def test_set_then_exists_and_getall(self) -> None:
-        """``registry_set`` stores a field under a namespace; ``exists``
-        is True, ``getall`` returns the full mapping."""
-        await self.bus.registry_set("ns", "f1", "v1")
-        await self.bus.registry_set("ns", "f2", "v2")
-
-        self.assertTrue(await self.bus.registry_exists("ns", "f1"))
-        self.assertTrue(await self.bus.registry_exists("ns", "f2"))
-        self.assertFalse(await self.bus.registry_exists("ns", "missing"))
-        self.assertFalse(await self.bus.registry_exists("other-ns", "f1"))
-
-        self.assertEqual(
-            await self.bus.registry_getall("ns"),
-            {"f1": "v1", "f2": "v2"},
+    async def test_batch_read_preserves_order_missing_and_custom_bus_fallback(
+        self,
+    ) -> None:
+        """The optional primitive has compatible semantics on every backend."""
+        memory_bus = await self._stack.enter_async_context(
+            InMemoryMessageBus(),
         )
-
-    async def test_set_overwrites_existing_field(self) -> None:
-        """A second ``registry_set`` for the same field overwrites the
-        previous value (``HSET`` semantics)."""
-        await self.bus.registry_set("ns", "f", "v1")
-        await self.bus.registry_set("ns", "f", "v2")
-        self.assertEqual(
-            await self.bus.registry_getall("ns"),
-            {"f": "v2"},
-        )
+        for bus in (memory_bus, self.bus):
+            await bus.registry_set("test-batch", "one", "1")
+            await bus.registry_set("test-batch", "two", "2")
+            fields = ["two", "absent", "one", "two"]
+            self.assertEqual(
+                await bus.registry_get_many("test-batch", fields),
+                ["2", None, "1", "2"],
+            )
+            self.assertEqual(
+                await MessageBus.registry_get_many(
+                    bus,
+                    "test-batch",
+                    fields,
+                ),
+                ["2", None, "1", "2"],
+            )
+            self.assertEqual(
+                await bus.registry_get_many("test-batch", []),
+                [],
+            )
+        self.assertNotIn("registry_get_many", MessageBus.__abstractmethods__)
 
     async def test_del_removes_only_the_named_field(self) -> None:
         """``registry_del`` removes a single field; siblings survive."""
@@ -434,13 +998,6 @@ class TestRegistryPrimitive(IsolatedAsyncioTestCase):
             {"keep": "k"},
         )
 
-    async def test_getall_on_missing_namespace_returns_empty_dict(
-        self,
-    ) -> None:
-        """``registry_getall`` for an unknown namespace returns ``{}``
-        rather than ``None``."""
-        self.assertEqual(await self.bus.registry_getall("ghost"), {})
-
     async def test_drop_deletes_entire_namespace(self) -> None:
         """``registry_drop`` removes every field under the namespace."""
         await self.bus.registry_set("ns", "f1", "v1")
@@ -451,10 +1008,6 @@ class TestRegistryPrimitive(IsolatedAsyncioTestCase):
         self.assertFalse(await self.bus.registry_exists("ns", "f1"))
         self.assertFalse(await self.bus.registry_exists("ns", "f2"))
         self.assertEqual(await self.bus.registry_getall("ns"), {})
-
-    async def test_drop_missing_namespace_is_noop(self) -> None:
-        """Dropping a namespace that was never written does not raise."""
-        await self.bus.registry_drop("never-existed")
 
     async def test_set_with_ttl_applies_expire_and_refreshes(self) -> None:
         """``registry_set`` with ``ttl_secs`` sets a TTL on the hash key;
@@ -557,35 +1110,131 @@ class TestBackgroundTaskRegistryHelpers(IsolatedAsyncioTestCase):
         self.assertFalse(await self.bus.bg_task_exists(sid, "t1"))
         self.assertTrue(await self.bus.bg_task_exists("s-keep", "t"))
 
-    async def test_task_publish_cancel_reaches_subscriber(self) -> None:
-        """``task_publish_cancel`` fans out to every active
-        ``task_subscribe_cancel`` listener; the yielded value is the
-        ``task_id`` from the payload."""
+
+class TestExternalConnectionPool(IsolatedAsyncioTestCase):
+    """External byte and text pools expose the same bus API."""
+
+    async def asyncSetUp(self) -> None:
+        self.buses = {}
+        for decode in (True, False):
+            client = await self.enterAsyncContext(
+                fakeredis.aioredis.FakeRedis(decode_responses=decode),
+            )
+            self.buses[decode] = await self.enterAsyncContext(
+                RedisMessageBus(connection_pool=client.connection_pool),
+            )
+
+    async def test_queue_round_trip(self) -> None:
+        """Peek and drain return the original payload and a usable ID."""
+        payload = {"text": "café"}
+        for decode, bus in self.buses.items():
+            with self.subTest(decode=decode):
+                entry_id = await bus.queue_push("q", payload)
+                self.assertRegex(entry_id, r"^\d+-\d+$")
+                expected = [(entry_id, payload)]
+                self.assertEqual(await bus.queue_read("q"), expected)
+                self.assertEqual(await bus.queue_drain("q"), expected)
+                self.assertEqual(await bus.queue_drain("q"), [])
+                ids = await bus.queue_replace("q", [payload])
+                self.assertEqual(
+                    await bus.queue_read("q"),
+                    [(ids[0], payload)],
+                )
+
+    async def test_log_cursors(self) -> None:
+        """Both append methods return text IDs that resume a replay."""
+        for decode, bus in self.buses.items():
+            with self.subTest(decode=decode):
+                first, previous = await bus.log_append_with_previous(
+                    "log",
+                    {"n": 1},
+                    max_len=10,
+                )
+                self.assertEqual(previous, "")
+                second = await bus.log_append("log", {"n": 2})
+                third, previous = await bus.log_append_with_previous(
+                    "log",
+                    {"n": 3},
+                    max_len=10,
+                )
+                self.assertEqual(previous, second)
+                self.assertRegex(third, r"^\d+-\d+$")
+                self.assertEqual(
+                    await bus.log_read("log", since=first),
+                    [(second, {"n": 2}), (third, {"n": 3})],
+                )
+
+    async def test_registry_text_and_missing_values(self) -> None:
+        """Hash reads preserve Unicode, empty strings and absent fields."""
+        for decode, bus in self.buses.items():
+            with self.subTest(decode=decode):
+                await bus.registry_set("reg", "clé", "été")
+                await bus.registry_set("reg", "empty", "")
+                value = await bus.registry_get("reg", "clé")
+                self.assertEqual(value, "été")
+                self.assertIsNone(await bus.registry_get("reg", "absent"))
+                self.assertEqual(
+                    await bus.registry_get_many("reg", ["empty", "x", "clé"]),
+                    ["", None, "été"],
+                )
+                self.assertEqual(
+                    await bus.registry_getall("reg"),
+                    {"clé": "été", "empty": ""},
+                )
+                value = await bus.registry_pop("reg", "clé")
+                self.assertEqual(value, "été")
+                self.assertIsNone(await bus.registry_pop("reg", "clé"))
+
+    async def test_reads_use_external_pool_encoding(self) -> None:
+        """Decode JSON bytes written in the external pool's encoding."""
+        client = await self.enterAsyncContext(
+            fakeredis.aioredis.FakeRedis(
+                decode_responses=False,
+                encoding="latin-1",
+            ),
+        )
+        bus = await self.enterAsyncContext(
+            RedisMessageBus(connection_pool=client.connection_pool),
+        )
+        raw_id = await client.xadd("q", {"payload": '{"text":"café"}'})
+        self.assertEqual(
+            await bus.queue_read("q"),
+            [(raw_id.decode("ascii"), {"text": "café"})],
+        )
         ready = asyncio.Event()
-        received: list[str] = []
-
-        async def _consumer() -> None:
-            async for tid in self.bus.task_subscribe_cancel(
-                on_ready=ready.set,
-            ):
-                received.append(tid)
-                break
-
-        task = asyncio.create_task(_consumer())
-        await asyncio.wait_for(ready.wait(), timeout=2.0)
-
-        await self.bus.task_publish_cancel("task-X")
-        await asyncio.wait_for(task, timeout=2.0)
-
-        self.assertEqual(received, ["task-X"])
+        events = bus.subscribe("channel", on_ready=ready.set)
+        try:
+            async with asyncio.timeout(2):
+                async with asyncio.TaskGroup() as group:
+                    event = group.create_task(anext(events))
+                    await ready.wait()
+                    await bus.publish("channel", {"text": "café"})
+                self.assertEqual(event.result(), {"text": "café"})
+        finally:
+            await events.aclose()
 
 
-class TestBaseClassIsAbstract(IsolatedAsyncioTestCase):
-    """``MessageBus`` itself cannot be instantiated."""
+class TestMessageBusCompatibility(IsolatedAsyncioTestCase):
+    """Existing backends can omit optional queue operations."""
 
-    def test_instantiating_base_class_raises(self) -> None:
-        """The abstract methods are not implemented on the base — direct
-        instantiation must fail."""
-        with self.assertRaises(TypeError):
-            # pylint: disable=abstract-class-instantiated
-            MessageBus()  # type: ignore[abstract]
+    async def test_historical_bus_remains_instantiable(self) -> None:
+        """Optional editable-queue methods do not add abstract requirements."""
+        self.assertFalse(
+            {
+                "queue_read",
+                "queue_replace",
+                "queue_remove_if",
+                "queue_push_consuming",
+                "acquire_lock_bounded",
+            }
+            & MessageBus.__abstractmethods__,
+        )
+        bus = InMemoryMessageBus()
+        with self.assertRaises(NotImplementedError):
+            await MessageBus.queue_read(bus, "unsupported")
+        with self.assertRaises(NotImplementedError):
+            await MessageBus.queue_replace(bus, "unsupported", [])
+        with self.assertRaises(NotImplementedError):
+            await MessageBus.queue_push_consuming(bus, "dest", {}, "src", [])
+        with self.assertRaises(NotImplementedError):
+            await MessageBus.queue_remove_if(bus, "unsupported", [])

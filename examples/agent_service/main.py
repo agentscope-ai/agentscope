@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The example script to start the agent service."""
 import os
+import sys
 
 import uvicorn
 from fastapi.middleware import Middleware
@@ -20,12 +21,17 @@ from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient, StdioMCPConfig, HttpMCPConfig
 from agentscope.middleware import AgenticMemoryMiddleware, MiddlewareBase
 from agentscope.permission import PermissionContext, PermissionMode
-from agentscope.rag import ApproxTokenChunker, QdrantStore
+from agentscope.rag import (
+    ApproxTokenChunker,
+    MarkdownHeaderChunker,
+    QdrantStore,
+    RecursiveTokenChunker,
+)
 from agentscope.workspace import WorkspaceBase
 
 default_mcps = [
     MCPClient(
-        name="browser-use",
+        name="playwright",
         mcp_config=StdioMCPConfig(
             command="npx",
             args=["@playwright/mcp@latest"],
@@ -98,9 +104,13 @@ app = create_app(
         storage=storage,
         vector_store=vector_store,
     ),
-    # Chunker classes users can pick from when creating a knowledge base;
-    # the chosen type and parameters are pinned on the knowledge base.
-    knowledge_chunkers=[ApproxTokenChunker],
+    enable_chunker_updates=True,
+    # Chunkers available when creating or editing a knowledge base.
+    knowledge_chunkers=[
+        ApproxTokenChunker,
+        RecursiveTokenChunker,
+        MarkdownHeaderChunker,
+    ],
     # Resource hubs the UI browses under /hub. Neither needs credentials
     # of its own — an individual MCP card declares whatever key it wants
     # from the user in its ``inputs_schema``. Passing a ClawHub token
@@ -141,7 +151,8 @@ the other team members. Any other output you produce is invisible to them, \
 so anything you want them to see MUST be sent through `TeamSay`.""",
             permission_context=PermissionContext(
                 # Read-only
-                mode=PermissionMode.EXPLORE,
+                mode=PermissionMode.ASK,
+                read_only=True,
             ),
         ),
     ],
@@ -170,5 +181,7 @@ if __name__ == "__main__":
         "main:app",
         host="0.0.0.0",
         port=8000,
-        reload=True,
+        # Hot reload forces a SelectorEventLoop on Windows, which cannot
+        # spawn the subprocesses that the builtin tools rely on
+        reload=sys.platform != "win32",
     )

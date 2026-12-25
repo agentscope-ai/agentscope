@@ -56,6 +56,9 @@ class SpanAttributes:
     GEN_AI_RESPONSE_ID = GenAIAttributes.GEN_AI_RESPONSE_ID
     """The gen ai response ID."""
 
+    GEN_AI_RESPONSE_MODEL = GenAIAttributes.GEN_AI_RESPONSE_MODEL
+    """The model or version reported by the provider."""
+
     GEN_AI_RESPONSE_FINISH_REASONS = (
         GenAIAttributes.GEN_AI_RESPONSE_FINISH_REASONS
     )
@@ -188,6 +191,15 @@ class ProviderNameValues:
 
     MOONSHOT = "moonshot"
     """The moonshot provider name."""
+
+    MINIMAX = "minimax"
+    """The MiniMax provider name."""
+
+    VOLCENGINE = "volcengine"
+    """The Volcengine provider name."""
+
+    ZHIPU = "zhipu"
+    """The Zhipu provider name."""
 
     AZURE_AI_OPENAI = (
         GenAIAttributes.GenAiProviderNameValues.AZURE_AI_OPENAI.value

@@ -1,27 +1,73 @@
 # -*- coding: utf-8 -*-
 """The cron scheduler manager class."""
+import asyncio
 import json
 from collections.abc import Callable, Coroutine
+from datetime import datetime
+from zoneinfo import ZoneInfoNotFoundError
 
-from typing import Self
+from typing import Literal, Self, TYPE_CHECKING
 
 from ....message import HintBlock
-from ....permission import PermissionContext
 from ....state import AgentState
 from ....tool import ToolBase
 from ...._logging import logger
 from ...._utils._common import _generate_id
 from ._tools import ScheduleCreate, ScheduleDelete, ScheduleList, ScheduleView
-from ...message_bus import MessageBus
+from ...message_bus import MessageBus, MessageBusKeys
 from ...workspace_manager import WorkspaceManagerBase
-from ..._bus_ops import deliver_to_inbox
+from ..._bus_ops import (
+    SCHEDULE_POLICY_ID,
+    SCHEDULE_TRIGGER_ID,
+    deliver_to_inbox,
+)
 from ...storage import (
     StorageBase,
     ScheduleRecord,
     ChatModelConfig,
     SessionConfig,
-    SessionSource,
+    ScheduleOrigin,
 )
+
+if TYPE_CHECKING:
+    from apscheduler.triggers.base import BaseTrigger
+
+
+_MONTH_NUMBERS = {
+    name: str(number)
+    for number, name in enumerate(
+        "jan feb mar apr may jun jul aug sep oct nov dec".split(),
+        start=1,
+    )
+}
+
+
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_WEEKDAY_NUMBERS = {
+    name: str(number) for number, name in enumerate(_WEEKDAYS, start=1)
+}
+
+
+def _normalize_named_ranges(
+    field: str,
+    field_name: Literal["month", "day of week"],
+) -> list[str]:
+    """Convert names to numbers before APScheduler can drop range steps."""
+    numbers = _MONTH_NUMBERS if field_name == "month" else _WEEKDAY_NUMBERS
+    terms = []
+    for term in field.lower().split(","):
+        bounds, slash, step = term.partition("/")
+        if slash and (not step.isdecimal() or int(step) == 0):
+            raise ValueError(f"Invalid {field_name} step: {term!r}")
+        numeric = "-".join(
+            numbers.get(bound, bound) for bound in bounds.split("-")
+        )
+        if any(char.isalpha() for char in numeric):
+            raise ValueError(
+                f"Invalid {field_name} in cron expression: {term!r}",
+            )
+        terms.append(numeric + slash + step)
+    return terms
 
 
 class SchedulerManager:
@@ -35,13 +81,27 @@ class SchedulerManager:
     :class:`WakeupDispatcher` (running on any process) picks up the work.
     This keeps the scheduler decoupled from ``ChatService`` and makes the
     fire path consistent with team / background-tool result delivery.
+
+    The timers themselves are held by **one** node — APScheduler's
+    jobstore is in-memory, so every node holding them fires every cron
+    tick, and a schedule runs once per replica. Which node owns them is
+    a deployment choice (``create_app(enable_scheduler=...)``), so
+    writers cannot register a job in-process: they persist the record
+    and call :meth:`notify_changed`, and the owner reconciles its jobs
+    against storage. Storage is the source of truth; the notification
+    only makes the owner look sooner than its periodic reconcile would.
     """
+
+    RECONCILE_INTERVAL_SECS = 60
+    """How often the owner re-reads storage regardless of
+    notifications, so a dropped one costs at most one interval."""
 
     def __init__(
         self,
         storage: StorageBase,
         message_bus: MessageBus,
         workspace_manager: WorkspaceManagerBase,
+        enabled: bool = True,
     ) -> None:
         """Initialize the scheduler manager.
 
@@ -56,42 +116,75 @@ class SchedulerManager:
             workspace_manager (`WorkspaceManagerBase`):
                 Binds a workspace to the sessions this manager creates,
                 under the application's isolation policy.
+            enabled (`bool`, defaults to ``True``):
+                Whether this node owns the timers. Exactly one node in a
+                deployment should enable them; the rest still create,
+                edit and delete schedules — they just do not fire them.
         """
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
         self._storage = storage
         self._message_bus = message_bus
         self._workspace_manager = workspace_manager
+        self._enabled = enabled
         self._scheduler = AsyncIOScheduler()
+        # ``updated_at`` of each registered job, so a reconcile can tell
+        # an edited schedule from an unchanged one.
+        self._versions: dict[str, datetime] = {}
+        # Serialises reconcile. The periodic loop and the lifecycle listener
+        # both call it, and a slow read must not apply its stale snapshot
+        # after a newer reconcile has already changed the job set.
+        self._reconcile_lock = asyncio.Lock()
+        self._tasks: list[asyncio.Task] = []
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     async def __aenter__(self) -> Self:
-        """Start APScheduler and re-register persisted schedules.
+        """Take ownership of the timers, unless this node is disabled.
 
-        Reading all schedules from storage and restoring them is the
-        only thing a caller would ever do right after starting this
-        manager, so the work lives inside the context entry — the
-        lifespan does not need to remember to call :meth:`restore`.
+        A disabled manager holds no jobs and runs no loops; it stays
+        usable for :meth:`notify_changed` and :meth:`list_tools`, which
+        every node needs.
 
         Returns:
             `Self`: This manager instance.
         """
+        if not self._enabled:
+            logger.info(
+                "SchedulerManager disabled on this node; schedules are "
+                "owned elsewhere.",
+            )
+            return self
+
         logger.info("SchedulerManager starting APScheduler")
         self._scheduler.start()
+        # Subscribe before the first reconcile, and wait for it: a
+        # notification published in between would otherwise be lost, and
+        # the schedule behind it would wait for the periodic pass.
+        ready = asyncio.Event()
+        self._tasks = [
+            asyncio.create_task(
+                self._listen(ready),
+                name="schedule-lifecycle",
+            ),
+            asyncio.create_task(self._periodic(), name="schedule-reconcile"),
+        ]
+        await ready.wait()
+        await self.reconcile()
         logger.info("SchedulerManager APScheduler started")
-
-        records = await self._storage.list_all_schedules()
-        if records:
-            await self.restore(records)
-
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        """Shut down the underlying APScheduler on context exit."""
+        """Stop the loops and shut down APScheduler, if it was started."""
+        if not self._enabled:
+            return
+
         logger.info("SchedulerManager shutting down APScheduler")
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
         self._scheduler.shutdown()
         logger.info("SchedulerManager APScheduler shut down")
 
@@ -108,11 +201,10 @@ class SchedulerManager:
 
         The returned coroutine:
 
-        1. Skips execution when the schedule is disabled.
+        1. Skips disabled, deleted or superseded schedules.
         2. Resolves or creates the target session (stateful reuses a fixed
            session; non-stateful creates a fresh one on every fire).
-        3. Calls :class:`~agentscope.app._service._chat.ChatService` and
-           drains the response stream (fire-and-forget).
+        3. Queues the task and its original policy and trigger identities.
         4. Catches and logs all exceptions to prevent APScheduler from
            removing the job on failure.
 
@@ -130,22 +222,38 @@ class SchedulerManager:
         message_bus = self._message_bus
         workspace_manager = self._workspace_manager
 
-        async def _trigger() -> None:
-            logger.info(
-                "[Schedule:%s(%s)] Trigger fired",
-                record.id,
-                record.data.name,
-            )
+        policy_id = record.policy_id()
+        trigger_id = record.trigger_id()
 
-            if not record.data.enabled:
-                logger.info(
-                    "[Schedule:%s(%s)] Skipped — schedule disabled",
+        async def _trigger() -> None:
+            try:
+                await _fire(record)
+            except Exception:
+                logger.exception(
+                    "[Schedule:%s(%s)] Trigger failed",
                     record.id,
                     record.data.name,
                 )
-                return
 
-            try:
+        async def _fire(registered: ScheduleRecord) -> None:
+            # Serialize validation and delivery with PATCH and deletion.
+            async with message_bus.acquire_lock(
+                MessageBusKeys.schedule_lock(registered.id),
+            ):
+                record = await storage.get_schedule(
+                    registered.user_id,
+                    registered.id,
+                )
+                if (
+                    record is None
+                    or not record.data.enabled
+                    or record.agent_id != registered.agent_id
+                    or record.trigger_id() != trigger_id
+                    or record.policy_id() != policy_id
+                ):
+                    logger.info("Skipped stale schedule %s", registered.id)
+                    return
+
                 if record.data.stateful:
                     stateful_session_id = f"{record.id}_stateful"
                     logger.info(
@@ -168,9 +276,7 @@ class SchedulerManager:
                             record.data.name,
                         )
                         state = AgentState()
-                        state.permission_context = PermissionContext(
-                            mode=record.data.permission_mode,
-                        )
+                        record.apply_to_session(state, new_session=True)
                         session_config = SessionConfig(
                             workspace_id=(
                                 await workspace_manager.assign_workspace_id(
@@ -187,8 +293,7 @@ class SchedulerManager:
                             config=session_config,
                             state=state,
                             session_id=stateful_session_id,
-                            source=SessionSource.SCHEDULE,
-                            source_schedule_id=record.id,
+                            origin=ScheduleOrigin(schedule_id=record.id),
                         )
                     else:
                         logger.info(
@@ -206,9 +311,7 @@ class SchedulerManager:
                         record.data.name,
                     )
                     state = AgentState()
-                    state.permission_context = PermissionContext(
-                        mode=record.data.permission_mode,
-                    )
+                    record.apply_to_session(state, new_session=True)
                     session = await storage.upsert_session(
                         user_id=record.user_id,
                         agent_id=record.agent_id,
@@ -223,8 +326,7 @@ class SchedulerManager:
                             chat_model_config=record.data.chat_model_config,
                         ),
                         state=state,
-                        source=SessionSource.SCHEDULE,
-                        source_schedule_id=record.id,
+                        origin=ScheduleOrigin(schedule_id=record.id),
                     )
 
                 logger.info(
@@ -258,7 +360,11 @@ class SchedulerManager:
                     user_id=record.user_id,
                     session_id=session.id,
                     agent_id=record.agent_id,
-                    payload=hint.model_dump(mode="json"),
+                    payload={
+                        **hint.model_dump(mode="json"),
+                        SCHEDULE_POLICY_ID: policy_id,
+                        SCHEDULE_TRIGGER_ID: trigger_id,
+                    },
                 )
 
                 logger.info(
@@ -268,49 +374,46 @@ class SchedulerManager:
                     session.id,
                 )
 
-            except Exception:
-                logger.exception(
-                    "[Schedule:%s(%s)] Trigger failed",
-                    record.id,
-                    record.data.name,
-                )
-
         return _trigger
 
     # ------------------------------------------------------------------
     # Schedule management
     # ------------------------------------------------------------------
 
-    async def register_schedule(self, record: ScheduleRecord) -> str:
-        """Persist-and-register a schedule record with APScheduler.
+    @staticmethod
+    def validate_schedule(record: ScheduleRecord) -> "BaseTrigger":
+        """Build the record's cron trigger, rejecting a bad schedule.
 
-        Builds the trigger coroutine via :meth:`_build_trigger` and adds the
-        job to APScheduler.  This is the single entry point used by both the
-        HTTP API and the :class:`ScheduleCreate` agent tool.
+        Writers call this before persisting so an invalid schedule never
+        reaches storage, and :meth:`_add_job` reuses what it returns
+        rather than parsing the expression a second time.
+
+        ``CronTrigger.from_crontab`` is not usable here: it forwards only
+        the 5 parsed fields and ``timezone``, with no parameter for
+        ``start_date`` / ``end_date``, so the configured activation
+        window would be dropped.
+
+        Restricted day-of-month and day-of-week fields are alternatives,
+        as in standard cron: ``0 9 1 * 1`` runs at 09:00 on every month's
+        first day and every Monday, once when they coincide. If either day
+        field contains ``*``, both fields must match instead.
 
         Args:
             record (`ScheduleRecord`):
-                The fully-populated record (already persisted to storage).
+                The schedule to check.
 
         Returns:
-            `str`:
-                The APScheduler job ID (equal to ``record.id``).
+            `BaseTrigger`:
+                The trigger the job would fire on.
+
+        Raises:
+            `ValueError`:
+                The cron expression, the timezone, or the activation
+                window is invalid.
         """
-
         from apscheduler.triggers.cron import CronTrigger
+        from apscheduler.triggers.combining import OrTrigger
 
-        logger.info(
-            "Registering schedule %s(%s) cron=%s tz=%s",
-            record.id,
-            record.data.name,
-            record.data.cron_expression,
-            record.data.timezone,
-        )
-
-        # ``CronTrigger.from_crontab`` is a thin helper that only forwards
-        # the 5 parsed fields and ``timezone`` — it has no parameter for
-        # ``start_date`` / ``end_date``.  Parse the expression ourselves so
-        # the configured activation window is honoured.
         fields = record.data.cron_expression.split()
         if len(fields) != 5:
             raise ValueError(
@@ -319,65 +422,221 @@ class SchedulerManager:
             )
         minute, hour, day, month, day_of_week = fields
 
-        trigger = self._build_trigger(record)
-        job = self._scheduler.add_job(
-            trigger,
-            trigger=CronTrigger(
-                minute=minute,
-                hour=hour,
+        if not record.data.timezone:
+            # An empty one resolves to the server's local zone rather
+            # than raising, which is not what the caller asked for.
+            raise ValueError("timezone must be a non-empty IANA name")
+
+        # Expand in standard cron order before mapping to APScheduler names.
+        # Both 0 and 7 select Sunday, the last entry in _WEEKDAYS.
+        weekdays = []
+        for term in _normalize_named_ranges(day_of_week, "day of week"):
+            if term == "*":
+                weekdays.append(term)
+                continue
+            bounds, _, step = term.replace("*", "0-7").partition("/")
+            first, _, last = bounds.partition("-")
+            last = last or ("7" if step else first)
+            days = range(int(first), int(last) + 1, int(step or 1))
+            if int(last) > 7 or not days:
+                raise ValueError(f"Invalid day of week: {term!r}")
+            weekdays.extend(_WEEKDAYS[d - 1] for d in days)
+
+        # Standard cron ORs the two day fields only when both are restricted.
+        # Wildcards, including stepped ones, retain intersection semantics.
+        union_days = "*" not in day and "*" not in day_of_week
+        common = {
+            "minute": minute,
+            "hour": hour,
+            "month": ",".join(_normalize_named_ranges(month, "month")),
+            "timezone": record.data.timezone,
+            "start_date": record.data.started_at,
+            "end_date": record.data.ended_at,
+        }
+        try:
+            trigger = CronTrigger(
+                **common,
                 day=day,
-                month=month,
-                day_of_week=day_of_week,
-                timezone=record.data.timezone,
-                start_date=record.data.started_at,
-                end_date=record.data.ended_at,
-            ),
+                day_of_week="*" if union_days else ",".join(weekdays),
+            )
+            weekday_trigger = (
+                CronTrigger(
+                    **common,
+                    day="*",
+                    day_of_week=",".join(weekdays),
+                )
+                if union_days
+                else None
+            )
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            # Field ranges, expression syntax and the timezone are all
+            # checked by the constructor.
+            raise ValueError(str(exc)) from exc
+
+        # The window is the one thing it does not check: an inverted one
+        # is accepted and simply never fires.
+        if (
+            trigger.end_date is not None
+            and trigger.end_date <= trigger.start_date
+        ):
+            raise ValueError("ended_at must be later than started_at")
+
+        if weekday_trigger is not None:
+            return OrTrigger([trigger, weekday_trigger])
+        return trigger
+
+    async def notify_changed(self, schedule_id: str) -> None:
+        """Tell the timer-owning node that a schedule was written.
+
+        Call after persisting a create / update / delete. Best-effort:
+        reconcile re-reads storage, so the payload is only a nudge and a
+        lost notification costs at most one reconcile interval.
+
+        Args:
+            schedule_id (`str`):
+                The changed schedule, for logging on the owner's side.
+        """
+        try:
+            await self._message_bus.publish(
+                MessageBusKeys.schedule_lifecycle(),
+                {"schedule_id": schedule_id},
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Failed to publish schedule change %s; the periodic "
+                "reconcile will pick it up.",
+                schedule_id,
+            )
+
+    async def reconcile(self) -> None:
+        """Drive the local job set to match the enabled records.
+
+        Adds jobs that are missing, drops jobs whose record is gone or
+        no longer enabled, and re-registers those whose ``updated_at``
+        moved. Safe to call repeatedly — that is how a dropped
+        notification heals.
+
+        Both the periodic loop and the lifecycle listener call this
+        method, so concurrent runs are serialised across the storage read
+        and the resulting job updates. Without that ordering an older read
+        can finish last and restore a job a newer reconcile had just
+        deleted or disabled, or overwrite an edited job with its previous
+        record.
+        """
+        async with self._reconcile_lock:
+            await self._reconcile_locked()
+
+    async def _reconcile_locked(self) -> None:
+        """Apply one storage snapshot; caller must hold the reconcile lock."""
+        try:
+            records = await self._storage.list_all_schedules()
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("Schedule reconcile: failed to list schedules")
+            return
+
+        desired = {r.id: r for r in records if r.data.enabled}
+
+        for schedule_id in set(self._versions) - set(desired):
+            self._remove_job(schedule_id)
+
+        for schedule_id, record in desired.items():
+            if self._versions.get(schedule_id) == record.updated_at:
+                continue
+            if schedule_id in self._versions:
+                self._remove_job(schedule_id)
+            try:
+                self._add_job(record)
+            except Exception:  # pylint: disable=broad-except
+                # A record with an unparseable cron would otherwise take
+                # every schedule after it down with it.
+                logger.exception(
+                    "Schedule reconcile: cannot register %s",
+                    schedule_id,
+                )
+
+    # -- Loops --
+
+    async def _listen(self, ready: asyncio.Event) -> None:
+        """Reconcile on each lifecycle notification (reconnect on drop).
+
+        Args:
+            ready (`asyncio.Event`):
+                Signalled once the SUBSCRIBE has landed, so
+                :meth:`__aenter__` can order its first reconcile after
+                it.
+        """
+        backoff = 1.0
+        while True:
+            try:
+                async for _ in self._message_bus.subscribe(
+                    MessageBusKeys.schedule_lifecycle(),
+                    on_ready=ready.set,
+                ):
+                    backoff = 1.0
+                    await self.reconcile()
+            except asyncio.CancelledError:  # pylint: disable=try-except-raise
+                raise
+            except Exception:  # pylint: disable=broad-except
+                logger.warning("schedule lifecycle subscription lost")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+
+    async def _periodic(self) -> None:
+        """Reconcile on a fixed interval, self-healing lost events."""
+        while True:
+            await asyncio.sleep(self.RECONCILE_INTERVAL_SECS)
+            await self.reconcile()
+
+    # -- Job set --
+
+    def _add_job(self, record: ScheduleRecord) -> None:
+        """Add one APScheduler job from its record.
+
+        Args:
+            record (`ScheduleRecord`):
+                An enabled schedule record.
+        """
+        logger.info(
+            "Registering schedule %s(%s) cron=%s tz=%s",
+            record.id,
+            record.data.name,
+            record.data.cron_expression,
+            record.data.timezone,
+        )
+        job = self._scheduler.add_job(
+            self._build_trigger(record),
+            trigger=self.validate_schedule(record),
             id=record.id,
             name=record.data.name,
             misfire_grace_time=300,
         )
+        self._versions[record.id] = record.updated_at
         logger.info(
             "Schedule %s(%s) registered, next_run=%s",
             record.id,
             record.data.name,
             job.next_run_time,
         )
-        return job.id
 
-    async def remove_schedule(self, job_id: str) -> None:
-        """Remove a job from APScheduler.
+    def _remove_job(self, schedule_id: str) -> None:
+        """Drop one APScheduler job.
 
         Args:
-            job_id (`str`):
-                The APScheduler job ID to remove.
+            schedule_id (`str`):
+                The schedule whose job should go; it doubles as the
+                APScheduler job id.
         """
         from apscheduler.jobstores.base import JobLookupError
 
-        logger.info("Removing schedule job %s", job_id)
+        self._versions.pop(schedule_id, None)
         try:
-            self._scheduler.remove_job(job_id)
-            logger.info("Schedule job %s removed", job_id)
+            self._scheduler.remove_job(schedule_id)
+            logger.info("Schedule job %s removed", schedule_id)
         except JobLookupError:
-            logger.warning("Schedule job %s not found in APScheduler", job_id)
-
-    async def restore(self, records: list[ScheduleRecord]) -> None:
-        """Re-register persisted schedules on service startup.
-
-        Only enabled schedules are restored.
-
-        Args:
-            records (`list[ScheduleRecord]`):
-                All schedule records loaded from storage on startup.
-        """
-        enabled = [r for r in records if r.data.enabled]
-        logger.info(
-            "Restoring schedules: %d total, %d enabled",
-            len(records),
-            len(enabled),
-        )
-        for record in enabled:
-            await self.register_schedule(record)
-        logger.info("Schedule restore complete")
+            logger.warning(
+                "Schedule job %s not found in APScheduler",
+                schedule_id,
+            )
 
     async def list_tasks(self) -> list[dict]:
         """Return a summary of all currently registered APScheduler jobs.
@@ -440,6 +699,7 @@ class SchedulerManager:
                 scheduler=self._scheduler,
                 storage=self._storage,
                 message_bus=self._message_bus,
+                scheduler_manager=self,
             ),
             ScheduleList(
                 user_id=user_id,

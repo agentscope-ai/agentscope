@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# pylint: disable=too-many-public-methods
+# pylint: disable=too-many-public-methods,protected-access
 """Round-trip and semantic tests for :class:`AsyncSQLAlchemyStorage`.
 
 Runs against an in-memory SQLite database via ``sqlite+aiosqlite``
@@ -9,17 +9,34 @@ backend implements, mirroring the shape (though not always the
 literal assertions) of the Redis backend's tests so both backends
 stay behavioural equivalents.
 """
-from contextlib import AsyncExitStack
-from datetime import datetime, timedelta
+import asyncio
+from contextlib import AsyncExitStack, ExitStack
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from typing import Any
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import Mock, patch
 
+from pytest import MonkeyPatch
+
+from alembic import command
+from alembic.config import Config
 from pydantic import SecretStr
+import sqlalchemy as sa
 from sqlalchemy.dialects import mysql
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.dml import Insert
 
 from utils import AnyString
 
+from agentscope.app.storage._sql._mappers import _to_record
+from agentscope.app.storage._sql import _storage as sql_storage
+from agentscope.app.storage._sql._tables import AgentRow, SOPRunRow, SessionRow
 from agentscope.app.storage import (
     AgentData,
     AgentRecord,
@@ -27,6 +44,7 @@ from agentscope.app.storage import (
     ChannelRecord,
     ChatModelConfig,
     EmbeddingModelConfig,
+    ChunkerConfig,
     KnowledgeBaseData,
     KnowledgeBaseRecord,
     KnowledgeDocumentData,
@@ -37,18 +55,35 @@ from agentscope.app.storage import (
     ScheduleRecord,
     SessionConfig,
     SessionSettings,
-    SessionSource,
+    ChannelOrigin,
+    UserOrigin,
+    ScheduleOrigin,
+    SessionRecord,
     SkillRecord,
+    SOPAgentRef,
+    SOPData,
+    SOPRecord,
+    SOPRunRecord,
+    SOPStepDataV1,
+    AgentVerifier,
+    HumanVerifier,
     AsyncSQLAlchemyStorage,
     TeamData,
     TeamMember,
     TeamRecord,
+    VoiceProfileData,
+    VoiceProfileRecord,
 )
-from agentscope.app.storage._sql._tables import ChannelRow
+from agentscope.app.storage._sql._tables import (
+    ChannelRow,
+    KnowledgeBaseRow,
+    KnowledgeReindexRow,
+)
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.credential import DashScopeCredential
 from agentscope.mcp import HttpMCPConfig, MCPClient
 from agentscope.message import AssistantMsg, UserMsg
+from agentscope.sop import SOPPhase, SOPRunState, SOPStepRunState
 
 
 def _channel_record(
@@ -166,6 +201,15 @@ def _mcp_record(user_id: str, name: str = "deepwiki") -> MCPRecord:
     )
 
 
+# A procedure needs at least one milestone, so the fixtures that only
+# care about the record around it still carry one.
+_A_STEP = SOPStepDataV1(
+    subject="model",
+    description="make the hull",
+    executor=SOPAgentRef(agent_id="a-1", session_key="modeller"),
+)
+
+
 class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
     """End-to-end tests for :class:`AsyncSQLAlchemyStorage` over
     in-memory SQLite."""
@@ -184,6 +228,22 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self._stack.aclose()
+
+    async def _collapse_timestamps(self, row_cls: Any) -> None:
+        """Give every row of *row_cls* the same ``created_at``.
+
+        ``_JsonRecordMixin`` declares ``created_at`` as a plain
+        ``DateTime()``, which MySQL keeps to whole seconds, so records
+        written in one second really do tie. Collapsing them here
+        reproduces that without a MySQL server.
+        """
+        async with self.storage._session() as sess:
+            await sess.execute(
+                sa.update(row_cls).values(
+                    created_at=datetime(2026, 1, 1, 12, 0, 0),
+                ),
+            )
+            await sess.commit()
 
     # ------------------------------------------------------------------
     # Credentials
@@ -244,16 +304,58 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
 
     async def test_agents_round_trip_and_source_filter(self) -> None:
-        """``list_agents`` filters out ``source='team'`` workers."""
-        user_agent = _agent_record("user-1", "usr")
+        """Legacy agent rows load grouped and team workers stay hidden."""
+        record_id = "agent-legacy"
+        data_id = "agent-data-legacy"
+        now = datetime.now()
+        # Insert at the row layer so AgentData cannot normalize the legacy
+        # payload before it reaches SQL storage.
+        # pylint: disable=protected-access
+        async with self.storage._session() as sess:
+            sess.add(
+                AgentRow(
+                    id=record_id,
+                    created_at=now,
+                    updated_at=now,
+                    user_id="user-1",
+                    source="user",
+                    payload={
+                        "data": {
+                            "id": data_id,
+                            "name": "usr",
+                            "system_prompt": "You are usr.",
+                            "context_config": {"max_image_num": 3},
+                            "react_config": {"max_iters": 7},
+                        },
+                    },
+                ),
+            )
+            await sess.commit()
+
         team_agent = _agent_record("user-1", "team-worker")
         team_agent.source = "team"
-
-        await self.storage.upsert_agent("user-1", user_agent)
         await self.storage.upsert_agent("user-1", team_agent)
 
         listed = await self.storage.list_agents("user-1")
-        self.assertEqual([a.id for a in listed], [user_agent.id])
+        self.assertEqual([agent.id for agent in listed], [record_id])
+        self.assertDictEqual(
+            listed[0].model_dump(mode="json", exclude_defaults=True),
+            {
+                "id": record_id,
+                "updated_at": now.isoformat(),
+                "created_at": now.isoformat(),
+                "user_id": "user-1",
+                "data": {
+                    "id": data_id,
+                    "name": "usr",
+                    "system_prompt": "You are usr.",
+                    "chat_config": {
+                        "context_config": {"max_image_num": 3},
+                        "react_config": {"max_iters": 7},
+                    },
+                },
+            },
+        )
         # But direct get works for the team-spawned worker
         self.assertEqual(
             (await self.storage.get_agent("user-1", team_agent.id)).id,
@@ -323,10 +425,9 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             user_id="user-1",
             agent_id=agent.id,
             config=_session_config(),
-            source=SessionSource.SCHEDULE,
-            source_schedule_id="sch-1",
+            origin=ScheduleOrigin(schedule_id="sch-1"),
         )
-        self.assertEqual(session.source, SessionSource.SCHEDULE)
+        self.assertEqual(session.origin, ScheduleOrigin(schedule_id="sch-1"))
 
         # Update (same session_id) — config swap
         new_config = _session_config()
@@ -340,6 +441,8 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         self.assertEqual(updated.id, session.id)
         self.assertEqual(updated.config.name, "renamed")
         self.assertEqual(updated.created_at, session.created_at)
+        self.assertNotEqual(session.generation, "legacy")
+        self.assertEqual(updated.generation, session.generation)
 
         # State-only update
         from agentscope.state import AgentState
@@ -377,6 +480,66 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             session.id,
         )
         self.assertEqual(fetched.team_id, "team-9")
+        self.assertEqual(fetched.generation, session.generation)
+
+    async def test_tied_sessions_list_in_a_total_order(self) -> None:
+        """Sessions sharing a ``created_at`` still come back in one order.
+
+        ``created_at`` is a plain ``DateTime()`` — whole seconds on MySQL
+        — so a burst of sessions opened by one channel or schedule can
+        share a timestamp. Ordering by ``created_at`` alone then leaves
+        the order to the storage engine, and the callers that read
+        ``sessions[0]`` as "the newest" (the per-agent workspace binding,
+        team-member migration) can pick a different row on the next call.
+        ``list_messages`` already breaks such ties on the id; these
+        listings have to do the same.
+        """
+        agent = _agent_record("user-1")
+        await self.storage.upsert_agent("user-1", agent)
+
+        # ids chosen so that "newest first" is not insertion order.
+        for session_id in ("s2", "s3", "s1"):
+            await self.storage.upsert_session(
+                user_id="user-1",
+                agent_id=agent.id,
+                config=_session_config(),
+                session_id=session_id,
+                origin=ScheduleOrigin(schedule_id="sch-1"),
+            )
+        for session_id in ("c2", "c3", "c1"):
+            await self.storage.upsert_session(
+                user_id="user-1",
+                agent_id=agent.id,
+                config=_session_config(),
+                session_id=session_id,
+                origin=ChannelOrigin(channel_id="chan-1", chat_id="chat-1"),
+            )
+
+        await self._collapse_timestamps(SessionRow)
+
+        listed = await self.storage.list_sessions("user-1", agent.id)
+        self.assertEqual(
+            [session.id for session in listed],
+            ["s3", "s2", "s1", "c3", "c2", "c1"],
+        )
+
+        by_schedule = await self.storage.list_sessions_by_schedule(
+            "user-1",
+            "sch-1",
+        )
+        self.assertEqual(
+            [session.id for session in by_schedule],
+            ["s3", "s2", "s1"],
+        )
+
+        by_channel = await self.storage.list_sessions_by_channel(
+            "user-1",
+            "chan-1",
+        )
+        self.assertEqual(
+            [session.id for session in by_channel],
+            ["c3", "c2", "c1"],
+        )
 
     async def test_update_session_state_missing_raises(self) -> None:
         """Updating an absent session raises :class:`KeyError`."""
@@ -484,6 +647,438 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual([m.id for m in listed], [long_msg_id])
 
+    async def test_delete_message(self) -> None:
+        """Deleting by id removes only the matching persisted message."""
+        first = UserMsg(name="u", content="first")
+        second = AssistantMsg(name="a", content="second")
+        await self.storage.upsert_message("user-1", "sess-1", first)
+        await self.storage.upsert_message("user-1", "sess-1", second)
+
+        deleted = await self.storage.delete_message(
+            "user-1",
+            "sess-1",
+            first.id,
+        )
+        deleted_again = await self.storage.delete_message(
+            "user-1",
+            "sess-1",
+            first.id,
+        )
+        messages, has_more = await self.storage.list_messages(
+            "user-1",
+            "sess-1",
+        )
+
+        self.assertDictEqual(
+            {
+                "deleted": deleted,
+                "deleted_again": deleted_again,
+                "messages": [message.model_dump() for message in messages],
+                "has_more": has_more,
+            },
+            {
+                "deleted": True,
+                "deleted_again": False,
+                "messages": [second.model_dump()],
+                "has_more": False,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # SOPs
+    # ------------------------------------------------------------------
+
+    async def test_sops_round_trip(self) -> None:
+        """Upsert / get / list / delete + owner scoping."""
+        record = SOPRecord(
+            user_id="user-1",
+            data=SOPData(
+                name="ship",
+                description="build one",
+                steps=[
+                    SOPStepDataV1(
+                        subject="model",
+                        description="make the hull",
+                        executor=SOPAgentRef(
+                            agent_id="agent-1",
+                            session_key="modeller",
+                        ),
+                        verifier=AgentVerifier(
+                            agent=SOPAgentRef(
+                                agent_id="agent-2",
+                                session_key="reviewer",
+                            ),
+                            criteria="Every panel has to be watertight.",
+                        ),
+                    ),
+                    SOPStepDataV1(
+                        subject="paint",
+                        description="give it a livery",
+                        executor=SOPAgentRef(
+                            agent_id="agent-1",
+                            session_key="modeller",
+                        ),
+                        verifier=HumanVerifier(question="Good enough?"),
+                    ),
+                ],
+            ),
+        )
+        await self.storage.upsert_sop("user-1", record)
+
+        fetched = await self.storage.get_sop("user-1", record.id)
+
+        self.maxDiff = None
+        self.assertDictEqual(
+            fetched.model_dump(mode="json"),
+            {
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "updated_at": AnyString(),
+                "user_id": "user-1",
+                "data": {
+                    "name": "ship",
+                    "description": "build one",
+                    "steps": [
+                        {
+                            "version": "v1",
+                            "subject": "model",
+                            "description": "make the hull",
+                            "executor": {
+                                "agent_id": "agent-1",
+                                "session_key": "modeller",
+                            },
+                            "verifier": {
+                                "type": "agent",
+                                "agent": {
+                                    "agent_id": "agent-2",
+                                    "session_key": "reviewer",
+                                },
+                                "criteria": (
+                                    "Every panel has to be watertight."
+                                ),
+                            },
+                            "max_attempts": 3,
+                        },
+                        {
+                            "version": "v1",
+                            "subject": "paint",
+                            "description": "give it a livery",
+                            "executor": {
+                                "agent_id": "agent-1",
+                                "session_key": "modeller",
+                            },
+                            "verifier": {
+                                "type": "human",
+                                "question": "Good enough?",
+                            },
+                            "max_attempts": 3,
+                        },
+                    ],
+                    "workspace_grain": "run",
+                    "session_settings": {},
+                },
+            },
+        )
+
+        self.assertEqual(
+            [_.id for _ in await self.storage.list_sops("user-1")],
+            [record.id],
+        )
+        self.assertEqual(await self.storage.list_sops("user-2"), [])
+        self.assertIsNone(await self.storage.get_sop("user-2", record.id))
+
+        self.assertTrue(await self.storage.delete_sop("user-1", record.id))
+        self.assertFalse(await self.storage.delete_sop("user-1", record.id))
+
+    async def test_sop_runs_round_trip(self) -> None:
+        """A run stores its snapshot, its sessions and the SDK's state."""
+        run = SOPRunRecord(
+            user_id="user-1",
+            sop_id="sop-1",
+            definition=SOPData(
+                name="ship",
+                steps=[
+                    SOPStepDataV1(
+                        subject="model",
+                        description="make the hull",
+                        executor=SOPAgentRef(
+                            agent_id="agent-1",
+                            session_key="modeller",
+                        ),
+                    ),
+                ],
+            ),
+            sessions={"modeller": "session-1"},
+            state=SOPRunState(steps=[SOPStepRunState()]),
+        )
+        await self.storage.upsert_sop_run("user-1", run)
+
+        fetched = await self.storage.get_sop_run("user-1", run.id)
+
+        self.maxDiff = None
+        self.assertDictEqual(
+            fetched.model_dump(mode="json"),
+            {
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "updated_at": AnyString(),
+                "user_id": "user-1",
+                "sop_id": "sop-1",
+                "definition": {
+                    "name": "ship",
+                    "description": "",
+                    "steps": [
+                        {
+                            "version": "v1",
+                            "subject": "model",
+                            "description": "make the hull",
+                            "executor": {
+                                "agent_id": "agent-1",
+                                "session_key": "modeller",
+                            },
+                            "verifier": None,
+                            "max_attempts": 3,
+                        },
+                    ],
+                    "workspace_grain": "run",
+                    "session_settings": {},
+                },
+                "sessions": {"modeller": "session-1"},
+                "state": {
+                    "id": AnyString(),
+                    "inputs": [],
+                    "steps": [
+                        {
+                            "phase": "pending",
+                            "given": [],
+                            "submission": None,
+                            "verifications": [],
+                        },
+                    ],
+                    "created_at": AnyString(),
+                    "phase": "pending",
+                },
+            },
+        )
+
+        self.assertIsNone(await self.storage.get_sop_run("user-2", run.id))
+        self.assertTrue(await self.storage.delete_sop_run("user-1", run.id))
+        self.assertFalse(await self.storage.delete_sop_run("user-1", run.id))
+
+    async def test_sop_runs_are_listed_by_procedure_and_phase(self) -> None:
+        """``phase`` is a column, so the database does the filtering."""
+        waiting = SOPRunRecord(
+            user_id="user-1",
+            sop_id="sop-1",
+            definition=SOPData(name="a", steps=[_A_STEP]),
+            state=SOPRunState(
+                steps=[SOPStepRunState(phase=SOPPhase.AWAITING)],
+            ),
+        )
+        done = SOPRunRecord(
+            user_id="user-1",
+            sop_id="sop-1",
+            definition=SOPData(name="a", steps=[_A_STEP]),
+            state=SOPRunState(
+                steps=[SOPStepRunState(phase=SOPPhase.COMPLETED)],
+            ),
+        )
+        other = SOPRunRecord(
+            user_id="user-1",
+            sop_id="sop-2",
+            definition=SOPData(name="b", steps=[_A_STEP]),
+            state=SOPRunState(
+                steps=[SOPStepRunState(phase=SOPPhase.AWAITING)],
+            ),
+        )
+        for record in (waiting, done, other):
+            await self.storage.upsert_sop_run("user-1", record)
+
+        self.assertEqual(
+            {_.id for _ in await self.storage.list_sop_runs("user-1")},
+            {waiting.id, done.id, other.id},
+        )
+        self.assertEqual(
+            {
+                _.id
+                for _ in await self.storage.list_sop_runs(
+                    "user-1",
+                    sop_id="sop-1",
+                )
+            },
+            {waiting.id, done.id},
+        )
+        self.assertEqual(
+            {
+                _.id
+                for _ in await self.storage.list_sop_runs(
+                    "user-1",
+                    phase=SOPPhase.AWAITING,
+                )
+            },
+            {waiting.id, other.id},
+        )
+        self.assertEqual(await self.storage.list_sop_runs("user-2"), [])
+
+    async def test_tied_sop_runs_list_in_a_total_order(self) -> None:
+        """Runs sharing a ``created_at`` come back in one order too."""
+        for run_id in ("r2", "r3", "r1"):
+            await self.storage.upsert_sop_run(
+                "user-1",
+                SOPRunRecord(
+                    id=run_id,
+                    user_id="user-1",
+                    sop_id="sop-1",
+                    definition=SOPData(name="a", steps=[_A_STEP]),
+                    state=SOPRunState(steps=[SOPStepRunState()]),
+                ),
+            )
+
+        await self._collapse_timestamps(SOPRunRow)
+
+        self.assertEqual(
+            [_.id for _ in await self.storage.list_sop_runs("user-1")],
+            ["r3", "r2", "r1"],
+        )
+
+    async def test_update_sop_run_writes_the_run_and_not_the_snapshot(
+        self,
+    ) -> None:
+        """The hot path rewrites state and sessions, and keeps the rest."""
+        run = SOPRunRecord(
+            user_id="user-1",
+            sop_id="sop-1",
+            definition=SOPData(name="ship", steps=[_A_STEP]),
+            state=SOPRunState(steps=[SOPStepRunState()]),
+        )
+        await self.storage.upsert_sop_run("user-1", run)
+
+        await self.storage.update_sop_run(
+            "user-1",
+            run.id,
+            SOPRunState(
+                id=run.state.id,
+                steps=[SOPStepRunState(phase=SOPPhase.AWAITING)],
+            ),
+            sessions={"modeller": "session-1"},
+        )
+
+        updated = await self.storage.get_sop_run("user-1", run.id)
+
+        self.maxDiff = None
+        self.assertDictEqual(
+            updated.model_dump(mode="json"),
+            {
+                "id": run.id,
+                "created_at": AnyString(),
+                "updated_at": AnyString(),
+                "user_id": "user-1",
+                "sop_id": "sop-1",
+                "definition": {
+                    "name": "ship",
+                    "description": "",
+                    "steps": [
+                        {
+                            "version": "v1",
+                            "subject": "model",
+                            "description": "make the hull",
+                            "executor": {
+                                "agent_id": "a-1",
+                                "session_key": "modeller",
+                            },
+                            "verifier": None,
+                            "max_attempts": 3,
+                        },
+                    ],
+                    "workspace_grain": "run",
+                    "session_settings": {},
+                },
+                "sessions": {"modeller": "session-1"},
+                "state": {
+                    "id": AnyString(),
+                    "inputs": [],
+                    "steps": [
+                        {
+                            "phase": "awaiting",
+                            "given": [],
+                            "submission": None,
+                            "verifications": [],
+                        },
+                    ],
+                    "created_at": AnyString(),
+                    "phase": "awaiting",
+                },
+            },
+        )
+        # The promoted column moved with it, so the filter still finds it.
+        self.assertEqual(
+            [
+                _.id
+                for _ in await self.storage.list_sop_runs(
+                    "user-1",
+                    phase=SOPPhase.AWAITING,
+                )
+            ],
+            [run.id],
+        )
+
+        with self.assertRaises(KeyError):
+            await self.storage.update_sop_run(
+                "user-1",
+                "nope",
+                SOPRunState(),
+            )
+        with self.assertRaises(KeyError):
+            await self.storage.update_sop_run(
+                "user-2",
+                run.id,
+                SOPRunState(),
+            )
+
+    async def test_deleting_a_sop_takes_its_runs_with_it(self) -> None:
+        """A run is only readable through the definition it snapshotted."""
+        sop = SOPRecord(
+            user_id="user-1",
+            data=SOPData(name="ship", steps=[_A_STEP]),
+        )
+        await self.storage.upsert_sop("user-1", sop)
+        run = SOPRunRecord(
+            user_id="user-1",
+            sop_id=sop.id,
+            definition=sop.data,
+        )
+        await self.storage.upsert_sop_run("user-1", run)
+
+        self.assertTrue(await self.storage.delete_sop("user-1", sop.id))
+
+        self.assertIsNone(await self.storage.get_sop_run("user-1", run.id))
+        self.assertEqual(await self.storage.list_sop_runs("user-1"), [])
+
+    async def test_a_step_state_subclass_survives_the_database(self) -> None:
+        """What a step kept beyond the base record is stored, not trimmed."""
+        run = SOPRunRecord(
+            user_id="user-1",
+            sop_id="sop-1",
+            definition=SOPData(name="ship", steps=[_A_STEP]),
+            state=SOPRunState(
+                steps=[SOPStepRunState(phase=SOPPhase.AWAITING, call_id="c1")],
+            ),
+        )
+        await self.storage.upsert_sop_run("user-1", run)
+
+        fetched = await self.storage.get_sop_run("user-1", run.id)
+
+        self.assertDictEqual(
+            fetched.state.steps[0].model_dump(mode="json"),
+            {
+                "phase": "awaiting",
+                "given": [],
+                "submission": None,
+                "verifications": [],
+                "call_id": "c1",
+            },
+        )
+
     # ------------------------------------------------------------------
     # Teams
     # ------------------------------------------------------------------
@@ -495,10 +1090,11 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         # another that will be "invited".
         created_agent = _agent_record("user-1", "created")
         created_agent.source = "team"
-        invited_agent = _agent_record("user-1", "invited")
+        invited_owner = "user-2"
+        invited_agent = _agent_record(invited_owner, "invited")
 
         await self.storage.upsert_agent("user-1", created_agent)
-        await self.storage.upsert_agent("user-1", invited_agent)
+        await self.storage.upsert_agent(invited_owner, invited_agent)
 
         # Sessions for both, plus the leader session.
         leader = await self.storage.upsert_session(
@@ -517,7 +1113,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
             config=_session_config(),
         )
         surviving_session = await self.storage.upsert_session(
-            user_id="user-1",
+            user_id=invited_owner,
             agent_id=invited_agent.id,
             config=_session_config(),
         )
@@ -535,7 +1131,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                         role="created",
                     ),
                     TeamMember(
-                        owner_id="user-1",
+                        owner_id=invited_owner,
                         agent_id=invited_agent.id,
                         session_id=invited_session.id,
                         role="invited",
@@ -560,7 +1156,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         )
         # Invited member: agent survives, only the invited session is gone.
         self.assertIsNotNone(
-            await self.storage.get_agent("user-1", invited_agent.id),
+            await self.storage.get_agent(invited_owner, invited_agent.id),
         )
         self.assertIsNone(
             await self.storage.get_session(
@@ -571,7 +1167,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(
             await self.storage.get_session(
-                "user-1",
+                invited_owner,
                 invited_agent.id,
                 surviving_session.id,
             ),
@@ -608,6 +1204,220 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             await self.storage.list_knowledge_documents("user-1", kb.id),
+            [],
+        )
+
+    async def test_legacy_mysql_document_upload(self) -> None:
+        """Older async adapters expose autocommit only on the driver."""
+        owner = "user-1"
+        kb = _kb_record(owner)
+        await self.storage.upsert_knowledge_base(owner, kb)
+        for name, driver in (("mysql", "aiomysql"), ("mariadb", "asyncmy")):
+            with self.subTest(driver=driver), patch.object(
+                AsyncSession,
+                "connection",
+            ) as connect:
+                connection = connect.return_value
+                connection.dialect = SimpleNamespace(name=name, driver=driver)
+                raw = connection.get_raw_connection.return_value
+                raw.dbapi_connection = object()
+                raw.driver_connection = Mock(spec=["get_autocommit"])
+                get_mode = raw.driver_connection.get_autocommit
+                for enabled in (False, True):
+                    get_mode.return_value = enabled
+                    doc = _kd_record(owner, kb.id)
+                    await self.storage.upsert_knowledge_document(owner, doc)
+                    saved = await self.storage.get_knowledge_document(
+                        owner,
+                        kb.id,
+                        doc.id,
+                    )
+                    self.assertEqual(saved, doc)
+                    async with self.storage._session() as session:
+                        self.assertIs(
+                            await sql_storage._is_autocommit(session),
+                            enabled,
+                        )
+
+    async def test_document_write_returns_database_timestamp(self) -> None:
+        """Simulate a seconds-precision column on the retry update."""
+        owner = "user-1"
+        kb = _kb_record(owner)
+        await self.storage.upsert_knowledge_base(owner, kb)
+        doc = _kd_record(owner, kb.id, "one.txt")
+        await self.storage.upsert_knowledge_document(owner, doc)
+        async with self.storage._session() as sess:
+            await sess.execute(
+                sa.text(
+                    "CREATE TRIGGER document_seconds AFTER UPDATE "
+                    "ON knowledge_documents BEGIN UPDATE knowledge_documents "
+                    "SET updated_at = strftime('%Y-%m-%d %H:%M:%S', "
+                    "NEW.updated_at) WHERE id = NEW.id; END",
+                ),
+            )
+            await sess.commit()
+        saved = await self.storage.upsert_knowledge_document(owner, doc)
+        loaded = await self.storage.get_knowledge_document(
+            owner,
+            kb.id,
+            doc.id,
+        )
+        self.assertEqual(
+            (saved.updated_at, saved.updated_at.microsecond),
+            (loaded.updated_at, 0),
+        )
+
+    async def test_scoped_batch_document_reads(self) -> None:
+        """Fetch documents from one owner's KB in a single session."""
+        owner = "user-1"
+        kb, other = _kb_record(owner), _kb_record(owner)
+        for record in (kb, other):
+            await self.storage.upsert_knowledge_base(owner, record)
+        docs = [_kd_record(owner, kb.id) for _ in range(5)]
+        foreign = _kd_record(owner, other.id)
+        for doc in [*docs, foreign]:
+            await self.storage.upsert_knowledge_document(owner, doc)
+        ids = {doc.id for doc in [*docs, foreign]} | {"missing"}
+        with patch.object(
+            self.storage,
+            "_session",
+            wraps=self.storage._session,
+        ) as sessions:
+            selected = await self.storage.get_knowledge_documents(
+                owner,
+                kb.id,
+                ids,
+            )
+        self.assertEqual(sessions.call_count, 1)
+        self.assertCountEqual(selected, docs)
+        self.assertEqual(
+            await self.storage.get_knowledge_documents("other", kb.id, ids),
+            [],
+        )
+
+    async def test_conditional_reindex_updates(self) -> None:
+        """A stale dispatch must not reset documents or finish a new one."""
+        kb = _kb_record("owner")
+        kb.data.reindex_pending = True
+        kb.data.reindex_id = "current"
+        await self.storage.upsert_knowledge_base("owner", kb)
+        doc = _kd_record("owner", kb.id)
+        doc.status = "ready"
+        await self.storage.upsert_knowledge_document("owner", doc)
+        reset = self.storage.reset_document_for_reindex
+        complete = self.storage.complete_reindex_batch
+        doc.status = "pending"
+        doc.data.reindex_id = "stale"
+        self.assertFalse(await reset("owner", doc))
+        self.assertFalse(await complete("owner", kb.id, "stale"))
+        self.assertFalse(await complete("other", kb.id, "current"))
+        doc.data.reindex_id = "current"
+        self.assertTrue(await reset("owner", doc))
+        self.assertEqual(
+            await self.storage.get_knowledge_document("owner", kb.id, doc.id),
+            doc,
+        )
+        self.assertTrue(await complete("owner", kb.id, "current"))
+        self.assertFalse(await complete("owner", kb.id, "current"))
+        self.assertFalse(await reset("owner", doc))
+        kb.data.reindex_pending = False
+        self.assertEqual(
+            (
+                await self.storage.get_knowledge_base("owner", kb.id),
+                await self.storage.list_pending_knowledge_base_reindexes(),
+            ),
+            (kb, []),
+        )
+
+    async def test_document_status_counts_are_scoped(self) -> None:
+        """Count only documents in the target owner's knowledge base."""
+        owner = "user-1"
+        kb, other = _kb_record(owner), _kb_record(owner)
+        for parent in (kb, other):
+            await self.storage.upsert_knowledge_base(owner, parent)
+        counts = self.storage.knowledge_document_status_counts
+        self.assertEqual(await counts(owner, kb.id), {})
+        for parent in (kb, kb, other):
+            doc = _kd_record(owner, parent.id)
+            await self.storage.upsert_knowledge_document(owner, doc)
+        ready = _kd_record(owner, kb.id)
+        ready.status = "ready"
+        await self.storage.upsert_knowledge_document(owner, ready)
+        self.assertEqual(
+            (await counts(owner, kb.id), await counts("user-2", kb.id)),
+            ({"pending": 2, "ready": 1}, {}),
+        )
+
+    async def test_pending_reindex_query_and_document_batch(self) -> None:
+        """JSON batch markers survive SQL writes and status transitions."""
+        kb = _kb_record("user-1")
+        kb.data.reindex_pending = True
+        with self.assertRaisesRegex(ValueError, "batch ID"):
+            await self.storage.upsert_knowledge_base("user-1", kb)
+        self.assertIsNone(
+            await self.storage.get_knowledge_base("user-1", kb.id),
+        )
+        kb.data.reindex_id = "batch-1"
+        kb.data.chunker_config = ChunkerConfig(
+            type="custom",
+            parameters={"units": "2 tokens"},
+        )
+        other = _kb_record("user-2")
+        await self.storage.upsert_knowledge_base("user-1", kb)
+        await self.storage.upsert_knowledge_base("user-2", other)
+        kb.data.name = "renamed"
+        await self.storage.upsert_knowledge_base("user-1", kb)
+        async with self.storage._session() as session:
+            payload = await session.scalar(
+                sa.select(KnowledgeBaseRow.payload).where(
+                    KnowledgeBaseRow.id == kb.id,
+                ),
+            )
+        self.assertEqual(
+            payload["data"],
+            kb.data.model_dump(
+                mode="json",
+                exclude={"reindex_id", "reindex_pending"},
+            ),
+        )
+        self.assertEqual(
+            await self.storage.get_knowledge_base("user-1", kb.id),
+            kb,
+        )
+        self.assertEqual(
+            await self.storage.list_pending_knowledge_base_reindexes(),
+            [kb],
+        )
+        doc = _kd_record("user-1", kb.id)
+        doc.data.reindex_id = kb.data.reindex_id
+        await self.storage.upsert_knowledge_document("user-1", doc)
+        await self.storage.update_knowledge_document_status(
+            "user-1",
+            kb.id,
+            doc.id,
+            "ready",
+            chunk_count=4,
+        )
+        stored = await self.storage.get_knowledge_document(
+            "user-1",
+            kb.id,
+            doc.id,
+        )
+        self.assertEqual(
+            (stored.status, stored.data.reindex_id, stored.data.chunk_count),
+            ("ready", "batch-1", 4),
+        )
+        kb.data.reindex_pending = False
+        await self.storage.upsert_knowledge_base("user-1", kb)
+        self.assertEqual(
+            await self.storage.list_pending_knowledge_base_reindexes(),
+            [],
+        )
+        kb.data.reindex_pending = True
+        await self.storage.upsert_knowledge_base("user-1", kb)
+        await self.storage.delete_knowledge_base("user-1", kb.id)
+        self.assertEqual(
+            await self.storage.list_pending_knowledge_base_reindexes(),
             [],
         )
 
@@ -715,6 +1525,27 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                 now,
             ),
         )
+        for token, expected in (
+            ("worker-B", "pending"),
+            ("worker-A", "ready"),
+        ):
+            await self.storage.update_knowledge_document_status(
+                "user-1",
+                kb.id,
+                doc.id,
+                "ready",
+                expected_lease_token=token,
+            )
+            row = await self.storage.get_knowledge_document(
+                "user-1",
+                kb.id,
+                doc.id,
+            )
+            self.assertEqual(
+                row.status,
+                expected,
+            )
+
         # Release from a stranger is a no-op; from the holder clears it.
         await self.storage.release_knowledge_document_lease(
             "user-1",
@@ -742,6 +1573,133 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         )
         self.assertIsNone(fetched.processing_node)
         self.assertIsNone(fetched.lease_expires_at)
+
+    async def test_expired_rebuild_lease_allows_takeover(
+        self,
+    ) -> None:
+        """Use the same token and deadline for uploads and rebuilds."""
+        owner = "user-1"
+        kb = _kb_record(owner)
+        await self.storage.upsert_knowledge_base(owner, kb)
+        doc = _kd_record(owner, kb.id)
+        doc.data.reindex_id = "batch"
+        await self.storage.upsert_knowledge_document(owner, doc)
+        key = (owner, kb.id, doc.id)
+        now = datetime.now(timezone.utc)
+        ttl = timedelta(minutes=1)
+        later = now + ttl + ttl
+        self.assertTrue(
+            await self.storage.acquire_knowledge_document_lease(
+                *key,
+                "first",
+                ttl,
+                now,
+            ),
+        )
+        self.assertFalse(
+            await self.storage.acquire_knowledge_document_lease(
+                *key,
+                "second",
+                ttl,
+                now,
+            ),
+        )
+        expired = (
+            await self.storage.list_knowledge_documents_with_expired_lease(
+                later,
+            )
+        )
+        self.assertEqual(
+            [(r.id, r.processing_node) for r in expired],
+            [(doc.id, "first")],
+        )
+        self.assertTrue(
+            await self.storage.acquire_knowledge_document_lease(
+                *key,
+                "second",
+                ttl,
+                later,
+            ),
+        )
+        await self.storage.release_knowledge_document_lease(*key, "first")
+        await self.storage.update_knowledge_document_status(
+            *key,
+            "error",
+            expected_lease_token="first",
+        )
+        row = await self.storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (row.processing_node, row.lease_expires_at),
+            ("second", (later + ttl).replace(tzinfo=None)),
+        )
+        self.assertNotEqual(row.status, "error")
+        await self.storage.update_knowledge_document_status(
+            *key,
+            "ready",
+            expected_lease_token="second",
+        )
+        await self.storage.release_knowledge_document_lease(*key, "second")
+        row = await self.storage.get_knowledge_document(*key)
+        self.assertEqual(
+            (row.status, row.processing_node),
+            ("ready", None),
+        )
+
+    async def test_upsert_leased_document(self) -> None:
+        """A leased document read back from storage can be upserted again."""
+        kb = _kb_record("user-1")
+        await self.storage.upsert_knowledge_base("user-1", kb)
+        doc = _kd_record("user-1", kb.id)
+        await self.storage.upsert_knowledge_document("user-1", doc)
+        await self.storage.acquire_knowledge_document_lease(
+            "user-1",
+            kb.id,
+            doc.id,
+            "worker-A",
+            timedelta(minutes=5),
+            datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        )
+        leased = await self.storage.get_knowledge_document(
+            "user-1",
+            kb.id,
+            doc.id,
+        )
+        leased.data.chunk_count = 3
+        await self.storage.upsert_knowledge_document("user-1", leased)
+
+        fetched = await self.storage.get_knowledge_document(
+            "user-1",
+            kb.id,
+            doc.id,
+        )
+        self.assertDictEqual(
+            fetched.model_dump(mode="json"),
+            {
+                "id": doc.id,
+                "created_at": AnyString(),
+                "updated_at": AnyString(),
+                "user_id": "user-1",
+                "knowledge_base_id": kb.id,
+                "processing_node": "worker-A",
+                "status": "pending",
+                "lease_expires_at": "2026-01-01T12:05:00",
+                "retry_started_at": None,
+                "data": {
+                    "filename": "f.txt",
+                    "size": 42,
+                    "content_type": None,
+                    "blob_uri": "local://f.txt",
+                    "error": None,
+                    "chunk_count": 3,
+                    "reindex_id": None,
+                    "needs_reconciliation": False,
+                    "index_revision": 0,
+                    "first_upload": False,
+                    "pending_since": None,
+                    "requires_configured_chunker": False,
+                },
+            },
+        )
 
     async def test_expired_lease_and_pending_sweep(self) -> None:
         """``list_..._with_expired_lease`` + ``..._pending_since`` filters."""
@@ -811,6 +1769,13 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         await self.storage.upsert_schedule("user-1", s1)
         await self.storage.upsert_schedule("user-2", s2)
 
+        self.assertEqual(
+            await self.storage.get_schedules(
+                "user-1",
+                [s1.id, s2.id, "missing"],
+            ),
+            {s1.id: s1},
+        )
         self.assertEqual(
             sorted(x.id for x in await self.storage.list_schedules("user-1")),
             [s1.id],
@@ -979,7 +1944,10 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                         "parameters": {},
                     },
                     "fallback_chat_model_config": None,
-                    "permission_mode": "default",
+                    "permission_mode": "ask",
+                    "read_only": False,
+                    "allow_workspace_edits": False,
+                    "interactive": True,
                 },
                 "created_at": AnyString(),
                 "updated_at": AnyString(),
@@ -1100,6 +2068,116 @@ class AsyncSQLAlchemyStorageAutoMigrateTest(IsolatedAsyncioTestCase):
                     "chan-1",
                 )
 
+    async def test_migrations_alone_create_the_sop_tables(self) -> None:
+        """Same isolation for 0004 — without ``metadata.create_all`` a
+        missing migration surfaces here rather than in production."""
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            url = f"sqlite+aiosqlite:///{os.path.join(tmp, 'as.db')}"
+
+            async with AsyncSQLAlchemyStorage(
+                url,
+                auto_migrate=True,
+                create_tables=False,
+            ) as storage:
+                sop = SOPRecord(
+                    user_id="user-1",
+                    data=SOPData(name="ship", steps=[_A_STEP]),
+                )
+                await storage.upsert_sop("user-1", sop)
+                await storage.upsert_sop_run(
+                    "user-1",
+                    SOPRunRecord(
+                        user_id="user-1",
+                        sop_id=sop.id,
+                        definition=sop.data,
+                        state=SOPRunState(
+                            steps=[SOPStepRunState(phase=SOPPhase.AWAITING)],
+                        ),
+                    ),
+                )
+                self.assertEqual(
+                    len(
+                        await storage.list_sop_runs(
+                            "user-1",
+                            phase=SOPPhase.AWAITING,
+                        ),
+                    ),
+                    1,
+                )
+
+
+class KnowledgeIndexMigrationTest(TestCase):
+    """Upgrade the formal 0006 schema and preserve its knowledge bases."""
+
+    def test_upgrade_and_downgrade_0007(self) -> None:
+        """Upgrading from 0006 creates an empty reindex batch table."""
+        with ExitStack() as stack:
+            directory = stack.enter_context(TemporaryDirectory())
+            path = str(Path(directory) / "migration.db")
+            scripts = Path(sql_storage.__file__).parent / "_alembic"
+            config = Config(str(scripts / "alembic.ini"))
+            url = URL.create("sqlite+aiosqlite", database=path)
+            config.set_main_option(
+                "sqlalchemy.url",
+                str(url).replace("%", "%%"),
+            )
+            previous = "0006_session_list_index"
+            revision = "0007_knowledge_reindex"
+            command.upgrade(config, previous)
+            engine = sa.create_engine(url.set(drivername="sqlite"))
+            stack.callback(engine.dispose)
+            data = _kb_record("owner").data.model_dump(
+                mode="json",
+                include={
+                    "name",
+                    "description",
+                    "embedding_model_config",
+                    "collection_name",
+                    "chunker_config",
+                },
+            )
+            with engine.begin() as conn:
+                conn.execute(
+                    sa.insert(KnowledgeBaseRow.__table__).values(
+                        id="kb",
+                        user_id="owner",
+                        created_at=datetime(2026, 1, 1),
+                        updated_at=datetime(2026, 1, 1),
+                        payload={"data": data},
+                    ),
+                )
+            batches = KnowledgeReindexRow.__table__
+            for _ in range(2):
+                command.upgrade(config, revision)
+                self.assertNotIn(
+                    "knowledge_cleanup",
+                    sa.inspect(engine).get_table_names(),
+                )
+                self.assertEqual(
+                    [
+                        column["name"]
+                        for column in sa.inspect(engine).get_columns(
+                            batches.name,
+                        )
+                    ],
+                    ["knowledge_base_id", "batch_id", "pending"],
+                )
+                with engine.connect() as conn:
+                    self.assertEqual(
+                        conn.scalar(sa.select(KnowledgeBaseRow.payload)),
+                        {"data": data},
+                    )
+                    self.assertEqual(
+                        conn.execute(sa.select(batches)).all(),
+                        [],
+                    )
+                command.downgrade(config, previous)
+                tables = sa.inspect(engine).get_table_names()
+                self.assertNotIn(batches.name, tables)
+
 
 class ChannelTimestampPrecisionTest(TestCase):
     """``channels.updated_at`` is the channel's configuration version.
@@ -1197,3 +2275,458 @@ class LegacyRecordShapeTest(IsolatedAsyncioTestCase):
                 MCPRecord.model_validate(payload).name,
                 "deepwiki",
             )
+
+
+class SessionOriginLegacyTest(IsolatedAsyncioTestCase):
+    """Rows written before :data:`SessionOrigin` existed still read back.
+
+    Those carry a bare ``source`` string, and — this is the part a
+    round-trip through the new code never exercises — their ids live in
+    promoted columns rather than in the payload.
+    """
+
+    def _legacy_row(self, **columns: object) -> SessionRow:
+        """A row in the shape the old mapper wrote."""
+        now = datetime.now()
+        return SessionRow(
+            id="sess-legacy",
+            created_at=now,
+            updated_at=now,
+            user_id="user-1",
+            agent_id="agent-1",
+            team_id=None,
+            payload={"config": {"name": "n", "workspace_id": "ws-1"}},
+            **columns,
+        )
+
+    async def test_legacy_schedule_row_keeps_its_schedule_id(self) -> None:
+        """The id is in a column, not the payload, and must survive."""
+        record = _to_record(
+            self._legacy_row(source="schedule", source_schedule_id="sch-1"),
+            SessionRecord,
+        )
+        self.assertEqual(record.origin, ScheduleOrigin(schedule_id="sch-1"))
+        self.assertEqual(record.generation, "legacy")
+
+    async def test_legacy_channel_row_keeps_its_ids(self) -> None:
+        """Channel ids were in the payload already, flat rather than nested."""
+        row = self._legacy_row(source="channel", source_schedule_id=None)
+        row.payload = {
+            **row.payload,
+            "source_channel_id": "chan-1",
+            "source_chat_id": "chat-1",
+            "source_chat_name": "产品群",
+        }
+        self.assertEqual(
+            _to_record(row, SessionRecord).origin,
+            ChannelOrigin(
+                channel_id="chan-1",
+                chat_id="chat-1",
+                chat_name="产品群",
+            ),
+        )
+
+    async def test_legacy_user_row_reads_as_user(self) -> None:
+        """The plain case, where every id column is empty."""
+        record = _to_record(
+            self._legacy_row(source="user", source_schedule_id=None),
+            SessionRecord,
+        )
+        self.assertEqual(record.origin, UserOrigin())
+
+    async def test_an_origin_without_its_ids_is_not_that_origin(self) -> None:
+        """A tag carries its ids, so a row missing them cannot claim one.
+
+        The old shape let ``source`` say ``channel`` while the ids were
+        ``None``, and every caller wrote a truthiness guard because of
+        it. Manufacturing blank ids would walk such a row straight past
+        those guards — and index it under the empty string.
+        """
+        self.assertEqual(
+            _to_record(
+                self._legacy_row(source="schedule", source_schedule_id=None),
+                SessionRecord,
+            ).origin,
+            UserOrigin(),
+        )
+        self.assertEqual(
+            _to_record(
+                self._legacy_row(source="channel", source_schedule_id=None),
+                SessionRecord,
+            ).origin,
+            UserOrigin(),
+        )
+
+
+class ChannelSessionLookupTest(IsolatedAsyncioTestCase):
+    """``list_sessions_by_channel`` reads both payload shapes.
+
+    The nested one is what the union writes; the flat one is every row
+    written before it. Matching both is what lets this ship without a
+    backfill, and it is dialect-sensitive JSON access, so it is worth
+    running rather than reasoning about.
+    """
+
+    async def asyncSetUp(self) -> None:
+        """Open a storage on an in-memory database."""
+        self._stack = AsyncExitStack()
+        self.storage = await self._stack.enter_async_context(
+            AsyncSQLAlchemyStorage(url="sqlite+aiosqlite:///:memory:"),
+        )
+
+    async def asyncTearDown(self) -> None:
+        """Close it."""
+        await self._stack.aclose()
+
+    async def test_both_shapes_come_back(self) -> None:
+        """One session written each way, both found by their channel."""
+        await self.storage.upsert_session(
+            user_id="user-1",
+            agent_id="agent-1",
+            config=SessionConfig(workspace_id="ws-1"),
+            origin=ChannelOrigin(channel_id="chan-1", chat_id="chat-new"),
+        )
+        # A row as the old code wrote it: no ``origin``, ids flat in the
+        # payload. Written through the row layer so the record's own
+        # validator cannot normalise it on the way in.
+        now = datetime.now()
+        # pylint: disable=protected-access
+        async with self.storage._session() as sess:
+            sess.add(
+                SessionRow(
+                    id="sess-legacy",
+                    created_at=now,
+                    updated_at=now,
+                    user_id="user-1",
+                    agent_id="agent-1",
+                    team_id=None,
+                    source="channel",
+                    source_schedule_id=None,
+                    payload={
+                        "config": {"workspace_id": "ws-1"},
+                        "source_channel_id": "chan-1",
+                        "source_chat_id": "chat-old",
+                    },
+                ),
+            )
+            await sess.commit()
+
+        found = await self.storage.list_sessions_by_channel("user-1", "chan-1")
+
+        self.assertListEqual(
+            sorted(_.origin.chat_id for _ in found),
+            ["chat-new", "chat-old"],
+        )
+
+    async def test_a_legacy_call_still_builds_the_right_origin(self) -> None:
+        """The flat arguments ``upsert_session`` used to take still work."""
+        with self.assertWarns(DeprecationWarning):
+            record = await self.storage.upsert_session(
+                user_id="user-1",
+                agent_id="agent-1",
+                config=SessionConfig(workspace_id="ws-1"),
+                source="channel",
+                source_channel_id="chan-1",
+                source_chat_id="chat-1",
+                source_chat_name="产品群",
+            )
+        self.assertEqual(
+            record.origin,
+            ChannelOrigin(
+                channel_id="chan-1",
+                chat_id="chat-1",
+                chat_name="产品群",
+            ),
+        )
+
+
+class VoiceProfileSQLTest(IsolatedAsyncioTestCase):
+    """Migration-only CRUD and ownership guarantees on a real database."""
+
+    async def asyncSetUp(self) -> None:
+        """Use a file database shared by Alembic and concurrent sessions."""
+        directory = TemporaryDirectory(prefix="agentscope-voice-%sql-")
+        self.addCleanup(directory.cleanup)
+        self.url = URL.create(
+            "sqlite+aiosqlite",
+            database=str(Path(directory.name) / "voice.db"),
+        ).render_as_string(hide_password=False)
+        alembic_dir = Path(sql_storage.__file__).parent / "_alembic"
+        self.config = Config(str(alembic_dir / "alembic.ini"))
+        self.config.set_main_option("script_location", str(alembic_dir))
+        self.config.set_main_option(
+            "sqlalchemy.url",
+            self.url.replace("%", "%%"),
+        )
+
+    async def test_migrations_accept_url_from_environment(self) -> None:
+        """Environment URLs with percent signs reach the intended database."""
+        self.config.set_main_option("sqlalchemy.url", "")
+        with MonkeyPatch.context() as env:
+            env.setenv("AGENTSCOPE_SQL_URL", self.url)
+            await asyncio.to_thread(command.upgrade, self.config, "head")
+        self.assertEqual(
+            self.config.get_main_option("sqlalchemy.url"),
+            self.url,
+        )
+        async with AsyncSQLAlchemyStorage(
+            self.url,
+            create_tables=False,
+        ) as storage:
+            record = VoiceProfileRecord(
+                user_id="owner",
+                data=VoiceProfileData(name="Environment URL voice"),
+            )
+            await storage.upsert_voice_profile("owner", record)
+            self.assertEqual(
+                (
+                    await storage.get_voice_profile("owner", record.id)
+                ).model_dump(),
+                record.model_dump(),
+            )
+
+    async def test_migrations_alone_support_voice_profile_crud(self) -> None:
+        """The migration supplies the entire table, indexes and CRUD path."""
+        async with AsyncSQLAlchemyStorage(
+            self.url,
+            auto_migrate=True,
+            create_tables=False,
+        ) as storage:
+            async with storage._engine.connect() as connection:
+                indexes = await connection.run_sync(
+                    lambda conn: sa.inspect(conn).get_indexes(
+                        "voice_profiles",
+                    ),
+                )
+            self.assertEqual(
+                {item["name"]: item["column_names"] for item in indexes},
+                {
+                    "ix_voice_profiles_created_at": ["created_at"],
+                    "ix_voice_profiles_updated_at": ["updated_at"],
+                    "ix_voice_profiles_user_id": ["user_id"],
+                },
+            )
+            record = VoiceProfileRecord(
+                user_id="owner",
+                data=VoiceProfileData(name="Voice"),
+            )
+            self.assertEqual(
+                await storage.upsert_voice_profile("owner", record),
+                record.id,
+            )
+            self.assertEqual(
+                (
+                    await storage.get_voice_profile("owner", record.id)
+                ).model_dump(),
+                record.model_dump(),
+            )
+            self.assertEqual(
+                [
+                    item.model_dump()
+                    for item in await storage.list_voice_profiles("owner")
+                ],
+                [record.model_dump()],
+            )
+            self.assertIsNone(
+                await storage.get_voice_profile("other", record.id),
+            )
+            self.assertEqual(await storage.list_voice_profiles("other"), [])
+            self.assertFalse(
+                await storage.delete_voice_profile("other", record.id),
+            )
+            original_created = record.created_at
+            record.data.name = "Updated voice"
+            record.created_at = datetime(2000, 1, 1)
+            await storage.upsert_voice_profile("owner", record)
+            self.assertEqual(record.created_at, original_created)
+            self.assertEqual(
+                (
+                    await storage.get_voice_profile("owner", record.id)
+                ).model_dump(),
+                record.model_dump(),
+            )
+            with self.assertRaises(PermissionError):
+                await storage.upsert_voice_profile(
+                    "other",
+                    VoiceProfileRecord(
+                        id=record.id,
+                        user_id="other",
+                        data=VoiceProfileData(name="Not the owner"),
+                    ),
+                )
+            self.assertEqual(
+                (
+                    await storage.get_voice_profile("owner", record.id)
+                ).model_dump(),
+                record.model_dump(),
+            )
+            self.assertTrue(
+                await storage.delete_voice_profile("owner", record.id),
+            )
+            self.assertFalse(
+                await storage.delete_voice_profile("owner", record.id),
+            )
+            self.assertEqual(await storage.list_voice_profiles("owner"), [])
+
+    async def test_upgrade_from_0004_and_downgrade(self) -> None:
+        """Upgrade an existing schema without touching its stored records."""
+        await asyncio.to_thread(command.upgrade, self.config, "0004_sops")
+        async with AsyncSQLAlchemyStorage(
+            self.url,
+            create_tables=False,
+        ) as storage:
+            agent = _agent_record("owner")
+            await storage.upsert_agent("owner", agent)
+            before = agent.model_dump()
+        async with AsyncSQLAlchemyStorage(
+            self.url,
+            auto_migrate=True,
+            create_tables=False,
+        ) as storage:
+            profile = VoiceProfileRecord(
+                user_id="owner",
+                data=VoiceProfileData(name="Migrated voice"),
+            )
+            await storage.upsert_voice_profile("owner", profile)
+            self.assertEqual(
+                (
+                    await storage.get_voice_profile("owner", profile.id)
+                ).model_dump(),
+                profile.model_dump(),
+            )
+            self.assertEqual(
+                (await storage.get_agent("owner", agent.id)).model_dump(),
+                before,
+            )
+        await asyncio.to_thread(command.downgrade, self.config, "0004_sops")
+        async with AsyncSQLAlchemyStorage(
+            self.url,
+            create_tables=False,
+        ) as storage:
+            async with storage._engine.connect() as connection:
+                exists = await connection.run_sync(
+                    lambda conn: sa.inspect(conn).has_table("voice_profiles"),
+                )
+            self.assertFalse(exists)
+            self.assertEqual(
+                (await storage.get_agent("owner", agent.id)).model_dump(),
+                before,
+            )
+
+    async def test_concurrent_voice_profile_id_collision(self) -> None:
+        """Two completed prechecks cannot authorize an ownership overwrite."""
+        async with AsyncSQLAlchemyStorage(self.url) as storage:
+            for same_owner in (False, True):
+                with self.subTest(same_owner=same_owner):
+                    await self._assert_concurrent_collision(
+                        storage,
+                        same_owner,
+                    )
+
+    async def _assert_concurrent_collision(
+        self,
+        storage: AsyncSQLAlchemyStorage,
+        same_owner: bool,
+    ) -> None:
+        """Control insert ordering and verify the winning record in full."""
+        records = [
+            VoiceProfileRecord(
+                id="contested-profile",
+                user_id=owner,
+                data=VoiceProfileData(name=name),
+            )
+            for owner, name in (
+                ("owner-a", "First writer"),
+                (
+                    "owner-a" if same_owner else "owner-b",
+                    "Second writer",
+                ),
+            )
+        ]
+        ready = asyncio.Event()
+        first_done = asyncio.Event()
+        arrivals = 0
+        execute = AsyncSession.execute
+
+        async def gated_execute(
+            session: AsyncSession,
+            statement: Any,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            """Hold both INSERTs until any prechecks have passed."""
+            nonlocal arrivals
+            if (
+                isinstance(statement, Insert)
+                and statement.table.name == "voice_profiles"
+            ):
+                arrivals += 1
+                if arrivals == 2:
+                    ready.set()
+                await ready.wait()
+                if asyncio.current_task().get_name() == "second":
+                    await first_done.wait()
+            return await execute(
+                session,
+                statement,
+                *args,
+                **kwargs,
+            )
+
+        async def write(index: int) -> str:
+            """Commit the first writer before releasing the next."""
+            try:
+                record = records[index]
+                return await storage.upsert_voice_profile(
+                    record.user_id,
+                    record,
+                )
+            finally:
+                if index == 0:
+                    first_done.set()
+
+        with patch.object(
+            AsyncSession,
+            "execute",
+            new=gated_execute,
+        ):
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    asyncio.create_task(write(0), name="first"),
+                    asyncio.create_task(write(1), name="second"),
+                    return_exceptions=True,
+                ),
+                timeout=10,
+            )
+        self.assertEqual(results[0], "contested-profile")
+        if same_owner:
+            self.assertEqual(results, ["contested-profile"] * 2)
+            self.assertEqual(
+                records[1].created_at,
+                records[0].created_at,
+            )
+            expected = records[1]
+        else:
+            self.assertIsInstance(results[1], PermissionError)
+            self.assertEqual(
+                str(results[1]),
+                "Cannot overwrite another user's voice profile.",
+            )
+            expected = records[0]
+        self.assertEqual(
+            [
+                item.model_dump()
+                for item in await storage.list_voice_profiles(
+                    "owner-a",
+                )
+            ],
+            [expected.model_dump()],
+        )
+        self.assertEqual(
+            await storage.list_voice_profiles("owner-b"),
+            [],
+        )
+        await storage.delete_voice_profile(
+            "owner-a",
+            "contested-profile",
+        )

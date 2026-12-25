@@ -1,7 +1,12 @@
 # -*- coding: utf-8 -*-
 """Schema models for the agent service."""
 
+from ._background_task import (
+    BackgroundTaskInfo,
+    ListBackgroundTasksResponse,
+)
 from ._channel import (
+    StartCredentialBindingRequest,
     ChannelActionResponse,
     ChannelChatId,
     ChannelChatIdsResponse,
@@ -10,7 +15,24 @@ from ._channel import (
     CreateChannelRequest,
     UpdateChannelRequest,
 )
-from ._chat import ChatRequest, ChatTriggerResponse
+from ._chat import (
+    ChatRequest,
+    ChatTriggerResponse,
+    ClientExternalToolDefinition,
+    ChatQueueItem,
+    ChatQueueResponse,
+    ReorderChatQueueRequest,
+    SteerChatQueueItemRequest,
+    UpdateChatQueueItemRequest,
+)
+from ._asr import (
+    ListASRModelsRequest,
+    ListASRModelsResponse,
+    RealtimeASRStartRequest,
+    RealtimeASRTokenRequest,
+    RealtimeASRTokenResponse,
+    TranscriptionResponse,
+)
 from ._health import ComponentStatus, HealthResponse
 from ._hub import HubInfo
 from ._hub_mcp import InstallMCPRequest, MCPView, UpdateMCPRequest
@@ -18,19 +40,27 @@ from ._hub_skill import SkillView
 from ._workspace import (
     AddFromLibraryRequest,
     AddFromLibraryResponse,
-    AddSkillRequest,
     AddSkillsFromLibraryRequest,
     DirectoryEntry,
     DirectoryListing,
     DownloadTokenResponse,
     MCPClientStatus,
+    SetMCPEnabledRequest,
     ToolInfo,
+    UpdateMCPToolRequest,
 )
 from ._embedding_model import (
     ListEmbeddingModelsResponse,
     ListEmbeddingModelsRequest,
 )
 from ._model import ListModelsResponse, ListModelsRequest
+from ._realtime import (
+    ListRealtimeModelsRequest,
+    ListRealtimeModelsResponse,
+    RealtimeConfigResponse,
+    RealtimeOfferRequest,
+    RealtimeOfferResponse,
+)
 from ._tts_model import ListTTSModelsResponse, ListTTSModelsRequest
 from ._schedule import (
     CreateScheduleRequest,
@@ -38,6 +68,16 @@ from ._schedule import (
     ListSchedulesResponse,
     ScheduleSessionsResponse,
     UpdateScheduleRequest,
+)
+from ._sop import (
+    CreateSOPRequest,
+    CreateSOPResponse,
+    ListSOPRunsResponse,
+    ListSOPsResponse,
+    SOPSchemaResponse,
+    StartSOPRunRequest,
+    SubmitVerdictRequest,
+    UpdateSOPRequest,
 )
 from ._agent import (
     AgentSchemaResponse,
@@ -81,11 +121,27 @@ from ._session import (
     UpdateSessionRequest,
     ListSessionsResponse,
     ListMessagesResponse,
+    MessageSearchMatch,
+    SessionSearchResult,
     SessionStatus,
     SessionStatusResponse,
     SessionView,
     TeamDetailResponse,
     TeamMemberView,
+)
+from ._voice_profile import (
+    AvailableEnginesResponse,
+    CloneVoiceRequest,
+    CloneVoiceResponse,
+    CreateVoiceProfileRequest,
+    CreateVoiceProfileResponse,
+    CredentialRef,
+    EngineInfo,
+    EngineModelInfo,
+    ListVoiceProfilesResponse,
+    OpenAIConsentRequest,
+    OpenAIConsentResponse,
+    UpdateVoiceProfileRequest,
 )
 
 __all__ = [
@@ -101,14 +157,23 @@ __all__ = [
     # Workspace
     "AddFromLibraryRequest",
     "AddFromLibraryResponse",
-    "AddSkillRequest",
     "AddSkillsFromLibraryRequest",
     "DirectoryEntry",
     "DirectoryListing",
     "DownloadTokenResponse",
     "MCPClientStatus",
+    "SetMCPEnabledRequest",
     "ToolInfo",
+    "UpdateMCPToolRequest",
     # Agent
+    "CreateSOPRequest",
+    "CreateSOPResponse",
+    "ListSOPRunsResponse",
+    "ListSOPsResponse",
+    "SOPSchemaResponse",
+    "StartSOPRunRequest",
+    "SubmitVerdictRequest",
+    "UpdateSOPRequest",
     "AgentSchemaResponse",
     "AgentSchemaV2Response",
     "ListAgentsResponse",
@@ -116,6 +181,9 @@ __all__ = [
     "CreateAgentResponse",
     "UpdateAgentRequest",
     "ListSchedulesResponse",
+    # Background Task
+    "BackgroundTaskInfo",
+    "ListBackgroundTasksResponse",
     # Channel
     "ChannelActionResponse",
     "ChannelChatId",
@@ -123,10 +191,24 @@ __all__ = [
     "ChannelResponse",
     "ChannelSessionsResponse",
     "CreateChannelRequest",
+    "StartCredentialBindingRequest",
     "UpdateChannelRequest",
     # Chat
+    "ClientExternalToolDefinition",
     "ChatRequest",
     "ChatTriggerResponse",
+    "ChatQueueItem",
+    "ChatQueueResponse",
+    "ReorderChatQueueRequest",
+    "SteerChatQueueItemRequest",
+    "UpdateChatQueueItemRequest",
+    # ASR
+    "ListASRModelsRequest",
+    "ListASRModelsResponse",
+    "RealtimeASRStartRequest",
+    "RealtimeASRTokenRequest",
+    "RealtimeASRTokenResponse",
+    "TranscriptionResponse",
     # Credential
     "CreateCredentialRequest",
     "CreateCredentialResponse",
@@ -157,6 +239,11 @@ __all__ = [
     "ListEmbeddingModelsResponse",
     "ListModelsRequest",
     "ListModelsResponse",
+    "ListRealtimeModelsRequest",
+    "ListRealtimeModelsResponse",
+    "RealtimeConfigResponse",
+    "RealtimeOfferRequest",
+    "RealtimeOfferResponse",
     # TTS Model
     "ListTTSModelsRequest",
     "ListTTSModelsResponse",
@@ -176,6 +263,21 @@ __all__ = [
     "SessionStatus",
     "SessionStatusResponse",
     "SessionView",
+    "MessageSearchMatch",
+    "SessionSearchResult",
     "TeamDetailResponse",
     "TeamMemberView",
+    # Voice Profile
+    "AvailableEnginesResponse",
+    "CloneVoiceRequest",
+    "CloneVoiceResponse",
+    "CreateVoiceProfileRequest",
+    "CreateVoiceProfileResponse",
+    "CredentialRef",
+    "EngineInfo",
+    "EngineModelInfo",
+    "ListVoiceProfilesResponse",
+    "OpenAIConsentRequest",
+    "OpenAIConsentResponse",
+    "UpdateVoiceProfileRequest",
 ]

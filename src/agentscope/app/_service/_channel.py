@@ -8,6 +8,8 @@ instances against storage. Holds no channel instances.
 import time
 from datetime import datetime
 
+from pydantic import ValidationError
+
 from ..._utils._common import _generate_id
 from ..message_bus import MessageBus, MessageBusKeys
 from ..storage import (
@@ -110,9 +112,27 @@ class ChannelService:
         record = await self._require(channel_id)
         updates.pop("credentials", None)
         updates.pop("channel_type", None)
-        updated = record.model_copy(
-            update={**updates, "updated_at": datetime.now()},
-        )
+        # Older clients can update the model without sending access flags.
+        session = updates.get("session")
+        # model_copy(update=...) skips validation; reject invalid updates
+        # before they reach storage.
+        try:
+            if isinstance(session, (SessionSettings, dict)):
+                session = SessionSettings.model_validate(session)
+                patch = session.model_dump(exclude_unset=True)
+                updates["session"] = {**record.session.model_dump(), **patch}
+            updated = ChannelRecord.model_validate(
+                {
+                    **record.model_dump(),
+                    **updates,
+                    "updated_at": datetime.now(),
+                },
+            )
+        except ValidationError as exc:
+            raise ChannelError(
+                f"Invalid channel update: {exc.errors()}",
+                422,
+            ) from exc
         bot_id = self._types.extract_platform_bot_id(
             updated.channel_type,
             updated.credentials,
@@ -160,6 +180,9 @@ class ChannelService:
         reporting can leave its last entry behind indefinitely while a
         successor keeps the namespace alive.
 
+        With no report at all, the enabled flag decides: an enabled
+        channel is starting, a disabled one is stopped.
+
         Args:
             channel_id (`str`): The channel to report on.
         """
@@ -180,7 +203,17 @@ class ChannelService:
                 return beat.status
             if best is None or best.state == "stopped":
                 best = beat.status
-        return best or ChannelStatus(state="stopped")
+        if best is not None:
+            return best
+
+        # Nobody has reported yet. For an enabled channel that means it
+        # has not been picked up *yet* — a freshly created one is on its
+        # way — and calling that "stopped" sends the operator looking
+        # for something to start that is already starting.
+        record = await self._storage.get_channel(channel_id)
+        if record is not None and record.enabled:
+            return ChannelStatus(state="connecting")
+        return ChannelStatus(state="stopped")
 
     async def list_seen_chat_ids(self, channel_id: str) -> list[str]:
         """Chat_ids passively recorded from inbound messages.

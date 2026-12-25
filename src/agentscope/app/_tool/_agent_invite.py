@@ -5,10 +5,10 @@ Unlike :class:`AgentCreate`, which spawns a brand-new worker
 (``source='team'``) from a :class:`SubAgentTemplate`, this tool
 **borrows** a pre-existing user-owned agent by minting a fresh
 team-scoped :class:`SessionRecord` on top of the *existing*
-:class:`AgentRecord`.  The borrowed agent keeps its system prompt,
-context/react configs, workspace, MCP, skills, and model choice; only
-a new session is created so it can hold a parallel conversation for
-the team.
+:class:`AgentRecord`. The borrowed agent keeps its definition, including
+its system prompt and context/react configs. Workspace and model are taken
+from the *caller's* own session of that agent, so a cross-owner borrow
+never picks up the owner's MCPs, skills, cache, or session permissions.
 
 When the team is dissolved or the leader is deleted, only the borrowed
 session is cleaned up — the underlying :class:`AgentRecord` survives
@@ -25,7 +25,7 @@ from pydantic import Field
 from ._constants import HANDLE_LEN
 from ._team_tool_base import _TeamToolBase
 from .._bus_ops import deliver_to_inbox
-from ..storage import SessionConfig, TeamMember
+from ..storage import SessionConfig, TeamMember, TeamOrigin
 from ..storage._utils import _ensure_team_members, _resolve_team_leader
 from ...message import HintBlock, TextBlock, ToolResultState
 from ...state import AgentState
@@ -34,6 +34,7 @@ from ..._utils._common import _generate_id
 
 if TYPE_CHECKING:
     from ..message_bus import MessageBus
+    from .._service._access import ResourceAccessService
     from ..storage import AgentRecord, StorageBase
     from ..workspace_manager import WorkspaceManagerBase
 
@@ -152,9 +153,8 @@ class AgentInvite(_TeamToolBase):
     """
 
     name: str = "AgentInvite"
-    # No leader state needed — the borrowed session starts from a
-    # fresh PermissionContext(); nothing carries over from the leader.
-    is_state_injected: bool = False
+    # Inherit task evidence and hard limits, but not filesystem grants.
+    is_state_injected: bool = True
 
     description: str
     input_schema: dict
@@ -168,6 +168,7 @@ class AgentInvite(_TeamToolBase):
         session_id: str,
         agent_id: str,
         invitable_pool: list["AgentRecord"],
+        resource_access_service: "ResourceAccessService | None" = None,
     ) -> None:
         """Bind the base dependencies plus the invitable pool snapshot.
 
@@ -187,7 +188,13 @@ class AgentInvite(_TeamToolBase):
                 The calling agent id.
             invitable_pool (`list[AgentRecord]`):
                 Snapshot of currently-invitable agents. Must be
-                non-empty — the caller skips construction otherwise.
+                non-empty — the caller skips construction otherwise. When
+                no access service is supplied, the constructor is responsible
+                for ensuring every snapshot entry is safe for the caller.
+            resource_access_service (`ResourceAccessService | None`):
+                Resolves the selected agent against the caller's current
+                access grants. ``None`` preserves direct construction for
+                owner-only integrations.
         """
         super().__init__(
             storage,
@@ -201,6 +208,7 @@ class AgentInvite(_TeamToolBase):
         self._pool_by_id: dict[str, "AgentRecord"] = {
             a.id: a for a in invitable_pool
         }
+        self._resource_access_service = resource_access_service
 
         # Build enum + a human-readable per-target rundown for the LLM.
         enum_values = [
@@ -208,7 +216,7 @@ class AgentInvite(_TeamToolBase):
         ]
         target_lines = [
             f"- ``{_display_name(a.data.name, a.id)!r}`` — "
-            f"{a.data.invite_config.invite_description}"
+            f"{a.data.chat_config.invite_config.invite_description}"
             for a in invitable_pool
         ]
         self.description = (
@@ -223,6 +231,7 @@ class AgentInvite(_TeamToolBase):
         self,
         target: str,
         prompt: str,
+        _agent_state: AgentState | None = None,
     ) -> ToolChunk:
         """Mint a team-scoped session on top of an existing agent record.
 
@@ -247,8 +256,11 @@ class AgentInvite(_TeamToolBase):
                 The ``"<name>@<handle>"`` display string chosen from
                 the enum.
             prompt (`str`):
-                First task delivered as a user message to the invited
+                First task delivered as a team hint to the invited
                 agent.
+            _agent_state (`AgentState | None`, optional):
+                Current leader state, injected by the runtime. Direct calls
+                fall back to the stored leader state for original evidence.
 
         Returns:
             `ToolChunk`:
@@ -266,17 +278,30 @@ class AgentInvite(_TeamToolBase):
 
             team = await self._require_leader_team("invite members")
 
-            # Re-fetch fresh — the snapshot could be stale if the user
-            # just toggled the invite off.
-            fresh = await self._storage.get_agent(
-                self._user_id,
-                invited.id,
-            )
+            # Re-fetch fresh — both the invite settings and a cross-owner
+            # access grant may have changed since the toolkit snapshot
+            # was assembled. Without an access service the pool is
+            # trusted to hold only entries the caller may use.
+            access = self._resource_access_service
+            if access is None:
+                fresh = await self._storage.get_agent(
+                    invited.user_id,
+                    invited.id,
+                )
+            else:
+                fresh = await access.try_resolve_agent(
+                    self._user_id,
+                    invited.id,
+                )
+                # Same id under a different owner is a different agent.
+                if fresh is not None and fresh.user_id != invited.user_id:
+                    fresh = None
             if (
                 fresh is None
-                or not fresh.data.invite_config.invitable
+                or not fresh.data.chat_config.invite_config.invitable
                 or not (
-                    fresh.data.invite_config.invite_description or ""
+                    fresh.data.chat_config.invite_config.invite_description
+                    or ""
                 ).strip()
             ):
                 return _error(
@@ -321,13 +346,11 @@ class AgentInvite(_TeamToolBase):
             # not block the invite.
             leader_name = leader.name if leader else leader_session.agent_id
 
-            # Prefer the invited agent's own primary session for
-            # workspace + chat-model reuse: it already has any MCP /
-            # skills / cache set up. Fall back to a freshly-generated
-            # workspace id + the leader's chat model when the agent has
-            # never been opened — the underlying workspace is created
-            # lazily by the workspace manager on first chat, so a bare
-            # id is enough.
+            # Reuse the caller's own primary session of this agent for
+            # workspace + model, else a fresh workspace and the leader's
+            # model. The lookup is caller-scoped, so a cross-owner borrow
+            # never reuses the owner's session, MCPs, skills, or cache.
+            # The workspace is created lazily on first chat.
             invited_sessions = await self._storage.list_sessions(
                 self._user_id,
                 invited.id,
@@ -356,24 +379,17 @@ class AgentInvite(_TeamToolBase):
                     leader_session.config.fallback_chat_model_config
                 )
 
-            # Permission context is NOT inherited from the leader.
-            # PermissionContext.working_directories and allow/deny/ask
-            # rules are anchored to the leader's workspace, which the
-            # invited agent may not share (it has its own workspace_id).
-            # Merging leader dirs / rules would advertise paths the
-            # invited agent cannot reach and pull in user confirmations
-            # granted against a different filesystem. Nor do we inherit
-            # from the invited agent's own primary session — the
-            # team-scoped conversation is a separate context; prior
-            # "user approved X" state should not silently cross over.
-            # HITL prompts in this team will re-confirm any sensitive
-            # tool call.
-            worker_state = AgentState(
-                # permission_context defaults to a fresh
-                # ``PermissionContext()``; tasks_context defaults to
-                # empty. Both are the intended reset for the borrowed
-                # session — the invited agent's main-session state
-                # stays with its own session.
+            # Keep the leader's restrictions separate from local grants
+            # because the invited worker may use a different workspace.
+            leader_state = (
+                _agent_state
+                if _agent_state is not None
+                else leader_session.state
+            )
+            worker_state = AgentState()
+            worker_state.inherit_member_scope(
+                leader_state,
+                key=leader_session.id,
             )
 
             invited_display = _display_name(
@@ -391,6 +407,7 @@ class AgentInvite(_TeamToolBase):
                     fallback_chat_model_config=borrowed_fallback_model,
                 ),
                 state=worker_state,
+                origin=TeamOrigin(),
             )
             await self._storage.set_session_team_id(
                 self._user_id,
@@ -401,7 +418,7 @@ class AgentInvite(_TeamToolBase):
             team.data.members = [
                 *existing_members,
                 TeamMember(
-                    owner_id=self._user_id,
+                    owner_id=invited.user_id,
                     agent_id=invited.id,
                     session_id=borrowed.id,
                     role="invited",

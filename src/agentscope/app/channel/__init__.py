@@ -10,8 +10,10 @@ reconciled with storage.
 """
 from ._base import (
     ChannelBase,
+    ChannelAuthConfirmationResultEvent,
     ChannelCapability,
     ChannelConfirmationResultEvent,
+    ChannelDecisionStatus,
     ChannelEvent,
     ChannelHeartbeat,
     ChannelStatus,
@@ -21,6 +23,11 @@ from ._clients import ChannelClients
 from ._dispatcher import ChannelLifecycleDispatcher
 from ._errors import ChannelError
 from ._gateway import ChannelGateway
+from ._credential_binding import (
+    BindingState,
+    BindingStep,
+    CredentialBindingBase,
+)
 from ._registry import ChannelTypeRegistry, ChannelTypeSchema
 from ._dingtalk import DingTalkChannel
 from ._discord import DiscordChannel
@@ -28,9 +35,11 @@ from ._feishu import FeishuChannel
 
 __all__ = [
     "ChannelBase",
+    "ChannelAuthConfirmationResultEvent",
     "ChannelClients",
     "ChannelCapability",
     "ChannelConfirmationResultEvent",
+    "ChannelDecisionStatus",
     "ChannelError",
     "ChannelHeartbeat",
     "ChannelEvent",
@@ -39,6 +48,9 @@ __all__ = [
     "ChannelGateway",
     "ChannelLifecycleDispatcher",
     "ChannelTypeRegistry",
+    "BindingState",
+    "BindingStep",
+    "CredentialBindingBase",
     "ChannelTypeSchema",
     "DingTalkChannel",
     "DiscordChannel",

@@ -3,12 +3,13 @@
 from datetime import datetime
 from typing import Any, AsyncGenerator, List, Literal, TYPE_CHECKING, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _response_model
 from ...credential import XAICredential
 from ...formatter import XAIChatFormatter
 from ...message import (
@@ -27,6 +28,18 @@ else:
     Response = Any
 
 
+def _xai_finish_reason(response: Response) -> FinishedReason:
+    """Require a successful terminal reason before accepting tool calls."""
+    reason = getattr(response, "finish_reason", None)
+    if reason in ("REASON_STOP", "REASON_TOOL_CALLS"):
+        return FinishedReason.COMPLETED
+    if reason in ("REASON_MAX_LEN", "REASON_MAX_CONTEXT"):
+        return FinishedReason.LENGTH
+    if reason == "REASON_TIME_LIMIT":
+        raise TimeoutError("xAI stopped generation at its time limit.")
+    raise EOFError(f"xAI returned no valid finish_reason: {reason}.")
+
+
 class XAIChatModel(ChatModelBase):
     """The xAI chat model using the official ``xai_sdk`` gRPC client.
 
@@ -36,7 +49,9 @@ class XAIChatModel(ChatModelBase):
     OpenAI-compatible REST endpoint.
     """
 
-    class Parameters(BaseModel):
+    _provider = "xai"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the xAI chat model."""
 
         max_tokens: int | None = Field(
@@ -47,13 +62,15 @@ class XAIChatModel(ChatModelBase):
         )
         """The maximum number of tokens to generate."""
 
-        thinking_enable: bool = Field(
-            default=False,
+        thinking_enable: bool | None = Field(
+            default=None,
             title="Thinking",
             description=(
-                "Whether to enable reasoning for models that support "
-                "extended thinking (e.g. ``grok-3-mini``). Use "
-                "reasoning_effort to control the depth of reasoning."
+                "None and True forward reasoning_effort when it is set. "
+                "If reasoning_effort is unset, neither adds reasoning "
+                "parameters; the provider default applies. False raises "
+                "ValueError before making a request because this adapter "
+                "does not support disabling thinking."
             ),
         )
 
@@ -64,8 +81,8 @@ class XAIChatModel(ChatModelBase):
                 "Controls the depth of reasoning for models that support "
                 "extended thinking (e.g. ``grok-3-mini``). Set to "
                 "``'low'``, ``'medium'``, or ``'high'`` to enable reasoning "
-                "with the corresponding effort level. ``None`` disables "
-                "reasoning."
+                "with the corresponding effort level. When None, no "
+                "reasoning effort is sent."
             ),
         )
 
@@ -101,6 +118,8 @@ class XAIChatModel(ChatModelBase):
         context_size: int = 131072,
         formatter: XAIChatFormatter | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the xAI chat model.
 
@@ -113,6 +132,8 @@ class XAIChatModel(ChatModelBase):
             `None`):
                 The xAI API parameters. When ``None``, the default
                 parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -138,6 +159,7 @@ class XAIChatModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
         )
@@ -156,6 +178,11 @@ class XAIChatModel(ChatModelBase):
         # we accept. Note xai_sdk additionally retries UNAVAILABLE 5 times at
         # the gRPC layer with exponential backoff before raising to us.
         return (grpc.RpcError,)
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after top-level overrides."""
+        model = kwargs.get("model")
+        return model if isinstance(model, str) else self.model
 
     async def _call_api(
         self,
@@ -185,6 +212,13 @@ class XAIChatModel(ChatModelBase):
                 generator of ``ChatResponse`` objects when streaming is
                 enabled.
         """
+        if self.parameters.thinking_enable is False:
+            raise ValueError(
+                "The xAI SDK does not support disabling thinking. "
+                "Set thinking_enable to None or True and use "
+                "reasoning_effort to control reasoning depth.",
+            )
+
         from xai_sdk import AsyncClient
 
         client = AsyncClient(
@@ -206,10 +240,7 @@ class XAIChatModel(ChatModelBase):
             create_kwargs["temperature"] = self.parameters.temperature
         if self.parameters.top_p is not None:
             create_kwargs["top_p"] = self.parameters.top_p
-        if (
-            self.parameters.thinking_enable
-            and self.parameters.reasoning_effort
-        ):
+        if self.parameters.reasoning_effort is not None:
             create_kwargs[
                 "reasoning_effort"
             ] = self.parameters.reasoning_effort
@@ -335,6 +366,9 @@ class XAIChatModel(ChatModelBase):
                     response_id = upstream_id
 
                 delta_res = ChatResponse(
+                    response_model=_response_model(
+                        getattr(chunk, "proto", None),
+                    ),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -351,7 +385,7 @@ class XAIChatModel(ChatModelBase):
                 if delta_text:
                     delta_res.append_text(delta_text, block_id=text_id)
 
-                if delta_res.content:
+                if delta_res.content or delta_res.response_model:
                     yield delta_res
 
                 last_response = response
@@ -369,19 +403,23 @@ class XAIChatModel(ChatModelBase):
             id=response_id,
         )
 
-        if last_response is not None:
-            for tc in last_response.tool_calls or []:
-                trailing.append_tool_call(
-                    block_id=tc.id,
-                    name=tc.function.name,
-                    input=tc.function.arguments,
-                )
+        if last_response is None:
+            raise EOFError("xAI stream ended without a response.")
+        trailing.response_model = _response_model(
+            getattr(last_response, "proto", None),
+        )
+        for tc in getattr(last_response, "tool_calls", None) or []:
+            trailing.append_tool_call(
+                block_id=tc.id,
+                name=tc.function.name,
+                input=tc.function.arguments,
+            )
 
-        if last_response is not None and last_response.usage is not None:
+        if getattr(last_response, "usage", None) is not None:
             u = last_response.usage
             trailing.usage = ChatUsage(
                 input_tokens=u.prompt_tokens,
-                output_tokens=u.completion_tokens,
+                output_tokens=u.completion_tokens + u.reasoning_tokens,
                 time=(datetime.now() - start_datetime).total_seconds(),
                 cache_input_tokens=getattr(
                     u,
@@ -390,7 +428,20 @@ class XAIChatModel(ChatModelBase):
                 ),
             )
 
-        if trailing.content or trailing.usage:
+        try:
+            trailing.finished_reason = _xai_finish_reason(last_response)
+        except (TimeoutError, EOFError):
+            # Retain the last argument snapshot for diagnostics.
+            if trailing.content or trailing.usage:
+                yield trailing
+            raise
+
+        if (
+            trailing.content
+            or trailing.response_model
+            or trailing.usage
+            or trailing.finished_reason == FinishedReason.LENGTH
+        ):
             yield trailing
 
     def _parse_completion_response(
@@ -410,6 +461,7 @@ class XAIChatModel(ChatModelBase):
             `ChatResponse`:
                 A single ``ChatResponse`` with ``is_last=True``.
         """
+        reason = _xai_finish_reason(response)
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
         if response.reasoning_content:
@@ -433,7 +485,7 @@ class XAIChatModel(ChatModelBase):
             u = response.usage
             usage = ChatUsage(
                 input_tokens=u.prompt_tokens,
-                output_tokens=u.completion_tokens,
+                output_tokens=u.completion_tokens + u.reasoning_tokens,
                 time=(datetime.now() - start_datetime).total_seconds(),
                 cache_input_tokens=getattr(
                     u,
@@ -443,7 +495,11 @@ class XAIChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(
+                getattr(response, "proto", None),
+            ),
             "content": content_blocks,
+            "finished_reason": reason,
             "is_last": True,
             "usage": usage,
         }

@@ -10,12 +10,15 @@ import {
 	Plus,
 	Settings2,
 	Trash2,
+	Users,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { toast } from 'sonner';
 
 import { ChatViewport } from './ChatViewport';
-import type { SessionRecord, SessionSource } from '@/api';
+import { SessionSearch } from './SessionSearch';
+import type { SessionRecord, SessionSourceKind } from '@/api';
 import { AgentDialog } from '@/components/dialog/AgentDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
 import { EditAgentDialog } from '@/components/dialog/EditAgentDialog';
@@ -54,6 +57,7 @@ import { AudioProvider } from '@/context/AudioContext';
 import { useAgents } from '@/hooks/useAgents';
 import { useSessions } from '@/hooks/useSessions';
 import { useTranslation } from '@/i18n/useI18n.ts';
+import { clearClientExternalToolSelection } from '@/lib/client-external-tool-store';
 
 /**
  * The chat page's outer shell. Responsibilities split cleanly:
@@ -77,14 +81,37 @@ import { useTranslation } from '@/i18n/useI18n.ts';
  * @returns The chat page JSX.
  */
 // Icon per session origin, shown only when a sidebar mixes sources.
-const SOURCE_ICON: Record<SessionSource, LucideIcon> = {
+const SOURCE_ICON: Record<SessionSourceKind, LucideIcon> = {
 	user: BotMessageSquare,
 	schedule: CalendarClock,
 	channel: Cable,
+	team: Users,
 };
+
+/** localStorage keys holding the last (agent, session) the user viewed. */
+const LAST_AGENT_KEY = 'chat_last_agent';
+const LAST_SESSION_KEY = 'chat_last_session';
 
 const ChatPageInner = () => {
 	const navigate = useNavigate();
+	const location = useLocation();
+	const activeLocation = useRef<typeof location | null>(location);
+	const searchSelection = useRef<symbol | null>(null);
+	useLayoutEffect(() => {
+		activeLocation.current = location;
+		return () => {
+			activeLocation.current = null;
+			searchSelection.current = null;
+		};
+	}, [location]);
+	const backToLatest = useCallback(() => {
+		if (location.state?.messageId && activeLocation.current === location) {
+			void navigate(location, {
+				replace: true,
+				state: { ...location.state, messageId: undefined },
+			});
+		}
+	}, [location, navigate]);
 	const {
 		agentId: urlAgentId,
 		sessionId: urlSessionId,
@@ -112,11 +139,26 @@ const ChatPageInner = () => {
 	const [deleteSessionOpen, setDeleteSessionOpen] = useState(false);
 	const [sessionToDelete, setSessionToDelete] = useState<SessionRecord | null>(null);
 
+	const selectSearchResult = async (id: string, messageId?: string) => {
+		const selection = Symbol();
+		searchSelection.current = selection;
+		if (!sessions.some(({ session }) => session.id === id)) {
+			const fresh = await refetchSessions();
+			if (selection !== searchSelection.current) return;
+			if (!fresh.some(({ session }) => session.id === id)) {
+				toast.error(t('chat.session.openError'));
+				return;
+			}
+		}
+		navigate(`/chat/${urlAgentId}/${id}`, { state: { messageId } });
+		setOpenMobile(false);
+	};
+
 	const selectedAgent = agents.find((a) => a.id === urlAgentId) ?? null;
 	const currentView = sessions.find((v) => v.session.id === urlSessionId) ?? null;
 	// Show a per-origin icon only when sessions actually mix sources —
 	// a uniform list needs no disambiguation.
-	const showSourceIcons = new Set(sessions.map((v) => v.session.source)).size > 1;
+	const showSourceIcons = new Set(sessions.map((v) => v.session.origin.type)).size > 1;
 
 	// "Inner focus" — when the URL carries a third `:memberId` segment
 	// the user is drilling into a team member's chat. The main sidebar
@@ -136,21 +178,38 @@ const ChatPageInner = () => {
 				? (urlSessionId ?? null)
 				: null;
 
-	// Redirect: URL is missing an agent → pick the first one and rewrite
-	// the URL in-place (replace so we don't pollute history).
+	// Remember where the user was, so coming back to a bare `/chat` —
+	// from another page, or from a new tab — reopens it instead of
+	// making them pick the same pair again.
 	useEffect(() => {
-		if (!urlAgentId && agents.length > 0) {
-			navigate(`/chat/${agents[0].id}`, { replace: true });
-		}
+		if (!urlAgentId || !urlSessionId) return;
+		localStorage.setItem(LAST_AGENT_KEY, urlAgentId);
+		localStorage.setItem(LAST_SESSION_KEY, urlSessionId);
+	}, [urlAgentId, urlSessionId]);
+
+	// Redirect: URL is missing an agent → reopen the last one viewed,
+	// falling back to the first, and rewrite the URL in-place (replace
+	// so we don't pollute history).
+	useEffect(() => {
+		if (urlAgentId || agents.length === 0) return;
+		const remembered = localStorage.getItem(LAST_AGENT_KEY);
+		const agent = agents.find((a) => a.id === remembered) ?? agents[0];
+		navigate(`/chat/${agent.id}`, { replace: true });
 	}, [agents, urlAgentId, navigate]);
 
 	// Redirect: URL has an agent but no session, or its sessionId no
-	// longer exists for this agent → pick the first available session.
+	// longer exists for this agent → reopen the last session viewed
+	// under *this* agent, falling back to the first available one.
 	useEffect(() => {
 		if (!urlAgentId || sessions.length === 0) return;
 		const matches = urlSessionId && sessions.some((v) => v.session.id === urlSessionId);
 		if (matches) return;
-		navigate(`/chat/${urlAgentId}/${sessions[0].session.id}`, { replace: true });
+		const remembered =
+			localStorage.getItem(LAST_AGENT_KEY) === urlAgentId
+				? localStorage.getItem(LAST_SESSION_KEY)
+				: null;
+		const view = sessions.find((v) => v.session.id === remembered) ?? sessions[0];
+		navigate(`/chat/${urlAgentId}/${view.session.id}`, { replace: true });
 	}, [urlAgentId, urlSessionId, sessions, navigate]);
 
 	/**
@@ -174,6 +233,9 @@ const ChatPageInner = () => {
 			...(seedConfig?.fallback_chat_model_config
 				? { fallback_chat_model_config: seedConfig.fallback_chat_model_config }
 				: {}),
+			...(seedConfig?.realtime_model_config
+				? { realtime_model_config: seedConfig.realtime_model_config }
+				: {}),
 		});
 		navigate(`/chat/${urlAgentId}/${res.session_id}`);
 	};
@@ -185,6 +247,7 @@ const ChatPageInner = () => {
 
 	const handleDeleteSession = async (sessionId: string) => {
 		await removeSession(sessionId);
+		if (urlAgentId) clearClientExternalToolSelection(urlAgentId, sessionId);
 		// If we just removed the session the URL is pointing at, fall
 		// back to the parent /chat/:agentId path; the redirect effect
 		// will then pick the next available session.
@@ -287,7 +350,12 @@ const ChatPageInner = () => {
 								</SidebarMenu>
 							</SidebarGroup>
 
-							<div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+							<SessionSearch
+								key={urlAgentId}
+								agentId={urlAgentId}
+								todayIds={new Set(todaySessions.map(({ session }) => session.id))}
+								onSelect={selectSearchResult}
+							>
 								{sessions.length === 0 ? (
 									<Empty className="border-none py-4 min-h-50">
 										<EmptyHeader>
@@ -313,7 +381,7 @@ const ChatPageInner = () => {
 													{todaySessions.map((view) => {
 														const session = view.session;
 														const SourceIcon =
-															SOURCE_ICON[session.source] ??
+															SOURCE_ICON[session.origin.type] ??
 															BotMessageSquare;
 														return (
 															<SidebarMenuItem key={session.id}>
@@ -405,7 +473,7 @@ const ChatPageInner = () => {
 													{earlierSessions.map((view) => {
 														const session = view.session;
 														const SourceIcon =
-															SOURCE_ICON[session.source] ??
+															SOURCE_ICON[session.origin.type] ??
 															BotMessageSquare;
 														return (
 															<SidebarMenuItem key={session.id}>
@@ -484,7 +552,7 @@ const ChatPageInner = () => {
 										</SidebarGroup>
 									</>
 								)}
-							</div>
+							</SessionSearch>
 						</SidebarGroupContent>
 					</SidebarGroup>
 				</SidebarContent>
@@ -493,7 +561,8 @@ const ChatPageInner = () => {
 				<ChatViewport
 					agentId={effectiveAgentId}
 					sessionId={effectiveSessionId}
-					onTeamUpdated={refetchSessions}
+					onSessionsChanged={refetchSessions}
+					onBackToLatest={backToLatest}
 				/>
 			</div>
 			{selectedAgent && (
