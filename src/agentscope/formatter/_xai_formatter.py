@@ -187,10 +187,17 @@ class XAIChatFormatter(FormatterBase):
             text_blocks.clear()
             tool_calls.clear()
 
+        # One tool response batch can span multiple messages, so media
+        # promoted from a tool result waits until the batch has ended.
+        pending_media: list[Any] = []
         for msg in msgs:
             blocks = self._merge_continued_text(msg).get_content_blocks()
 
             text_blocks = [b for b in blocks if isinstance(b, TextBlock)]
+
+            if pending_media and msg.role != "assistant":
+                xai_messages.extend(pending_media)
+                pending_media = []
 
             if msg.role == "system":
                 text = "\n".join(b.text for b in text_blocks)
@@ -238,7 +245,6 @@ class XAIChatFormatter(FormatterBase):
             elif msg.role == "assistant":
                 pending_text: list[TextBlock] = []
                 pending_tool_calls: list[ToolCallBlock] = []
-                pending_media: list[Any] = []
 
                 for block in blocks:
                     if pending_media and not isinstance(
@@ -302,7 +308,6 @@ class XAIChatFormatter(FormatterBase):
                             if hint_args:
                                 xai_messages.append(user(*hint_args))
 
-                xai_messages.extend(pending_media)
                 await flush_assistant(
                     pending_text,
                     pending_tool_calls,
@@ -314,6 +319,7 @@ class XAIChatFormatter(FormatterBase):
                     msg.role,
                 )
 
+        xai_messages.extend(pending_media)
         return xai_messages
 
 
