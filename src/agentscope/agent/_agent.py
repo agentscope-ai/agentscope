@@ -2064,13 +2064,12 @@ class Agent:
                         call,
                         detail,
                     ):
-                        if interrupted and isinstance(
-                            event,
-                            ToolResultEndEvent,
-                        ):
-                            event.metadata.update(
-                                interrupted_tool_call=diagnostic,
-                            )
+                        if isinstance(event, ToolResultEndEvent):
+                            event.metadata[
+                                "interrupted_tool_call"
+                                if interrupted
+                                else "truncated_tool_call"
+                            ] = diagnostic
                         yield event
             if interrupted:
                 # The outer cancellation handler emits the reply end.
