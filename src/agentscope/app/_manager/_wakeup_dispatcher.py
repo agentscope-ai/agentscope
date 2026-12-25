@@ -208,27 +208,44 @@ class WakeupDispatcher:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        """Cancel the dispatcher loop and any pending retries."""
-        retries = list(self._retry_tasks)
-        for retry in retries:
-            retry.cancel()
-        for retry in retries:
-            try:
-                await retry
-            except asyncio.CancelledError:
-                pass
-        self._retry_tasks.clear()
-        for task in (self._fallback_task, self._task):
-            if task is None:
-                continue
+        """Stop the dispatcher before cancelling all pending retries."""
+        producers = [
+            task
+            for task in (self._fallback_task, self._task)
+            if task is not None
+        ]
+        for task in producers:
             task.cancel()
+        try:
+            producer_results = await asyncio.gather(
+                *producers,
+                return_exceptions=True,
+            )
+        finally:
+            # A lock check in the dispatcher can schedule another retry
+            # while shutdown is waiting. Collect timers only after the
+            # producer tasks have stopped.
+            retries = list(self._retry_tasks)
+            for retry in retries:
+                retry.cancel()
             try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        self._fallback_task = None
-        self._task = None
-        await self._chat_queue.close()
+                retry_results = await asyncio.gather(
+                    *retries,
+                    return_exceptions=True,
+                )
+            finally:
+                self._retry_tasks.clear()
+                self._fallback_task = None
+                self._task = None
+                await self._chat_queue.close()
+
+        # Preserve failures from background tasks after completing cleanup.
+        for result in (*retry_results, *producer_results):
+            if isinstance(result, BaseException) and not isinstance(
+                result,
+                asyncio.CancelledError,
+            ):
+                raise result
 
     # ------------------------------------------------------------------
     # Internals
