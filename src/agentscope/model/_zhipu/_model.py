@@ -5,7 +5,7 @@ from datetime import datetime
 import re
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._base import ChatModelBase
 from .._content_block import (
@@ -15,9 +15,11 @@ from .._content_block import (
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
 from .._utils import (
-    _CHAT_TERMINAL_REASONS,
+    _chat_choice,
     _chat_finish_reason,
     _iter_chat_choices,
+    _response_model,
+    _sdk_model_name,
 )
 from ..._utils._common import _generate_id
 from ...credential import ZhipuCredential
@@ -95,7 +97,9 @@ class ZhipuChatModel(ChatModelBase):
     a new dependency.
     """
 
-    class Parameters(BaseModel):
+    _provider = "zhipu"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the Zhipu chat model."""
 
         max_tokens: int | None = Field(
@@ -254,6 +258,10 @@ class ZhipuChatModel(ChatModelBase):
             return {}
         return {"extra_body": {"thinking": {"type": "disabled"}}}
 
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs)
+
     async def _call_api(
         self,
         model_name: str,
@@ -387,8 +395,9 @@ class ZhipuChatModel(ChatModelBase):
         has_output = False
 
         async with response as stream:
-            async for chunk, choice in _iter_chat_choices(stream):
+            async for chunk, choice, terminal in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -419,12 +428,11 @@ class ZhipuChatModel(ChatModelBase):
                     # base class ``__call__`` can absorb ``usage`` into
                     # ``acc_res``; the empty delta itself is filtered out of
                     # the surfaced stream by ``_stream``.
-                    if usage is not None:
+                    if usage is not None or delta_res.response_model:
                         delta_res.usage = usage
                         yield delta_res
                     continue
 
-                delta_res.finished_reason = _chat_finish_reason([choice])
                 if self.raise_on_content_filter:
                     blocked_error = _zhipu_response_block_error(
                         choice,
@@ -433,6 +441,12 @@ class ZhipuChatModel(ChatModelBase):
                     )
                     if blocked_error is not None:
                         raise blocked_error
+                if terminal:
+                    delta_res.finished_reason = _chat_finish_reason(
+                        choice,
+                        "zhipu",
+                        response_id,
+                    )
                 delta = choice.delta
 
                 # Thinking block
@@ -474,6 +488,7 @@ class ZhipuChatModel(ChatModelBase):
 
                 if (
                     delta_res.content
+                    or delta_res.response_model
                     or usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
                 ):
@@ -500,18 +515,20 @@ class ZhipuChatModel(ChatModelBase):
         """
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
-        if response.choices:
-            choice = response.choices[0]
-            if self.raise_on_content_filter:
-                blocked_error = _zhipu_response_block_error(
-                    choice,
-                    request_id=getattr(response, "id", None),
-                )
-                if blocked_error is not None:
-                    raise blocked_error
-            reason = getattr(choice, "finish_reason", None)
-            if reason not in _CHAT_TERMINAL_REASONS:
-                raise RuntimeError(f"Zhipu generation failed: {reason}.")
+        choice = _chat_choice(response)
+        if self.raise_on_content_filter:
+            blocked_error = _zhipu_response_block_error(
+                choice,
+                request_id=getattr(response, "id", None),
+            )
+            if blocked_error is not None:
+                raise blocked_error
+        reason = _chat_finish_reason(
+            choice,
+            "zhipu",
+            getattr(response, "id", None),
+        )
+        if choice is not None:
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -544,8 +561,9 @@ class ZhipuChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(response),
             "content": content_blocks,
-            "finished_reason": _chat_finish_reason(response.choices),
+            "finished_reason": reason,
             "is_last": True,
             "usage": usage,
         }

@@ -10,7 +10,11 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, call, patch
+from urllib.parse import urlsplit
 
+from dashscope.version import __version__ as sdk_version
+from packaging.version import Version
+from pydantic import SecretStr
 from utils import AnyValue
 
 from agentscope.credential import DashScopeCredential
@@ -169,8 +173,197 @@ class DashScopeListModelsTest(IsolatedAsyncioTestCase):
         )
 
 
+class DashScopeEndpointTest(IsolatedAsyncioTestCase):
+    """Check the HTTP destinations built by the DashScope SDK."""
+
+    async def test_embedding_request_endpoints(self) -> None:
+        """The call override, credential and SDK default apply in order."""
+        regional = "https://workspace.ap-southeast-1.maas.aliyuncs.com"
+        sdk_root = "https://sdk.example/api/v1"
+        override = "https://gateway.example/embedding/api/v1"
+        configured = DashScopeCredential(
+            api_key="k",
+            base_url=regional + "/compatible-mode/v1",
+        )
+        gateway = DashScopeCredential(
+            api_key="k",
+            base_url=(
+                "https://gateway.example/prefix/compatible-mode/v1"
+                "?tenant=blue&tag=a&tag=b&empty=#ignored"
+            ),
+        )
+        with (
+            patch("dashscope.base_http_api_url", sdk_root),
+            patch(
+                "requests.Session.send",
+                side_effect=OSError("offline"),
+            ) as send,
+        ):
+            for credential, options, root, query in (
+                (configured, {}, regional + "/api/v1", ""),
+                (configured, {"base_address": None}, regional + "/api/v1", ""),
+                (configured, {"base_address": override}, override, ""),
+                (_cred(), {}, sdk_root, ""),
+                (
+                    gateway,
+                    {"extra_url_parameters": {"lang": "en"}},
+                    "https://gateway.example/prefix/api/v1",
+                    "?tenant=blue&tag=a&tag=b&empty=&lang=en",
+                ),
+            ):
+                for model, route in (
+                    ("text-embedding-v4", "text-embedding/text-embedding"),
+                    (
+                        "qwen3-vl-embedding",
+                        "multimodal-embedding/multimodal-embedding",
+                    ),
+                ):
+                    with self.subTest(model=model, root=root):
+                        embed = DashScopeEmbeddingModel(
+                            credential,
+                            model,
+                            dimensions=1024,
+                            max_retries=0,
+                        )
+                        if query and Version(sdk_version) < Version("1.20.13"):
+                            send.reset_mock()
+                            with self.assertRaisesRegex(ValueError, "1.20.13"):
+                                await embed(["document"], **options)
+                            send.assert_not_called()
+                            continue
+                        with self.assertRaisesRegex(OSError, "offline"):
+                            await embed(["document"], **options)
+                        self.assertEqual(
+                            send.call_args.args[0].url,
+                            f"{root}/services/embeddings/{route}{query}",
+                        )
+
+    async def test_credential_snapshot(self) -> None:
+        """Rotating a shared credential must not redirect an existing key."""
+        for name in ("text-embedding-v4", "qwen3-vl-embedding"):
+            for explicit in (True, False):
+                with (
+                    self.subTest(model=name, explicit=explicit),
+                    patch(
+                        "dashscope.base_http_api_url",
+                        "https://sdk.example/api/v1",
+                    ),
+                    patch(
+                        "requests.Session.send",
+                        side_effect=OSError("offline"),
+                    ) as send,
+                ):
+                    credential = DashScopeCredential(api_key="old-key")
+                    if explicit:
+                        credential.base_url = "https://old.example"
+                    old = DashScopeEmbeddingModel(
+                        credential,
+                        name,
+                        dimensions=1,
+                        max_retries=0,
+                    )
+                    credential.api_key = SecretStr("new-key")
+                    credential.base_url = "https://new.example"
+                    new = DashScopeEmbeddingModel(
+                        credential,
+                        name,
+                        dimensions=1,
+                        max_retries=0,
+                    )
+                    for model, options in (
+                        (old, {}),
+                        (new, {}),
+                        (old, {"base_address": "https://override.example"}),
+                    ):
+                        with self.assertRaisesRegex(OSError, "offline"):
+                            await model(["doc"], **options)
+                    host = "old.example" if explicit else "sdk.example"
+                    requests = [c.args[0] for c in send.call_args_list]
+                    self.assertEqual(
+                        [
+                            (
+                                urlsplit(req.url).hostname,
+                                req.headers["Authorization"],
+                            )
+                            for req in requests
+                        ],
+                        [
+                            (host, "Bearer old-key"),
+                            ("new.example", "Bearer new-key"),
+                            ("override.example", "Bearer old-key"),
+                        ],
+                    )
+
+    @patch("dashscope.version.__version__", "1.20.13")
+    async def test_cache_isolated_by_endpoint(self) -> None:
+        """Both APIs cache vectors per effective host and tenant."""
+        for name, target in (
+            ("text-embedding-v4", "dashscope.embeddings.TextEmbedding.call"),
+            ("qwen3-vl-embedding", "dashscope.MultiModalEmbedding.call"),
+        ):
+            with (
+                self.subTest(model=name),
+                TemporaryDirectory() as directory,
+                patch(target) as sdk,
+            ):
+                cache = FileEmbeddingCache(directory)
+                results = []
+                for host, tenant, value in [
+                    ("a", "blue", 1.0),
+                    ("b", "blue", 2.0),
+                    ("b", "red", 3.0),
+                ] * 2:
+                    model = DashScopeEmbeddingModel(
+                        credential=DashScopeCredential(
+                            api_key="k",
+                            base_url=f"https://{host}.example?tenant={tenant}",
+                        ),
+                        model=name,
+                        dimensions=1,
+                        embedding_cache=cache,
+                        max_retries=0,
+                    )
+                    sdk.return_value = _text_resp([[value]])
+                    response = await model(["doc"], base_address=None)
+                    results.append((response.source, response.embeddings))
+                self.assertEqual(
+                    results,
+                    [
+                        (source, [[value]])
+                        for source in ("api", "cache")
+                        for value in (1.0, 2.0, 3.0)
+                    ],
+                )
+                self.assertEqual(sdk.call_count, 3)
+
+
 class DashScopeTextCallTest(IsolatedAsyncioTestCase):
     """Test DashScope text embedding API calls."""
+
+    @patch("dashscope.embeddings.TextEmbedding.call")
+    async def test_text_endpoint_overrides(self, sdk: Any) -> None:
+        """A model-specific route can override the shared credential."""
+        model_url = "https://embedding.example/api/v1"
+        call_url = "https://override.example/api/v1"
+        model = DashScopeEmbeddingModel(
+            credential=DashScopeCredential(
+                api_key="k",
+                base_url="https://shared.example/compatible-mode/v1",
+            ),
+            model="text-embedding-v4",
+            dimensions=1,
+            parameters=DashScopeEmbeddingModel.Parameters(
+                base_address=model_url,
+            ),
+        )
+        sdk.return_value = _text_resp([[1.0]])
+        await model(["document"])
+        await model(["document"], base_address=None)
+        await model(["document"], base_address=call_url)
+        self.assertEqual(
+            [request.kwargs["base_address"] for request in sdk.call_args_list],
+            [model_url, model_url, call_url],
+        )
 
     @patch("dashscope.embeddings.TextEmbedding.call")
     async def test_configured_text_parameters(self, mock_api: Any) -> None:
@@ -410,6 +603,36 @@ class DashScopeTextCallTest(IsolatedAsyncioTestCase):
 
 class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
     """Test multimodal batching, SDK requests, and embedding caches."""
+
+    @patch("dashscope.MultiModalEmbedding.call", side_effect=_multimodal_resp)
+    async def test_mixed_case_image_batches(self, sdk: Any) -> None:
+        """Normalize image types without changing parameters or the block."""
+        model = _multimodal_model(1, name="qwen3-vl-embedding")
+        image = _img()
+        image.source.media_type = "Image/PNG;name=Logo.PNG"
+
+        await model([image] * 6)
+
+        payload = {"image": "data:image/png;name=Logo.PNG;base64,aWltYWdl"}
+        self.assertCountEqual(
+            [c.kwargs["input"] for c in sdk.call_args_list],
+            [[payload] * 5, [payload]],
+        )
+        self.assertEqual(image.source.media_type, "Image/PNG;name=Logo.PNG")
+
+    @patch("dashscope.MultiModalEmbedding.call", side_effect=_multimodal_resp)
+    async def test_mixed_case_video_batches(self, sdk: Any) -> None:
+        """Count mixed-case video types toward the one-video limit."""
+        model = _multimodal_model(1, name="qwen3-vl-embedding")
+        video = _vid()
+        video.source.media_type = "Video/MP4"
+
+        await model([video, video])
+
+        self.assertEqual(
+            [c.kwargs["input"] for c in sdk.call_args_list],
+            [[{"video": "https://x.com/v.mp4"}]] * 2,
+        )
 
     @patch("dashscope.MultiModalEmbedding.call")
     async def test_multimodal_error_summary(self, sdk: Any) -> None:

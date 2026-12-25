@@ -3,12 +3,13 @@
 from datetime import datetime
 from typing import Any, AsyncGenerator, List, Literal, TYPE_CHECKING, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _response_model
 from ...credential import XAICredential
 from ...formatter import XAIChatFormatter
 from ...message import (
@@ -48,7 +49,9 @@ class XAIChatModel(ChatModelBase):
     OpenAI-compatible REST endpoint.
     """
 
-    class Parameters(BaseModel):
+    _provider = "xai"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the xAI chat model."""
 
         max_tokens: int | None = Field(
@@ -175,6 +178,11 @@ class XAIChatModel(ChatModelBase):
         # we accept. Note xai_sdk additionally retries UNAVAILABLE 5 times at
         # the gRPC layer with exponential backoff before raising to us.
         return (grpc.RpcError,)
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after top-level overrides."""
+        model = kwargs.get("model")
+        return model if isinstance(model, str) else self.model
 
     async def _call_api(
         self,
@@ -358,6 +366,9 @@ class XAIChatModel(ChatModelBase):
                     response_id = upstream_id
 
                 delta_res = ChatResponse(
+                    response_model=_response_model(
+                        getattr(chunk, "proto", None),
+                    ),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -374,7 +385,7 @@ class XAIChatModel(ChatModelBase):
                 if delta_text:
                     delta_res.append_text(delta_text, block_id=text_id)
 
-                if delta_res.content:
+                if delta_res.content or delta_res.response_model:
                     yield delta_res
 
                 last_response = response
@@ -394,6 +405,9 @@ class XAIChatModel(ChatModelBase):
 
         if last_response is None:
             raise EOFError("xAI stream ended without a response.")
+        trailing.response_model = _response_model(
+            getattr(last_response, "proto", None),
+        )
         for tc in getattr(last_response, "tool_calls", None) or []:
             trailing.append_tool_call(
                 block_id=tc.id,
@@ -424,6 +438,7 @@ class XAIChatModel(ChatModelBase):
 
         if (
             trailing.content
+            or trailing.response_model
             or trailing.usage
             or trailing.finished_reason == FinishedReason.LENGTH
         ):
@@ -480,6 +495,9 @@ class XAIChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(
+                getattr(response, "proto", None),
+            ),
             "content": content_blocks,
             "finished_reason": reason,
             "is_last": True,

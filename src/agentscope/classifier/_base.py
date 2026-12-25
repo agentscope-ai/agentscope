@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from typing import Any, Mapping
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from ._question import ClassifierQuestion
 from ._response import ClassifierResponse
@@ -15,6 +15,8 @@ class ClassifierModelBase(ABC):
 
     class Parameters(BaseModel):
         """Provider-specific classifier parameters."""
+
+        model_config = ConfigDict(extra="forbid")
 
     def __init__(
         self,

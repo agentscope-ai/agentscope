@@ -4,6 +4,7 @@
 from ._chunker import (
     ApproxTokenChunker,
     ChunkerBase,
+    MarkdownHeaderChunker,
     RecursiveTokenChunker,
 )
 from ._document import (
@@ -39,6 +40,7 @@ __all__ = [
     "DocumentSummary",
     "ElasticsearchStore",
     "ImageParser",
+    "MarkdownHeaderChunker",
     "MilvusLiteStore",
     "ParserBase",
     "PDFParser",

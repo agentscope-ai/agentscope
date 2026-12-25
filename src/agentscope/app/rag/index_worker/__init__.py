@@ -118,8 +118,7 @@ async def run_worker(
             explicit routing.
         chunkers (`list[type[ChunkerBase]] | None`, optional):
             The chunker classes that can be rebuilt from a knowledge
-            base's ``chunker_config``.  Defaults to
-            ``[ApproxTokenChunker, RecursiveTokenChunker]``.
+            base's ``chunker_config``. Defaults to the built-in chunkers.
         node_id (`str | None`, optional):
             Stable identifier for this worker process used on the
             storage lease. Defaults to
@@ -152,6 +151,7 @@ async def run_worker(
         await stack.enter_async_context(knowledge_base_manager)
 
         worker = IndexWorker(
+            message_bus=message_bus,
             storage=storage,
             blob_store=blob_store,
             knowledge_base_manager=knowledge_base_manager,
