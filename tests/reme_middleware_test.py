@@ -24,7 +24,7 @@ from typing import Any
 
 from utils import MockModel
 
-from agentscope.agent import Agent
+from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.credential import OpenAICredential
 from agentscope.event import (
     ExternalExecutionResultEvent,
@@ -46,7 +46,7 @@ from agentscope.middleware._longterm_memory._reme._utils import (
     _extract_memory_texts,
     _extract_query_text,
 )
-from agentscope.model import ChatResponse
+from agentscope.model import ChatResponse, StructuredResponse
 from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
@@ -868,6 +868,59 @@ class TestStaticControlMode(IsolatedAsyncioTestCase):
         texts = [_msg_text(m) for m in written]
         self.assertIn("use the echo tool then answer", texts)
         self.assertIn("final answer", texts)
+
+    async def test_write_back_keeps_compressed_user_input(self) -> None:
+        """A long turn can lose its user message before the first tool call."""
+        app = _FakeReMeApp(search_return=["previous preference"])
+        model = RecordingMockModel(context_size=2048)
+        model.set_structured_response(
+            StructuredResponse(
+                content={
+                    "task_overview": "Review the release notes",
+                    "current_state": "Pending",
+                    "important_discoveries": "",
+                    "next_steps": "",
+                    "context_to_preserve": "",
+                },
+            ),
+        )
+        model.set_responses(_echo_then_text("I will use UTC."))
+        agent = Agent(
+            name="assistant",
+            system_prompt="Help with planning.",
+            model=model,
+            toolkit=Toolkit(tools=[_EchoTool()]),
+            middlewares=[_mw(app=app, mode="static_control")],
+            context_config=ContextConfig(trigger_ratio=0.5, reserve_ratio=0.2),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        agent.state.context.append(UserMsg("user", "An earlier turn"))
+        notes = UserMsg("user", "I prefer UTC.")
+        report = UserMsg(
+            "user",
+            [
+                TextBlock(text="deployment note " * 280),
+                TextBlock(text="Release on Friday."),
+            ],
+        )
+        request = UserMsg("user", "Remember my time zone.")
+        await agent.reply([notes, report, request])
+
+        self.assertTrue(agent.state.summary)
+        self.assertNotIn(notes.id, [msg.id for msg in agent.state.context])
+        self.assertEqual(len(app.auto_memory_calls), 1)
+        written = app.auto_memory_calls[0]["messages"]
+        self.assertEqual(
+            [msg["id"] for msg in written if msg["role"] == "user"],
+            [notes.id, report.id, request.id],
+        )
+        self.assertEqual(_msg_text(written[0]), notes.get_text_content())
+        self.assertEqual(
+            written[1]["content"],
+            report.model_dump(mode="json")["content"],
+        )
+        self.assertIn("I will use UTC.", _msg_text(written[-1]))
+        self.assertNotIn("memory", [msg["name"] for msg in written])
 
     async def test_write_back_is_per_turn_increment(self) -> None:
         """Each write-back carries ONLY that turn's new messages.
