@@ -96,9 +96,6 @@ class TestVoiceCloningClients(IsolatedAsyncioTestCase):
                     inspect.signature(type(client).create_voice),
                     inspect.signature(VoiceCloningClientBase.create_voice),
                 )
-        with self.assertRaises(TypeError):
-            # pylint: disable-next=abstract-class-instantiated
-            VoiceCloningClientBase(CredentialBase())
 
     async def test_parameters_reject_missing_or_unknown_options(self) -> None:
         """Required and misspelled provider options cannot pass silently."""

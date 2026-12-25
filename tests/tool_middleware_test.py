@@ -3,6 +3,7 @@
 """Test cases for the tool-level onion middleware mechanism."""
 import asyncio
 import builtins
+import json
 import sys
 from dataclasses import dataclass
 from datetime import date
@@ -19,21 +20,31 @@ from pydantic import (
     Field,
     ValidationError,
     WithJsonSchema,
+    field_serializer,
+    field_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 from typing_extensions import TypeAliasType
-from utils import expected_tool_results, tool_results
+from utils import MockModel, expected_tool_results, tool_results
 from utils import expected_tool_chunk as _expected_chunk
 
+from agentscope.agent import Agent
+from agentscope.event import (
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+    ToolResultTextDeltaEvent,
+)
+from agentscope.model import ChatResponse
 from agentscope.tool import (
+    Toolkit,
     FunctionTool,
     MCPTool,
     ToolBase,
     ToolMiddlewareBase,
     ToolChunk,
 )
-from agentscope.message import TextBlock
+from agentscope.message import TextBlock, ToolCallBlock, UserMsg
 from agentscope.state import AgentState
 from agentscope.permission import (
     PermissionDecision,
@@ -172,6 +183,336 @@ class _Inject(ToolMiddlewareBase):
         input_kwargs.update(self.values)
         async for chunk in next_handler(**input_kwargs):
             yield chunk
+
+
+class AgentMiddlewareTest(IsolatedAsyncioTestCase):
+    """Exercise middleware through the agent's final dispatch check."""
+
+    async def _run_tool(
+        self,
+        tool: FunctionTool,
+        arguments: dict,
+    ) -> tuple:
+        model = MockModel(stream=False, context_size=32768)
+        call = ToolCallBlock(
+            id="one",
+            name=tool.name,
+            input=json.dumps(arguments),
+        )
+        model.set_responses(
+            [
+                ChatResponse(content=[call], is_last=True),
+                ChatResponse(content=[TextBlock(text="done")], is_last=True),
+            ],
+        )
+        agent = Agent("agent", "Help", model, toolkit=Toolkit(tools=[tool]))
+        events = [e async for e in agent.reply_stream(UserMsg("user", "Go"))]
+        self.assertEqual(
+            [
+                e.tool_call_id
+                for e in events
+                if isinstance(e, ToolResultStartEvent)
+            ],
+            ["one"],
+        )
+        self.assertNotIn("private-value", agent.state.model_dump_json())
+        for event in events:
+            self.assertNotIn("private-value", event.model_dump_json())
+        return (
+            [e.state for e in events if isinstance(e, ToolResultEndEvent)],
+            [
+                e.delta
+                for e in events
+                if isinstance(e, ToolResultTextDeltaEvent)
+            ],
+        )
+
+    async def test_injected_arguments_stay_private(self) -> None:
+        """Keep injected objects out of JSON and preserve their identity."""
+        received = []
+
+        def search(query: str, ctx: SkipJsonSchema[Any] = None) -> str:
+            received.append(ctx)
+            return query
+
+        for value in ("private-value", object(), {"key": "private-value"}):
+            with self.subTest(kind=type(value)):
+                received.clear()
+                tool = FunctionTool(
+                    search,
+                    is_read_only=True,
+                    middlewares=[_Inject(ctx=value), _Inject()],
+                )
+                result = await self._run_tool(tool, {"query": "ok"})
+                self.assertEqual(result, (["success"], ["ok"]))
+                self.assertIs(received[0], value)
+                states, _ = await self._run_tool(
+                    tool,
+                    {"query": "ok", "ctx": 1},
+                )
+                self.assertEqual((states, len(received)), (["error"], 1))
+
+    async def test_public_alias_after_rename(self) -> None:
+        """Recheck a middleware rename using the public schema."""
+
+        class Rename(ToolMiddlewareBase):
+            """Forward the public ID under the Python name."""
+
+            async def on_tool_call(
+                self,
+                tool: ToolBase,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                async for chunk in next_handler(key=input_kwargs["id"]):
+                    yield chunk
+
+        def lookup(
+            key: Annotated[UUID, Field(alias="id", strict=True)],
+        ) -> str:
+            return key.hex
+
+        tool = FunctionTool(lookup, is_read_only=True, middlewares=[Rename()])
+        key = UUID(int=1)
+        self.assertEqual(
+            await self._run_tool(tool, {"id": str(key)}),
+            (["success"], [key.hex]),
+        )
+
+    async def test_typed_public_argument(self) -> None:
+        """Approve the effective JSON value and execute with a UUID."""
+        checked = []
+        received = []
+
+        def lookup(key: Annotated[UUID, Field(strict=True)]) -> str:
+            received.append(key)
+            return key.hex
+
+        async def check(tool: ToolBase, arguments: dict) -> bool:
+            checked.append(arguments)
+            return True
+
+        effective = UUID(int=2)
+        tool = FunctionTool(
+            lookup,
+            is_read_only=True,
+            middlewares=[_Inject(key=effective)],
+        )
+        arguments = {"key": str(UUID(int=1))}
+        call = ToolCallBlock(
+            id="one",
+            name=tool.name,
+            input=json.dumps(arguments),
+        )
+        edited = UUID(int=3)
+
+        def edit(tool: ToolBase, arguments: dict) -> dict:
+            self.assertEqual(arguments, {"key": str(effective)})
+            return {"key": str(edited)}
+
+        toolkit = Toolkit(tools=[tool])
+        for callback in (None, edit):
+            stream = toolkit.call_tool(
+                call,
+                AgentState(),
+                before_call=check,
+                edit_input=callback,
+            )
+            results = [item async for item in stream]
+            self.assertEqual(results[-1].state, "success")
+        self.assertEqual(
+            checked,
+            [{"key": str(effective)}, {"key": str(edited)}],
+        )
+        self.assertEqual(
+            await self._run_tool(tool, arguments),
+            (["success"], [effective.hex]),
+        )
+        self.assertEqual(received, [effective, edited, effective])
+
+    async def test_lossy_public_argument(self) -> None:
+        """Never execute values omitted or changed by serialization."""
+
+        class Options(BaseModel):
+            """Both settings are part of the public input schema."""
+
+            precision: int = Field(default=1, exclude=True)
+            scale: int = 1
+
+            @field_serializer("scale")
+            def serialize_scale(self, value: int) -> int:
+                """Simulate a serializer that clips the input."""
+                return min(value, 2)
+
+        calls = []
+
+        def calculate(options: Options) -> str:
+            calls.append((options.precision, options.scale))
+            return "done"
+
+        for value in (Options(precision=3), Options(scale=3)):
+            with self.subTest(options=value):
+                calls.clear()
+                tool = FunctionTool(
+                    calculate,
+                    is_read_only=True,
+                    middlewares=[_Inject(options=value)],
+                )
+                states, _ = await self._run_tool(tool, {"options": {}})
+                self.assertEqual((states, calls), (["error"], []))
+
+    async def test_untyped_json_coercion(self) -> None:
+        """Reject implicit JSON conversions without a declared inverse."""
+        calls = []
+
+        def lookup(value: Any) -> str:
+            calls.append(value)
+            return "done"
+
+        for value in (
+            {1: "preview"},
+            (1, 2),
+            [{"nested": {1: "preview"}}],
+            {1: "preview", "1": "other"},
+            float("nan"),
+        ):
+            with self.subTest(value=value):
+                calls.clear()
+                tool = FunctionTool(
+                    lookup,
+                    is_read_only=True,
+                    middlewares=[_Inject(value=value)],
+                )
+                states, _ = await self._run_tool(tool, {"value": {}})
+                self.assertEqual((states, calls), (["error"], []))
+
+    async def test_declared_integer_keys(self) -> None:
+        """Approve string keys and rebuild integer keys from the schema."""
+        checked = []
+        calls = []
+
+        def lookup(value: dict[int, str]) -> str:
+            calls.append(value)
+            return value[1]
+
+        async def check(tool: ToolBase, arguments: dict) -> bool:
+            checked.append(arguments)
+            return True
+
+        tool = FunctionTool(lookup, middlewares=[_Inject(value={1: "ok"})])
+        call = ToolCallBlock(id="one", name=tool.name, input='{"value": {}}')
+        stream = Toolkit(tools=[tool]).call_tool(
+            call,
+            AgentState(),
+            before_call=check,
+        )
+        results = [item async for item in stream]
+        self.assertEqual(results[-1].state, "success")
+        self.assertEqual(checked, [{"value": {"1": "ok"}}])
+        self.assertEqual(calls, [{1: "ok"}])
+
+    async def test_lossless_public_argument(self) -> None:
+        """Rebuild typed inputs from approved JSON with public aliases."""
+
+        validations = []
+
+        class Options(BaseModel):
+            """Public input with a strict date."""
+
+            day: date = Field(alias="when", strict=True)
+
+            @field_validator("day")
+            @classmethod
+            def record_day(cls, value: date) -> date:
+                """Record each conversion of the approved value."""
+                validations.append(value)
+                return value
+
+        calls = []
+
+        def lookup(options: Options) -> str:
+            calls.append(options)
+            return options.day.isoformat()
+
+        original = Options(when=date(2026, 1, 2))
+        validations.clear()
+        tool = FunctionTool(
+            lookup,
+            is_read_only=True,
+            middlewares=[_Inject(options=original)],
+        )
+        result = await self._run_tool(
+            tool,
+            {"options": {"when": "2026-01-01"}},
+        )
+        self.assertEqual(result, (["success"], ["2026-01-02"]))
+        self.assertEqual(calls, [original])
+        self.assertEqual(validations, [original.day])
+
+    async def test_retry_after_timeout(self) -> None:
+        """Retry a failed call only while the same operation is allowed."""
+
+        class Retry(ToolMiddlewareBase):
+            """Try once more after a transient failure."""
+
+            async def on_tool_call(
+                self,
+                tool: FunctionTool,
+                input_kwargs: dict,
+                next_handler: Any,
+            ) -> AsyncGenerator[ToolChunk, None]:
+                try:
+                    async for chunk in next_handler(**input_kwargs):
+                        yield chunk
+                except TimeoutError:
+                    if change == "middleware":
+                        yield ToolChunk(content=[TextBlock(text="progress")])
+                    if change == "input":
+                        input_kwargs["query"] = "other"
+                    if change == "policy":
+                        # pylint: disable-next=protected-access
+                        tool._permission = PermissionDecision(
+                            PermissionBehavior.DENY,
+                            "Revoked",
+                        )
+                    if change == "target":
+                        tool.name = "replacement"
+                async for chunk in next_handler(**input_kwargs):
+                    yield chunk
+
+        async def lookup(query: str) -> AsyncGenerator[str, None]:
+            calls.append(query)
+            if len(calls) == 1 and change != "success":
+                if change == "partial":
+                    yield "started"
+                raise TimeoutError("transient")
+            yield query
+
+        cases = (
+            "none",
+            "input",
+            "policy",
+            "target",
+            "partial",
+            "middleware",
+            "success",
+        )
+        for change in cases:
+            with self.subTest(change=change):
+                calls = []
+                tool = FunctionTool(
+                    lookup,
+                    is_read_only=True,
+                    middlewares=[Retry()],
+                )
+                result = await self._run_tool(tool, {"query": "ok"})
+                if change == "none":
+                    self.assertEqual(result, (["success"], ["ok"]))
+                    self.assertEqual(calls, ["ok", "ok"])
+                else:
+                    self.assertEqual((result[0], calls), (["error"], ["ok"]))
+                    if change == "middleware":
+                        self.assertEqual(result[1][0], "progress")
 
 
 class _ToolInputTestCase(IsolatedAsyncioTestCase):

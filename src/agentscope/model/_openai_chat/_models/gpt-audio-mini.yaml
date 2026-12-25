@@ -18,6 +18,11 @@ context_size: 128000
 output_size: 16384
 
 parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [none, minimal, low, medium, high, xhigh]
+        type: string
+      - type: "null"
   max_tokens:
     maximum: 16384
   thinking_enable:

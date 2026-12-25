@@ -14,7 +14,13 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._utils import _chat_finish_reason, _iter_chat_choices
+from .._utils import (
+    _chat_choice,
+    _chat_finish_reason,
+    _iter_chat_choices,
+    _response_model,
+    _sdk_model_name,
+)
 from ..._utils._common import _generate_id
 from ...credential import VolcengineCredential
 from ...exception import ContentBlockedPhase
@@ -37,6 +43,8 @@ class VolcengineChatModel(ChatModelBase):
     including opaque endpoint IDs, use a follow-up turn.
     """
 
+    _provider = "volcengine"
+
     class Parameters(ChatModelBase.Parameters):
         """The parameters for the Volcengine Ark chat model."""
 
@@ -57,14 +65,13 @@ class VolcengineChatModel(ChatModelBase):
         )
 
         reasoning_effort: (
-            Literal["minimal", "low", "medium", "high"] | None
+            Literal["minimal", "low", "medium", "high", "max"] | None
         ) = Field(
             default=None,
             title="Reasoning Effort",
             description=(
                 "Controls the depth of reasoning in thinking mode. "
-                "Supported values are minimal, low, medium, and high. "
-                "The minimal level disables reasoning."
+                "Available levels and their meanings depend on the model."
             ),
         )
 
@@ -234,6 +241,10 @@ class VolcengineChatModel(ChatModelBase):
             return {}
         return None
 
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs)
+
     async def _call_api(
         self,
         model_name: str,
@@ -348,8 +359,9 @@ class VolcengineChatModel(ChatModelBase):
         has_output = False
 
         async with response as stream:
-            async for chunk, choice in _iter_chat_choices(stream):
+            async for chunk, choice, terminal in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -379,12 +391,11 @@ class VolcengineChatModel(ChatModelBase):
                     # base class ``__call__`` can absorb ``usage`` into
                     # ``acc_res``. The empty delta itself is filtered out
                     # of the surfaced stream by ``_stream``.
-                    if usage is not None:
+                    if usage is not None or delta_res.response_model:
                         delta_res.usage = usage
                         yield delta_res
                     continue
 
-                delta_res.finished_reason = _chat_finish_reason([choice])
                 blocked_error = _openai_compatible_response_block_error(
                     choice,
                     include_content_filter=self.raise_on_content_filter,
@@ -394,6 +405,12 @@ class VolcengineChatModel(ChatModelBase):
                 )
                 if blocked_error is not None:
                     raise blocked_error
+                if terminal:
+                    delta_res.finished_reason = _chat_finish_reason(
+                        choice,
+                        "volcengine",
+                        response_id,
+                    )
                 delta = choice.delta
 
                 # Thinking block
@@ -435,6 +452,7 @@ class VolcengineChatModel(ChatModelBase):
 
                 if (
                     delta_res.content
+                    or delta_res.response_model
                     or usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
                 ):
@@ -461,16 +479,21 @@ class VolcengineChatModel(ChatModelBase):
         """
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
-        if response.choices:
-            choice = response.choices[0]
-            blocked_error = _openai_compatible_response_block_error(
-                choice,
-                include_content_filter=self.raise_on_content_filter,
-                provider="volcengine",
-                request_id=getattr(response, "id", None),
-            )
-            if blocked_error is not None:
-                raise blocked_error
+        choice = _chat_choice(response)
+        blocked_error = _openai_compatible_response_block_error(
+            choice,
+            include_content_filter=self.raise_on_content_filter,
+            provider="volcengine",
+            request_id=getattr(response, "id", None),
+        )
+        if blocked_error is not None:
+            raise blocked_error
+        reason = _chat_finish_reason(
+            choice,
+            "volcengine",
+            getattr(response, "id", None),
+        )
+        if choice is not None:
             reasoning = getattr(choice.message, "reasoning_content", None)
             if isinstance(reasoning, str) and reasoning:
                 content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -501,7 +524,8 @@ class VolcengineChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
-            "finished_reason": _chat_finish_reason(response.choices),
+            "response_model": _response_model(response),
+            "finished_reason": reason,
             "content": content_blocks,
             "is_last": True,
             "usage": usage,

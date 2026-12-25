@@ -44,6 +44,9 @@ def _expected(
         "usage": usage,
         "finished_reason": finished_reason,
         "metadata": {},
+        "model_name": None,
+        "provider": None,
+        "response_model": None,
     }
 
 

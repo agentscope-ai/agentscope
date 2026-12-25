@@ -23,6 +23,7 @@ from agentscope.middleware import AgenticMemoryMiddleware, MiddlewareBase
 from agentscope.permission import PermissionContext, PermissionMode
 from agentscope.rag import (
     ApproxTokenChunker,
+    MarkdownHeaderChunker,
     QdrantStore,
     RecursiveTokenChunker,
 )
@@ -103,9 +104,13 @@ app = create_app(
         storage=storage,
         vector_store=vector_store,
     ),
-    # Chunker classes users can pick from when creating a knowledge base;
-    # the chosen type and parameters are pinned on the knowledge base.
-    knowledge_chunkers=[ApproxTokenChunker, RecursiveTokenChunker],
+    enable_chunker_updates=True,
+    # Chunkers available when creating or editing a knowledge base.
+    knowledge_chunkers=[
+        ApproxTokenChunker,
+        RecursiveTokenChunker,
+        MarkdownHeaderChunker,
+    ],
     # Resource hubs the UI browses under /hub. Neither needs credentials
     # of its own — an individual MCP card declares whatever key it wants
     # from the user in its ``inputs_schema``. Passing a ClawHub token
@@ -146,7 +151,8 @@ the other team members. Any other output you produce is invisible to them, \
 so anything you want them to see MUST be sent through `TeamSay`.""",
             permission_context=PermissionContext(
                 # Read-only
-                mode=PermissionMode.EXPLORE,
+                mode=PermissionMode.ASK,
+                read_only=True,
             ),
         ),
     ],

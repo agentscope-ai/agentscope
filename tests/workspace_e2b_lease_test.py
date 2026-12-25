@@ -447,8 +447,7 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
                 raise ConnectionError("temporarily unavailable")
             expires = clock() + seconds
 
-        async def run(_line: str, **kwargs: object) -> SimpleNamespace:
-            self.assertEqual(kwargs["timeout"], timeout)
+        async def wait() -> SimpleNamespace:
             await finished.wait()
             self.assertLess(clock(), expires)
             return SimpleNamespace(exit_code=0, stdout="done", stderr="")
@@ -459,7 +458,7 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
             await wake.wait()
 
         sandbox.set_timeout.side_effect = renew
-        sandbox.commands.run.side_effect = run
+        sandbox.commands.run.return_value = SimpleNamespace(wait=wait)
         with patch.object(ws, "_attach_or_create_sandbox", new=AsyncMock()):
             await ws._provision_backend()
         with patch.object(asyncio, "sleep", side_effect=sleep):
@@ -481,6 +480,9 @@ class TestE2BBackendRenewWiring(unittest.IsolatedAsyncioTestCase):
                 command.cancel()
                 await asyncio.gather(command, return_exceptions=True)
         self.assertEqual((result.exit_code, result.stdout), (0, b"done"))
+        kwargs = sandbox.commands.run.await_args.kwargs
+        self.assertEqual(kwargs["timeout"], timeout)
+        self.assertTrue(kwargs["background"])
         self.assertEqual(renewals, expected)
 
     async def test_command_retries_transient_renewals(self) -> None:

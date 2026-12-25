@@ -26,6 +26,7 @@ from .._embedding_base import EmbeddingModelBase
 from ..._logging import logger
 from ...credential import CredentialBase
 from ...message import DataBlock, TextBlock
+from ...types import JSONSerializableObject
 
 #: Model name prefixes that use the multimodal API path.
 _MULTIMODAL_PREFIXES = ("gemini-embedding-2",)
@@ -278,6 +279,19 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
 
         return batches
 
+    def _is_retryable_error(self, error: Exception) -> bool:
+        """Retry only the transient HTTP statuses used by the Gemini SDK."""
+        from google.genai import errors
+
+        return isinstance(error, errors.APIError) and error.code in (
+            408,
+            429,
+            500,
+            502,
+            503,
+            504,
+        )
+
     # ------------------------------------------------------------------
     # _call_api — single batch
     # ------------------------------------------------------------------
@@ -352,37 +366,7 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             **config_kwargs,
         }
 
-        if self.embedding_cache:
-            cached = await self.embedding_cache.retrieve(
-                identifier=cache_key,
-            )
-            if cached:
-                return EmbeddingResponse(
-                    embeddings=cached,
-                    usage=EmbeddingUsage(tokens=0, time=0),
-                    source="cache",
-                )
-
-        start_time = datetime.now()
-        response = await self.client.aio.models.embed_content(
-            model=self.model,
-            contents=texts,
-            config=config,
-        )
-        time = (datetime.now() - start_time).total_seconds()
-
-        embeddings = [item.values for item in response.embeddings]
-
-        if self.embedding_cache:
-            await self.embedding_cache.store(
-                identifier=cache_key,
-                embeddings=embeddings,
-            )
-
-        return EmbeddingResponse(
-            embeddings=embeddings,
-            usage=EmbeddingUsage(time=time),
-        )
+        return await self._embed_batch(texts, config, cache_key)
 
     # ------------------------------------------------------------------
     # Multimodal API (gemini-embedding-2)
@@ -456,11 +440,21 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             ),
         }
 
-        if self.embedding_cache:
-            cached = await self.embedding_cache.retrieve(
-                identifier=cache_key,
-            )
-            if cached:
+        return await self._embed_batch(contents, config, cache_key)
+
+    async def _embed_batch(
+        self,
+        contents: list[Any],
+        config: Any,
+        cache_key: JSONSerializableObject,
+    ) -> EmbeddingResponse:
+        """Return one non-empty vector per input, repairing invalid hits."""
+        expected = len(contents)
+        cache = self.embedding_cache
+        cached = None
+        if cache is not None:
+            cached = await cache.retrieve(identifier=cache_key)
+            if cached is not None and len(cached) == expected and all(cached):
                 return EmbeddingResponse(
                     embeddings=cached,
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -475,12 +469,24 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         )
         time = (datetime.now() - start_time).total_seconds()
 
-        embeddings = [item.values for item in response.embeddings]
+        items = response.embeddings or []
+        if len(items) != expected:
+            raise ValueError(
+                f"Gemini embedding model {self.model!r} returned {len(items)} "
+                f"embeddings for {expected} inputs.",
+            )
+        embeddings = [item.values for item in items]
+        if not all(embeddings):
+            raise ValueError(
+                f"Gemini embedding model {self.model!r} returned a missing "
+                "or empty embedding vector.",
+            )
 
-        if self.embedding_cache:
-            await self.embedding_cache.store(
+        if cache is not None:
+            await cache.store(
                 identifier=cache_key,
                 embeddings=embeddings,
+                overwrite=cached is not None,
             )
 
         return EmbeddingResponse(

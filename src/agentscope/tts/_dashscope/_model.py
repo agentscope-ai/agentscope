@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """DashScope TTS model implementation using MultiModalConversation API."""
+import asyncio
 import base64
 import io
 import wave
 from datetime import datetime
+from functools import partial
 from typing import (
     Any,
     AsyncGenerator,
@@ -12,9 +14,9 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-from ._endpoints import _qwen_http_url
+from ...credential._dashscope_endpoints import _qwen_http_url
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse, TTSUsage
 from ..._utils._audio import _build_streaming_wav_header
@@ -55,7 +57,7 @@ class DashScopeTTSModel(TTSModelBase):
     <https://bailian.console.aliyun.com/?tab=doc#/doc/?type=model&url=2879134>`_.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(TTSModelBase.Parameters):
         """Frontend-exposed parameters for DashScope TTS models."""
 
         voice: str = Field(
@@ -149,7 +151,7 @@ class DashScopeTTSModel(TTSModelBase):
         if self.stream:
             return self._parse_into_async_generator(response)
 
-        return self._aggregate_sync(response)
+        return await asyncio.to_thread(self._aggregate_sync, response)
 
     @staticmethod
     def _aggregate_sync(
@@ -214,7 +216,7 @@ class DashScopeTTSModel(TTSModelBase):
         start_datetime = datetime.now()
         it = iter(response)
         while True:
-            chunk = next(it, _SENTINEL)
+            chunk = await asyncio.to_thread(partial(next, it, _SENTINEL))
             if chunk is _SENTINEL:
                 break
             if chunk.status_code != 200:

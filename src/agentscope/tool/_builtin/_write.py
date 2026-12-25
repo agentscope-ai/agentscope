@@ -14,7 +14,6 @@ from ...permission import (
     PermissionContext,
     PermissionDecision,
     PermissionBehavior,
-    PermissionMode,
     PermissionRule,
 )
 from .._response import ToolChunk
@@ -74,7 +73,7 @@ Usage:
         Args:
             dangerous_files (`list[str]`, optional):
                 Sensitive files that require explicit user confirmation,
-                even in BYPASS mode. Matched by basename
+                unless approvals are bypassed. Matched by basename
                 (case-insensitive). Defaults to `DEFAULT_DANGEROUS_FILES`.
                 Pass a custom list to fully replace the defaults, or `[]`
                 to disable the filename check.
@@ -108,7 +107,8 @@ Usage:
 
         This method implements Write-specific permission checks:
         1. Dangerous path check (safety check, bypass-immune)
-        2. ACCEPT_EDITS mode check for files in working directories
+        2. Workspace edit grants for the backend working directory and
+           additional working directories
 
         Args:
             tool_input (`dict[str, Any]`):
@@ -118,49 +118,16 @@ Usage:
 
         Returns:
             `PermissionDecision`:
-                ASK for dangerous paths, ALLOW for safe operations in
-                ACCEPT_EDITS mode, PASSTHROUGH otherwise
+                ASK for dangerous or unverifiable paths, ALLOW for safe
+                operations covered by a current workspace edit grant,
+                PASSTHROUGH otherwise
         """
 
-        file_path = tool_input.get("file_path")
-        if not file_path:
-            return PermissionDecision(
-                behavior=PermissionBehavior.PASSTHROUGH,
-                message="No file path provided",
-            )
-
-        # 1. Check for dangerous paths (safety check, bypass-immune)
-        if self._is_dangerous_path(file_path):
-            return PermissionDecision(
-                behavior=PermissionBehavior.ASK,
-                message=f"Permission required: Write operation on "
-                f"sensitive file {file_path}",
-                decision_reason="Safety check: dangerous file or directory",
-                bypass_immune=True,
-            )
-
-        # 2. Auto-allow edits within a working directory. This applies to
-        # ACCEPT_EDITS (interactive) and DONT_ASK (its unattended
-        # counterpart), which trusts in-working-directory edits without a
-        # prompt because no user is available to grant one.
-        if context.mode in (
-            PermissionMode.ACCEPT_EDITS,
-            PermissionMode.DONT_ASK,
-        ):
-            if self._path_in_allowed_working_path(file_path, context):
-                return PermissionDecision(
-                    behavior=PermissionBehavior.ALLOW,
-                    message=f"Permission granted for writing {file_path} "
-                    f"(in working directory)",
-                    decision_reason="File is in working directory and not "
-                    "a dangerous path",
-                )
-
-        # 3. Return PASSTHROUGH to let PermissionEngine check allow rules
-        # This ensures allow rules can grant Write permissions
-        return PermissionDecision(
-            behavior=PermissionBehavior.PASSTHROUGH,
-            message="",
+        return await self._check_file_permissions(
+            tool_input.get("file_path"),
+            context,
+            self._backend,
+            action="writing",
         )
 
     async def match_rule(
