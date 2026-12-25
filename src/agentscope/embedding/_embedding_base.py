@@ -141,7 +141,8 @@ class EmbeddingModelBase(Generic[InputT]):
             max_retries (`int`):
                 The maximum number of retries for each batch API call.
                 Only errors accepted by :meth:`_is_retryable_error`
-                count against this budget.
+                count against this budget. Must be non-negative; zero
+                allows the initial attempt without retrying.
             retry_delay (`float`):
                 Seconds to sleep between retry attempts.
         """
@@ -174,6 +175,10 @@ class EmbeddingModelBase(Generic[InputT]):
         if batch_size <= 0:
             raise ValueError(
                 f"batch_size must be a positive integer, got {batch_size}.",
+            )
+        if max_retries < 0:
+            raise ValueError(
+                f"max_retries must be non-negative, got {max_retries}.",
             )
 
         self.credential = credential
