@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for model cards and their parameter schemas."""
 
+import inspect
 import os
 import tempfile
 from datetime import date
@@ -11,6 +12,7 @@ from unittest.mock import mock_open, patch
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
+from agentscope import asr, model, realtime, tts
 from agentscope.app._router._schema._tts_model import ListTTSModelsResponse
 from agentscope.asr import ASRModelCard, DashScopeASRModel
 from agentscope.credential import OpenAICredential
@@ -63,6 +65,38 @@ def _write_yaml(content: str) -> str:
 
 class ModelCardTest(TestCase):
     """Verify model card loading, serialization, and parameter filtering."""
+
+    def test_builtin_parameter_schemas_and_defaults(self) -> None:
+        """Check every built-in adapter, including newly exported models."""
+        for module, base in (
+            (model, model.ChatModelBase),
+            (realtime, realtime.RealtimeModelBase),
+            (asr, asr.ASRModelBase),
+            (tts, tts.TTSModelBase),
+        ):
+            for _, cls in inspect.getmembers(module, inspect.isclass):
+                if cls is base or not issubclass(cls, base):
+                    continue
+                for card in cls.list_models():
+                    with self.subTest(model=cls.__name__, card=card.name):
+                        self.assertIs(
+                            card.parameter_schema.get("additionalProperties"),
+                            False,
+                        )
+                        overrides = (
+                            card.parameter_overrides
+                            if isinstance(card, RealtimeModelCard)
+                            else card.parameters_overrides
+                        )
+                        defaults = {
+                            key: value["default"]
+                            for key, value in overrides.items()
+                            if isinstance(value, dict) and "default" in value
+                        }
+                        if isinstance(card, ModelCard):
+                            # The chat service passes this to the constructor.
+                            defaults.pop("max_continuations", None)
+                        cls.Parameters(**defaults)
 
     def test_continuation_setting_on_model_cards(self) -> None:
         """Native and conversational continuations share model card rules."""
