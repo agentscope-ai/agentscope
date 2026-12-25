@@ -652,19 +652,22 @@ async def chat(
         try:
             chat_config = None
             tts_config = None
-            oauth_config = None
+            queued_config = None
             if request.mode == "pipeline_voice":
                 chat_config, tts_config = await chat_service.pipeline_snapshot(
                     session,
                 )
-            elif (
-                primary := session.config.chat_model_config
-            ) and primary.type == OAUTH:
-                check_oauth_input(request.input)
-                check_oauth(primary, session.config.fallback_chat_model_config)
-                if session.config.tts_model_config:
-                    raise failure("oauth_text_only", 422)
-                oauth_config = ChatModelSnapshot(primary=primary)
+            elif primary := session.config.chat_model_config:
+                fallback = session.config.fallback_chat_model_config
+                if primary.type == OAUTH:
+                    check_oauth_input(request.input)
+                    check_oauth(primary, fallback)
+                    if session.config.tts_model_config:
+                        raise failure("oauth_text_only", 422)
+                queued_config = ChatModelSnapshot(
+                    primary=primary,
+                    fallback=fallback,
+                )
             item = await enqueue_chat_input(
                 message_bus,
                 user_id=user_id,
@@ -683,7 +686,7 @@ async def chat(
                     if request.client_request_id is not None
                     else None
                 ),
-                oauth_chat_config=oauth_config,
+                queued_chat_config=queued_config,
                 pipeline_chat_config=chat_config,
                 pipeline_tts_config=tts_config,
             )

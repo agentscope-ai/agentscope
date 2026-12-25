@@ -23,6 +23,9 @@ from utils import MockModel
 
 from agentscope.agent import Agent
 from agentscope.app._bus_ops import (
+    ChatSteeringUnavailableError,
+    register_active_chat_reply,
+    steer_chat_input,
     abandon_inbox_consumer,
     cancel_chat_submission,
     delete_chat_input,
@@ -46,6 +49,7 @@ from agentscope.app._service._tts_model import (
     validate_tts_model_config,
 )
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
+from agentscope.app.middleware import SteeringMiddleware
 from agentscope.app.middleware._chat_tts_middleware import (
     ChatTTSMiddleware,
     REPLY_TTS_CONFIG,
@@ -92,6 +96,17 @@ from agentscope.model import ChatModelBase, ChatResponse
 from agentscope.credential import OpenAICredential
 
 
+def _oauth_model() -> ChatModelConfig:
+    """Build a subscription configuration for model switches."""
+    return ChatModelConfig(
+        type="openai_oauth_credential",
+        credential_id="plan",
+        model="selected",
+        model_class="openai_response",
+        parameters={},
+    )
+
+
 def _tts(model: str) -> TTSModelConfig:
     """Build a distinguishable speech configuration."""
     return TTSModelConfig(
@@ -119,6 +134,9 @@ class _ReplyAgent:
         self.model = model
         self.model_config = model_config
         self.models_used = []
+        self.has_steering = any(
+            isinstance(mw, SteeringMiddleware) for mw in middlewares
+        )
         self.prepare_external_results = AsyncMock()
         self.speech = next(
             mw for mw in middlewares if isinstance(mw, ChatTTSMiddleware)
@@ -978,6 +996,182 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             ],
         )
         self.assertIsNone(self.session.config.tts_model_config)
+
+    async def _enqueue_text_turn(self, message: UserMsg) -> str:
+        """Admit a message before the worker reads the latest settings."""
+        result = await chat(
+            ChatRequest(
+                agent_id=self.agent.id,
+                session_id=self.session.id,
+                input=message,
+            ),
+            user_id=self.session.user_id,
+            storage=self.storage,
+            chat_service=self.service,
+            chat_run_registry=None,
+            message_bus=self.bus,
+        )
+        return result.queue_item_id
+
+    async def _resume_approval(self, reply_id: str) -> None:
+        """Put the saved reply on an approval card and answer it."""
+        reply = await self.storage.get_message("user-1", "session-1", reply_id)
+        tool = ToolCallBlock(id="t", name="ask", input="{}", state="asking")
+        reply.content = [tool]
+        reply.finished_reason = None
+        reply.set_confirmation_request(tool.id, "card")
+        self.session.state.context = [reply.model_copy(deep=True)]
+        await self.storage.upsert_message("user-1", "session-1", reply)
+        await self._run(
+            UserConfirmResultEvent(
+                reply_id=reply.id,
+                confirm_results=[
+                    ConfirmResult(
+                        confirmed=True,
+                        request_id="card",
+                        tool_call=tool,
+                    ),
+                ],
+            ),
+        )
+
+    async def test_queued_model_switch(self) -> None:
+        """Use live API-key settings until a switch crosses into OAuth."""
+        scope = ("user-1", "session-1", "agent-1")
+        queue = ChatInputQueue(self.bus, self.storage, self.service)
+        self.addAsyncCleanup(queue.close)
+        config = self.session.config
+        first = config.chat_model_config
+        second = first.model_copy(update={"model": "second"})
+        backup = first.model_copy(update={"model": "backup"})
+        await self._enqueue_text_turn(UserMsg("user", "a", id="a"))
+        config.chat_model_config = second
+        config.fallback_chat_model_config = backup
+        self.assertTrue(await queue.drain_chat_inputs(*scope))
+        self.assertEqual(self.agents[-1].models_used, [(second, backup)])
+
+        await self._enqueue_text_turn(UserMsg("user", "b", id="b"))
+        config.chat_model_config = _oauth_model()
+        config.fallback_chat_model_config = None
+        with patch("agentscope.app._service._chat.get_oauth_model") as plan:
+            self.assertTrue(await queue.drain_chat_inputs(*scope))
+            plan.assert_not_called()
+        self.assertEqual(
+            [agent.models_used for agent in self.agents],
+            [[(second, backup)], [(second, backup)]],
+        )
+        reply = await self.storage.get_message(*scope[:2], "b-reply")
+        self.assertEqual(reply.finished_reason, "completed")
+        self.assertEqual(await list_chat_inputs(self.bus, "session-1"), [])
+
+    async def test_parked_ordinary_reply_after_oauth_switch(self) -> None:
+        """Resume a parked API-key tool call with its prior model pair."""
+        config = self.session.config
+        primary = config.chat_model_config
+        backup = primary.model_copy(update={"model": "backup"})
+        config.fallback_chat_model_config = backup
+
+        async def park(agent: _ReplyAgent, inputs: Msg) -> AsyncGenerator:
+            agent.state.reply_id = inputs.id
+            yield ReplyStartEvent(
+                session_id="session-1",
+                reply_id=inputs.id,
+                name="agent",
+            )
+
+        with patch.object(_ReplyAgent, "reply_stream", park):
+            await self._run(UserMsg("user", "pause", id="parked"))
+        config.chat_model_config = _oauth_model()
+        config.fallback_chat_model_config = None
+        await self._resume_approval("parked")
+        self.assertEqual(self.agents[-1].models_used, [(primary, backup)])
+
+    async def test_legacy_queue_cannot_borrow_oauth(self) -> None:
+        """A legacy item with no snapshot cannot spend a subscription."""
+        scope = ("user-1", "session-1", "agent-1")
+        await enqueue_chat_input(self.bus, *scope, UserMsg("user", "old"))
+        self.session.config.chat_model_config = _oauth_model()
+        queue = ChatInputQueue(self.bus, self.storage, self.service)
+        self.addAsyncCleanup(queue.close)
+        with patch("agentscope.app._service._chat.get_oauth_model") as plan:
+            self.assertTrue(await queue.drain_chat_inputs(*scope))
+            plan.assert_not_called()
+        self.create_model.assert_not_awaited()
+        self.assertEqual(
+            [
+                msg.finished_reason
+                for msg in self.storage.messages
+                if msg.role == "assistant"
+            ],
+            ["error"],
+        )
+
+    async def test_oauth_steering_both_directions(self) -> None:
+        """Never inject a plan message or steer a new or resumed plan reply."""
+        scope = ("user-1", "session-1", "agent-1")
+        queue = ChatInputQueue(self.bus, self.storage, self.service)
+        self.addAsyncCleanup(queue.close)
+        ordinary = self.session.config.chat_model_config
+        plan = _oauth_model()
+        self.session.config.chat_model_config = plan
+        self.service._access.oauth = SimpleNamespace(
+            config=SimpleNamespace(mode="local_browser"),
+        )
+        first = await self._enqueue_text_turn(UserMsg("user", "a", id="a"))
+        lock = MessageBusKeys.session_lock(scope[1])
+        async with self.bus.acquire_lock(lock):
+            await register_active_chat_reply(self.bus, scope[1], "old")
+            with self.assertRaises(ChatSteeringUnavailableError):
+                await steer_chat_input(self.bus, *scope, first, "old")
+
+        self.session.config.chat_model_config = ordinary
+        picture = DataBlock(
+            source=Base64Source(data="YWJj", media_type="image/png"),
+        )
+        second = await self._enqueue_text_turn(UserMsg("user", [picture]))
+        before = await list_chat_inputs(self.bus, scope[1])
+        attempts = []
+
+        async def observe(bus: Any, sid: str, event: dict, **kw: Any) -> str:
+            if event["type"] == "REPLY_START":
+                try:
+                    await steer_chat_input(
+                        bus,
+                        *scope,
+                        second,
+                        event["reply_id"],
+                    )
+                except ChatSteeringUnavailableError:
+                    attempts.append("blocked")
+                else:
+                    attempts.append("accepted")
+            return await publish_session_event(bus, sid, event, **kw)
+
+        with (
+            patch(
+                "agentscope.app._service._chat.get_oauth_model",
+                return_value=SimpleNamespace(config=plan),
+            ),
+            patch(
+                "agentscope.app._service._chat.publish_session_event",
+                observe,
+            ),
+        ):
+            self.assertTrue(await queue.drain_chat_inputs(*scope))
+            await self._resume_approval("a-reply")
+        self.assertEqual(attempts, ["blocked", "blocked"])
+        self.assertEqual(
+            [(a.models_used, a.has_steering) for a in self.agents],
+            [([(plan, None)], False), ([(plan, None)], False)],
+        )
+        remaining = await list_chat_inputs(self.bus, scope[1])
+        self.assertEqual(remaining, before[1:])
+        self.assertEqual(
+            await self.bus.registry_getall(
+                MessageBusKeys.chat_active_reply_registry(),
+            ),
+            {},
+        )
 
     async def test_ordinary_resume_uses_live_models_and_tts(self) -> None:
         """Ordinary replies use live settings on each tool continuation."""

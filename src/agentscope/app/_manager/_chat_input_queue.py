@@ -713,6 +713,11 @@ class ChatInputQueue:
                     queued_session_id,
                     started_event.model_dump(mode="json"),
                 )
+                # Earlier queues stored only the OAuth snapshot.
+                queued_config = payload.get(
+                    "queued_chat_config",
+                    payload.get("oauth_chat_config"),
+                )
                 await self._chat_service.run(
                     user_id=queued_user_id,
                     session_id=queued_session_id,
@@ -733,13 +738,11 @@ class ChatInputQueue:
                     ),
                     **(
                         {
-                            "oauth_chat_config": (
-                                ChatModelSnapshot.model_validate(
-                                    payload["oauth_chat_config"],
-                                )
+                            "queued_chat_config": (
+                                ChatModelSnapshot.model_validate(queued_config)
                             ),
                         }
-                        if payload.get("oauth_chat_config") is not None
+                        if queued_config is not None
                         else {}
                     ),
                     **(

@@ -448,7 +448,7 @@ class ChatService:
         channel_requester_id: str = "",
         pipeline_tts_config: TTSModelConfig | None = None,
         pipeline_chat_config: ChatModelSnapshot | None = None,
-        oauth_chat_config: ChatModelSnapshot | None = None,
+        queued_chat_config: ChatModelSnapshot | None = None,
         submission_id: str | None = None,
         wakeup: bool = False,
         session_generation: str | None = None,
@@ -506,8 +506,8 @@ class ChatService:
                 Speech snapshot reserved for the initial pipeline input.
             pipeline_chat_config (`ChatModelSnapshot | None`, optional):
                 Language models reserved for the initial pipeline input.
-            oauth_chat_config (ChatModelSnapshot | None, optional):
-                Server-selected plan for a queued interactive text input.
+            queued_chat_config (`ChatModelSnapshot | None`, optional):
+                Models selected at admission for a queued interactive turn.
             input_persisted (`bool`, optional):
                 Internal queue caller already saved this initial input.
             channel_requester_id:
@@ -530,7 +530,7 @@ class ChatService:
                 channel_requester_id=channel_requester_id,
                 pipeline_tts_config=pipeline_tts_config,
                 pipeline_chat_config=pipeline_chat_config,
-                oauth_chat_config=oauth_chat_config,
+                queued_chat_config=queued_chat_config,
                 submission_id=submission_id,
                 wakeup=wakeup,
                 session_generation=session_generation,
@@ -1406,7 +1406,7 @@ class ChatService:
         channel_requester_id: str = "",
         pipeline_tts_config: TTSModelConfig | None = None,
         pipeline_chat_config: ChatModelSnapshot | None = None,
-        oauth_chat_config: ChatModelSnapshot | None = None,
+        queued_chat_config: ChatModelSnapshot | None = None,
         submission_id: str | None = None,
         wakeup: bool = False,
         session_generation: str | None = None,
@@ -1734,7 +1734,6 @@ class ChatService:
                 # -------------------------------------------------------------
                 inbox = InboxMiddleware(self._message_bus)
                 middlewares: list = [
-                    SteeringMiddleware(self._message_bus),
                     inbox,
                     StateChangeMiddleware(
                         message_bus=self._message_bus,
@@ -1777,10 +1776,21 @@ class ChatService:
                 # -------------------------------------------------------------
                 # 2b. Bind speech to this reply, including parked resumes.
                 # -------------------------------------------------------------
-                default_tts = session_record.config.tts_model_config
+                config = session_record.config
+                session_oauth = (
+                    config.chat_model_config is not None
+                    and config.chat_model_config.type == OAUTH
+                )
+                default_tts = config.tts_model_config
                 initial_tts = pipeline_tts_config or default_tts
                 initial_is_snapshot = pipeline_tts_config is not None
-                reply_models = oauth_chat_config or pipeline_chat_config
+                # Ordinary API-key changes remain live. Only a subscription
+                # on either side binds a text turn to its original models.
+                reply_models = pipeline_chat_config
+                if queued_chat_config is not None and (
+                    session_oauth or queued_chat_config.primary.type == OAUTH
+                ):
+                    reply_models = queued_chat_config
                 previous: Msg | None = None
                 voice_reply = False
                 if isinstance(
@@ -1803,9 +1813,10 @@ class ChatService:
                         saved_models = previous.metadata.get(REPLY_CHAT_CONFIG)
                         if saved_models is not None and (
                             voice_reply
+                            or session_oauth
                             or saved_models.get("primary", {}).get("type")
                             == OAUTH
-                            or session_record.config.chat_model_config is None
+                            or config.chat_model_config is None
                         ):
                             reply_models = ChatModelSnapshot.model_validate(
                                 saved_models,
@@ -1822,7 +1833,6 @@ class ChatService:
                                 else None
                             )
 
-                config = session_record.config
                 default_models = (
                     ChatModelSnapshot(
                         primary=config.chat_model_config,
@@ -1867,6 +1877,17 @@ class ChatService:
                         check_oauth_input(input_msg)
                     # A later session change cannot add paid speech.
                     default_tts = initial_tts = None
+                    # A prior worker may have left a steering reservation.
+                    await finish_active_chat_reply(
+                        self._message_bus,
+                        session_id,
+                        None,
+                    )
+                else:
+                    middlewares.insert(
+                        0,
+                        SteeringMiddleware(self._message_bus),
+                    )
 
                 async def create_tts(
                     config: TTSModelConfig,
@@ -2131,6 +2152,23 @@ class ChatService:
             terminal_cancel: asyncio.CancelledError | None = None
             released = False
 
+            async def _register_steering(reply_id: str) -> None:
+                nonlocal active_reply_id
+                if oauth_turn:
+                    return
+                if active_reply_id is not None and active_reply_id != reply_id:
+                    await finish_active_chat_reply(
+                        self._message_bus,
+                        session_id,
+                        active_reply_id,
+                    )
+                active_reply_id = reply_id
+                await register_active_chat_reply(
+                    self._message_bus,
+                    session_id,
+                    reply_id,
+                )
+
             async def _publish(event: AgentEvent) -> None:
                 # Record the cursor inside the write so cancellation of
                 # the caller cannot separate it from the published event.
@@ -2321,20 +2359,7 @@ class ChatService:
                                                 pending_bindings[0],
                                             )
                                             pending_bindings.popleft()
-                                        if (
-                                            active_reply_id is not None
-                                            and active_reply_id
-                                            != event.reply_id
-                                        ):
-                                            await finish_active_chat_reply(
-                                                self._message_bus,
-                                                session_id,
-                                                active_reply_id,
-                                            )
-                                        active_reply_id = event.reply_id
-                                        await register_active_chat_reply(
-                                            self._message_bus,
-                                            session_id,
+                                        await _register_steering(
                                             event.reply_id,
                                         )
                                     await _deliver(event)
@@ -2386,22 +2411,7 @@ class ChatService:
                                     continuation_reply_id,
                                 )
                             try:
-                                if (
-                                    active_reply_id is not None
-                                    and active_reply_id
-                                    != continuation_reply_id
-                                ):
-                                    await finish_active_chat_reply(
-                                        self._message_bus,
-                                        session_id,
-                                        active_reply_id,
-                                    )
-                                active_reply_id = continuation_reply_id
-                                await register_active_chat_reply(
-                                    self._message_bus,
-                                    session_id,
-                                    continuation_reply_id,
-                                )
+                                await _register_steering(continuation_reply_id)
                                 input_msg = await self._resume_event(
                                     session_id,
                                     input_msg,
@@ -2537,13 +2547,20 @@ class ChatService:
                         audio.flush()
 
                     if reply_msg is not None:
+                        # A parked API-key reply can resume after a switch
+                        # to OAuth. Remember its last effective model pair.
+                        if reply_msg.finished_reason is None:
+                            reply_msg.metadata[
+                                REPLY_CHAT_CONFIG
+                            ] = reply_models.model_dump(mode="json")
                         reply_msgs.append(reply_msg)
 
                     if terminal_cancel is not None:
                         raise terminal_cancel
 
-                    # Hand a newer schedule back to a freshly loaded run.
-                    if oauth_turn or inbox.needs_refresh:
+                    # Inbox work cannot inherit a subscription or switch
+                    # back to one after a queued API-key turn.
+                    if oauth_turn or session_oauth or inbox.needs_refresh:
                         break
 
                     # Still holding the session lock: anything that
