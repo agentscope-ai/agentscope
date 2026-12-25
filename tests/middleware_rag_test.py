@@ -32,6 +32,7 @@ from agentscope.model import StructuredResponse
 from agentscope.rag import (
     ApproxTokenChunker,
     Chunk,
+    ExcelParser,
     KnowledgeBase,
     PPTParser,
     QdrantStore,
@@ -1156,6 +1157,66 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
 
 class CitationFormattingTest(IsolatedAsyncioTestCase):
     """Tests for source locations shown in RAG citations."""
+
+    async def test_excel_hits_include_worksheet_names(self) -> None:
+        """Distinguish worksheets even when names are omitted from text."""
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        workbook.active.title = "North"
+        workbook.active.append(["Sales", 120])
+        workbook.create_sheet("South").append(["Sales", 90])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+        parser = ExcelParser(separate_sheet=True, include_sheet_names=False)
+        sections = await parser.parse(buffer.getvalue(), "sales.xlsx")
+        chunks = await ApproxTokenChunker().chunk(sections)
+        hits = [
+            VectorSearchResult(score=1.0, document_id="sales", chunk=chunk)
+            for chunk in chunks
+        ]
+
+        self.assertEqual(
+            [chunk.metadata for chunk in chunks],
+            [{"sheet": "North"}, {"sheet": "South"}],
+        )
+        self.assertEqual(
+            _format_results(hits)[0].text,
+            f"[1] (source: sales.xlsx, sheet: North)\n{chunks[0].content.text}"
+            f"\n\n[2] (source: sales.xlsx, sheet: South)\n"
+            f"{chunks[1].content.text}",
+        )
+
+    def test_sheet_location_requires_nonblank_name_and_no_page_or_slide(
+        self,
+    ) -> None:
+        """Preserve filename-only citations and existing location priority."""
+        cases = (
+            ({}, ""),
+            ({"sheet": " \t"}, ""),
+            ({"sheet": 42}, ""),
+            ({"page": 2, "slide": 1, "sheet": "North"}, ", page: 2"),
+            ({"page": 0, "slide": 1, "sheet": "North"}, ", slide: 1"),
+            ({"page": 0, "slide": -1, "sheet": "North"}, ", sheet: North"),
+        )
+        for metadata, location in cases:
+            with self.subTest(metadata=metadata):
+                hit = VectorSearchResult(
+                    score=1.0,
+                    document_id="sales",
+                    chunk=Chunk(
+                        content=TextBlock(text="Sales"),
+                        source="sales.xlsx",
+                        chunk_index=0,
+                        total_chunks=1,
+                        metadata=metadata,
+                    ),
+                )
+                self.assertEqual(
+                    _format_results([hit])[0].text,
+                    f"[1] (source: sales.xlsx{location})\nSales",
+                )
 
     def test_pdf_hits_include_page_numbers(self) -> None:
         """Distinguish results from different pages of the same PDF."""
