@@ -6,9 +6,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import Mock, patch
 
@@ -403,6 +404,159 @@ class FileEmbeddingCacheEvictionTest(IsolatedAsyncioTestCase):
                 _vectors(10),
             )
             self.assertLessEqual(cache._get_cache_size(), 1)
+
+
+class FileEmbeddingCacheConcurrentEvictionTest(IsolatedAsyncioTestCase):
+    """Maintenance must tolerate entries another writer already evicted."""
+
+    @staticmethod
+    async def _store_aged(cache: FileEmbeddingCache, count: int) -> list[Path]:
+        """Store entries with increasing ages, oldest first.
+
+        Args:
+            cache (`FileEmbeddingCache`):
+                The cache to fill.
+            count (`int`):
+                The number of entries, stored under the keys ``0..count-1``.
+
+        Returns:
+            `list[Path]`:
+                The entry paths, oldest first.
+        """
+        paths = []
+        for key in range(count):
+            await cache.store(_vectors(50), key)
+            path = Path(cache.cache_dir, cache._get_filename(key))
+            os.utime(path, (key + 1, key + 1))
+            paths.append(path)
+        return paths
+
+    async def test_new_entry_evicted_before_maintenance(self) -> None:
+        """A second writer evicts the entry the first has just published."""
+        limits = [(1, 1), (1, None), (None, 1)]
+        for max_file_number, max_cache_size in limits:
+            with self.subTest(
+                max_file_number=max_file_number,
+                max_cache_size=max_cache_size,
+            ):
+                with tempfile.TemporaryDirectory() as directory:
+                    first, second = (
+                        FileEmbeddingCache(
+                            directory,
+                            max_file_number=max_file_number,
+                            max_cache_size=max_cache_size,
+                        )
+                        for _ in range(2)
+                    )
+                    maintain = first._maintain_cache_dir
+
+                    async def evict_then_maintain(
+                        new_file: str,
+                        second: FileEmbeddingCache = second,
+                        maintain: Any = maintain,
+                    ) -> None:
+                        """Let the second writer finish before maintenance."""
+                        os.utime(new_file, (1, 1))
+                        await second.store(_vectors(50), "second")
+                        self.assertFalse(os.path.exists(new_file))
+                        await maintain(new_file)
+
+                    with patch.object(
+                        first,
+                        "_maintain_cache_dir",
+                        side_effect=evict_then_maintain,
+                    ):
+                        await first.store(_vectors(50), "first")
+
+                    self.assertIsNone(await first.retrieve("first"))
+                    self.assertEqual(
+                        await first.retrieve("second"),
+                        _vectors(50),
+                    )
+
+    async def test_entry_evicted_during_scan(self) -> None:
+        """An entry that vanishes while scanning no longer counts."""
+        scandir = os.scandir
+        # Each entry takes about 0.6 MB, so only one fits in 1 MB.
+        for limits in ({"max_file_number": 1}, {"max_cache_size": 1}):
+            with self.subTest(**limits):
+                with tempfile.TemporaryDirectory() as directory:
+                    oldest, newest = await self._store_aged(
+                        FileEmbeddingCache(directory),
+                        2,
+                    )
+                    cache = FileEmbeddingCache(directory, **limits)
+
+                    @contextmanager
+                    def evict_after_listing(
+                        path: str,
+                        oldest: Path = oldest,
+                    ) -> Iterator[list]:
+                        """List the directory, then evict the oldest entry."""
+                        with scandir(path) as entries:
+                            listed = list(entries)
+                        oldest.unlink()
+                        yield listed
+
+                    with patch("os.scandir", side_effect=evict_after_listing):
+                        await cache._maintain_cache_dir()
+
+                    self.assertEqual(os.listdir(directory), [newest.name])
+
+    async def test_entry_evicted_before_removal(self) -> None:
+        """Losing the removal race neither fails nor evicts extra entries."""
+        remove = os.remove
+
+        def evict_then_remove(path: str) -> None:
+            """Let another writer win the race for every removal."""
+            remove(path)
+            remove(path)
+
+        for limits in ({"max_file_number": 1}, {"max_cache_size": 1}):
+            with self.subTest(**limits):
+                with tempfile.TemporaryDirectory() as directory:
+                    paths = await self._store_aged(
+                        FileEmbeddingCache(directory),
+                        3,
+                    )
+                    cache = FileEmbeddingCache(directory, **limits)
+                    with patch("os.remove", side_effect=evict_then_remove):
+                        await cache._maintain_cache_dir()
+                    self.assertEqual(os.listdir(directory), [paths[-1].name])
+
+    async def test_oversized_entry_evicted_before_removal(self) -> None:
+        """A rejected entry may vanish first; older entries are kept."""
+        remove = os.remove
+
+        def evict_then_remove(path: str) -> None:
+            """Let another writer win the race for every removal."""
+            remove(path)
+            remove(path)
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory, max_cache_size=1)
+            await cache.store(_vectors(1), "small")
+            with patch("os.remove", side_effect=evict_then_remove):
+                await cache.store(_vectors(100), "oversized")
+            self.assertIsNone(await cache.retrieve("oversized"))
+            self.assertEqual(await cache.retrieve("small"), _vectors(1))
+
+    async def test_other_maintenance_errors_propagate(self) -> None:
+        """Only missing entries are tolerated, not permission errors."""
+        cases = [
+            ("os.path.getsize", {"max_cache_size": 1}, 1),
+            ("os.remove", {"max_cache_size": 1}, 100),
+            ("os.remove", {"max_cache_size": 1}, 50),
+            ("os.remove", {"max_file_number": 1}, 1),
+        ]
+        for target, limits, count in cases:
+            with self.subTest(target=target, count=count, **limits):
+                with tempfile.TemporaryDirectory() as directory:
+                    await self._store_aged(FileEmbeddingCache(directory), 1)
+                    cache = FileEmbeddingCache(directory, **limits)
+                    with patch(target, side_effect=PermissionError("denied")):
+                        with self.assertRaisesRegex(PermissionError, "denied"):
+                            await cache.store(_vectors(count), "new")
 
 
 class FileEmbeddingCacheKeyOrderTest(IsolatedAsyncioTestCase):
