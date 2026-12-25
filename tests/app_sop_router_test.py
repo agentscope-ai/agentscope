@@ -8,12 +8,11 @@ import tempfile
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import RedisStorage
+from agentscope.app.storage import SOPRecord, SOPRunRecord
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.sop import SOPRunState
 
@@ -27,29 +26,6 @@ MODEL = {
 }
 
 
-def _fake_backends() -> tuple:
-    """Build a fakeredis-backed storage and message bus."""
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    class _Storage(RedisStorage):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    class _Bus(RedisMessageBus):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    return _Storage(), _Bus()
-
-
 class SOPRouterTest(IsolatedAsyncioTestCase):
     """Procedures, their runs, and the verdicts people file."""
 
@@ -57,7 +33,7 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
         """Start an app and register the agent a procedure refers to."""
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         self._client = self.enterContext(
             TestClient(
                 create_app(
@@ -220,8 +196,80 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
                     _walk(value)
 
         _walk(schema)
+        self.assertNotIn(
+            "legacy_permission_limit",
+            schema["$defs"]["SessionSettings"]["properties"],
+        )
         self.assertIn("AgentVerifier", named)
         self.assertEqual(named - defs, set())
+
+    def test_stored_sop_restrictions(self) -> None:
+        """Both a definition and a running copy retain old restrictions."""
+        data = self._data()
+        for mode, expected in (
+            ("explore", (True, True)),
+            ("dont_ask", (False, False)),
+        ):
+            data["session_settings"]["modeller"]["permission_mode"] = mode
+            sop = SOPRecord.model_validate({"user_id": "alice", "data": data})
+            run = SOPRunRecord.model_validate(
+                {"user_id": "alice", "sop_id": sop.id, "definition": data},
+            )
+            for saved in (sop.data, run.definition):
+                settings = saved.session_settings["modeller"]
+                self.assertEqual(
+                    (settings.read_only, settings.interactive),
+                    expected,
+                )
+
+    def test_legacy_session_limit(self) -> None:
+        """New procedure requests keep the EXPLORE read-only limit."""
+        data = self._data()
+        sop_id = None
+        cases: list[tuple[str, dict[str, bool], tuple[bool, bool]]] = [
+            ("explore", {}, (True, True)),
+            ("explore", {"read_only": True}, (True, True)),
+            ("dont_ask", {}, (False, True)),
+            ("dont_ask", {"interactive": False}, (False, False)),
+        ]
+        for mode, extra, expected in cases:
+            with self.subTest(mode=mode, extra=extra):
+                data["session_settings"]["modeller"] = {
+                    "chat_model_config": MODEL,
+                    "permission_mode": mode,
+                    **extra,
+                }
+                if sop_id is None:
+                    sop_id = self._client.post(
+                        "/sop/",
+                        json={"data": data},
+                        headers=HEADERS,
+                    ).json()["sop_id"]
+                else:
+                    response = self._client.patch(
+                        f"/sop/{sop_id}",
+                        json={"data": data},
+                        headers=HEADERS,
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                run = self._client.post(
+                    f"/sop/{sop_id}/runs",
+                    json={"inputs": []},
+                    headers=HEADERS,
+                ).json()
+                session_id = run["sessions"]["modeller"]
+                response = self._client.patch(
+                    f"/sessions/{session_id}",
+                    params={"agent_id": self._agent_id},
+                    json={"permission_mode": "default"},
+                    headers=HEADERS,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                ctx = response.json()["state"]["permission_context"]
+                self.assertEqual(
+                    (ctx["read_only"], ctx["interactive"]),
+                    expected,
+                )
 
     def test_a_run_opens_its_conversations_and_is_listed(self) -> None:
         """Starting a run returns it before it has got anywhere."""

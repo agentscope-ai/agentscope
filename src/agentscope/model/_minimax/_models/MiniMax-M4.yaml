@@ -1,0 +1,29 @@
+# Source: https://platform.minimax.io/docs/api-reference/text-anthropic-api
+name: MiniMax-M4
+label: MiniMax M4
+status: active
+release_date: 2026-12-03
+
+input_types:
+  - text/plain
+  - application/x-thinking
+  - image/jpeg
+  - image/png
+  - image/gif
+  - image/webp
+  - video/mp4
+  - video/x-msvideo
+  - video/quicktime
+  - video/x-matroska
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+context_size: 1000000
+# Output limit: https://platform.minimax.io/docs/api-reference/text-chat-openai
+output_size: 262144
+
+parameter_overrides:
+  thinking_enable:
+    hidden: true
