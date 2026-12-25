@@ -873,6 +873,27 @@ class WordParserTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_deleted_paragraph_mark_after_text_box(self) -> None:
+        """A text-only drawing must not prevent a paragraph join."""
+        from docx import Document
+
+        for name, template in (
+            ("modern", _DOCX_MODERN_TEXT_BOX),
+            ("with_fallback", _DOCX_TEXT_BOX_WITH_VML_FALLBACK),
+        ):
+            doc = Document(io.BytesIO(_make_docx_with_text_box(template)))
+            _delete_paragraph_mark(doc.paragraphs[0])
+            data = _document_bytes(doc)
+            expected = _expected_word_sections("Paragraph textAfter\nCallout")
+            for include_image in (True, False):
+                with self.subTest(shape=name, include_image=include_image):
+                    parser = WordParser(include_image=include_image)
+                    sections = await parser.parse(data, "demo.docx")
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        expected,
+                    )
+
     async def test_deleted_paragraph_mark_after_picture(self) -> None:
         """Only an emitted picture separates the surrounding text."""
         from docx import Document
