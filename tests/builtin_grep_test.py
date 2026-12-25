@@ -4,11 +4,12 @@ import os
 import subprocess
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from pytest import MonkeyPatch
 
 from agentscope.message import ToolResultState
-from agentscope.tool import Edit, Grep, LocalBackend
+from agentscope.tool import Edit, ExecResult, Grep, LocalBackend
 from agentscope.permission import (
     PermissionContext,
     PermissionBehavior,
@@ -433,3 +434,54 @@ class GrepToolTest(IsolatedAsyncioTestCase):
         expected_pattern = os.path.abspath(cwd).rstrip("/") + "/**"
         suggestion_contents = [s.rule_content for s in suggestions]
         self.assertIn(expected_pattern, suggestion_contents)
+
+
+class GrepErrorTest(IsolatedAsyncioTestCase):
+    """Check backend errors without requiring a local ripgrep binary."""
+
+    async def test_ripgrep_errors(self) -> None:
+        """Only suggest checking ripgrep when the command fails to start."""
+        backend = LocalBackend()
+        grep = Grep(backend=backend)
+        hint = (
+            "\nCheck that ripgrep (rg) is installed and on PATH "
+            "in the workspace."
+        )
+        for code, stderr, suffix in (
+            (
+                127,
+                "[WinError 2] The system cannot find the file specified",
+                hint,
+            ),
+            (127, "rg: command not found", hint),
+            (2, "rg: missing: No such file or directory (os error 2)", ""),
+        ):
+            with self.subTest(stderr=stderr):
+                result = ExecResult(
+                    exit_code=code,
+                    stdout=b"",
+                    stderr=stderr.encode("utf-8"),
+                )
+                with patch.object(backend, "exec_shell", return_value=result):
+                    chunk = await grep(pattern="Hello")
+                expected = f"ripgrep error (code {code}): {stderr}{suffix}"
+                self.assertEqual(
+                    chunk.model_dump(
+                        exclude={
+                            "id": True,
+                            "content": {"__all__": {"id", "created_at"}},
+                        },
+                    ),
+                    {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": expected,
+                                "finished_at": None,
+                            },
+                        ],
+                        "state": ToolResultState.ERROR,
+                        "is_last": True,
+                        "metadata": {},
+                    },
+                )

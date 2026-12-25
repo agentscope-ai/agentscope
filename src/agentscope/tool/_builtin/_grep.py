@@ -312,6 +312,11 @@ class Grep(ToolBase):
                 "utf-8",
                 errors="ignore",
             ).strip()
+            if result.exit_code == 127:
+                error_msg += (
+                    "\nCheck that ripgrep (rg) is installed and on PATH "
+                    "in the workspace."
+                )
             raise RuntimeError(
                 f"ripgrep error (code {result.exit_code}): {error_msg}",
             )
