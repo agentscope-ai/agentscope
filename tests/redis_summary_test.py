@@ -2,6 +2,7 @@
 """Redis summary recovery and lifecycle regression tests."""
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -126,34 +127,42 @@ class RedisSummaryTest(IsolatedAsyncioTestCase):
             with self.subTest(ttl=ttl):
                 memory = self.memory(key_ttl=ttl)
                 await memory.update_compressed_summary("expired")
+                self.assertEqual(
+                    memory.state_dict(),
+                    {"_compressed_summary": ""},
+                )
                 self.assertEqual(await memory.get_memory(), [])
 
-    async def test_snapshot_restore_is_applied_on_summary_read(self) -> None:
-        """Migrate legacy snapshots without rolling back Redis data."""
-        first, second = self.memory(), self.memory()
-        await first.update_compressed_summary("backend")
-        first.load_state_dict({"_compressed_summary": "checkpoint"})
-        self.assertEqual(
-            first.state_dict(),
-            {"_compressed_summary": "checkpoint"},
-        )
-        await first.get_memory(prepend_summary=False)
-        self.assertEqual((await second.get_memory())[0].content, "backend")
-        self.assertEqual((await first.get_memory())[0].content, "backend")
-        self.assertEqual((await second.get_memory())[0].content, "backend")
-        legacy = self.memory(user_id="legacy")
-        legacy.load_state_dict({"_compressed_summary": "checkpoint"})
-        self.assertEqual((await legacy.get_memory())[0].content, "checkpoint")
-        self.assertEqual(
-            (await self.memory(user_id="legacy").get_memory())[0].content,
-            "checkpoint",
-        )
-        first.load_state_dict({"_compressed_summary": "discard"})
-        first.load_state_dict({}, strict=False)
-        await first.clear()
-        self.assertEqual(await first.get_memory(), [])
-        with self.assertRaises(KeyError):
-            first.load_state_dict({})
+    async def test_snapshot_cannot_restore_a_deleted_summary(self) -> None:
+        """A stale snapshot must not repopulate Redis on the next read."""
+        for action in ("clear", "empty", "expire"):
+            with self.subTest(action=action):
+                writer = self.memory(session_id=action)
+                reader = self.memory(session_id=action)
+                await writer.update_compressed_summary("old")
+                reader.load_state_dict(writer.state_dict())
+
+                if action == "clear":
+                    await writer.clear()
+                elif action == "empty":
+                    await writer.update_compressed_summary("")
+                else:
+                    client = writer.get_client()
+                    (key,) = await client.keys("*:expire:summary")
+                    await client.expire(key, 0)
+
+                await writer.add(Msg("user", "new", "user"))
+                messages = await reader.get_memory()
+                rebuilt = self.memory(session_id=action)
+                self.assertEqual(
+                    [msg.content for msg in await rebuilt.get_memory()],
+                    ["new"],
+                )
+                self.assertEqual([msg.content for msg in messages], ["new"])
+                self.assertEqual(
+                    reader.state_dict(),
+                    {"_compressed_summary": ""},
+                )
 
     async def test_backend_write_and_clear_failures_do_not_acknowledge(
         self,
@@ -187,71 +196,27 @@ class RedisSummaryTest(IsolatedAsyncioTestCase):
                 "acknowledged",
             )
 
-    async def test_snapshot_write_failure_retains_restore_intent(self) -> None:
-        """Retain the restore intent when its Redis write fails."""
-        memory = self.memory()
-        memory.load_state_dict({"_compressed_summary": "checkpoint"})
-        pipeline = memory.get_client().pipeline()
-        with patch.object(
-            memory.get_client(),
-            "pipeline",
-            return_value=pipeline,
-        ):
-            with patch.object(
-                pipeline,
-                "execute",
-                AsyncMock(side_effect=RedisConnectionError("offline")),
-            ):
-                with self.assertRaises(RedisConnectionError):
-                    await memory.get_memory()
-        self.assertEqual(await self.memory().get_memory(), [])
-        self.assertEqual((await memory.get_memory())[0].content, "checkpoint")
-        self.assertEqual(
-            (await self.memory().get_memory())[0].content,
-            "checkpoint",
-        )
-
-    async def test_empty_snapshot_preserves_the_backend_summary(self) -> None:
-        """An old empty snapshot must not erase a newer Redis summary."""
-        memory = self.memory()
-        await memory.update_compressed_summary("backend")
-        memory.load_state_dict({"_compressed_summary": ""})
-        self.assertEqual((await memory.get_memory())[0].content, "backend")
-        self.assertEqual(
-            (await self.memory().get_memory())[0].content,
-            "backend",
-        )
-
-    async def test_snapshot_cannot_overwrite_an_interleaved_writer(
-        self,
-    ) -> None:
-        """Preserve a write made while snapshot restoration is waiting."""
-        memory, writer = self.memory(), self.memory()
-        memory.load_state_dict({"_compressed_summary": "old checkpoint"})
-        pipeline = memory.get_client().pipeline()
-        execute = pipeline.execute
-        ready, release = asyncio.Event(), asyncio.Event()
-
-        async def delayed_execute() -> list:
-            """Pause before the actual Redis transaction is executed."""
-            ready.set()
-            await release.wait()
-            return await execute()
-
-        with patch.object(
-            memory.get_client(),
-            "pipeline",
-            return_value=pipeline,
-        ):
-            with patch.object(pipeline, "execute", delayed_execute):
-                task = asyncio.create_task(memory.get_memory())
-                try:
-                    await asyncio.wait_for(ready.wait(), 5)
-                    await writer.update_compressed_summary("new writer")
-                finally:
-                    release.set()
-                result = await asyncio.wait_for(task, 5)
-        self.assertEqual(result[0].content, "new writer")
+    async def test_snapshot_stays_local_until_summary_read(self) -> None:
+        """The first summary read replaces local state with Redis data."""
+        reader, writer = self.memory(), self.memory()
+        await writer.update_compressed_summary("backend")
+        for summary in ("", "checkpoint"):
+            with self.subTest(summary=summary):
+                snapshot = {"_compressed_summary": summary}
+                reader.load_state_dict(snapshot)
+                self.assertEqual(
+                    await reader.get_memory(prepend_summary=False),
+                    [],
+                )
+                self.assertEqual(reader.state_dict(), snapshot)
+                self.assertEqual(
+                    [msg.content for msg in await reader.get_memory()],
+                    ["backend"],
+                )
+                self.assertEqual(
+                    reader.state_dict(),
+                    {"_compressed_summary": "backend"},
+                )
 
     async def test_backend_read_failure_propagates(self) -> None:
         """Propagate a failed Redis read instead of returning cached data."""
@@ -266,7 +231,10 @@ class RedisSummaryTest(IsolatedAsyncioTestCase):
                 await memory.get_memory()
 
 
-@skipUnless(shutil.which("redis-server"), "local redis-server is required")
+@skipUnless(
+    os.name == "posix" and shutil.which("redis-server"),
+    "local redis-server with Unix socket support is required",
+)
 class RedisSummaryProcessTest(IsolatedAsyncioTestCase):
     """Read summaries using a real Redis and a separate Python process."""
 
@@ -286,19 +254,22 @@ class RedisSummaryProcessTest(IsolatedAsyncioTestCase):
                     "--appendonly",
                     "no",
                 ],
+                cwd=directory,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.STDOUT,
             )
             memory = RedisMemory(unix_socket_path=socket)
+
+            async def wait_for_redis() -> None:
+                """Stop waiting if the server exits before binding."""
+                while not Path(socket).is_socket():
+                    if process.poll() is not None:
+                        self.fail(f"Redis exited with {process.returncode}")
+                    await asyncio.sleep(0.01)
+                await memory.get_client().ping()
+
             try:
-                for _ in range(500):
-                    try:
-                        await memory.get_client().ping()
-                        break
-                    except RedisConnectionError:
-                        await asyncio.sleep(0.01)
-                else:
-                    self.fail("Redis did not start")
+                await asyncio.wait_for(wait_for_redis(), timeout=5)
                 await memory.add(
                     Msg("user", "old decision", "user"),
                     "compressed",

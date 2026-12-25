@@ -41,9 +41,9 @@ class RedisMemory(MemoryBase):
     Compressed summaries are stored in Redis with the session's namespace and
     sliding TTL. Reads with ``prepend_summary=True`` reload the summary, so
     rebuilt instances and other clients see the backend's current value.
-    The synchronous ``load_state_dict`` can stage a legacy summary for the
-    next summary-bearing read. It initializes a missing Redis summary without
-    replacing an existing value, which may be newer than the snapshot.
+    ``load_state_dict`` restores only the local snapshot. To migrate an old
+    summary to Redis, explicitly call ``update_compressed_summary`` before
+    the next summary read.
 
     """
 
@@ -132,7 +132,6 @@ class RedisMemory(MemoryBase):
         self.user_id = user_id
         self.key_prefix = key_prefix or ""
         self.key_ttl = key_ttl
-        self._pending_summary_restore: str | None = None
 
         self._client = redis.Redis(
             host=host,
@@ -222,48 +221,15 @@ class RedisMemory(MemoryBase):
         """
         pipe = self._client.pipeline()
         key = self._get_summary_key()
+        if self.key_ttl is not None and self.key_ttl <= 0:
+            summary = ""
         if summary:
-            await pipe.set(key, summary)
-            if self.key_ttl is not None:
-                # The session scan cannot see a newly queued summary key yet.
-                # EXPIRE also preserves zero/negative TTL behavior.
-                await pipe.expire(key, self.key_ttl)
+            await pipe.set(key, summary, ex=self.key_ttl)
         else:
             await pipe.delete(key)
         await self._refresh_session_ttl(pipe=pipe)
         await pipe.execute()
         self._compressed_summary = summary
-        self._pending_summary_restore = None
-
-    def load_state_dict(self, state_dict: dict, strict: bool = True) -> None:
-        """Restore state and stage a legacy summary if Redis has none.
-
-        Args:
-            state_dict (`dict`):
-                State previously exported by ``state_dict``.
-            strict (`bool`, defaults to True):
-                Whether missing registered state should raise an error.
-        """
-        super().load_state_dict(state_dict, strict=strict)
-        if "_compressed_summary" in state_dict:
-            self._pending_summary_restore = self._compressed_summary
-
-    async def _load_compressed_summary(self) -> None:
-        """Import missing legacy data, then read the current Redis summary."""
-        if self._pending_summary_restore is not None:
-            if self._pending_summary_restore:
-                pipe = self._client.pipeline()
-                key = self._get_summary_key()
-                # SET NX protects summaries written by other instances while
-                # this explicit legacy-state restoration is in progress.
-                await pipe.set(key, self._pending_summary_restore, nx=True)
-                if self.key_ttl is not None:
-                    await pipe.expire(key, self.key_ttl)
-                await self._refresh_session_ttl(pipe=pipe)
-                await pipe.execute()
-            self._pending_summary_restore = None
-        summary = await self._client.get(self._get_summary_key())
-        self._compressed_summary = self._decode_if_bytes(summary) or ""
 
     def _get_mark_key(self, mark: str) -> str:
         """Get the Redis key for a specific mark.
@@ -524,7 +490,8 @@ class RedisMemory(MemoryBase):
                     messages.append(Msg.from_dict(msg_dict))
 
         if prepend_summary:
-            await self._load_compressed_summary()
+            summary = await self._client.get(self._get_summary_key())
+            self._compressed_summary = self._decode_if_bytes(summary) or ""
 
         # Refresh TTLs, including the summary when present.
         await self._refresh_session_ttl()
@@ -751,7 +718,6 @@ class RedisMemory(MemoryBase):
 
         await pipe.execute()
         self._compressed_summary = ""
-        self._pending_summary_restore = None
 
     async def size(self) -> int:
         """Get the number of messages in the storage.
