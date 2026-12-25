@@ -451,6 +451,35 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             "Error: offset must be non-negative.",
         )
 
+    async def test_consecutive_globstars_do_not_duplicate(self) -> None:
+        """Consecutive ``**`` segments match each file once before paging."""
+        paths = [
+            os.path.join(self.temp_dir, "subdir", "test3.py"),
+            os.path.join(self.temp_dir, "test2.py"),
+            os.path.join(self.temp_dir, "test1.py"),
+        ]
+        for index, path in enumerate(reversed(paths), start=1):
+            os.utime(path, (index, index))
+
+        for pattern in (
+            "**/**/*.py",
+            os.path.join(self.temp_dir, "**", "**", "**", "*.py"),
+        ):
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=self.temp_dir,
+                )
+                self.assertEqual(chunk.content[0].text, "\n".join(paths))
+
+        chunk = await self.glob_tool(
+            pattern="**/**/*.py",
+            path=self.temp_dir,
+            head_limit=1,
+            offset=2,
+        )
+        self.assertEqual(chunk.content[0].text, paths[2])
+
     async def test_windows_style_separator_pattern(self) -> None:
         """Test glob patterns that use backslashes as path separators."""
         chunk = await self.glob_tool(
