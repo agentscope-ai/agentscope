@@ -625,6 +625,29 @@ class FileEmbeddingCacheAtomicTest(IsolatedAsyncioTestCase):
             self.assertEqual(await cache.retrieve("key"), [[3.0, 4.0]])
             self.assertEqual(os.listdir(directory), [original.name])
 
+    async def test_concurrent_publication_respects_overwrite(self) -> None:
+        """Another writer publishes the key during serialization."""
+        save = np.save
+        with tempfile.TemporaryDirectory() as directory:
+            cache = FileEmbeddingCache(directory)
+            entry = Path(directory, cache._get_filename("key"))
+
+            def publish_first(file: Any, vectors: Any) -> None:
+                """Publish a complete competing entry before store resumes."""
+                save(file, vectors)
+                save(entry, [[2.0]])
+
+            for overwrite in (False, True):
+                with self.subTest(overwrite=overwrite):
+                    entry.unlink(missing_ok=True)
+                    with patch("numpy.save", side_effect=publish_first):
+                        await cache.store([[1.0]], "key", overwrite=overwrite)
+                    self.assertEqual(
+                        await cache.retrieve("key"),
+                        [[1.0]] if overwrite else [[2.0]],
+                    )
+                    self.assertEqual(os.listdir(directory), [entry.name])
+
     async def test_no_overwrite_does_not_serialize(self) -> None:
         """Skip serialization for an existing key."""
         with tempfile.TemporaryDirectory() as directory:
