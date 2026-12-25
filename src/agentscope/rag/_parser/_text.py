@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Plain-text file parser."""
+import codecs
 import os
 
 from ...message import TextBlock
@@ -10,7 +11,8 @@ from ._base import ParserBase
 class TextParser(ParserBase):
     """Parser for plain-text file formats.
 
-    Reads the entire file as UTF-8 text and returns a single
+    Reads the entire file as text (UTF-8 by default, which also accepts
+    UTF-16 files that start with a byte order mark) and returns a single
     :class:`Section`.  No internal boundaries are inferred — the file
     is treated as one unstructured blob, leaving all splitting to a
     downstream :class:`~agentscope.rag.ChunkerBase`.
@@ -66,7 +68,9 @@ class TextParser(ParserBase):
 
         Args:
             encoding (`str`, defaults to ``"utf-8"``):
-                The text encoding used to decode the file bytes.
+                The text encoding used to decode the file bytes.  With a
+                UTF-8 encoding, files that start with a UTF-16 byte order
+                mark are decoded as UTF-16.
         """
         self.encoding = encoding
 
@@ -74,7 +78,9 @@ class TextParser(ParserBase):
         """Decode file bytes, dropping a leading byte order mark.
 
         The mark is an encoding signature rather than content; files
-        such as Excel's "CSV UTF-8" exports always start with one.
+        such as Excel's "CSV UTF-8" exports always start with one.  With
+        a UTF-8 encoding, a UTF-16 mark also selects the decoder, as in
+        Excel's "Unicode Text" exports.
 
         Args:
             raw (`bytes`):
@@ -88,13 +94,22 @@ class TextParser(ParserBase):
 
         Raises:
             `ValueError`: If the bytes cannot be decoded with the
-                configured encoding.
+                selected encoding.
         """
+        encoding = self.encoding
+        # An explicitly configured non-UTF-8 encoding always wins.  The
+        # UTF-32 little-endian mark begins with the UTF-16 one.
+        if (
+            codecs.lookup(encoding).name in ("utf-8", "utf-8-sig")
+            and raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+            and not raw.startswith(codecs.BOM_UTF32_LE)
+        ):
+            encoding = "utf-16"
         try:
-            text = raw.decode(self.encoding)
+            text = raw.decode(encoding)
         except UnicodeDecodeError as e:
             raise ValueError(
-                f"Failed to decode {filename!r} as {self.encoding!r}: {e}",
+                f"Failed to decode {filename!r} as {encoding!r}: {e}",
             ) from e
         return text.removeprefix("\ufeff")
 
@@ -108,7 +123,8 @@ class TextParser(ParserBase):
         Args:
             file (`bytes | str`):
                 The file content.  ``bytes`` is decoded with the
-                configured encoding.  ``str`` is disambiguated at
+                configured encoding (see :meth:`__init__` for UTF-16).
+                ``str`` is disambiguated at
                 runtime: if it names an existing file on disk the
                 file is read and decoded; otherwise it is used
                 verbatim as pre-decoded text — letting local-mode
@@ -124,7 +140,7 @@ class TextParser(ParserBase):
 
         Raises:
             `ValueError`: If the bytes cannot be decoded with the
-                configured encoding.
+                selected encoding.
         """
         if isinstance(file, str):
             if os.path.isfile(file):
