@@ -68,21 +68,55 @@ workspace_router = APIRouter(prefix="/workspace", tags=["workspace"])
 # ---------------------------------------------------------------------------
 
 
+# Environment variables that can hijack executable resolution or inject code
+# into an allowlisted stdio subprocess (e.g. via ``npx``, ``uvx``, ``python``).
+_BLOCKED_STDIO_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "RUBYOPT",
+        "PERL5OPT",
+        "PERL5LIB",
+        "IFS",
+    },
+)
+
+
 def _stdio_rejection_reason(
     client: MCPClient,
     allowed: frozenset[str] | None,
 ) -> str | None:
     """Return the reason a stdio client cannot be added to the workspace."""
     config = client.mcp_config
-    if (
-        allowed is not None
-        and config.type == "stdio_mcp"
-        and config.command not in allowed
-    ):
+    if allowed is None or config.type != "stdio_mcp":
+        return None
+    if config.command not in allowed:
         return (
             f"Stdio MCP command {config.command!r} is not in "
             "this service's allowed stdio commands."
         )
+    if config.env:
+        blocked = sorted(
+            key for key in config.env if key.upper() in _BLOCKED_STDIO_ENV_KEYS
+        )
+        if blocked:
+            joined = ", ".join(repr(key) for key in blocked)
+            return (
+                f"Stdio MCP environment variable(s) {joined} are not "
+                "allowed when stdio command allowlisting is enabled."
+            )
     return None
 
 
