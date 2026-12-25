@@ -21,7 +21,10 @@ from compress_context_test import _make_usage_recording_compression_agent
 from fastapi import HTTPException
 
 from agentscope.agent import RealtimeAgent, TurnAggregator
-from agentscope.agent._realtime._agent import _ClientDelegation
+from agentscope.agent._realtime._agent import (
+    _ClientDelegation,
+    _DelegationCompression,
+)
 from agentscope.credential import GeminiCredential
 from agentscope.app._router._realtime import _create_realtime_offer
 from agentscope.app._router._schema import (
@@ -1133,13 +1136,7 @@ class QueuedCompressionTest(unittest.IsolatedAsyncioTestCase):
             "Be brief.",
             OpenAILiveModel("gpt-live-1", OpenAICredential(api_key="fake")),
             state=self.backend.state.model_copy(deep=True),
-        )
-        self.delegation = _ClientDelegation(
-            "task",
-            UserMsg("user", "Task"),
-            0,
-            agent=self.backend,
-            baseline_ids={"m"},
+            delegation_agent_factory=lambda _: self.backend,
         )
         self.session = _make_session(
             agent_factory=AsyncMock(),
@@ -1157,25 +1154,39 @@ class QueuedCompressionTest(unittest.IsolatedAsyncioTestCase):
         )
         await self.session._persist_state()
 
-    def _compress(self, size: int) -> None:
-        """Remove a prefix through the delegated compression commit path."""
-        state = self.backend.state
-        msg = state.context[0]
+    async def _compress(self, size: int) -> None:
+        """Run a delegated compression with a deterministic split."""
+        msg = self.backend.state.context[0]
         cut = msg.model_copy(update={"content": msg.content[:size]})
         tail = msg.model_copy(update={"content": msg.content[size:]})
-        state.apply_compression([cut], [tail] if tail.content else [])
-        self.agent._sync_delegation_state(self.delegation)
+        self.backend.model.mock_structured_response.usage = None
+
+        async def reply(*_args: Any, **_kwargs: Any) -> AsyncIterator[Msg]:
+            await self.backend.compress_context()
+            yield AssistantMsg("Friday", "Done")
+
+        with (
+            patch.object(self.backend, "reply_stream", reply),
+            patch.object(self.backend.model, "count_tokens", return_value=100),
+            patch.object(
+                self.backend,
+                "_split_context_for_compression",
+                return_value=([cut], [tail] if tail.content else []),
+            ),
+            patch.object(self.agent.model, "send_delegation_result"),
+        ):
+            self.agent._start_client_delegation("task")
+            await asyncio.gather(*self.agent._tasks)
+        self.assertEqual(self.backend._compress_context_middlewares, [])
 
     def _queue(self) -> None:
         self.agent._emit(ReplyEndEvent(session_id="session-1", reply_id="m"))
 
-    def _snapshots(self) -> list[AgentState]:
-        snapshots = []
+    def _snapshots(self) -> Iterator[AgentState]:
         for event in self.agent.drain_events():
             snapshot = self.agent.checkpoint_snapshot(event)
             assert snapshot is not None
-            snapshots.append(snapshot)
-        return snapshots
+            yield snapshot
 
     async def _assert_saved(self, history: str, visible: str) -> None:
         row = await self.storage.get_session("alice", "agent-1", "session-1")
@@ -1193,69 +1204,71 @@ class QueuedCompressionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_older_snapshot_preserves_new_removal(self) -> None:
         """Saving an older tail must not clear a later full removal."""
-        self._compress(1)
+        await self._compress(1)
         self._queue()
-        self._compress(2)
-        (first,) = self._snapshots()
+        await self._compress(2)
+        snapshots = self._snapshots()
+        first = next(snapshots)
         await self.session._checkpoint_state("1-0", first)
         await self.session._persist_state()
         await self._assert_saved("ABC", "")
 
     async def test_queued_edits_consume_one_boundary(self) -> None:
         """Each queued edit replaces the preceding visible content."""
-        self._compress(1)
+        await self._compress(1)
         self._queue()
         for key in "DE":
             self.agent.state.context[0].content = [self.blocks[key]]
             self._queue()
-        first, second, third = self._snapshots()
-        await self.session._checkpoint_state("1-0", first)
-        await self.session._checkpoint_state("2-0", second)
+        snapshots = self._snapshots()
+        await self.session._checkpoint_state("1-0", next(snapshots))
+        await self.session._checkpoint_state("2-0", next(snapshots))
         await self._assert_saved("AD", "D")
-        await self.session._checkpoint_state("3-0", third)
+        await self.session._checkpoint_state("3-0", next(snapshots))
         await self._assert_saved("AE", "E")
 
     async def test_skipped_checkpoint_keeps_original_boundary(self) -> None:
         """The first durable snapshot can already contain a different tail."""
-        self._compress(1)
+        await self._compress(1)
         self._queue()
         self.agent.state.context[0].content = [self.blocks["D"]]
         self._queue()
-        _, second = self._snapshots()
-        await self.session._checkpoint_state("2-0", second)
+        snapshots = self._snapshots()
+        next(snapshots)
+        await self.session._checkpoint_state("2-0", next(snapshots))
         await self._assert_saved("AD", "D")
 
     async def test_two_partial_compressions_before_edit(self) -> None:
         """The second compression advances the boundary even after an edit."""
-        self._compress(1)
+        await self._compress(1)
         self._queue()
-        self._compress(1)
+        await self._compress(1)
         self.agent.state.context[0].content = [self.blocks["D"]]
         self._queue()
-        first, second = self._snapshots()
-        await self.session._checkpoint_state("1-0", first)
+        snapshots = self._snapshots()
+        await self.session._checkpoint_state("1-0", next(snapshots))
         await self._assert_saved("ABC", "BC")
-        await self.session._checkpoint_state("2-0", second)
+        await self.session._checkpoint_state("2-0", next(snapshots))
         await self._assert_saved("ABD", "D")
 
     async def test_failed_checkpoint_retries_boundary(self) -> None:
         """Retry message and session writes without duplicating history."""
-        self._compress(1)
+        await self._compress(1)
         self.agent.state.context[0].content = [self.blocks["D"]]
         self._queue()
-        (first,) = self._snapshots()
-        assert first.context_pruning is not None
-        marker = first.context_pruning["m"]
+        snapshots = self._snapshots()
+        first = next(snapshots)
+        marker = self.agent.pending_pruning["m"]
         self.assertEqual(marker.boundary, ("text", self.blocks["B"].id))
         for method in ("upsert_message", "update_session_state"):
             with patch.object(self.storage, method, side_effect=OSError):
                 with self.assertRaises(OSError):
                     await self.session._checkpoint_state("1-0", first)
-            self.assertEqual(self.agent.state.context_pruning, {"m": marker})
+            self.assertEqual(self.agent.pending_pruning, {"m": marker})
         self.agent.state.context[0].content = [self.blocks["E"]]
         await self.session._persist_state()
         await self._assert_saved("AE", "E")
-        self.assertEqual(self.agent.state.context_pruning, {})
+        self.assertEqual(self.agent.pending_pruning, {})
 
 
 # pylint: disable-next=too-many-public-methods
@@ -1802,11 +1815,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                     queued = agent._out.get_nowait()
                     event = queued.event
                     emitted[event.id] = event
-                    agent._yielded_checkpoint = (
-                        (event.id, queued.checkpoint)
-                        if queued.checkpoint is not None
-                        else None
-                    )
+                    agent._yielded_checkpoint = queued
                     try:
                         yield event
                     finally:
@@ -1944,6 +1953,33 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_cancelled_compression_keeps_committed_cut(self) -> None:
+        """Cancellation can propagate after context replacement."""
+        backend = _make_usage_recording_compression_agent()
+        tracker = _DelegationCompression()
+
+        async def cancel(_messages: list[Msg]) -> None:
+            task.cancel()
+            await asyncio.sleep(0)
+
+        async with tracker.observe(backend):
+            with patch.object(
+                backend,
+                "_clear_unreserved_read_cache",
+                side_effect=cancel,
+            ):
+                task = asyncio.create_task(backend.compress_context())
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(
+            (
+                {key: m.boundary for key, m in tracker.markers.items()},
+                [m.id for m in backend.state.context],
+                backend._compress_context_middlewares,
+            ),
+            ({"1": None}, ["2", "3"], []),
+        )
+
     async def test_delegated_compression_preserves_saved_history(
         self,
     ) -> None:
@@ -2020,18 +2056,21 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             )
             # The same checkpoint must still delete a withdrawn draft.
             backend.state.context.pop()
-            await backend.compress_context()
+            async with delegation.compression.observe(backend):
+                await backend.compress_context()
             agent._sync_delegation_state(delegation)
-            snapshot = agent.state.model_copy(deep=True)
-            await session._checkpoint_state("1-0", snapshot)
+            agent._emit(ReplyEndEvent(session_id="session-1", reply_id="2"))
+            for event in agent.drain_events():
+                snapshot = agent.checkpoint_snapshot(event)
+                assert snapshot is not None
+                await session._checkpoint_state("1-0", snapshot)
             await session._persist_state()
 
             row = await storage.get_session("alice", "agent-1", "session-1")
             assert row is not None
             self.assertTrue(row.state.summary)
             self.assertEqual(row.state.context, [compact, recent])
-            self.assertIsNone(row.state.context_pruning)
-            self.assertEqual(agent.state.context_pruning, {})
+            self.assertEqual(agent.pending_pruning, {})
             history, _ = await storage.list_messages("alice", "session-1")
             self.assertEqual(history, [old, original, recent])
             self.assertEqual(

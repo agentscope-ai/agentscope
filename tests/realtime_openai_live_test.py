@@ -2311,7 +2311,7 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 ],
             ),
         )
-        parent.state.track_context_pruning()
+        parent.pending_pruning = {}
         model = MockModel(context_size=100)
         model.set_structured_response(
             StructuredResponse(
@@ -2367,7 +2367,8 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 end_ms=10,
             ),
         )
-        await backend.compress_context()
+        async with delegation.compression.observe(backend):
+            await backend.compress_context()
         # Only the text tail survives, so the parent loses the entire
         # tool-only projection of this message.
         self.assertEqual(backend.state.context, [tool_reply, recent])
@@ -2384,11 +2385,11 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
         parent._sync_delegation_state(delegation)
         # Repeated checkpoints must not reintroduce compacted tool messages.
         parent._sync_delegation_state(delegation)
-        assert parent.state.context_pruning is not None
+        assert parent.pending_pruning is not None
         self.assertEqual(
             {
                 key: marker.boundary
-                for key, marker in parent.state.context_pruning.items()
+                for key, marker in parent.pending_pruning.items()
             },
             {"old1": None, "old2": None, "tool_reply": None},
         )

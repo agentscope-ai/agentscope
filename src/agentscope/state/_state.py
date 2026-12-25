@@ -3,13 +3,7 @@
 from enum import Enum
 from typing import Any, Type
 
-from pydantic import (
-    BaseModel,
-    Field,
-    PrivateAttr,
-    field_serializer,
-    model_validator,
-)
+from pydantic import BaseModel, Field, field_serializer, model_validator
 
 import aiofiles.os
 
@@ -194,15 +188,6 @@ class ToolContext(BaseModel):
         ]
 
 
-class _PruningMarker(BaseModel):
-    """One compression boundary captured before later edits to the tail."""
-
-    model_config = {"frozen": True}
-
-    generation: str
-    boundary: tuple[str, str] | None
-
-
 class TaskContext(BaseModel):
     """The task context."""
 
@@ -325,40 +310,6 @@ class AgentState(BaseModel):
     middle_context: dict[str, Any] = Field(default_factory=dict)
     """The context that allow the middlewares to store/get data across
     different replies."""
-
-    _context_pruning: dict[str, _PruningMarker] | None = PrivateAttr(
-        default=None,
-    )
-
-    def track_context_pruning(self) -> None:
-        """Track messages affected by compression until the next checkpoint."""
-        self._context_pruning = {}
-
-    def apply_compression(
-        self,
-        compressed: list[Msg],
-        retained: list[Msg],
-    ) -> None:
-        """Replace the active context and track even partially removed IDs."""
-        if self._context_pruning is not None:
-            # One ID per compression, independent of the delegation backend.
-            generation = _generate_id()
-            boundaries = {
-                msg.id: (msg.content[0].type, msg.content[0].id)
-                for msg in retained
-                if msg.content
-            }
-            for msg in compressed:
-                self._context_pruning[msg.id] = _PruningMarker(
-                    generation=generation,
-                    boundary=boundaries.get(msg.id),
-                )
-        self.context = retained
-
-    @property
-    def context_pruning(self) -> dict[str, _PruningMarker] | None:
-        """Pending markers copied into checkpoints but never serialized."""
-        return self._context_pruning
 
     def get_reply_message(self, name: str | None = None) -> Msg | None:
         """Find this agent's current reply, even after later messages.

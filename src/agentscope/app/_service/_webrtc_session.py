@@ -116,7 +116,7 @@ class WebRTCSession:
     @agent.setter
     def agent(self, agent: RealtimeAgent | None) -> None:
         if agent is not None:
-            agent.state.track_context_pruning()
+            agent.pending_pruning = {}
             # A restored checkpoint has no in-memory compression markers.
             if agent.state.summary:
                 self._prefix_generations = {
@@ -438,7 +438,12 @@ class WebRTCSession:
         state = state or self.agent.state
         # Checkpoints are written in cursor order. Queued snapshots can
         # share a compression ID even when their visible tails differ.
-        pruning = (state.context_pruning or {}).copy()
+        pending = self.agent.pending_pruning
+        pruning = (
+            (pending or {}).copy()
+            if state is self.agent.state
+            else self.agent.checkpoint_pruning(state)
+        )
         fresh = {
             key: marker
             for key, marker in pruning.items()
@@ -497,7 +502,6 @@ class WebRTCSession:
                 )
             self._persisted_messages.pop(message_id, None)
             self._prefix_generations.pop(message_id, None)
-        pending = self.agent.state.context_pruning
         if pending:
             for key, marker in pruning.items():
                 if pending.get(key) == marker:
