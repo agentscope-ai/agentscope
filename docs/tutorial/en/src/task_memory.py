@@ -412,6 +412,53 @@ asyncio.run(redis_memory_example())
 #         await client.aclose()
 #
 #
+# Migrating a saved RedisMemory summary
+# -----------------------------------------
+#
+# If you saved a compressed conversation with ``JSONSession`` or
+# ``RedisSession`` before ``RedisMemory`` stored summaries in Redis, the
+# summary may exist only in the snapshot. The first ``get_memory()`` with
+# ``prepend_summary=True`` (the default) replaces the local summary with
+# the Redis value or an empty string. The agent still skips messages
+# marked as compressed, so it can lose that part of the conversation.
+#
+# Run this once for each affected session before resuming the agent or
+# saving a new snapshot. Pause all writers until migration finishes.
+# Skip sessions that expired, were cleared, or had their summary removed
+# intentionally. A missing Redis key alone cannot distinguish these cases.
+#
+# Use the original session store and a fresh agent connected to the same
+# Redis database, key prefix, user and session. Match the IDs and the
+# keyword ``agent`` to the original ``save_session_state()`` call. If you
+# omitted ``user_id`` when saving, omit it when loading too.
+# Capture the snapshot summary before reading Redis. The example skips
+# empty histories and preserves any summary already in Redis.
+#
+# .. code-block:: python
+#
+#     import asyncio
+#
+#
+#     async def migrate_summary(session, agent):
+#         await session.load_session_state(
+#             session_id="session_1",
+#             user_id="user_1",
+#             agent=agent,
+#             allow_not_exist=False,
+#         )
+#         memory = agent.memory
+#         saved = memory.state_dict()["_compressed_summary"]
+#         if not saved:
+#             return
+#
+#         messages = await memory.get_memory()
+#         if messages and not memory.state_dict()["_compressed_summary"]:
+#             await memory.update_compressed_summary(saved)
+#
+#
+#     asyncio.run(migrate_summary(session, agent))
+#
+#
 # Tablestore Memory
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # AgentScope also provides a memory implementation based on
