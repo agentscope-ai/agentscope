@@ -78,7 +78,7 @@ from ...permission import (
     PermissionDecision,
     PermissionReviewer,
 )
-from ...state import AgentState
+from ...state import AgentState, TaskContext, ToolContext
 from ...permission._engine import ApprovalRecheck
 from ...permission._evidence import retain_authorization_evidence
 from ...tool import (
@@ -159,6 +159,8 @@ class _ClientDelegation:
     generation: int
     agent: "Agent | None" = None
     prompt_id: str = ""
+    last_tasks: TaskContext | None = None
+    last_tools: ToolContext | None = None
     baseline_ids: set[str] = field(default_factory=set)
     synced_ids: set[str] = field(default_factory=set)
     buffered_events: list[AgentEvent] = field(default_factory=list)
@@ -1660,6 +1662,12 @@ class RealtimeAgent:
             self._activate_next_client_delegation()
             return
         try:
+            delegation.last_tasks = self.state.tasks_context.model_copy(
+                deep=True,
+            )
+            delegation.last_tools = self.state.tool_context.model_copy(
+                deep=True,
+            )
             agent = self._delegation_agent_factory(
                 self._copy_delegation_state(),
             )
@@ -2272,10 +2280,22 @@ class RealtimeAgent:
         self.state.reply_context = backend_state.reply_context.model_copy(
             deep=True,
         )
-        self.state.tool_context = backend_state.tool_context.model_copy(
+        # A Live tool can run while the backend awaits a result. Only
+        # replace a context still matching the last backend snapshot.
+        # Tasks use sequential IDs, so merging two divergent lists by ID
+        # could silently turn one task into another.
+        if self.state.tool_context == delegation.last_tools:
+            self.state.tool_context = backend_state.tool_context.model_copy(
+                deep=True,
+            )
+        if self.state.tasks_context == delegation.last_tasks:
+            self.state.tasks_context = backend_state.tasks_context.model_copy(
+                deep=True,
+            )
+        delegation.last_tools = backend_state.tool_context.model_copy(
             deep=True,
         )
-        self.state.tasks_context = backend_state.tasks_context.model_copy(
+        delegation.last_tasks = backend_state.tasks_context.model_copy(
             deep=True,
         )
         self.state.middle_context = deepcopy(backend_state.middle_context)
