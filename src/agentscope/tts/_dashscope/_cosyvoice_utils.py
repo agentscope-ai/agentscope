@@ -135,8 +135,14 @@ def _make_cosyvoice_callback_class() -> type["ResultCallback"]:
 
                 if self.chunk_event.is_set():
                     self.chunk_event.clear()
-                else:
-                    await asyncio.to_thread(self.chunk_event.wait, 30)
+                elif not await asyncio.to_thread(self.chunk_event.wait, 30):
+                    # A callback can race the timeout while the event loop
+                    # resumes. Recheck both signals before reporting a stall.
+                    if self.finish_event.is_set() or self.chunk_event.is_set():
+                        continue
+                    raise RuntimeError(
+                        "CosyVoice stream timed out after 30s of inactivity",
+                    )
 
                 if self.finish_event.is_set():
                     continue

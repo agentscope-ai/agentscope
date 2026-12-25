@@ -34,6 +34,7 @@ class SessionClosedEvent(ModelEvent):
     session_id: str
     reason: str = ""
     usage_seconds: float | None = None
+    terminal: bool = False
 
 
 class SessionUsageEvent(ModelEvent):
@@ -118,12 +119,22 @@ class TimelineAudioDeltaEvent(ModelEvent):
 
 
 class DelegationCreatedEvent(ModelEvent):
-    """GPT-Live started an independent backend task."""
+    """A Live session requested an independent backend task."""
 
     delegation_id: str
     target: Literal["responses", "client"]
     response_id: str | None = None
     offset_ms: int = 0
+    summary: str = ""
+    context: str = ""
+    context_complete: bool = False
+    """A complete snapshot with user text can replace local captions."""
+
+
+class DelegationCancelledEvent(ModelEvent):
+    """The original task is no longer valid for execution."""
+
+    delegation_id: str
 
 
 class DelegatedResponseEvent(ModelEvent):
@@ -155,3 +166,5 @@ class ModelErrorEvent(ModelEvent):
 
     code: str = ""
     message: str = ""
+    response: ResponseDoneEvent | None = None
+    """The terminal response when the error is scoped to one reply."""

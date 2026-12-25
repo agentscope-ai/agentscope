@@ -37,7 +37,7 @@ jobs:
           cache-dependency-path: examples/web_ui/pnpm-lock.yaml
 
       - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
       - name: Check formatting
         run: pnpm format:check

@@ -15,9 +15,13 @@ Covers:
   * ``DashScopeCosyVoiceTTSModel`` realtime connect / close / push /
     synthesize lifecycle over a mocked SpeechSynthesizer.
 """
+import asyncio
 import base64
 import io
+import json
+import threading
 import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -26,6 +30,7 @@ from unittest.mock import call as mock_call
 import dashscope
 import httpx
 from dashscope.audio.tts_v2 import AudioFormat
+from websocket import WebSocketConnectionClosedException
 
 from utils import AnyString, AnyValue
 
@@ -409,6 +414,92 @@ class TestDashScopeTTSModel(IsolatedAsyncioTestCase):
 
     # -- non-streaming --
 
+    # pylint: disable=missing-function-docstring
+    async def test_sdk_io_keeps_event_loop_responsive(self) -> None:
+        self.patcher.stop()
+        loop = asyncio.get_running_loop()
+        acknowledgements: list[bool] = []
+        requests: list[dict] = []
+        pcm = b"\x01\x00" * 512
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                requests.append(
+                    json.loads(
+                        self.rfile.read(int(self.headers["Content-Length"])),
+                    ),
+                )
+                acknowledged = threading.Event()
+                loop.call_soon_threadsafe(acknowledged.set)
+                acknowledgements.append(acknowledged.wait(5))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for _ in range(2):
+                    acknowledged = threading.Event()
+                    loop.call_soon_threadsafe(acknowledged.set)
+                    acknowledgements.append(acknowledged.wait(5))
+                    payload = {
+                        "request_id": "loopback-test",
+                        "output": {
+                            "audio": {
+                                "data": base64.b64encode(pcm).decode("ascii"),
+                            },
+                        },
+                        "usage": {"input_tokens": 1, "output_tokens": 2},
+                    }
+                    self.wfile.write(
+                        ("data: " + json.dumps(payload) + "\n\n").encode(),
+                    )
+                    self.wfile.flush()
+
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                acknowledgements.clear()
+                requests.clear()
+                server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    model = self._make_model(stream=stream)
+                    result = await model.synthesize(
+                        "Hello",
+                        base_address=(
+                            f"http://127.0.0.1:{server.server_port}/api/v1"
+                        ),
+                    )
+                    responses = (
+                        [chunk async for chunk in result]
+                        if stream
+                        else [result]
+                    )
+                    audio = b"".join(
+                        base64.b64decode(chunk.content.source.data)
+                        for chunk in responses
+                    )
+                    with wave.open(io.BytesIO(audio), "rb") as wav:
+                        self.assertEqual(
+                            wav.readframes(wav.getnframes()),
+                            pcm * 2,
+                        )
+                        self.assertEqual(wav.getframerate(), _TTS_SAMPLE_RATE)
+                        self.assertEqual(wav.getnchannels(), _TTS_CHANNELS)
+                        self.assertEqual(wav.getsampwidth(), _TTS_SAMPLE_WIDTH)
+                    self.assertEqual(
+                        [chunk.is_last for chunk in responses],
+                        [False, True] if stream else [True],
+                    )
+                    self.assertEqual(requests[0]["input"]["text"], "Hello")
+                    self.assertEqual(requests[0]["input"]["voice"], "Cherry")
+                    self.assertEqual(acknowledgements, [True, True, True])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
+
+    # pylint: enable=missing-function-docstring
+
     async def test_api_errors_are_not_successful_audio(self) -> None:
         """Provider errors must propagate, including after partial audio."""
         from dashscope.api_entities.dashscope_response import (
@@ -777,6 +868,53 @@ class TestDashScopeCosyVoiceTTSModel(IsolatedAsyncioTestCase):
         self.assertIsNotNone(synth.init_kwargs["callback"])
         synth.call.assert_called_once_with(text="Hello")
 
+    async def test_stalled_stream_times_out(self) -> None:
+        """A missing terminal callback must not cause repeated waits."""
+        self.mock_synthesizer_class.side_effect = None
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                model = self._make_model(stream=True)
+                stream = await model.synthesize("Hello")
+                cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+                if partial:
+                    cb.on_data(b"PCM")
+                    self.assertFalse((await anext(stream)).is_last)
+
+                with patch.object(
+                    cb.chunk_event,
+                    "wait",
+                    side_effect=[False, AssertionError("repeated wait")],
+                ) as wait:
+                    with self.assertRaisesRegex(RuntimeError, "timed out"):
+                        await anext(stream)
+                    wait.assert_called_once_with(30)
+
+    async def test_callback_arriving_at_stream_timeout(self) -> None:
+        """Honor completion or an error delivered as the wait expires."""
+        self.mock_synthesizer_class.side_effect = None
+        model = self._make_model(stream=True)
+        stream = await model.synthesize("Hello")
+        cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+
+        def finish(_timeout: int) -> bool:
+            cb.on_complete()
+            return False
+
+        with patch.object(cb.chunk_event, "wait", side_effect=finish):
+            self.assertTrue((await anext(stream)).is_last)
+        await stream.aclose()
+
+        stream = await model.synthesize("Next")
+        cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+
+        def fail(_timeout: int) -> bool:
+            cb.on_error("provider failure")
+            return False
+
+        with patch.object(cb.chunk_event, "wait", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "provider failure"):
+                await anext(stream)
+
     async def test_model_cards_and_credential_wiring(self) -> None:
         """Cards stay isolated by adapter and route through the credential."""
         cosyvoice_cards = DashScopeCosyVoiceTTSModel.list_models()
@@ -856,7 +994,7 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
             "credential": DashScopeCredential(api_key="test"),
             "model": "qwen3-tts-flash-realtime",
             "stream": True,
-            "max_retries": 1,
+            "max_retries": 0,
             "retry_delay": 0.0,
         }
         defaults.update(kwargs)
@@ -1041,11 +1179,22 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
                 )
                 self.mock_client.commit.assert_called_once()
 
+    async def test_synthesize_with_zero_retries_attempts_once(self) -> None:
+        """Disabling retries still sends the first synthesis request."""
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(max_retries=0, stream=False) as model:
+                self._mock_synthesize_callback(model)
+                await model.synthesize(text="Hello")
+
+                self.mock_client.append_text.assert_called_once_with("Hello")
+                self.mock_client.commit.assert_called_once()
+                self.mock_client.finish.assert_called_once()
+
     async def test_synthesize_no_audio_raises_after_retries(self) -> None:
         """RuntimeError after max_retries with no audio received."""
         with patch.dict("sys.modules", self.mock_modules):
             async with self._make_model(
-                max_retries=1,
+                max_retries=0,
                 retry_delay=0.0,
             ) as model:
                 model._callback.finish_event = Mock()
@@ -1054,6 +1203,165 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
 
                 with self.assertRaises(RuntimeError):
                     await model.synthesize(text="Hello")
+
+    # -- several utterances inside one ``async with`` --
+
+    def _use_session_bound_clients(
+        self,
+        closed_error: type[Exception],
+    ) -> list[Mock]:
+        """Make ``QwenTtsRealtime(...)`` return a new client on every call,
+        each standing for one provider session: ``finish()`` ends the session
+        and its connection, and sending afterwards fails.
+
+        Args:
+            closed_error (`type[Exception]`):
+                What sending on a closed connection raises.
+
+        Returns:
+            `list[Mock]`:
+                The list the created clients are collected in. Setting
+                ``closed`` on a client drops its connection early.
+        """
+        clients: list[Mock] = []
+
+        def make_client(callback: Any, **_: Any) -> Mock:
+            client = self._create_mock_tts_client()
+            client.closed = False
+
+            def send() -> None:
+                if client.closed:
+                    raise closed_error("the connection has been closed")
+
+            def emit_audio() -> None:
+                callback.on_event(
+                    {"type": "response.audio.delta", "delta": b"\x00\x00"},
+                )
+
+            def connect() -> None:
+                callback.on_event({"type": "session.created"})
+
+            def append_text(_text: str) -> None:
+                send()
+                emit_audio()
+
+            def finish() -> None:
+                send()
+                emit_audio()
+                callback.on_event({"type": "session.finished"})
+                client.closed = True
+
+            client.connect.side_effect = connect
+            client.append_text.side_effect = append_text
+            client.commit.side_effect = send
+            client.finish.side_effect = finish
+            clients.append(client)
+            return client
+
+        self.mock_modules[
+            "dashscope.audio.qwen_tts_realtime"
+        ].QwenTtsRealtime.side_effect = make_client
+        return clients
+
+    async def test_each_utterance_gets_its_own_session(self) -> None:
+        """A reply with several text blocks is several utterances inside one
+        ``async with``. ``session.finish`` ends the provider session, so
+        every utterance after the first one needs a new session."""
+        # What sending on a closed connection raises: ``ConnectionError``
+        # since dashscope 1.26.1, the websocket-client exception before.
+        for closed_error in (
+            ConnectionError,
+            WebSocketConnectionClosedException,
+        ):
+            with self.subTest(closed_error=closed_error.__name__):
+                clients = self._use_session_bound_clients(closed_error)
+
+                with patch.dict("sys.modules", self.mock_modules):
+                    async with self._make_model(stream=False) as model:
+                        for first, second in (
+                            ("First", " block"),
+                            ("Second", " block"),
+                        ):
+                            await model.push(first)
+                            await model.push(second)
+                            res = await model.synthesize()
+                            self.assertIsNotNone(res.content)
+
+                        # An utterance may also arrive without any push.
+                        res = await model.synthesize("Third block")
+                        self.assertIsNotNone(res.content)
+
+                self.assertEqual(
+                    [c.append_text.call_args_list for c in clients],
+                    [
+                        [mock_call("First"), mock_call(" block")],
+                        [mock_call("Second"), mock_call(" block")],
+                        [mock_call("Third block")],
+                    ],
+                )
+
+    async def test_pending_stream_survives_next_utterance(self) -> None:
+        """With ``stream=True`` the audio of an utterance may still be
+        unread when the next one starts. Opening the new session must not
+        lose it."""
+        clients = self._use_session_bound_clients(ConnectionError)
+
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(stream=True) as model:
+                first = await model.synthesize("First block")
+                await model.push("Second block")
+                second = await model.synthesize()
+
+                for gen in (first, second):
+                    chunks = [chunk async for chunk in gen]
+                    self.assertEqual(
+                        [chunk.is_last for chunk in chunks],
+                        [True],
+                    )
+                    self.assertIsNotNone(chunks[0].content)
+
+        self.assertEqual(len(clients), 2)
+
+    async def test_utterance_after_failed_synthesize(self) -> None:
+        """An utterance whose synthesis failed must not leave its dead
+        session to the next one."""
+        clients = self._use_session_bound_clients(ConnectionError)
+
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(stream=False) as model:
+                await model.push("First block")
+                clients[0].closed = True
+                with self.assertRaises(ConnectionError):
+                    await model.synthesize()
+
+                await model.push("Second block")
+                res = await model.synthesize()
+                self.assertIsNotNone(res.content)
+
+        self.assertEqual(
+            clients[1].append_text.call_args_list,
+            [mock_call("Second block")],
+        )
+
+    async def test_synthesize_retries_after_connection_error(self) -> None:
+        """A connection dropped in the middle of an utterance, which current
+        SDK versions report as ``ConnectionError``, is retried with the whole
+        text on a new session."""
+        clients = self._use_session_bound_clients(ConnectionError)
+
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(stream=False, max_retries=1) as model:
+                await model.push("Hello")
+                clients[0].closed = True
+                await model.push(" world")
+
+                res = await model.synthesize()
+                self.assertIsNotNone(res.content)
+
+        self.assertEqual(
+            clients[1].append_text.call_args_list,
+            [mock_call("Hello world")],
+        )
 
     # -- callback --
 
@@ -1247,7 +1555,7 @@ class TestDashScopeCosyVoiceRealtimeMode(
                 realtime=True,
             ),
             "stream": True,
-            "max_retries": 1,
+            "max_retries": 0,
             "retry_delay": 0.0,
         }
         defaults.update(kwargs)
@@ -1311,7 +1619,7 @@ class TestDashScopeCosyVoiceRealtimeMode(
         with patch.dict("sys.modules", self.mock_modules):
             async with self._make_model(
                 cold_start_length=3,
-                max_retries=2,
+                max_retries=1,
                 stream=False,
             ) as model:
                 model._callback.get_audio_response = Mock(
@@ -1595,11 +1903,23 @@ class TestDashScopeCosyVoiceRealtimeMode(
                 self.assertTrue(chunks[0].is_last)
                 self.mock_synthesizer.streaming_complete.assert_not_called()
 
+    async def test_synthesize_with_zero_retries_attempts_once(self) -> None:
+        """Disabling retries still sends the first synthesis request."""
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(max_retries=0, stream=False) as model:
+                self._mock_synthesize_callback(model)
+                await model.synthesize(text="Hello")
+
+                self.mock_synthesizer.streaming_call.assert_called_once_with(
+                    "Hello",
+                )
+                self.mock_synthesizer.streaming_complete.assert_called_once()
+
     async def test_synthesize_no_audio_raises_after_retries(self) -> None:
         """RuntimeError after max_retries with no audio received."""
         with patch.dict("sys.modules", self.mock_modules):
             async with self._make_model(
-                max_retries=1,
+                max_retries=0,
                 retry_delay=0.0,
             ) as model:
                 model._callback.finish_event = Mock()
@@ -1613,7 +1933,7 @@ class TestDashScopeCosyVoiceRealtimeMode(
         """RuntimeError when finish_event.wait times out."""
         with patch.dict("sys.modules", self.mock_modules):
             async with self._make_model(
-                max_retries=1,
+                max_retries=0,
                 retry_delay=0.0,
             ) as model:
                 model._callback.finish_event = Mock()
@@ -1623,6 +1943,69 @@ class TestDashScopeCosyVoiceRealtimeMode(
                     await model.synthesize(text="Hello")
 
                 self.assertIn("timed out", str(ctx.exception))
+
+    # -- several utterances inside one ``async with`` --
+
+    async def test_each_utterance_gets_its_own_synthesizer(self) -> None:
+        """A reply with several text blocks is several utterances inside one
+        ``async with``. The SDK synthesizer cannot be started again once
+        ``streaming_complete()`` has run, so every utterance after the first
+        one needs a new synthesizer."""
+        synthesizers: list[Mock] = []
+
+        def make_synthesizer(callback: Any, **_: Any) -> Mock:
+            synth = self._create_mock_synthesizer()
+            synth.completed = False
+
+            def check_usable() -> None:
+                if synth.completed:
+                    # The SDK raises its own ``InvalidTask`` here.
+                    raise ValueError(
+                        "speech synthesizer has not been started.",
+                    )
+
+            def streaming_call(_text: str) -> None:
+                check_usable()
+                callback.on_data(b"\x00\x00")
+
+            def streaming_complete() -> None:
+                check_usable()
+                synth.completed = True
+                callback.on_data(b"\x00\x00")
+                callback.on_complete()
+
+            synth.streaming_call.side_effect = streaming_call
+            synth.streaming_complete.side_effect = streaming_complete
+            synthesizers.append(synth)
+            return synth
+
+        self.mock_modules[
+            "dashscope.audio.tts_v2"
+        ].SpeechSynthesizer.side_effect = make_synthesizer
+
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(stream=False) as model:
+                for first, second in (
+                    ("First", " block"),
+                    ("Second", " block"),
+                ):
+                    await model.push(first)
+                    await model.push(second)
+                    res = await model.synthesize()
+                    self.assertIsNotNone(res.content)
+
+                # An utterance may also arrive without any push.
+                res = await model.synthesize("Third block")
+                self.assertIsNotNone(res.content)
+
+        self.assertEqual(
+            [s.streaming_call.call_args_list for s in synthesizers],
+            [
+                [mock_call("First"), mock_call(" block")],
+                [mock_call("Second"), mock_call(" block")],
+                [mock_call("Third block")],
+            ],
+        )
 
     # -- callback --
 

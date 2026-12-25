@@ -2,6 +2,7 @@
 """Realtime voice model discovery and WebRTC negotiation endpoints."""
 
 import asyncio
+from contextlib import AsyncExitStack
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -186,7 +187,7 @@ async def _create_realtime_offer(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 "Complete the pending Chat confirmation or "
-                "external execution before starting GPT Live."
+                "external execution before starting Live."
             ),
         )
     if (
@@ -195,7 +196,7 @@ async def _create_realtime_offer(
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Configure a chat model before starting GPT Live.",
+            detail="Configure a chat model before starting Live.",
         )
 
     lock_key = MessageBusKeys.session_lock(session_id)
@@ -268,12 +269,15 @@ async def _create_realtime_offer(
         if local_description is None:
             raise RuntimeError("WebRTC negotiation produced no answer.")
 
+        workspace_lease = AsyncExitStack()
+
         async def _create_agent() -> RealtimeAgent:
             return await realtime_service.create_agent(
                 user_id=user_id,
                 agent_id=body.agent_id,
                 session_id=session_id,
                 model=model,
+                workspace_lease=workspace_lease,
             )
 
         def _remove_closed(closed: WebRTCSession) -> None:
@@ -284,6 +288,7 @@ async def _create_realtime_offer(
             peer_connection=peer_connection,
             transport=transport,
             agent_factory=_create_agent,
+            workspace_lease=workspace_lease,
             storage=storage,
             message_bus=message_bus,
             user_id=user_id,

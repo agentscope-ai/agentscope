@@ -3,12 +3,18 @@
 retry / accumulation / interrupt wrapper around ``_call_api``."""
 import asyncio
 import base64
+import json
 import struct
 from typing import Any, AsyncGenerator
+from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
+from pydantic import ValidationError
 from utils import AnyString, MockModel
 
+from agentscope.asr import ASRModelBase
+from agentscope.classifier import ClassifierModelBase
 from agentscope.message import (
     Base64Source,
     DataBlock,
@@ -19,6 +25,7 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.model import (
+    ChatModelBase,
     ChatResponse,
     ChatUsage,
     FinishedReason,
@@ -29,7 +36,30 @@ from agentscope.exception import (
     ContentBlockedPhase,
     StructuredOutputError,
 )
+from agentscope.realtime import RealtimeModelBase
 from agentscope.tool import ToolChoice
+from agentscope.tts import TTSModelBase
+
+
+class ModelParametersTest(TestCase):
+    """Check the parameter policy shared by model adapters."""
+
+    def test_unknown_parameter_rejected(self) -> None:
+        """Report the misspelled field when constructing parameters."""
+        for cls in (
+            ChatModelBase,
+            RealtimeModelBase,
+            ASRModelBase,
+            TTSModelBase,
+            ClassifierModelBase,
+        ):
+            with self.subTest(model=cls.__name__):
+                with self.assertRaises(ValidationError) as raised:
+                    cls.Parameters(temprature=0.5)
+                self.assertEqual(
+                    [(e["loc"], e["type"]) for e in raised.exception.errors()],
+                    [(("temprature",), "extra_forbidden")],
+                )
 
 
 class _BadRequestError(Exception):
@@ -117,7 +147,76 @@ def _expected(
         "usage": usage,
         "finished_reason": finished_reason,
         "metadata": {},
+        "model_name": "mock-model",
+        "provider": None,
+        "response_model": None,
     }
+
+
+class ModelIdentityTest(IsolatedAsyncioTestCase):
+    """Attribute responses without leaking state between requests."""
+
+    async def test_unknown_adapter_uses_configured_name(self) -> None:
+        """Do not assume arbitrary SDK options override the model."""
+        model = MockModel(mock_chat_responses=[ChatResponse([], True)])
+        result = await model([], model="ignored", extra_body={"model": "x"})
+        self.assertEqual(result.model_name, "mock-model")
+
+    async def test_cached_tool_arguments(self) -> None:
+        """Repair a tool call without modifying the adapter's snapshot."""
+        raw = '{"city":"Beijing"'
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                cached = ChatResponse(
+                    [ToolCallBlock(id="t", name="lookup", input=raw)],
+                    True,
+                )
+                model = MockModel()
+                model.set_responses([[cached] if stream else cached])
+                result = await model([])
+                if stream:
+                    result = [chunk async for chunk in result][-1]
+                self.assertEqual(
+                    (
+                        cached.content[0].input,
+                        json.loads(result.content[0].input),
+                    ),
+                    (raw, {"city": "Beijing"}),
+                )
+
+    async def test_shared_response(self) -> None:
+        """Keep model names local to each call for a cached response."""
+        shared = ChatResponse([], True)
+        model = MockModel(mock_chat_responses=[shared])
+        other = MockModel(model="other", mock_chat_responses=[shared])
+        first = await model([])
+        second = await other([])
+        self.assertEqual(
+            (first.model_name, second.model_name, shared.model_name),
+            ("mock-model", "other", None),
+        )
+
+    async def test_stream_identity(self) -> None:
+        """Honor adapter overrides for explicit and accumulated finals."""
+        model = MockModel()
+        for tail in ([], [ChatResponse([], True)]):
+            carrier = ChatResponse(
+                [],
+                False,
+                model_name="alias",
+                provider="custom",
+                response_model="revision",
+            )
+            delta = ChatResponse([TextBlock(text="ok")], False)
+            model.set_responses([[carrier, delta, *tail]])
+            stream = await model([])
+            self.assertEqual(
+                [
+                    (c.model_name, c.provider, c.response_model)
+                    async for c in stream
+                ],
+                [("alias", "custom", "revision")] * 2,
+            )
 
 
 class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
@@ -125,8 +224,8 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
 
     Covers the four scenarios that ``__call__`` must handle:
 
-    1. Non-stream success — the underlying ``ChatResponse`` is returned
-       verbatim.
+    1. Non-stream success — the response retains its original content
+       and receives the identity of the model that produced it.
     2. Non-stream ``CancelledError`` raised from inside ``_call_api`` —
        converted to a ``ChatResponse`` with
        ``finished_reason=INTERRUPTED``.
@@ -148,8 +247,7 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
     # 1) non-stream success
     # ------------------------------------------------------------------
     async def test_non_stream_success(self) -> None:
-        """Non-stream ``_call_api`` returns a ``ChatResponse``; the base
-        class must return it unchanged."""
+        """Preserve the model content while attaching the request name."""
         response = ChatResponse(
             content=[TextBlock(text="hello", id="t1")],
             is_last=True,
@@ -168,6 +266,37 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 is_last=True,
             ),
         )
+
+    async def test_non_stream_tool_input_repair(self) -> None:
+        """Repair partial objects and preserve unrecoverable input."""
+        for raw, expected in (
+            ('{"city":"Beijing"', {"city": "Beijing"}),
+            ("not json", "not json"),
+        ):
+            with self.subTest(raw=raw):
+                response = ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="tool-1",
+                            name="get_weather",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=True,
+                )
+                self.model.set_responses([response])
+
+                result = await self.model(messages=self.messages)
+
+                self.assertIsInstance(result, ChatResponse)
+                assert isinstance(result, ChatResponse)
+                tool_call = result.content[0]
+                self.assertIsInstance(tool_call, ToolCallBlock)
+                assert isinstance(tool_call, ToolCallBlock)
+                if isinstance(expected, dict):
+                    self.assertDictEqual(json.loads(tool_call.input), expected)
+                else:
+                    self.assertEqual(tool_call.input, expected)
 
     # ------------------------------------------------------------------
     # 2) non-stream CancelledError raised from inside _call_api
@@ -513,9 +642,8 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                     ],
                     is_last=False,
                 ),
-                # accumulated final — thinking / text preserved,
-                # tool_call.input concatenated to the partial JSON
-                # received before the cancellation (no closing "}")
+                # accumulated final — thinking / text preserved and the
+                # partial tool input retained verbatim for diagnostics
                 _expected(
                     content=[
                         {
@@ -542,6 +670,28 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_stream_late_tool_named_unknown(self) -> None:
+        """An empty name can be filled by a tool literally named unknown."""
+        deltas = [
+            ChatResponse(
+                content=[ToolCallBlock(id="call-1", name=name, input=part)],
+                is_last=False,
+            )
+            for name, part in [("", "{"), ("unknown", "}")]
+        ]
+        self.model.set_responses([deltas])
+
+        stream = await self.model(messages=self.messages)
+        responses = [chunk async for chunk in stream]
+        expected = (
+            deltas[0]
+            .content[0]
+            .model_copy(
+                update={"name": "unknown", "input": "{}"},
+            )
+        )
+        self.assertEqual(responses[-1].content, [expected])
 
     # ------------------------------------------------------------------
     # 7) stream with large tool call arguments — O(n) accumulation
@@ -657,6 +807,32 @@ class ChatModelBaseCallTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_stream_repairs_model_provided_final_chunk(self) -> None:
+        """Repair a partial tool call in a provider's final chunk."""
+        deltas = [
+            ChatResponse(
+                content=[
+                    ToolCallBlock(
+                        id="tool-1",
+                        name="get_weather",
+                        input='{"city":"Beijing"',
+                    ),
+                ],
+                is_last=True,
+                id="chunk-final",
+            ),
+        ]
+        self.model.set_responses([deltas])
+
+        gen = await self.model(messages=self.messages)
+        collected = [chunk async for chunk in gen]
+
+        self.assertEqual(len(collected), 1)
+        tool_call = collected[0].content[0]
+        self.assertIsInstance(tool_call, ToolCallBlock)
+        assert isinstance(tool_call, ToolCallBlock)
+        self.assertDictEqual(json.loads(tool_call.input), {"city": "Beijing"})
 
     # ------------------------------------------------------------------
     # 9) stream mixed block types — normal completion (happy path)
@@ -1211,6 +1387,59 @@ class StructuredOutputStrategyTest(IsolatedAsyncioTestCase):
         """Prepare a common structured-output request."""
         self.messages = [UserMsg(name="user", content="hi")]
         self.schema = {"type": "object"}
+
+    async def test_length_is_rejected_before_json_repair(self) -> None:
+        """Reject truncated values before schema validation."""
+        schema = {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        }
+        for stream in (False, True):
+
+            def response(
+                raw: str,
+                reason: FinishedReason,
+                stream: bool = stream,
+            ) -> ChatResponse | list[ChatResponse]:
+                part = ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="t",
+                            name="generate_structured_output",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=not stream,
+                    finished_reason=reason,
+                )
+                return [part] if stream else part
+
+            model = MockModel()
+            partial = response('{"value":"Par', FinishedReason.LENGTH)
+            complete = response('{"value":"OK"}', FinishedReason.COMPLETED)
+            with self.subTest(stream=stream), patch.object(
+                MockModel,
+                "_call_api_with_structured_output",
+                # pylint: disable-next=protected-access
+                ChatModelBase._call_api_with_structured_output,
+            ):
+                model.set_responses([partial])
+                with self.assertRaises(StructuredOutputError):
+                    await model.generate_structured_output(
+                        self.messages,
+                        schema,
+                        tool_choice=ToolChoice(mode="auto"),
+                    )
+                model.set_responses([partial, complete])
+                result = await model.generate_structured_output(
+                    self.messages,
+                    schema,
+                )
+                self.assertEqual(
+                    (result.content, model.cnt),
+                    ({"value": "OK"}, 2),
+                )
 
     async def test_strategy_order(self) -> None:
         """Preserve thinking before falling back to disabling it."""
