@@ -428,6 +428,13 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             for tail in ("a", "b")
         ]
         self.assertNotEqual(*names)
+        self.assertEqual(
+            names,
+            [
+                MCPTool("s" * 64 + tail, raw, session=Mock()).name
+                for tail in ("a", "b")
+            ],
+        )
         for name in names:
             self.assertRegex(name, r"^[a-zA-Z0-9_-]{1,64}$")
 
