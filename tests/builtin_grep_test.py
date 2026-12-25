@@ -309,8 +309,7 @@ class GrepToolTest(IsolatedAsyncioTestCase):
         )
 
     async def test_offset_beyond_results_is_reported(self) -> None:
-        """Paging past the last result must not look like no matches."""
-        # "def" matches in nested.py, test1.py and test2.py.
+        """Distinguish an empty page from no matches."""
         for offset in (3, 99):
             with self.subTest(offset=offset):
                 chunk = await self.grep_tool(
@@ -326,8 +325,6 @@ class GrepToolTest(IsolatedAsyncioTestCase):
                     "no results on this page.]",
                 )
 
-        # A pattern with no matches keeps the no-matches message even
-        # when the offset is large.
         chunk = await self.grep_tool(
             pattern="NEVER_PRESENT",
             path=self.temp_dir,

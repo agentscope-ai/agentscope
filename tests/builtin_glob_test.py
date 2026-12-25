@@ -438,8 +438,7 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         )
 
     async def test_offset_beyond_matches_is_reported(self) -> None:
-        """Paging past the last match must not look like no matches."""
-        # "**/*.py" matches test1.py, test2.py and subdir/test3.py.
+        """Distinguish an empty page from no matches."""
         for offset in (3, 99):
             with self.subTest(offset=offset):
                 chunk = await self.glob_tool(
@@ -454,8 +453,6 @@ class GlobToolTest(IsolatedAsyncioTestCase):
                     "file(s); no results on this page.]",
                 )
 
-        # A pattern with no matches keeps the no-files message even
-        # when the offset is large.
         chunk = await self.glob_tool(
             pattern="*.rs",
             path=self.temp_dir,
