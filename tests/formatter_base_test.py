@@ -117,3 +117,44 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
                     worker.terminate()
                     worker.join()
                 worker.close()
+
+
+class FormatterBaseMediaTypeParameterTest(unittest.TestCase):
+    """Media type parameters do not decide whether a block is supported."""
+
+    def supported(
+        self,
+        media_type: str,
+        input_types: list[str],
+    ) -> DataBlock | None:
+        """Return the formatter's supported copy of a block, if any."""
+        formatter = OpenAIChatFormatter(input_types=input_types)
+        block = DataBlock(
+            source=Base64Source(data="YWJj", media_type=media_type),
+        )
+        return formatter._get_supported_tool_result_block(block)
+
+    def test_exact_pattern_matches_parameterized_type(self) -> None:
+        """An exact pattern matches its type when a parameter is present."""
+        block = self.supported(
+            "audio/L16;rate=24000",
+            ["text/plain", "audio/l16"],
+        )
+        self.assertIsNotNone(block)
+        self.assertEqual(block.source.media_type, "audio/l16;rate=24000")
+
+    def test_exact_pattern_matches_spaced_parameter(self) -> None:
+        """Whitespace before the parameter is not part of the type."""
+        block = self.supported(
+            "audio/wav ; codecs=1",
+            ["text/plain", "audio/wav"],
+        )
+        self.assertIsNotNone(block)
+
+    def test_parameter_does_not_widen_a_different_type(self) -> None:
+        """Ignoring parameters still compares the base type."""
+        block = self.supported(
+            "audio/l16;rate=24000",
+            ["text/plain", "audio/wav"],
+        )
+        self.assertIsNone(block)
