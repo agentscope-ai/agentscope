@@ -148,6 +148,75 @@ class FileEmbeddingCacheEvictionTest(IsolatedAsyncioTestCase):
 
             remove.assert_called_once_with(os.path.join(cache_dir, "old.npy"))
 
+    async def test_tied_mtimes_retain_the_new_file(self) -> None:
+        """Directory order must not evict the entry just written on ties."""
+        for count_limit, size_limit in ((1, None), (None, 0.2)):
+            with (
+                self.subTest(
+                    max_file_number=count_limit,
+                    max_cache_size=size_limit,
+                ),
+                tempfile.TemporaryDirectory() as cache_dir,
+            ):
+                cache = FileEmbeddingCache(
+                    cache_dir=cache_dir,
+                    max_file_number=count_limit,
+                    max_cache_size=size_limit,
+                )
+                new_path = os.path.join(
+                    cache_dir,
+                    cache._get_filename("new"),
+                )
+                replace = os.replace
+                scan = os.scandir
+
+                def replace_with_tied_mtime(
+                    source: str,
+                    target: str,
+                    replace_func: Any = replace,
+                ) -> None:
+                    replace_func(source, target)
+                    os.utime(target, (1_700_000_000, 1_700_000_000))
+
+                def scan_newest_first(
+                    path: str,
+                    scan_func: Any = scan,
+                    pinned_new_path: str = new_path,
+                ) -> Any:
+                    entries = scan_func(path)
+                    try:
+                        ordered_entries = sorted(
+                            entries,
+                            key=lambda entry: entry.path == pinned_new_path,
+                            reverse=True,
+                        )
+                    finally:
+                        entries.close()
+
+                    class OrderedScan:
+                        """Expose a pinned order through a context manager."""
+
+                        def __enter__(self) -> Any:
+                            return iter(ordered_entries)
+
+                        def __exit__(self, *args: Any) -> None:
+                            pass
+
+                    return OrderedScan()
+
+                with (
+                    patch(
+                        "agentscope.embedding._file_cache.os.replace",
+                        replace_with_tied_mtime,
+                    ),
+                    patch("os.scandir", scan_newest_first),
+                ):
+                    await cache.store(_vectors(10), "old")
+                    await cache.store(_vectors(10), "new")
+
+                self.assertEqual(await cache.retrieve("new"), _vectors(10))
+                self.assertIsNone(await cache.retrieve("old"))
+
     async def test_file_count_limits(self) -> None:
         """Only None is unlimited; zero and positive limits are enforced."""
         for limit in (None, 0, 1, 2):
