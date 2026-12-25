@@ -38,6 +38,7 @@ from ...message import (
     ToolCallBlock,
     ToolResultBlock,
 )
+from ...message._base import _join_text_blocks
 from ...types import ReplyFinishedReason
 
 if TYPE_CHECKING:
@@ -49,9 +50,33 @@ _NO_TEXT_REPLY = "(Agent returned no text content)"
 _AGENT_ERROR_REPLY = (
     "❌ Agent encountered an error. Please check the agent configuration."
 )
+# Longest tool result shown inline, the same cut the Discord and Feishu
+# approval cards make to tool arguments. A shell command can return 30,000
+# characters, which would bury the answer.
+_MAX_TOOL_RESULT_CHARS = 800
 _WikiEntry = TypeVar("_WikiEntry", "WikiSpace", "WikiNode")
 # Deserialize a bus event dict back into its typed AgentEvent.
 _EVENT_ADAPTER: TypeAdapter = TypeAdapter(AgentEvent)
+
+
+def _tool_result_text(block: ToolResultBlock) -> str:
+    """Render a tool result as a Markdown quote to show inline in a reply.
+
+    Args:
+        block (`ToolResultBlock`): The tool result to show.
+
+    Returns:
+        `str`: The quote, cut when the result is too long to show inline and
+        empty when the result holds no text.
+    """
+    output = block.output
+    text = output if isinstance(output, str) else _join_text_blocks(output)
+    text = text.rstrip()
+    if len(text) > _MAX_TOOL_RESULT_CHARS:
+        text = text[: _MAX_TOOL_RESULT_CHARS - 1] + "…"
+    # Quoting every line keeps a code fence left open by the cut away from
+    # the answer, and the two trailing spaces keep the line breaks.
+    return "  \n".join(f"> {line}" for line in text.splitlines())
 
 
 class ChannelEvent(BaseModel):
@@ -486,14 +511,18 @@ class ChannelBase(ABC):
                 if show_tool_process:
                     parts.append(f"🔧 Calling tool: {block.name}")
             elif isinstance(block, ToolResultBlock):
-                if show_tool_process and isinstance(block.output, str):
-                    parts.append(block.output)
+                if show_tool_process:
+                    parts.append(_tool_result_text(block))
+        if (
+            reply.finished_reason == ReplyFinishedReason.ERROR
+            and not reply.get_text_content().strip()
+        ):
+            # Shown thinking or tool output must not hide the failure.
+            parts.append(_AGENT_ERROR_REPLY)
         # Every block is already folded whole, and Markdown needs a blank
         # line between them or thinking runs into the text that follows.
         text = "\n\n".join(part for part in parts if part.strip()).strip()
-        if reply.finished_reason == ReplyFinishedReason.ERROR:
-            text = text or _AGENT_ERROR_REPLY
-        elif not text and not data:
+        if not text and not data:
             text = _NO_TEXT_REPLY
         blocks: list[TextBlock | DataBlock] = (
             [TextBlock(text=text)] if text else []

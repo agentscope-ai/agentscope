@@ -275,11 +275,21 @@ class ChannelClients:
 
         Yields:
             `dict`: The original event, with approval ids added to confirmation
-            event metadata.
+            event metadata and outputs removed from external receipts.
         """
         async for raw in events:
             event_type = raw.get("type")
             reply_id = raw.get("reply_id", "")
+            if event_type == EventType.EXTERNAL_EXECUTION_RESULT:
+                # The resumed run streams these outputs again. A channel folds
+                # both into one new message, so drop the copy in the receipt.
+                raw = {
+                    **raw,
+                    "execution_results": [
+                        {**result, "output": []}
+                        for result in raw["execution_results"]
+                    ],
+                }
             if event_type in (
                 EventType.REQUIRE_USER_CONFIRM,
                 EventType.REQUIRE_EXTERNAL_EXECUTION,

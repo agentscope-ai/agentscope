@@ -36,6 +36,7 @@ from .._approval import (
 )
 from .._base import (
     _EVENT_ADAPTER,
+    _tool_result_text,
     ChannelBase,
     ChannelCapability,
     ChannelConfirmationResultEvent,
@@ -420,8 +421,7 @@ class DingTalkChannel(ChannelBase):
             if (
                 isinstance(block, ToolResultBlock)
                 and self._config.show_tool_process
-                and isinstance(block.output, str)
-                and block.output.strip()
+                and _tool_result_text(block)
             ):
                 return True
         return False
