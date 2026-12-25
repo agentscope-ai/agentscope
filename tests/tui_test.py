@@ -5,6 +5,7 @@
 # widgets because the public ChatUI composes them internally.
 # pylint: disable=missing-class-docstring,missing-function-docstring
 # pylint: disable=protected-access
+# pylint: disable=too-many-public-methods
 
 import asyncio
 from collections.abc import AsyncGenerator
