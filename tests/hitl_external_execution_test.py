@@ -29,7 +29,6 @@ from agentscope.message import (
     Msg,
     TextBlock,
     ToolCallBlock,
-    ToolCallState,
     ToolResultBlock,
     UserMsg,
     ToolResultState,
@@ -381,19 +380,36 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             role="assistant",
             content=[],
         )
+        submitted = []
         for event in events:
             replayed.append_event(event)
+            if isinstance(event, RequireExternalExecutionEvent):
+                submitted.extend(event.tool_calls)
 
-        stored_call = self.agent.state.context[-1].content[0]
+        stored = self.agent.state.context[-1].get_content_blocks("tool_call")
         replayed_calls = list(replayed.get_content_blocks("tool_call"))
-        self.assertEqual(len(replayed_calls), 1)
-        replayed_call = replayed_calls[0]
-        self.assertIsInstance(stored_call, ToolCallBlock)
-        self.assertIsInstance(replayed_call, ToolCallBlock)
-        assert isinstance(stored_call, ToolCallBlock)
-        assert isinstance(replayed_call, ToolCallBlock)
-        self.assertEqual(replayed_call.input, stored_call.input)
-        self.assertEqual(replayed_call.state, ToolCallState.SUBMITTED)
+        expected_call = {
+            "type": "tool_call",
+            "id": self.tool_call_id_1,
+            "name": self.sequential_tool_name,
+            "input": self.tool_input_1,
+            "state": "submitted",
+            "suggested_rules": [],
+            "created_at": AnyString(),
+            "finished_at": None,
+        }
+        self.assertEqual(
+            {
+                "stored": [call.model_dump() for call in stored],
+                "submitted": [call.model_dump() for call in submitted],
+                "replayed": [call.model_dump() for call in replayed_calls],
+            },
+            {
+                "stored": [expected_call],
+                "submitted": [expected_call],
+                "replayed": [{**expected_call, "finished_at": AnyString()}],
+            },
+        )
 
     async def test_single_external_execution(self) -> None:
         """Test single external execution tool call.
