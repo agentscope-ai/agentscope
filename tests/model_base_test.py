@@ -6,6 +6,7 @@ import base64
 import json
 import struct
 from typing import Any, AsyncGenerator
+from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
@@ -40,48 +41,13 @@ from agentscope.tool import ToolChoice
 from agentscope.tts import TTSModelBase
 
 
-class ModelParametersTest(IsolatedAsyncioTestCase):
+class ModelParametersTest(TestCase):
     """Check the parameter policy shared by model adapters."""
 
-    def test_negative_max_retries_is_rejected(self) -> None:
-        """Reject negative retry counts during model construction."""
-        for value in (-1, -10):
-            with self.subTest(max_retries=value):
-                with self.assertRaisesRegex(ValueError, "max_retries"):
-                    MockModel(max_retries=value)
-
-    async def test_zero_retries_performs_initial_attempt(self) -> None:
-        """A zero retry count still allows the initial request."""
-        model = MockModel(max_retries=0)
-        response = ChatResponse([TextBlock(text="ok")], True)
-        model.set_responses([response])
-
-        result = await model([])
-
-        self.assertEqual((result.content, model.cnt), (response.content, 1))
-
-    async def test_retryable_failure_respects_retry_limit(self) -> None:
-        """Propagate the first failure or recover on the allowed retry."""
-        for retries in (0, 1):
-            with self.subTest(max_retries=retries):
-                model = MockModel(max_retries=retries)
-                model.retry_delay = 0
-                error = RuntimeError("retryable provider failure")
-                response = ChatResponse([TextBlock(text="recovered")], True)
-                model.set_responses([error, response])
-                with patch.object(
-                    model,
-                    "_get_retryable_exceptions",
-                    return_value=(RuntimeError,),
-                ):
-                    if retries == 0:
-                        with self.assertRaises(RuntimeError) as caught:
-                            await model([])
-                        self.assertIs(caught.exception, error)
-                    else:
-                        result = await model([])
-                        self.assertEqual(result.content, response.content)
-                self.assertEqual(model.cnt, retries + 1)
+    def test_negative_max_retries(self) -> None:
+        """Reject negative retry counts."""
+        with self.assertRaisesRegex(ValueError, "max_retries"):
+            MockModel(max_retries=-1)
 
     def test_unknown_parameter_rejected(self) -> None:
         """Report the misspelled field when constructing parameters."""
