@@ -27,6 +27,23 @@ VCS_DIRECTORIES_TO_EXCLUDE = [
 # Default cap on grep results when head_limit is unspecified
 DEFAULT_HEAD_LIMIT = 250
 
+# How many of ripgrep's messages about unreadable paths to show
+MAX_PATH_ERRORS = 5
+
+
+def _format_path_errors(errors: list[str]) -> str:
+    """Tell the agent which paths are missing from the results."""
+    if not errors:
+        return ""
+    shown = errors[:MAX_PATH_ERRORS]
+    if len(errors) > MAX_PATH_ERRORS:
+        shown.append(f"... and {len(errors) - MAX_PATH_ERRORS} more")
+    return (
+        "\n\n[Some paths could not be searched, matches may be missing:\n"
+        + "\n".join(shown)
+        + "]"
+    )
+
 
 class RipgrepTimeoutError(Exception):
     """Custom error class for ripgrep timeouts."""
@@ -278,8 +295,8 @@ class Grep(ToolBase):
         args: list[str],
         search_path: str,
         timeout: int = 30,
-    ) -> list[str]:
-        """Run ripgrep and return output lines.
+    ) -> tuple[list[str], list[str]]:
+        """Run ripgrep and return output lines and unreadable path errors.
 
         Builds an argument vector and dispatches it through
         ``backend.exec_shell`` (which runs the program directly, without
@@ -306,12 +323,12 @@ class Grep(ToolBase):
                 [],
             )
 
-        # returncode 0 = matches found, 1 = no matches
-        if result.exit_code not in (0, 1):
-            error_msg = result.stderr.decode(
-                "utf-8",
-                errors="ignore",
-            ).strip()
+        error_msg = result.stderr.decode("utf-8", errors="ignore").strip()
+
+        # returncode 0 = matches found, 1 = no matches. 2 is any error, even
+        # one unreadable path in a search that found matches elsewhere.
+        partial = result.exit_code == 2 and bool(result.stdout)
+        if result.exit_code not in (0, 1) and not partial:
             raise RuntimeError(
                 f"ripgrep error (code {result.exit_code}): {error_msg}",
             )
@@ -319,12 +336,12 @@ class Grep(ToolBase):
         raw = result.stdout.decode("utf-8", errors="ignore")
 
         if not raw:
-            return []
+            return [], []
         # Only the terminal separator is framing; empty records are matches.
         lines = [
             line.rstrip("\r") for line in raw.removesuffix("\n").split("\n")
         ]
-        return lines
+        return lines, error_msg.splitlines() if partial else []
 
     async def call(  # type: ignore[override]
         self,
@@ -460,7 +477,7 @@ class Grep(ToolBase):
                 args.extend(["--glob", gp])
 
         try:
-            results = await self._run_ripgrep(args, search_path)
+            results, path_errors = await self._run_ripgrep(args, search_path)
         except RipgrepTimeoutError as e:
             return ToolChunk(
                 content=[TextBlock(text=str(e))],
@@ -498,6 +515,7 @@ class Grep(ToolBase):
             if offset:
                 suffix += f", offset: {offset}"
             suffix += "]"
+        suffix += _format_path_errors(path_errors)
 
         return ToolChunk(
             content=[TextBlock(text="\n".join(limited) + suffix)],

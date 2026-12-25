@@ -4,11 +4,13 @@ import os
 import subprocess
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
 
 from pytest import MonkeyPatch
 
 from agentscope.message import ToolResultState
 from agentscope.tool import Edit, Grep, LocalBackend
+from agentscope.tool._builtin._backend import ExecResult
 from agentscope.permission import (
     PermissionContext,
     PermissionBehavior,
@@ -433,3 +435,36 @@ class GrepToolTest(IsolatedAsyncioTestCase):
         expected_pattern = os.path.abspath(cwd).rstrip("/") + "/**"
         suggestion_contents = [s.rule_content for s in suggestions]
         self.assertIn(expected_pattern, suggestion_contents)
+
+
+class GrepPathErrorTest(IsolatedAsyncioTestCase):
+    """Searches in which ripgrep could not read every path."""
+
+    async def test_unreadable_paths_keep_the_matches(self) -> None:
+        """ripgrep exits with 2 but still prints what it could search."""
+        denied = [f"rg: /src/db{i}: Permission denied" for i in range(7)]
+        with patch.object(
+            LocalBackend,
+            "exec_shell",
+            AsyncMock(
+                return_value=ExecResult(
+                    2,
+                    b"/src/a.py:1:needle\n",
+                    "\n".join(denied).encode() + b"\n",
+                ),
+            ),
+        ):
+            chunk = await Grep()(
+                pattern="needle",
+                path="/src",
+                output_mode="content",
+            )
+
+        self.assertEqual(chunk.state, ToolResultState.SUCCESS)
+        self.assertEqual(
+            chunk.content[0].text,
+            "/src/a.py:1:needle\n\n"
+            "[Some paths could not be searched, matches may be missing:\n"
+            + "\n".join(denied[:5])
+            + "\n... and 2 more]",
+        )
