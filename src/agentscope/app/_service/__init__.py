@@ -13,14 +13,19 @@ from ._credential_binding import (
     CredentialBindingService,
 )
 from ._chat import ChatService
-from ._asr_model import get_asr_model
+from ._asr_model import get_asr_model, validate_asr_model_config
 from ._embedding import get_embedding_model
 from ._index_sweeper import IndexSweeper
 from ._index_task_consumer import IndexTaskConsumer
 from ._index_worker import IndexWorker
 from ._knowledge_base import KnowledgeBaseService
 from ._mcp_render import MCPRenderError, render_mcp
-from ._model import get_model, get_realtime_model, validate_chat_model_config
+from ._model import (
+    get_model,
+    get_realtime_model,
+    validate_chat_model_config,
+    validate_realtime_model_config,
+)
 from ._tts_model import (
     get_tts_model,
     validate_tts_model_config,
@@ -66,7 +71,9 @@ __all__ = [
     "get_asr_model",
     "get_model",
     "get_realtime_model",
+    "validate_asr_model_config",
     "validate_chat_model_config",
+    "validate_realtime_model_config",
     "get_tts_model",
     "validate_tts_model_config",
     "validate_voice_profile_model",

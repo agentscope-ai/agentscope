@@ -51,7 +51,9 @@ from .._service import (
     SessionStatus,
     SessionProjection,
     SubagentHitlProjector,
+    validate_asr_model_config,
     validate_chat_model_config,
+    validate_realtime_model_config,
     validate_tts_model_config,
 )
 from ..storage import (
@@ -93,6 +95,11 @@ async def _validate_pipeline_voice(
             access,
             user_id,
             config.asr_model_config,
+        )
+        await validate_asr_model_config(
+            user_id,
+            config.asr_model_config,
+            access,
         )
         await validate_tts_model_config(
             user_id,
@@ -279,6 +286,11 @@ async def _validate_session_config(
         storage,
     )
     await _ensure_credential_exists(access, user_id, body.asr_model_config)
+    await validate_asr_model_config(
+        user_id,
+        body.asr_model_config,
+        access,
+    )
     await _validate_pipeline_voice(
         body.pipeline_voice_config,
         user_id,
@@ -289,6 +301,11 @@ async def _validate_session_config(
         access,
         user_id,
         body.realtime_model_config,
+    )
+    await validate_realtime_model_config(
+        user_id,
+        body.realtime_model_config,
+        access,
     )
     await _ensure_knowledge_bases_exist(
         access,

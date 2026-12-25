@@ -146,6 +146,62 @@ async def validate_chat_model_config(
         ) from exc
 
 
+def _resolve_realtime_model_class(
+    credential: CredentialBase,
+    config: RealtimeModelConfig,
+) -> Type[RealtimeModelBase]:
+    """Pick the realtime adapter named by ``config.type``."""
+    for model_cls in credential.get_realtime_model_classes():
+        if model_cls.type == config.type:
+            return model_cls
+    raise ValueError(
+        f"Realtime model {config.model!r} with type {config.type!r} "
+        f"is not available for credential {config.credential_id!r}.",
+    )
+
+
+async def validate_realtime_model_config(
+    user_id: str,
+    config: RealtimeModelConfig | None,
+    access: ResourceAccessService,
+) -> None:
+    """Validate a realtime model config at session write time.
+
+    Resolve the adapter named by ``config.type`` and validate its
+    parameters without constructing a provider client. Skip omitted or
+    cleared configurations. An unknown model name is tolerated here like
+    chat model validation because model cards change over time.
+
+    Raises:
+        `HTTPException`:
+            400 when the credential does not expose the adapter or its
+            parameters are invalid; 404 when the credential is neither
+            owned by ``user_id`` nor shared to them.
+    """
+    if config is None:
+        return
+    credential_record = await access.resolve_credential(
+        user_id,
+        config.credential_id,
+    )
+    credential = CredentialFactory.from_dict(credential_record.data)
+    try:
+        model_cls = _resolve_realtime_model_class(credential, config)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    try:
+        if config.parameters:
+            model_cls.Parameters(**config.parameters)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid realtime model parameters for {config.model!r}.",
+        ) from exc
+
+
 async def get_model(
     user_id: str,
     config: ChatModelConfig,
@@ -240,20 +296,16 @@ async def get_realtime_model(
         config.credential_id,
     )
     credential = CredentialFactory.from_dict(credential_record.data)
-
-    for model_cls in credential.get_realtime_model_classes():
-        if model_cls.type != config.type:
-            continue
-        card = next(
-            (
-                candidate
-                for candidate in model_cls.list_models()
-                if candidate.name == config.model
-            ),
-            None,
-        )
-        if card is None:
-            continue
+    model_cls = _resolve_realtime_model_class(credential, config)
+    card = next(
+        (
+            candidate
+            for candidate in model_cls.list_models()
+            if candidate.name == config.model
+        ),
+        None,
+    )
+    if card is not None:
         parameters = (
             model_cls.Parameters(**config.parameters)
             if config.parameters
