@@ -218,6 +218,44 @@ class WriteToolTest(IsolatedAsyncioTestCase):
         )
         self.assertIn("Error writing file:", chunk.content[0].text)
 
+    async def test_match_rule_through_symlink(self) -> None:
+        """A symlinked path must match rules for the real directory."""
+        with tempfile.TemporaryDirectory() as tmp:
+            protected = os.path.join(tmp, "protected")
+            os.mkdir(protected)
+            link = os.path.join(tmp, "lnk")
+            try:
+                os.symlink(protected, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available")
+            rule = os.path.join(protected, "**")
+            # Direct path matches, and so does the same file reached
+            # through the symlink (previously evaded deny/ask rules).
+            self.assertTrue(
+                await self.write_tool.match_rule(
+                    rule,
+                    {"file_path": os.path.join(protected, "a.txt")},
+                ),
+            )
+            self.assertTrue(
+                await self.write_tool.match_rule(
+                    rule,
+                    {"file_path": os.path.join(link, "a.txt")},
+                ),
+            )
+            # A sibling directory reached through its own link must
+            # not match the protected directory's rule.
+            other = os.path.join(tmp, "other")
+            os.mkdir(other)
+            other_link = os.path.join(tmp, "other_lnk")
+            os.symlink(other, other_link, target_is_directory=True)
+            self.assertFalse(
+                await self.write_tool.match_rule(
+                    rule,
+                    {"file_path": os.path.join(other_link, "a.txt")},
+                ),
+            )
+
     async def test_match_rule_glob_pattern(self) -> None:
         """Test match_rule with glob patterns."""
         # Test exact match
