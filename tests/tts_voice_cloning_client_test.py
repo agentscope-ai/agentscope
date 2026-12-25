@@ -486,6 +486,7 @@ class TestVoiceCloningClients(IsolatedAsyncioTestCase):
             for body in (
                 {},
                 {"id": "", "output": {}},
+                {"id": "   ", "output": {"voice": "   "}},
                 {"id": 1, "output": {"voice": 1}},
                 {"id": [], "output": []},
                 {"id": None, "output": None},

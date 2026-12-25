@@ -92,7 +92,7 @@ class OpenAIVoiceCloningClient(VoiceCloningClientBase):
             files={"recording": recording},
         )
         consent_id = result.get("id")
-        if not isinstance(consent_id, str) or not consent_id:
+        if not isinstance(consent_id, str) or not consent_id.strip():
             raise VoiceCloningError(
                 "OpenAI returned success but no consent "
                 f"id in response: {result}",
@@ -137,7 +137,7 @@ class OpenAIVoiceCloningClient(VoiceCloningClientBase):
             files={"audio_sample": sample},
         )
         voice_id = result.get("id")
-        if not isinstance(voice_id, str) or not voice_id:
+        if not isinstance(voice_id, str) or not voice_id.strip():
             raise VoiceCloningError(
                 "OpenAI returned success but no voice "
                 f"id in response: {result}",
