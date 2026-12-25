@@ -34,6 +34,9 @@ import { useChunkers } from '@/hooks/useChunkers';
 import { useKbEmbeddingModels } from '@/hooks/useKbEmbeddingModels';
 import { useKnowledgeBases } from '@/hooks/useKnowledgeBases';
 import { useTranslation } from '@/i18n/useI18n.ts';
+import { chunkerRequestParameters } from '@/lib/chunker-parameters';
+import { explicitChunkerSeparators, formatChunkerSeparator } from '@/utils/chunker';
+import { isStringArray } from '@/utils/common';
 
 interface Props {
 	open: boolean;
@@ -84,17 +87,38 @@ export function CreateKnowledgeBaseDialog({
 		[chunkers, selectedChunkerType],
 	);
 
-	const chunkerParamSchema = useMemo<JSONSchema | null>(
-		() => selectedChunker?.parameter_schema ?? null,
-		[selectedChunker],
-	);
+	const chunkerParamSchema = useMemo<JSONSchema | null>(() => {
+		const schema = selectedChunker?.parameter_schema;
+		if (!schema) return null;
+		if (selectedChunker.type !== 'recursive_token' || !schema.properties?.separators) {
+			return schema;
+		}
+		const { separators } = schema.properties;
+		return {
+			...schema,
+			properties: {
+				...schema.properties,
+				// Reserve the last slot for the automatic fallback.
+				separators: {
+					...separators,
+					minItems: 0,
+					maxItems:
+						separators.maxItems === undefined ? undefined : separators.maxItems - 1,
+				},
+			},
+		};
+	}, [selectedChunker]);
 
 	const handleSelectChunker = useCallback(
 		(type: string) => {
 			setSelectedChunkerType(type);
 			const info = chunkers.find((c) => c.type === type);
 			const schema = info?.parameter_schema;
-			setChunkerParams(schema ? defaultValuesFromSchema(schema, NO_SKIP) : {});
+			const values = schema ? defaultValuesFromSchema(schema, NO_SKIP) : {};
+			if (type === 'recursive_token' && isStringArray(values.separators)) {
+				values.separators = explicitChunkerSeparators(values.separators);
+			}
+			setChunkerParams(values);
 		},
 		[chunkers],
 	);
@@ -170,13 +194,23 @@ export function CreateKnowledgeBaseDialog({
 				dimensions: dimension,
 				parameters: {},
 			};
-			const params: Record<string, unknown> = {};
+			const params: Record<string, SchemaFormValue> = {};
 			for (const [k, v] of Object.entries(chunkerParams)) {
 				if (v !== undefined && v !== null && v !== '') params[k] = v;
 			}
+			if (
+				selectedChunkerType === 'recursive_token' &&
+				isStringArray(chunkerParams.separators)
+			) {
+				// Empty editor rows are drafts; the fallback is always last.
+				params.separators = [
+					...chunkerParams.separators.filter((value) => value !== ''),
+					'',
+				];
+			}
 			const chunkerConfig: ChunkerConfig = {
 				type: selectedChunkerType,
-				parameters: params,
+				parameters: chunkerRequestParameters(chunkerParamSchema, {}, params),
 			};
 			const knowledgeBaseId = await create({
 				name: name.trim(),
@@ -196,7 +230,7 @@ export function CreateKnowledgeBaseDialog({
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="!w-[500px] !max-w-[500px]">
+			<DialogContent className="max-h-[calc(100vh-2rem)] !w-[calc(100vw-2rem)] !max-w-[500px] overflow-y-auto">
 				<DialogHeader>
 					<DialogTitle>{t('dialog-knowledge-base-create.title')}</DialogTitle>
 					<DialogDescription>
@@ -314,6 +348,14 @@ export function CreateKnowledgeBaseDialog({
 									schema={chunkerParamSchema}
 									values={chunkerParams}
 									onChange={handleChunkerParamChange}
+									arrayItemDescriptionFor={(key, value) =>
+										selectedChunkerType === 'recursive_token' &&
+										key === 'separators'
+											? value === ''
+												? t('chunker-summary.enterSeparator')
+												: formatChunkerSeparator(value, t)
+											: undefined
+									}
 									skipFields={NO_SKIP}
 									idPrefix="chunker-param"
 									orientation="horizontal"
@@ -335,6 +377,11 @@ export function CreateKnowledgeBaseDialog({
 										undefined
 									}
 								/>
+							)}
+							{selectedChunkerType === 'recursive_token' && (
+								<p className="text-xs text-muted-foreground">
+									{t('chunker-summary.automaticFallback')}
+								</p>
 							)}
 						</>
 					)}

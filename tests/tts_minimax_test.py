@@ -342,11 +342,30 @@ class TestMiniMaxHTTPTransport(IsolatedAsyncioTestCase):
         self.assertTrue(stream.closed)
         self.assertTrue(all(client.is_closed for client in self.clients))
 
+    async def test_sse_with_leading_utf8_bom(self) -> None:
+        """A UTF-8 BOM before the first data field must not hide the audio."""
+        self.response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_ByteStream("\ufeff" + _event(b"hello", 2)),
+        )
+        model = MiniMaxTTSModel(MiniMaxCredential(api_key="test"))
+        output = await model.synthesize("Hello")
+        self.assertEqual(
+            [
+                (base64.b64decode(c.content.source.data), c.is_last)
+                async for c in output
+            ],
+            [(b"hello", True)],
+        )
+
     async def test_incomplete_and_malformed_streams_raise(self) -> None:
         """Missing completion and invalid JSON cannot become success."""
         for wire in (
             _event(b"partial"),
             _event(b"partial") + "data: [DONE]\n\n",
+            "\ufeff\ufeff" + _event(b"hello", 2),
+            "\n\ufeff" + _event(b"hello", 2),
             "data: {broken json}\n\n",
             "",
         ):

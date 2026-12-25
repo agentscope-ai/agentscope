@@ -3,7 +3,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 
 from aiortc import RTCPeerConnection
 
@@ -18,7 +18,11 @@ from ...event import (
     ReplyStartEvent,
 )
 from ...state import AgentState
-from .._bus_ops import nudge_chat_inputs, publish_session_event
+from .._bus_ops import (
+    nudge_chat_inputs,
+    publish_session_event,
+    session_execution,
+)
 from ..message_bus import MessageBus, MessageBusKeys
 from ..storage import StorageBase
 from ._webrtc_audio_transport import WebRTCAudioTransport
@@ -49,6 +53,7 @@ class WebRTCSession:
         agent_id: str,
         session_id: str,
         on_closed: Callable[["WebRTCSession"], None],
+        workspace_lease: AsyncExitStack | None = None,
     ) -> None:
         """Initialize one negotiated browser voice-session owner.
 
@@ -76,9 +81,12 @@ class WebRTCSession:
             on_closed (`Callable[[WebRTCSession], None]`):
                 Callback that removes this runner from the connection
                 registry after all resources close.
+            workspace_lease (`AsyncExitStack | None`, optional):
+                Holds the workspace acquired by the factory for this run.
         """
         self.peer_connection = peer_connection
         self.transport = transport
+        self._workspace_lease = workspace_lease or AsyncExitStack()
         self._agent_factory = agent_factory
         self.agent: RealtimeAgent | None = None
         self.storage = storage
@@ -185,6 +193,11 @@ class WebRTCSession:
         return True
 
     async def _run(self) -> None:
+        """Release the lease after the agent and transport finish cleanup."""
+        async with self._workspace_lease:
+            await self._run_locked()
+
+    async def _run_locked(self) -> None:
         """Own the locked realtime runtime until its transport ends.
 
         After acquiring the distributed session lock, this task creates and
@@ -196,10 +209,7 @@ class WebRTCSession:
         if self._close_task is not None:
             return
         try:
-            async with self.message_bus.acquire_lock(
-                MessageBusKeys.session_lock(self.session_id),
-                ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
-            ):
+            async with session_execution(self.message_bus, self.session_id):
                 self._lock_acquired.set()
                 try:
                     self.agent = await self._agent_factory()

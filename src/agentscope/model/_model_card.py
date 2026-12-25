@@ -87,6 +87,7 @@ class ModelCard(BaseModel):
         cls,
         yaml_path: str,
         parameter_class: Type[BaseModel],
+        max_continuations_schema: dict | None = None,
     ) -> Self:
         """Read a model card from a YAML file, and merge the parameter schema
         with the override parameter schema in the yaml file.
@@ -96,6 +97,8 @@ class ModelCard(BaseModel):
                 Path to the YAML file
             parameter_class (`Type[BaseModel]`):
                 The parameter class (e.g., DashScopeChatParameters)
+            max_continuations_schema:
+                The continuation setting for adapters that support it.
 
         Returns:
             `list[ModelCard]`:
@@ -109,6 +112,8 @@ class ModelCard(BaseModel):
         # Get base schema from parameter class
         base_schema = parameter_class.model_json_schema()
         properties = copy.deepcopy(base_schema.get("properties", {}))
+        if max_continuations_schema is not None:
+            properties["max_continuations"] = max_continuations_schema.copy()
 
         # Auto-filter: remove thinking parameters if not supported
         output_types = config.get("output_types", [])
@@ -131,8 +136,10 @@ class ModelCard(BaseModel):
         if "max_tokens" in properties and "output_size" in config:
             properties["max_tokens"]["maximum"] = config["output_size"]
 
-        # Apply parameter_overrides with simple dict merge
-        overrides = config.get("parameter_overrides", {})
+        # A bare YAML key means no overrides.
+        overrides = config.get("parameter_overrides")
+        if overrides is None:
+            overrides = {}
         for param_name, override in overrides.items():
             if override is None:
                 # null means remove
@@ -163,6 +170,8 @@ class ModelCard(BaseModel):
             "properties": properties,
             "required": required,
         }
+        if base_schema.get("additionalProperties") is False:
+            final_schema["additionalProperties"] = False
         if "$defs" in base_schema:
             final_schema["$defs"] = copy.deepcopy(base_schema["$defs"])
 
@@ -178,5 +187,7 @@ class ModelCard(BaseModel):
             context_size=config["context_size"],
             output_size=config["output_size"],
             parameter_schema=final_schema,
-            parameters_overrides=config.get("parameter_overrides", {}),
+            parameters_overrides={
+                k: v for k, v in overrides.items() if v is not None
+            },
         )

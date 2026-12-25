@@ -15,9 +15,13 @@ Covers:
   * ``DashScopeCosyVoiceTTSModel`` realtime connect / close / push /
     synthesize lifecycle over a mocked SpeechSynthesizer.
 """
+import asyncio
 import base64
 import io
+import json
+import threading
 import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -410,6 +414,92 @@ class TestDashScopeTTSModel(IsolatedAsyncioTestCase):
 
     # -- non-streaming --
 
+    # pylint: disable=missing-function-docstring
+    async def test_sdk_io_keeps_event_loop_responsive(self) -> None:
+        self.patcher.stop()
+        loop = asyncio.get_running_loop()
+        acknowledgements: list[bool] = []
+        requests: list[dict] = []
+        pcm = b"\x01\x00" * 512
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                requests.append(
+                    json.loads(
+                        self.rfile.read(int(self.headers["Content-Length"])),
+                    ),
+                )
+                acknowledged = threading.Event()
+                loop.call_soon_threadsafe(acknowledged.set)
+                acknowledgements.append(acknowledged.wait(5))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for _ in range(2):
+                    acknowledged = threading.Event()
+                    loop.call_soon_threadsafe(acknowledged.set)
+                    acknowledgements.append(acknowledged.wait(5))
+                    payload = {
+                        "request_id": "loopback-test",
+                        "output": {
+                            "audio": {
+                                "data": base64.b64encode(pcm).decode("ascii"),
+                            },
+                        },
+                        "usage": {"input_tokens": 1, "output_tokens": 2},
+                    }
+                    self.wfile.write(
+                        ("data: " + json.dumps(payload) + "\n\n").encode(),
+                    )
+                    self.wfile.flush()
+
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                acknowledgements.clear()
+                requests.clear()
+                server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    model = self._make_model(stream=stream)
+                    result = await model.synthesize(
+                        "Hello",
+                        base_address=(
+                            f"http://127.0.0.1:{server.server_port}/api/v1"
+                        ),
+                    )
+                    responses = (
+                        [chunk async for chunk in result]
+                        if stream
+                        else [result]
+                    )
+                    audio = b"".join(
+                        base64.b64decode(chunk.content.source.data)
+                        for chunk in responses
+                    )
+                    with wave.open(io.BytesIO(audio), "rb") as wav:
+                        self.assertEqual(
+                            wav.readframes(wav.getnframes()),
+                            pcm * 2,
+                        )
+                        self.assertEqual(wav.getframerate(), _TTS_SAMPLE_RATE)
+                        self.assertEqual(wav.getnchannels(), _TTS_CHANNELS)
+                        self.assertEqual(wav.getsampwidth(), _TTS_SAMPLE_WIDTH)
+                    self.assertEqual(
+                        [chunk.is_last for chunk in responses],
+                        [False, True] if stream else [True],
+                    )
+                    self.assertEqual(requests[0]["input"]["text"], "Hello")
+                    self.assertEqual(requests[0]["input"]["voice"], "Cherry")
+                    self.assertEqual(acknowledgements, [True, True, True])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
+
+    # pylint: enable=missing-function-docstring
+
     async def test_api_errors_are_not_successful_audio(self) -> None:
         """Provider errors must propagate, including after partial audio."""
         from dashscope.api_entities.dashscope_response import (
@@ -778,6 +868,53 @@ class TestDashScopeCosyVoiceTTSModel(IsolatedAsyncioTestCase):
         self.assertIsNotNone(synth.init_kwargs["callback"])
         synth.call.assert_called_once_with(text="Hello")
 
+    async def test_stalled_stream_times_out(self) -> None:
+        """A missing terminal callback must not cause repeated waits."""
+        self.mock_synthesizer_class.side_effect = None
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                model = self._make_model(stream=True)
+                stream = await model.synthesize("Hello")
+                cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+                if partial:
+                    cb.on_data(b"PCM")
+                    self.assertFalse((await anext(stream)).is_last)
+
+                with patch.object(
+                    cb.chunk_event,
+                    "wait",
+                    side_effect=[False, AssertionError("repeated wait")],
+                ) as wait:
+                    with self.assertRaisesRegex(RuntimeError, "timed out"):
+                        await anext(stream)
+                    wait.assert_called_once_with(30)
+
+    async def test_callback_arriving_at_stream_timeout(self) -> None:
+        """Honor completion or an error delivered as the wait expires."""
+        self.mock_synthesizer_class.side_effect = None
+        model = self._make_model(stream=True)
+        stream = await model.synthesize("Hello")
+        cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+
+        def finish(_timeout: int) -> bool:
+            cb.on_complete()
+            return False
+
+        with patch.object(cb.chunk_event, "wait", side_effect=finish):
+            self.assertTrue((await anext(stream)).is_last)
+        await stream.aclose()
+
+        stream = await model.synthesize("Next")
+        cb = self.mock_synthesizer_class.call_args.kwargs["callback"]
+
+        def fail(_timeout: int) -> bool:
+            cb.on_error("provider failure")
+            return False
+
+        with patch.object(cb.chunk_event, "wait", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "provider failure"):
+                await anext(stream)
+
     async def test_model_cards_and_credential_wiring(self) -> None:
         """Cards stay isolated by adapter and route through the credential."""
         cosyvoice_cards = DashScopeCosyVoiceTTSModel.list_models()
@@ -857,7 +994,7 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
             "credential": DashScopeCredential(api_key="test"),
             "model": "qwen3-tts-flash-realtime",
             "stream": True,
-            "max_retries": 1,
+            "max_retries": 0,
             "retry_delay": 0.0,
         }
         defaults.update(kwargs)
@@ -1042,11 +1179,22 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
                 )
                 self.mock_client.commit.assert_called_once()
 
+    async def test_synthesize_with_zero_retries_attempts_once(self) -> None:
+        """Disabling retries still sends the first synthesis request."""
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(max_retries=0, stream=False) as model:
+                self._mock_synthesize_callback(model)
+                await model.synthesize(text="Hello")
+
+                self.mock_client.append_text.assert_called_once_with("Hello")
+                self.mock_client.commit.assert_called_once()
+                self.mock_client.finish.assert_called_once()
+
     async def test_synthesize_no_audio_raises_after_retries(self) -> None:
         """RuntimeError after max_retries with no audio received."""
         with patch.dict("sys.modules", self.mock_modules):
             async with self._make_model(
-                max_retries=1,
+                max_retries=0,
                 retry_delay=0.0,
             ) as model:
                 model._callback.finish_event = Mock()
@@ -1202,7 +1350,7 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
         clients = self._use_session_bound_clients(ConnectionError)
 
         with patch.dict("sys.modules", self.mock_modules):
-            async with self._make_model(stream=False, max_retries=2) as model:
+            async with self._make_model(stream=False, max_retries=1) as model:
                 await model.push("Hello")
                 clients[0].closed = True
                 await model.push(" world")
@@ -1407,7 +1555,7 @@ class TestDashScopeCosyVoiceRealtimeMode(
                 realtime=True,
             ),
             "stream": True,
-            "max_retries": 1,
+            "max_retries": 0,
             "retry_delay": 0.0,
         }
         defaults.update(kwargs)
@@ -1471,7 +1619,7 @@ class TestDashScopeCosyVoiceRealtimeMode(
         with patch.dict("sys.modules", self.mock_modules):
             async with self._make_model(
                 cold_start_length=3,
-                max_retries=2,
+                max_retries=1,
                 stream=False,
             ) as model:
                 model._callback.get_audio_response = Mock(
@@ -1755,11 +1903,23 @@ class TestDashScopeCosyVoiceRealtimeMode(
                 self.assertTrue(chunks[0].is_last)
                 self.mock_synthesizer.streaming_complete.assert_not_called()
 
+    async def test_synthesize_with_zero_retries_attempts_once(self) -> None:
+        """Disabling retries still sends the first synthesis request."""
+        with patch.dict("sys.modules", self.mock_modules):
+            async with self._make_model(max_retries=0, stream=False) as model:
+                self._mock_synthesize_callback(model)
+                await model.synthesize(text="Hello")
+
+                self.mock_synthesizer.streaming_call.assert_called_once_with(
+                    "Hello",
+                )
+                self.mock_synthesizer.streaming_complete.assert_called_once()
+
     async def test_synthesize_no_audio_raises_after_retries(self) -> None:
         """RuntimeError after max_retries with no audio received."""
         with patch.dict("sys.modules", self.mock_modules):
             async with self._make_model(
-                max_retries=1,
+                max_retries=0,
                 retry_delay=0.0,
             ) as model:
                 model._callback.finish_event = Mock()
@@ -1773,7 +1933,7 @@ class TestDashScopeCosyVoiceRealtimeMode(
         """RuntimeError when finish_event.wait times out."""
         with patch.dict("sys.modules", self.mock_modules):
             async with self._make_model(
-                max_retries=1,
+                max_retries=0,
                 retry_delay=0.0,
             ) as model:
                 model._callback.finish_event = Mock()

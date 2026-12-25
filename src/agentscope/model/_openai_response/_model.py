@@ -4,19 +4,29 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, List, TYPE_CHECKING, Type
 
-import openai
-from pydantic import BaseModel, Field
+from pydantic import Field
 
+from . import _oauth
+from .._utils import (
+    _openai_provider,
+    _response_model,
+    _sdk_model_name,
+    _StreamAccumulator,
+)
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import (
     _enum_name,
     _normalize_openai_compatible_content_error,
 )
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from ...credential import OpenAICredential
-from ...exception import ContentBlockedError, ContentBlockedPhase
+from ...credential import OpenAICredential, OpenAIOAuthCredential
+from ...exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ...formatter import FormatterBase, OpenAIResponseFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -32,6 +42,7 @@ else:
 
 # kwargs accepted by Chat Completions but NOT by the Responses API.
 _RESPONSES_UNSUPPORTED_KWARGS = frozenset({"modalities", "audio"})
+_PENDING_STATUSES = ("queued", "in_progress")
 _RESPONSE_REVIEW_ERROR_CODES = frozenset(
     {
         "BIO_POLICY",
@@ -70,6 +81,71 @@ def _openai_response_error(
         request_id=request_id,
         partial_output=partial_output,
         requires_review=code in _RESPONSE_REVIEW_ERROR_CODES,
+    )
+
+
+def _unfinished_call(item: Any, previous: str | None) -> str | None:
+    """Keep an unfinished call visible even if a snapshot omits it."""
+    if getattr(item, "type", None) == "function_call":
+        status = getattr(item, "status", None)
+        if status in _PENDING_STATUSES:
+            return status
+        if isinstance(status, str) and status != "completed":
+            return previous or status
+    return previous
+
+
+def _response_finish_reason(
+    response: Any,
+    event_type: str | None = None,
+    call_status: str | None = None,
+) -> FinishedReason:
+    """Require a terminal status consistent with the stream event."""
+    status = getattr(response, "status", None)
+    request_id = getattr(response, "id", None)
+    details = getattr(response, "incomplete_details", None)
+    reason = getattr(details, "reason", None)
+    error = getattr(response, "error", None)
+    if error is None and (
+        event_type is None or event_type == f"response.{status}"
+    ):
+        if status == "completed" and reason is None:
+            for item in getattr(response, "output", None) or []:
+                call_status = _unfinished_call(item, call_status)
+            if call_status is not None:
+                raise ModelGenerationError(
+                    f"OpenAI response '{request_id}' contains a function "
+                    f"call with status '{call_status}'.",
+                    provider="openai",
+                    reason=call_status,
+                    request_id=request_id,
+                    fallback_allowed=call_status not in _PENDING_STATUSES,
+                )
+            return FinishedReason.COMPLETED
+        if status == "incomplete":
+            if reason == "max_output_tokens":
+                return FinishedReason.LENGTH
+            if reason == "content_filter":
+                return FinishedReason.CONTENT_FILTER
+
+    if status == "failed":
+        code = error.code if error else None
+        message = f"{code}: {error.message}" if error else "no error details"
+        raise ModelGenerationError(
+            f"OpenAI response '{request_id}' failed: {message}",
+            provider="openai",
+            reason=code or status,
+            request_id=request_id,
+            retryable=code == "server_error",
+        )
+
+    raise ModelGenerationError(
+        f"OpenAI response '{request_id}' ended with status '{status}' "
+        f"(reason={reason}, event={event_type}).",
+        provider="openai",
+        reason=reason if status == "incomplete" and reason else status,
+        request_id=request_id,
+        fallback_allowed=status not in _PENDING_STATUSES,
     )
 
 
@@ -164,7 +240,9 @@ class OpenAIResponseModel(ChatModelBase):
     that expose chain-of-thought reasoning (e.g. ``o3``, ``o4-mini``).
     """
 
-    class Parameters(BaseModel):
+    _provider = "openai"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the OpenAI Response API model."""
 
         max_tokens: int | None = Field(
@@ -216,7 +294,7 @@ class OpenAIResponseModel(ChatModelBase):
 
     def __init__(
         self,
-        credential: OpenAICredential,
+        credential: OpenAICredential | OpenAIOAuthCredential,
         model: str,
         parameters: "OpenAIResponseModel.Parameters | None" = None,
         stream: bool = True,
@@ -227,18 +305,22 @@ class OpenAIResponseModel(ChatModelBase):
         client_kwargs: dict[str, Any] | None = None,
         raise_on_refusal: bool = False,
         raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the OpenAI Responses API chat model.
 
         Args:
-            credential (`OpenAICredential`):
-                The OpenAI credential used to authenticate API calls.
+            credential (`OpenAICredential | OpenAIOAuthCredential`):
+                An API key or a local ChatGPT plan registration.
             model (`str`):
                 The OpenAI model name, e.g. ``o3`` or ``o4-mini``.
             parameters (`OpenAIResponseModel.Parameters | None`, defaults \
             to `None`):
                 The OpenAI Responses API parameters. When ``None``, the
                 default parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -268,6 +350,7 @@ class OpenAIResponseModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
             raise_on_content_filter=raise_on_content_filter,
@@ -276,16 +359,35 @@ class OpenAIResponseModel(ChatModelBase):
         self.formatter = formatter or OpenAIResponseFormatter()
         self.client_kwargs = client_kwargs or {}
 
-        self.client: openai.AsyncClient = openai.AsyncClient(
-            api_key=self.credential.api_key.get_secret_value(),
-            organization=self.credential.organization,
-            base_url=self.credential.base_url,
-            **self.client_kwargs,
-        )
+        import openai
+
+        if isinstance(credential, OpenAIOAuthCredential):
+            self.allow_agent_recovery = False
+            self.client = _oauth.client_for(credential, self.client_kwargs)
+        else:
+            self.client = openai.AsyncClient(
+                api_key=credential.api_key.get_secret_value(),
+                organization=credential.organization,
+                base_url=credential.base_url,
+                **self.client_kwargs,
+            )
+            if self._provider == "openai":
+                self._provider = _openai_provider(str(self.client.base_url))
+
+    def _should_skip_continuation(self, kwargs: dict) -> bool:
+        """Avoid replaying history into a server-managed conversation."""
+        body = kwargs.get("extra_body") or {}
+        return any(
+            body.get(key, kwargs.get(key)) is not None
+            for key in ("conversation", "previous_response_id")
+        ) or super()._should_skip_continuation(kwargs)
 
     @classmethod
     def _get_retryable_exceptions(cls) -> tuple[Type[Exception], ...]:
+        import openai
+
         return (
+            _oauth.TemporaryFailure,
             openai.APIConnectionError,
             openai.APITimeoutError,
             openai.RateLimitError,
@@ -296,6 +398,8 @@ class OpenAIResponseModel(ChatModelBase):
     def _get_structured_output_fallback_exceptions(
         cls,
     ) -> tuple[Type[Exception], ...]:
+        import openai
+
         return (openai.BadRequestError,)
 
     def _normalize_exception(self, error: Exception) -> Exception:
@@ -317,6 +421,10 @@ class OpenAIResponseModel(ChatModelBase):
             )
             return normalized
         return error
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs)
 
     async def _call_api(
         self,
@@ -346,7 +454,15 @@ class OpenAIResponseModel(ChatModelBase):
                 generator of ``ChatResponse`` objects when streaming is
                 enabled.
         """
-        formatted_messages = await self.formatter.format(messages)
+        oauth = isinstance(self.credential, OpenAIOAuthCredential)
+        if oauth:
+            _oauth.check_inputs(messages)
+        try:
+            formatted_messages = await self.formatter.format(messages)
+        except Exception:
+            if oauth:
+                raise _oauth.failure("invalid_input") from None
+            raise
 
         api_kwargs: dict[str, Any] = {
             "model": model_name,
@@ -380,6 +496,28 @@ class OpenAIResponseModel(ChatModelBase):
             },
         )
 
+        if oauth:
+            try:
+                _oauth.prepare(api_kwargs, generate_kwargs)
+                self._validate_tool_choice(tool_choice, tools)
+                functions, _ = self._format_tools(tools, None)
+                policy = _oauth.ToolPolicy(functions or [], tool_choice)
+            except (ValueError, KeyError, TypeError):
+                raise _oauth.failure("invalid_tool_choice") from None
+            policy.apply(api_kwargs)
+            started = datetime.now()
+            response = await _oauth.create(
+                self.client,
+                api_kwargs,
+                self._normalize_exception,
+            )
+            chunks = _oauth.guarded(
+                self._parse_stream_response(started, response, policy),
+            )
+            if self.stream:
+                return chunks
+            return await _StreamAccumulator.collect(chunks)
+
         fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
         if fmt_tools is not None:
             api_kwargs["tools"] = fmt_tools
@@ -398,21 +536,22 @@ class OpenAIResponseModel(ChatModelBase):
         self,
         start_datetime: datetime,
         response: "AsyncStream[ResponseStreamEvent]",
+        policy: _oauth.ToolPolicy | None = None,
     ) -> AsyncGenerator[ChatResponse, None]:
         """Parse the OpenAI Responses API streaming response.
 
         Each event yields only the *delta* content produced by that event so
         that the base ``ChatModelBase.__call__`` can accumulate the full
-        response. Because the Responses API only returns the upstream
-        response id on the final ``response.completed`` event, we assign a
-        locally-generated ``response_id`` up-front so every delta chunk
-        carries a stable id.
+        response. Use a local id until the provider supplies a response id,
+        usually in the ``response.created`` event.
 
         Args:
             start_datetime (`datetime`):
                 The start datetime of the response generation.
             response (`AsyncStream[ResponseStreamEvent]`):
                 The OpenAI Responses API async stream object.
+            policy (`ToolPolicy`, optional):
+                Validate calls against the subscription request.
 
         Yields:
             `ChatResponse`:
@@ -420,21 +559,72 @@ class OpenAIResponseModel(ChatModelBase):
                 The base class ``__call__`` accumulates them and emits the
                 final ``is_last=True`` chunk.
         """
+        import openai
+
         usage: ChatUsage | None = None
         response_id: str = _generate_id()
         text_block_ids: dict[tuple[str, int], str] = {}
         reasoning_block_ids: dict[str, dict[tuple[str, int], str]] = {}
-        # Mapping from Responses API item id (fc_xxx) to (call_id, name)
-        # so subsequent argument deltas can be routed to the right tool
-        # call block.
+        # Track the call identity and latest snapshot by Responses item id.
         tool_call_mapping: dict = OrderedDict()
-        # The item ids of the function calls that received argument text
-        tool_calls_with_input: set[str] = set()
+        emitted_tool_calls: set[str] = set()
+        call_status = None
         has_output = False
+        finished = False
+
+        def stream_finish_reason(event: ResponseStreamEvent) -> FinishedReason:
+            """Preserve the SDK failure details for stream consumers."""
+            try:
+                reason = _response_finish_reason(
+                    event.response,
+                    event.type,
+                    call_status,
+                )
+            except ModelGenerationError as exc:
+                if event.type != "response.failed":
+                    raise
+                error = event.response.error
+                raise exc from openai.APIError(
+                    message=error.message if error else str(exc),
+                    request=stream.response.request,
+                    body=error.model_dump() if error else None,
+                )
+            if policy:
+                policy.finish(
+                    event.response.output or [],
+                    complete=reason == FinishedReason.COMPLETED,
+                )
+            return reason
+
+        def append_pending_calls(
+            chunk: ChatResponse,
+            output: list | None = None,
+        ) -> None:
+            # Calls can appear only in the terminal snapshot.
+            for item in output or []:
+                if item.type == "function_call":
+                    tool_call_mapping[item.id] = (
+                        item.call_id,
+                        item.name,
+                        item.arguments or "",
+                    )
+            for item_id, (call_id, name, args) in tool_call_mapping.items():
+                if item_id not in emitted_tool_calls:
+                    chunk.append_tool_call(
+                        block_id=call_id,
+                        name=name,
+                        input=args,
+                    )
 
         async with response as stream:
             async for event in stream:
+                if finished:
+                    continue
                 event_type = event.type
+                snapshot = getattr(event, "response", None)
+                response_id = getattr(snapshot, "id", None) or response_id
+                if policy:
+                    policy.observe(event)
                 if event_type in {
                     "response.failed",
                     "response.incomplete",
@@ -449,25 +639,20 @@ class OpenAIResponseModel(ChatModelBase):
                     if blocked_error is not None:
                         raise blocked_error
 
-                # The SDK doesn't raise on these events, so surface them here
-                if event_type in ("response.failed", "error"):
-                    error = (
-                        event.response.error
-                        if event_type == "response.failed"
-                        else event
-                    )
-                    if event_type == "error" and self.raise_on_content_filter:
+                # Preserve SDK errors separately from failed generations.
+                if event_type == "error":
+                    if self.raise_on_content_filter:
                         blocked_error = _openai_response_error(
-                            error,
+                            event,
                             request_id=response_id,
                             partial_output=has_output,
                         )
                         if blocked_error is not None:
                             raise blocked_error
                     raise openai.APIError(
-                        message=error.message if error else "Response failed",
+                        message=event.message,
                         request=stream.response.request,
-                        body=error.model_dump() if error else None,
+                        body=event.model_dump(),
                     )
 
                 if (
@@ -484,6 +669,7 @@ class OpenAIResponseModel(ChatModelBase):
                     )
 
                 delta_res = ChatResponse(
+                    response_model=_response_model(snapshot),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -526,9 +712,14 @@ class OpenAIResponseModel(ChatModelBase):
                         ),
                     )
 
+                elif event_type == "response.output_item.done":
+                    call_status = _unfinished_call(event.item, call_status)
+
                 elif event_type == "response.output_item.added":
                     item = event.item
                     if getattr(item, "type", None) == "function_call":
+                        if getattr(item, "status", None) == "incomplete":
+                            call_status = call_status or "incomplete"
                         # item.call_id (call_xxx) is used as ToolCallBlock.id
                         # so the formatter can echo it back as
                         # function_call.call_id / function_call_output.call_id.
@@ -540,13 +731,14 @@ class OpenAIResponseModel(ChatModelBase):
                         tool_call_mapping[item.id] = (
                             item.call_id,
                             getattr(item, "name", "") or "unknown",
+                            getattr(item, "arguments", "") or "",
                         )
 
                 elif event_type == "response.function_call_arguments.delta":
                     item_id = event.item_id
                     if item_id in tool_call_mapping and event.delta:
-                        call_id, name = tool_call_mapping[item_id]
-                        tool_calls_with_input.add(item_id)
+                        call_id, name, _ = tool_call_mapping[item_id]
+                        emitted_tool_calls.add(item_id)
                         delta_res.append_tool_call(
                             block_id=call_id,
                             name=name,
@@ -560,18 +752,31 @@ class OpenAIResponseModel(ChatModelBase):
                     item_id = event.item_id
                     if (
                         item_id in tool_call_mapping
-                        and item_id not in tool_calls_with_input
+                        and item_id not in emitted_tool_calls
                     ):
-                        call_id, name = tool_call_mapping[item_id]
+                        call_id, name, _ = tool_call_mapping[item_id]
+                        emitted_tool_calls.add(item_id)
                         delta_res.append_tool_call(
                             block_id=call_id,
                             name=name,
                             input=event.arguments or "{}",
                         )
 
-                elif event_type == "response.completed":
+                elif event_type in {
+                    "response.completed",
+                    "response.incomplete",
+                    "response.failed",
+                    "response.cancelled",
+                }:
+                    finished = True
                     resp = event.response
-                    if resp.usage:
+                    delta_res.finished_reason = stream_finish_reason(event)
+                    if (
+                        policy
+                        or delta_res.finished_reason == FinishedReason.LENGTH
+                    ):
+                        append_pending_calls(delta_res, resp.output)
+                    if getattr(resp, "usage", None):
                         u = resp.usage
                         details = getattr(u, "input_tokens_details", None)
                         usage = ChatUsage(
@@ -621,10 +826,20 @@ class OpenAIResponseModel(ChatModelBase):
                                         reasoning_item_raw=reasoning_item_raw,
                                     )
 
-                if delta_res.content or usage:
+                # A terminal event may carry only the response id.
+                if delta_res.content or delta_res.response_model or finished:
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
+
+        if not finished:
+            pending = ChatResponse(content=[], is_last=False, id=response_id)
+            append_pending_calls(pending)
+            if pending.content:
+                yield pending
+            raise EOFError(
+                "OpenAI Responses stream ended without a terminal event.",
+            )
 
     def _parse_completion_response(
         self,
@@ -645,7 +860,7 @@ class OpenAIResponseModel(ChatModelBase):
 
         Raises:
             `RuntimeError`:
-                If the response generation failed.
+                If the response generation does not complete successfully.
         """
         blocked_error = _openai_response_block_error(
             response,
@@ -655,19 +870,7 @@ class OpenAIResponseModel(ChatModelBase):
         if blocked_error is not None:
             raise blocked_error
 
-        # HTTP 200 responses can contain failed generations without the SDK
-        # raising an exception. Surface them before parsing partial output.
-        if response.status == "failed":
-            error = response.error
-            details = (
-                f"{error.code}: {error.message}"
-                if error
-                else "no error details"
-            )
-            raise RuntimeError(
-                f"OpenAI response '{response.id}' failed: {details}",
-            )
-
+        finish_reason = _response_finish_reason(response)
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
         for item in response.output:
@@ -717,11 +920,14 @@ class OpenAIResponseModel(ChatModelBase):
                         )
 
             elif item_type == "function_call":
+                arguments = getattr(item, "arguments", "") or ""
+                if not arguments and finish_reason != FinishedReason.LENGTH:
+                    arguments = "{}"
                 content_blocks.append(
                     ToolCallBlock(
                         id=item.call_id,
                         name=item.name,
-                        input=getattr(item, "arguments", "") or "{}",
+                        input=arguments,
                     ),
                 )
 
@@ -744,6 +950,8 @@ class OpenAIResponseModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(response),
+            "finished_reason": finish_reason,
             "content": content_blocks,
             "is_last": True,
             "usage": usage,
@@ -794,7 +1002,11 @@ class OpenAIResponseModel(ChatModelBase):
         if mode not in _TOOL_CHOICE_LITERAL_MODES:
             return fmt_tools, {"type": "function", "name": mode}
 
-        if tool_choice.tools:
+        # ``allowed_tools`` only accepts "auto" and "required"
+        # as its ``mode``; wrapping "none" in it produces a
+        # payload the API rejects, so a disabled tool set goes out
+        # as plain "none".
+        if tool_choice.tools and mode != "none":
             return fmt_tools, {
                 "type": "allowed_tools",
                 "mode": mode,

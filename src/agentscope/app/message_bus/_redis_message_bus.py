@@ -3,12 +3,18 @@
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
+from random import uniform
 from typing import Any, Callable, Self, TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 from ..._logging import logger
-from ._base import MessageBus
+from ._base import (
+    MessageBus,
+    RegisterSubscriptionBarrier,
+    _stream_cursor_precedes,
+)
 
 if TYPE_CHECKING:
     from redis.asyncio import ConnectionPool, Redis
@@ -25,6 +31,102 @@ for _, entry in ipairs(entries) do
   redis.call('XDEL', KEYS[1], entry[1])
 end
 return entries
+"""
+
+# Only recovery and batch dispatch need a membership index. Catch up with
+# plain XADDs in bounded pages and verify hits against the live stream.
+_QUEUE_PUSH_MISSING_LUA = """
+local function member(schema, fields, row)
+  local values = {}
+  for i, field in ipairs(fields) do
+    values[i] = row[field] or cjson.null
+  end
+  return schema .. ':' .. cjson.encode(values)
+end
+local function payload(entry)
+  for i = 1, #entry[2], 2 do
+    if entry[2][i] == 'payload' then
+      local ok, row = pcall(cjson.decode, entry[2][i + 1])
+      if ok and type(row) == 'table' then return row end
+    end
+  end
+end
+local schema = ARGV[1]
+local fields = cjson.decode(schema)
+local cursor = redis.call('HGET', KEYS[2], schema) or '0-0'
+redis.call('HSET', KEYS[2], schema, cursor)
+-- Draining the stream does not touch the cache. Bound obsolete entries.
+if redis.call('TTL', KEYS[2]) < 0 then
+  redis.call('EXPIRE', KEYS[2], 3600)
+end
+local page = redis.call('XRANGE', KEYS[1], '(' .. cursor, '+', 'COUNT', 256)
+for _, entry in ipairs(page) do
+  local row = payload(entry)
+  if row then
+    redis.call('HSET', KEYS[2], member(schema, fields, row), entry[1])
+  end
+  cursor = entry[1]
+end
+if #page == 256 then
+  redis.call('HSET', KEYS[2], schema, cursor)
+  return -1
+end
+local added = 0
+for i = 2, #ARGV do
+  local key = member(schema, fields, cjson.decode(ARGV[i]))
+  local id = redis.call('HGET', KEYS[2], key)
+  local live = id and redis.call('XRANGE', KEYS[1], id, id)[1]
+  local row = live and payload(live)
+  if not row or member(schema, fields, row) ~= key then
+    cursor = redis.call('XADD', KEYS[1], '*', 'payload', ARGV[i])
+    redis.call('HSET', KEYS[2], key, cursor)
+    added = added + 1
+  end
+end
+redis.call('HSET', KEYS[2], schema, cursor)
+return added
+"""
+
+
+# Return only the two IDs across the wire, never the previous audio payload.
+_LOG_APPEND_WITH_PREVIOUS_LUA = """
+local tail = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)
+local id = redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1],
+                      '*', 'payload', ARGV[2])
+return {id, tail[1] and tail[1][1] or ''}
+"""
+
+
+# Bound a single EVAL (including driver retries) by its receipt's lifetime.
+_QUEUE_COMMIT_TTL_SECS = 3600
+
+# Redis scripts do not roll back on error. Check permissions for all writes
+# after XADD up front. XADD validates the destination before changing it.
+_QUEUE_PUSH_CONSUMING_LUA = """
+if redis.call('EXISTS', KEYS[3]) == 1 then return 1 end
+if #ARGV < 3 then return 0 end
+local seen = {}
+for i = 3, #ARGV do
+  local id = ARGV[i]
+  if seen[id] then return 0 end
+  local entry = redis.call('XRANGE', KEYS[2], id, id, 'COUNT', 1)
+  if not entry[1] or entry[1][1] ~= id then return 0 end
+  seen[id] = true
+end
+if redis.acl_check_cmd then
+  if not redis.acl_check_cmd('XDEL', KEYS[2], ARGV[3]) then
+    return redis.error_reply('NOPERM cannot consume source entries')
+  end
+  if not redis.acl_check_cmd('SET', KEYS[3], '1', 'EX', ARGV[2]) then
+    return redis.error_reply('NOPERM cannot save enqueue receipt')
+  end
+end
+redis.call('XADD', KEYS[1], '*', 'payload', ARGV[1])
+for i = 3, #ARGV do
+  redis.call('XDEL', KEYS[2], ARGV[i])
+end
+redis.call('SET', KEYS[3], '1', 'EX', ARGV[2])
+return 1
 """
 
 
@@ -108,6 +210,14 @@ return 0
 """
 
 
+def _queue_index_key(key: str) -> str:
+    """Put the disposable index in the queue's Redis hash slot."""
+    tag = key.partition("{")[2].partition("}")
+    if tag[0] and tag[1]:
+        return f"agentscope:queue_index:{key}"
+    return f"agentscope:queue_index:{{{key}}}"
+
+
 class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     """Redis-backed implementation of :class:`MessageBus`.
 
@@ -133,6 +243,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     may be supplied for tests or for sharing a pool across services.
     """
 
+    supports_queue_deduplication = True
+
     def __init__(
         self,
         host: str = "localhost",
@@ -156,8 +268,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             password (`str | None`, optional):
                 Redis password if required by the server.
             connection_pool (`ConnectionPool | None`, optional):
-                An externally managed connection pool. When provided
-                the pool is used as-is and **not** closed by
+                An externally managed pool returning bytes or text.
+                When provided the pool is used as-is and **not** closed by
                 :meth:`aclose` — the caller retains ownership of its
                 lifecycle. When omitted a pool is created from
                 *host*/*port*/*db*/*password* on :meth:`__aenter__`
@@ -174,6 +286,10 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             raise ValueError("lock_cleanup_timeout_secs must be positive.")
         self._lock_cleanup_timeout_secs = lock_cleanup_timeout_secs
         self._lock_cleanup_tasks: set[asyncio.Task] = set()
+        self._local_locks: WeakValueDictionary[
+            str,
+            asyncio.Lock,
+        ] = WeakValueDictionary()
         self._host = host
         self._port = port
         self._db = db
@@ -268,6 +384,25 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     # Helpers
     # ------------------------------------------------------------------
 
+    def _text(self, value: str | bytes) -> str:
+        """Decode a raw Redis reply using the client's encoding."""
+        if isinstance(value, bytes):
+            return self._client.get_encoder().decode(value, force=True)
+        return value
+
+    def _stream_entries(
+        self,
+        entries: Iterable[tuple[str | bytes, dict]],
+    ) -> list[tuple[str, dict]]:
+        """Read bus payloads from Redis Stream field maps."""
+        results = []
+        for entry_id, fields in entries:
+            raw = fields.get("payload", fields.get(b"payload"))
+            if raw is not None:
+                payload = json.loads(self._text(raw))
+                results.append((self._text(entry_id), payload))
+        return results
+
     @staticmethod
     def _exclusive_start(since: str | None) -> str:
         """Compute the exclusive start id for ``XRANGE`` given a cursor.
@@ -324,7 +459,66 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         )
         if ttl_secs is not None:
             await self._client.expire(key, ttl_secs)
-        return entry_id
+        return self._text(entry_id)
+
+    async def queue_push_missing(
+        self,
+        key: str,
+        payloads: list[dict],
+        identity_fields: tuple[str, ...],
+    ) -> int:
+        """Index new appends on demand, then add missing tasks atomically."""
+        added = 0
+        schema = json.dumps(identity_fields)
+        if len(payloads) > 256:
+            # Consumers may drain entries between two submission batches.
+            unique = {}
+            for payload in payloads:
+                identity = json.dumps(
+                    [payload.get(f) for f in identity_fields],
+                )
+                unique.setdefault(identity, payload)
+            payloads = list(unique.values())
+        for start in range(0, len(payloads), 256):
+            batch = [
+                json.dumps(p, ensure_ascii=False)
+                for p in payloads[start : start + 256]
+            ]
+            while True:
+                count = await self._client.eval(
+                    _QUEUE_PUSH_MISSING_LUA,
+                    2,
+                    key,
+                    _queue_index_key(key),
+                    schema,
+                    *batch,
+                )
+                if count >= 0:
+                    added += count
+                    break
+        return added
+
+    async def queue_push_consuming(
+        self,
+        key: str,
+        payload: dict,
+        source_key: str,
+        entry_ids: list[str],
+    ) -> bool:
+        """Atomically enqueue and retain a receipt across driver retries."""
+        receipt_key = f"{key}:commit:{uuid.uuid4().hex}"
+        async with asyncio.timeout(_QUEUE_COMMIT_TTL_SECS):
+            accepted = await self._client.eval(
+                _QUEUE_PUSH_CONSUMING_LUA,
+                3,
+                key,
+                source_key,
+                receipt_key,
+                json.dumps(payload, ensure_ascii=False),
+                _QUEUE_COMMIT_TTL_SECS,
+                *entry_ids,
+            )
+        return bool(accepted)
 
     async def queue_drain(
         self,
@@ -351,16 +545,11 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         """
         entries = await self._client.eval(_QUEUE_DRAIN_LUA, 1, key, max_count)
 
-        results: list[tuple[str, dict]] = []
-        for entry_id, fields in entries:
-            # Lua flattens an entry's field map into ``[name, value]``;
-            # ``queue_push`` only ever writes the ``payload`` field.
-            raw = dict(zip(fields[::2], fields[1::2])).get("payload")
-            if raw is None:
-                continue
-            results.append((entry_id, json.loads(raw)))
-
-        return results
+        # Lua returns each field map as alternating names and values.
+        return self._stream_entries(
+            (entry_id, dict(zip(fields[::2], fields[1::2])))
+            for entry_id, fields in entries
+        )
 
     async def queue_read(
         self,
@@ -380,12 +569,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 Decoded ``(stream_entry_id, payload)`` pairs.
         """
         entries = await self._client.xrange(key, count=max_count)
-        results: list[tuple[str, dict]] = []
-        for entry_id, fields in entries:
-            raw = fields.get("payload")
-            if raw is not None:
-                results.append((entry_id, json.loads(raw)))
-        return results
+        return self._stream_entries(entries)
 
     async def queue_replace(
         self,
@@ -405,14 +589,15 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 Fresh Redis Stream ids assigned to the new entries.
         """
         async with self._client.pipeline(transaction=True) as pipe:
-            pipe.delete(key)
+            # Recreating a stream can reuse IDs. Invalidate any cached cursor.
+            pipe.unlink(key, _queue_index_key(key))
             for payload in payloads:
                 pipe.xadd(
                     key,
                     {"payload": json.dumps(payload, ensure_ascii=False)},
                 )
             results = await pipe.execute()
-        return [str(entry_id) for entry_id in results[1:]]
+        return [self._text(entry_id) for entry_id in results[1:]]
 
     async def queue_remove_if(
         self,
@@ -438,7 +623,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 Stream key for the drain queue. ``DEL`` is a no-op
                 when the key does not exist.
         """
-        await self._client.delete(key)
+        await self._client.unlink(key, _queue_index_key(key))
 
     # ------------------------------------------------------------------
     # Mode C — replay log
@@ -485,7 +670,32 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         )
         if ttl_secs is not None:
             await self._client.expire(key, ttl_secs)
-        return entry_id
+        return self._text(entry_id)
+
+    async def log_append_with_previous(
+        self,
+        key: str,
+        payload: dict,
+        *,
+        max_len: int,
+    ) -> tuple[str, str | None]:
+        """Append and identify the previous entry in the same Redis call."""
+        if type(self).log_append is not RedisMessageBus.log_append:
+            return await super().log_append_with_previous(
+                key,
+                payload,
+                max_len=max_len,
+            )
+        entry_id, previous = await self._client.eval(
+            _LOG_APPEND_WITH_PREVIOUS_LUA,
+            1,
+            key,
+            max_len,
+            json.dumps(payload, ensure_ascii=False),
+        )
+        return self._text(entry_id), self._text(previous)
+
+    log_cursor_precedes = staticmethod(_stream_cursor_precedes)
 
     async def log_read(
         self,
@@ -515,13 +725,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             min=start,
             count=max_count,
         )
-        results: list[tuple[str, dict]] = []
-        for entry_id, fields in entries:
-            raw = fields.get("payload")
-            if raw is None:
-                continue
-            results.append((entry_id, json.loads(raw)))
-        return results
+        return self._stream_entries(entries)
 
     async def log_trim(
         self,
@@ -571,9 +775,13 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             ttl_secs (`int | None`, optional):
                 Refresh the key's expiry (sliding TTL).
         """
-        await self._client.hset(namespace, field, value)
-        if ttl_secs is not None:
-            await self._client.expire(namespace, ttl_secs)
+        if ttl_secs is None:
+            await self._client.hset(namespace, field, value)
+            return
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.hset(namespace, field, value)
+            pipe.expire(namespace, ttl_secs)
+            await pipe.execute()
 
     async def registry_set_if(
         self,
@@ -616,12 +824,13 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
 
     async def registry_pop(self, namespace: str, field: str) -> str | None:
         """``HGET`` + ``HDEL`` as one Lua step. See base."""
-        return await self._client.eval(
+        value = await self._client.eval(
             _REGISTRY_POP_LUA,
             1,
             namespace,
             field,
         )
+        return self._text(value) if value is not None else None
 
     async def registry_del(self, namespace: str, field: str) -> None:
         """Remove ``field`` from the Redis Hash at ``namespace``.
@@ -649,6 +858,10 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         """
         return bool(await self._client.hexists(namespace, field))
 
+    async def registry_has_entries(self, namespace: str) -> bool:
+        """Check for entries without fetching hash fields or values."""
+        return bool(await self._client.hlen(namespace))
+
     async def registry_getall(
         self,
         namespace: str,
@@ -663,7 +876,11 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             `dict[str, str]`:
                 All entries. Empty dict when the key is absent.
         """
-        return await self._client.hgetall(namespace) or {}
+        values = await self._client.hgetall(namespace)
+        return {
+            self._text(field): self._text(value)
+            for field, value in values.items()
+        }
 
     async def registry_get(
         self,
@@ -682,7 +899,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             `str | None`:
                 The stored value, or ``None`` if absent.
         """
-        return await self._client.hget(namespace, field)
+        value = await self._client.hget(namespace, field)
+        return self._text(value) if value is not None else None
 
     async def registry_get_many(
         self,
@@ -692,7 +910,11 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         """Read only the requested registry fields in their supplied order."""
         if not fields:
             return []
-        return await self._client.hmget(namespace, fields)
+        values = await self._client.hmget(namespace, fields)
+        return [
+            self._text(value) if value is not None else None
+            for value in values
+        ]
 
     async def registry_drop(self, namespace: str) -> None:
         """Delete the entire Hash at ``namespace``.
@@ -713,6 +935,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     # drops idle connections) surfaces as a benign per-poll timeout that
     # we ignore, instead of a fatal error that tears down the generator.
     _SUBSCRIBE_POLL_TIMEOUT_SECS = 1.0
+    _BARRIER_ATTEMPT_TIMEOUT_SECS = 5.0
 
     async def publish(
         self,
@@ -738,6 +961,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         key: str,
         *,
         on_ready: Callable[[], None] | None = None,
+        on_barrier: RegisterSubscriptionBarrier | None = None,
     ) -> AsyncGenerator[dict, None]:
         """Yield broadcast payloads on ``key`` until the consumer
         closes the generator.
@@ -751,6 +975,8 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 a "subscription is live" event so they can publish
                 immediately after starting a subscriber without losing
                 the first message to a SUBSCRIBE/PUBLISH race.
+            on_barrier (optional):
+                Register an ordered flush operation for this subscription.
 
         Yields:
             `dict`:
@@ -759,14 +985,35 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         from redis import exceptions as redis_exceptions
 
         pubsub = self._client.pubsub()
+        flushed = asyncio.Event()
+        marker = ""
+
+        async def flush() -> None:
+            nonlocal marker
+            for _ in range(3):
+                marker = uuid.uuid4().hex
+                flushed.clear()
+                try:
+                    async with asyncio.timeout(
+                        self._BARRIER_ATTEMPT_TIMEOUT_SECS,
+                    ):
+                        await pubsub.ping(marker)
+                        await flushed.wait()
+                    return
+                except asyncio.TimeoutError:
+                    continue
+            raise TimeoutError("Redis subscription barrier timed out.")
+
         try:
             await pubsub.subscribe(key)
+            if on_barrier is not None:
+                on_barrier(flush)
             if on_ready is not None:
                 on_ready()
             while True:
                 try:
-                    message = await pubsub.get_message(
-                        ignore_subscribe_messages=True,
+                    response = await pubsub.parse_response(
+                        block=False,
                         timeout=self._SUBSCRIBE_POLL_TIMEOUT_SECS,
                     )
                 except redis_exceptions.TimeoutError:
@@ -775,8 +1022,23 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                     # connections). No message arrived in this window;
                     # keep listening rather than crashing the loop.
                     continue
+                if response is None:
+                    continue
+                # RESP3 returns the PING payload as a scalar. Normalize it
+                # before redis-py can discard a decoded string as an ack.
+                if isinstance(response, (str, bytes)):
+                    response = ["pong", response]
+                message = await pubsub.handle_message(
+                    response,
+                    ignore_subscribe_messages=True,
+                )
                 if message is None:
-                    # No payload within the poll window — keep waiting.
+                    continue
+                if message.get("type") == "pong" and message.get("data") in (
+                    marker,
+                    marker.encode(),
+                ):
+                    flushed.set()
                     continue
                 if message.get("type") != "message":
                     # Skip ``subscribe`` ack and similar control frames.
@@ -784,7 +1046,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 data = message.get("data")
                 if data is None:
                     continue
-                yield json.loads(data)
+                yield json.loads(self._text(data))
         finally:
             # Closing drops the subscription and returns the connection to
             # the pool; shield it so a cancelled consumer cannot leak it.
@@ -794,7 +1056,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     # Mode E — distributed lock
     # ------------------------------------------------------------------
 
-    # Poll interval while waiting for a contested lock.
+    # Cap acquisition backoff and start renewal retries at this interval.
     _LOCK_RETRY_DELAY_SECS = 0.1
 
     async def _resolve_cancelled_acquisition(
@@ -858,13 +1120,15 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
 
         Implementation:
 
-        - ``SET key <random-token> NX EX ttl_secs`` to claim the
-          lock atomically. Retries every
-          ``_LOCK_RETRY_DELAY_SECS`` until acquired.
+        - Queue local waiters by key. Each holder still claims the lock
+          with ``SET key <random-token> NX EX ttl_secs``. Use jittered
+          backoff when competing with another client.
         - A heartbeat task renews the TTL every ``ttl_secs / 2``
           seconds while the body runs, so a long-running holder
           does not lose the lease.
         - Renewal and release compare the ownership token atomically.
+          A failed renewal is retried within the last confirmed lease.
+          Losing ownership interrupts the holder and raises RuntimeError.
         - Acquisition cancellation resolves an outstanding SET and releases
           its token within the configured cleanup deadline. If Redis remains
           unavailable, cancelled client tasks are observed and TTL is the
@@ -879,9 +1143,36 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         Yields:
             `None`: while the lock is held.
         """
+        # Holders and waiters keep the local lock alive until the last exit.
+        local = self._local_locks.setdefault(key, asyncio.Lock())
+        async with local, self._managed_lock(key, ttl_secs, wait=True):
+            yield
+
+    @asynccontextmanager
+    async def acquire_lock_if_available(
+        self,
+        key: str,
+        *,
+        ttl_secs: int = 600,
+    ) -> AsyncGenerator[bool, None]:
+        """Make one SET NX attempt and renew the lease if it succeeds."""
+        async with self._managed_lock(key, ttl_secs, wait=False) as acquired:
+            yield acquired
+
+    @asynccontextmanager
+    async def _managed_lock(
+        self,
+        key: str,
+        ttl_secs: int,
+        *,
+        wait: bool,
+    ) -> AsyncGenerator[bool, None]:
+        """Acquire, renew and release the same ownership token."""
         token = uuid.uuid4().hex
-        # Acquire (poll until success).
+        loop = asyncio.get_running_loop()
+        backoff = 0.005
         while True:
+            started = loop.time()
             attempt = asyncio.create_task(
                 self._client.set(key, token, nx=True, ex=ttl_secs),
             )
@@ -892,27 +1183,61 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 raise
             if ok:
                 break
-            await asyncio.sleep(self._LOCK_RETRY_DELAY_SECS)
+            if not wait:
+                yield False
+                return
+            await asyncio.sleep(uniform(backoff / 2, backoff))
+            backoff = min(backoff * 2, self._LOCK_RETRY_DELAY_SECS)
 
-        # Heartbeat: renew TTL every ttl/2 seconds.
+        deadline = started + ttl_secs
+        lease = asyncio.timeout_at(deadline)
+
         async def _heartbeat() -> None:
+            nonlocal deadline
+            retry = self._LOCK_RETRY_DELAY_SECS
+            wake_at = started + ttl_secs / 2
             while True:
-                await asyncio.sleep(max(1.0, ttl_secs / 2))
-                await self._client.eval(
-                    _LOCK_RENEW_LUA,
-                    1,
-                    key,
-                    token,
-                    ttl_secs,
-                )
+                await asyncio.sleep(max(0.0, wake_at - loop.time()))
+                sent = loop.time()
+                try:
+                    renewed = await self._client.eval(
+                        _LOCK_RENEW_LUA,
+                        1,
+                        key,
+                        token,
+                        ttl_secs,
+                    )
+                except Exception:
+                    # The holder's last confirmed deadline bounds retries,
+                    # including a renewal whose reply never arrives.
+                    wake_at = loop.time() + retry
+                    retry = min(2 * retry, ttl_secs / 4)
+                    continue
+                if lease.expired():
+                    return
+                if not renewed or loop.time() >= deadline:
+                    lease.reschedule(loop.time())
+                    return
+                deadline = sent + ttl_secs
+                lease.reschedule(deadline)
+                retry = self._LOCK_RETRY_DELAY_SECS
+                wake_at = sent + ttl_secs / 2
 
         hb_task = asyncio.create_task(
             _heartbeat(),
             name=f"lock-heartbeat:{key}",
         )
-
         try:
-            yield
+            async with lease:
+                if loop.time() >= started + ttl_secs:
+                    raise RuntimeError(f"Lost Redis lock {key!r}.")
+                yield True
+            if lease.expired():
+                raise RuntimeError(f"Lost Redis lock {key!r}.")
+        except TimeoutError as exc:
+            if lease.expired():
+                raise RuntimeError(f"Lost Redis lock {key!r}.") from exc
+            raise
         finally:
             hb_task.cancel()
             try:
@@ -927,6 +1252,16 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 await self._client.eval(_LOCK_RELEASE_LUA, 1, key, token)
             except Exception:  # pylint: disable=broad-except
                 pass
+
+    async def first_locked(self, *keys: str) -> str | None:
+        """Check independent lock keys in one non-transactional round trip."""
+        if len(keys) < 2:
+            return await super().first_locked(*keys)
+        async with self._client.pipeline(transaction=False) as pipe:
+            for key in keys:
+                pipe.exists(key)
+            held = await pipe.execute()
+        return next((key for key, busy in zip(keys, held) if busy), None)
 
     async def is_locked(self, key: str) -> bool:
         """Return whether ``key`` currently holds a lock.

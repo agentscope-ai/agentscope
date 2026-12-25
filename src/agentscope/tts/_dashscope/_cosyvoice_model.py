@@ -8,12 +8,12 @@ from typing import Any, AsyncGenerator, Literal, TYPE_CHECKING
 from urllib.parse import urlsplit
 import wave
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._tts_base import TTSModelBase
 from .._tts_model_card import TTSModelCard
 from .._tts_response import TTSResponse
-from ._endpoints import _dashscope_url
+from ...credential._dashscope_endpoints import _dashscope_url
 from ._cosyvoice_utils import (
     _BITS_PER_SAMPLE,
     _CHANNELS,
@@ -39,7 +39,7 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
     separate HTTP and WebSocket routes, set both credential URLs explicitly.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(TTSModelBase.Parameters):
         """Frontend-exposed parameters for DashScope CosyVoice TTS models."""
 
         voice: str = Field(
@@ -89,7 +89,8 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
                 Minimum word count before the first realtime text chunk is
                 sent.
             max_retries (`int`, defaults to `3`):
-                Max retry attempts on realtime synthesis failure.
+                Maximum number of retries after the initial realtime
+                synthesis attempt. The default allows four attempts in total.
             retry_delay (`float`, defaults to `5.0`):
                 Initial retry delay in seconds (exponential backoff).
         """
@@ -332,6 +333,7 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
 
         full_text = self._accumulated_text
         delay = self.retry_delay
+        max_attempts = max(1, self.max_retries + 1)
 
         try:
             if not full_text and not unsent:
@@ -349,7 +351,7 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
             if self._needs_reconnect:
                 await self._reconnect()
 
-            for attempt in range(self.max_retries):
+            for attempt in range(max_attempts):
                 try:
                     # The synthesizer cannot be reused after
                     # ``streaming_complete()``, nor after a failed attempt.
@@ -370,7 +372,7 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
                             "CosyVoice TTS: timed out waiting for synthesis "
                             "completion (30s)",
                         )
-                        if attempt < self.max_retries - 1:
+                        if attempt < max_attempts - 1:
                             await asyncio.sleep(delay)
                             await self._reconnect()
                             unsent = full_text
@@ -381,12 +383,12 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
                         )
 
                     if full_text and not self._callback.has_audio_data():
-                        if attempt < self.max_retries - 1:
+                        if attempt < max_attempts - 1:
                             logger.warning(
                                 "CosyVoice TTS: no audio received, retrying "
                                 "(%d/%d) in %.1fs...",
                                 attempt + 1,
-                                self.max_retries,
+                                max_attempts,
                                 delay,
                             )
                             await asyncio.sleep(delay)
@@ -396,19 +398,19 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
                             continue
                         raise RuntimeError(
                             f"CosyVoice TTS synthesis failed: no audio after "
-                            f"{self.max_retries} attempts",
+                            f"{max_attempts} attempts",
                         )
                     break
 
                 except RuntimeError:
                     raise
                 except Exception as e:
-                    if attempt < self.max_retries - 1:
+                    if attempt < max_attempts - 1:
                         logger.warning(
                             "CosyVoice TTS error, retrying (%d/%d) in "
                             "%.1fs: %s",
                             attempt + 1,
-                            self.max_retries,
+                            max_attempts,
                             delay,
                             e,
                         )

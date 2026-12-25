@@ -178,6 +178,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             custom_agent_cls=app.state.custom_agent_cls,
             tool_offload_timeout_secs=app.state.tool_offload_timeout_secs,
             channel_clients=channel_clients,
+            chat_run_registry=chat_run_registry,
         )
         app.state.chat_service = chat_service
 
@@ -250,6 +251,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if enable_index_worker:
                 node_id = f"{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
                 worker = IndexWorker(
+                    message_bus=message_bus,
                     storage=storage,
                     blob_store=blob_store,
                     knowledge_base_manager=knowledge_base_manager,
@@ -268,6 +270,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 storage=storage,
                 message_bus=message_bus,
             )
+            app.state.index_sweeper = sweeper
             await sweeper.start()
             stack.push_async_callback(sweeper.stop)
 
@@ -278,6 +281,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 message_bus=message_bus,
                 resource_access_service=resource_access_service,
                 chunkers=app.state.knowledge_chunkers,
+                enable_chunker_updates=app.state.enable_chunker_updates,
             )
 
         app.state.knowledge_base_service = knowledge_base_service
