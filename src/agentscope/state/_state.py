@@ -242,26 +242,6 @@ class AgentState(BaseModel):
     context: list[Msg] = Field(default_factory=list)
     """The uncompressed conversation context, which will be fed into the LLM"""
 
-    _pruned_message_ids: set[str] | None = PrivateAttr(default=None)
-
-    def track_context_pruning(self) -> None:
-        """Track messages removed by compression until the next checkpoint."""
-        self._pruned_message_ids = set()
-
-    def record_compression(self, messages: list[Msg]) -> None:
-        """Remember compressed IDs, including a partially retained message."""
-        if self._pruned_message_ids is not None:
-            self._pruned_message_ids.update(msg.id for msg in messages)
-
-    @property
-    def pruned_message_ids(self) -> set[str] | None:
-        """IDs retired from context but retained in the message log.
-
-        This pending set follows in-memory checkpoint copies only. Reloading
-        a persisted session starts with tracking disabled.
-        """
-        return self._pruned_message_ids
-
     # =================================================================
     # For backward compatibility
     # =================================================================
@@ -336,6 +316,31 @@ class AgentState(BaseModel):
     middle_context: dict[str, Any] = Field(default_factory=dict)
     """The context that allow the middlewares to store/get data across
     different replies."""
+
+    _pruned_message_ids: set[str] | None = PrivateAttr(default=None)
+
+    def track_context_pruning(self) -> None:
+        """Track messages affected by compression until the next checkpoint."""
+        self._pruned_message_ids = set()
+
+    def apply_compression(
+        self,
+        compressed: list[Msg],
+        retained: list[Msg],
+    ) -> None:
+        """Replace the active context and track even partially removed IDs."""
+        if self._pruned_message_ids is not None:
+            self._pruned_message_ids.update(msg.id for msg in compressed)
+        self.context = retained
+
+    @property
+    def pruned_message_ids(self) -> set[str] | None:
+        """IDs fully or partially compressed since the last checkpoint.
+
+        This pending set follows in-memory checkpoint copies only. Reloading
+        a persisted session starts with tracking disabled.
+        """
+        return self._pruned_message_ids
 
     def get_reply_message(self, name: str | None = None) -> Msg | None:
         """Find this agent's current reply, even after later messages.

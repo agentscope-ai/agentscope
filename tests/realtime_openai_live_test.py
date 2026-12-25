@@ -2355,6 +2355,8 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 ],
             ),
         )
+        tool_reply = backend.state.context[2].model_copy(deep=True)
+        tool_reply.content = tool_reply.content[-1:]
         parent._sync_delegation_state(delegation)
         self.assertIn("tool_reply", [msg.id for msg in parent.state.context])
         await parent._on_model_event(
@@ -2368,11 +2370,7 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
         await backend.compress_context()
         # Only the text tail survives, so the parent loses the entire
         # tool-only projection of this message.
-        self.assertEqual(
-            [msg.id for msg in backend.state.context],
-            ["tool_reply", "recent"],
-        )
-        self.assertEqual(backend.state.context[0].get_text_content(), "tail")
+        self.assertEqual(backend.state.context, [tool_reply, recent])
         self.assertNotEqual(backend.state.summary, "old summary")
         await parent._on_model_event(
             TimelineTranscriptDeltaEvent(

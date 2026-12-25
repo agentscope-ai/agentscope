@@ -1877,13 +1877,12 @@ class RealtimeAgent:
                 replacement = projected.pop(message.id, None)
                 if replacement is not None:
                     context.append(replacement)
-                elif (
+                if (
                     pending is not None
                     and pruned_ids
                     and message.id in pruned_ids
                 ):
-                    # Compaction retires a message from the model window
-                    # while its previously saved history remains readable.
+                    # A replacement can be just the uncompressed tail.
                     pending.add(message.id)
             else:
                 context.append(message)

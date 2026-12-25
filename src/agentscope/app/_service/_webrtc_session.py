@@ -17,6 +17,7 @@ from ...event import (
     ReplyEndEvent,
     ReplyStartEvent,
 )
+from ...message import Msg
 from ...state import AgentState
 from .._bus_ops import nudge_chat_inputs, publish_session_event
 from ..message_bus import MessageBus, MessageBusKeys
@@ -26,6 +27,7 @@ from ._webrtc_audio_transport import WebRTCAudioTransport
 _CHECKPOINT_LOCK_TTL_SECS = (
     MessageBusKeys.SESSION_EVENT_CHECKPOINT_LOCK_TTL_SECS
 )
+_LIVE_PREFIXES = ("live:user:", "live:assistant:")
 
 
 def _stream_id_key(entry_id: str) -> tuple[int, int]:
@@ -100,6 +102,7 @@ class WebRTCSession:
         self._finalizing = False
         self._lock_acquired = asyncio.Event()
         self._persisted_messages: dict[str, str] = {}
+        self._possible_prefix_ids: set[str] = set()
         self._open_user_replies: set[str] = set()
         self._pcm_block_ids: set[str] = set()
         self._last_entry_id: str | None = None
@@ -114,6 +117,13 @@ class WebRTCSession:
     def agent(self, agent: RealtimeAgent | None) -> None:
         if agent is not None:
             agent.state.track_context_pruning()
+            # A restored checkpoint has no in-memory compression markers.
+            if agent.state.summary:
+                self._possible_prefix_ids = {
+                    msg.id
+                    for msg in agent.state.context
+                    if not msg.id.startswith(_LIVE_PREFIXES)
+                }
         self._agent = agent
 
     def start(self) -> None:
@@ -387,22 +397,72 @@ class WebRTCSession:
             before_id=entry_id,
         )
 
+    async def _history_message(
+        self,
+        message: Msg,
+        previous: str,
+        compressed: bool,
+    ) -> Msg:
+        """Keep the saved prefix outside the active model window."""
+        saved = await self.storage.get_message(
+            self.user_id,
+            self.session_id,
+            message.id,
+        )
+        if saved is None:
+            return message
+
+        # Compression moves the boundary. Later edits, including after a
+        # reconnect, replace only the previously visible part of the message.
+        visible = message if compressed else Msg.model_validate_json(previous)
+        start = len(saved.content)
+        if visible.content:
+            first = visible.content[0]
+            for index, block in enumerate(saved.content):
+                if block.type == first.type and block.id == first.id:
+                    start = index
+                    break
+            else:
+                if not compressed:
+                    return message
+        if not start:
+            return message
+        return message.model_copy(
+            update={"content": saved.content[:start] + message.content},
+        )
+
     async def _persist_state(self, state: AgentState | None = None) -> None:
         """Persist the latest complete messages and agent state."""
         if self.agent is None:
             return
         state = state or self.agent.state
+        pruned_ids = state.pruned_message_ids or set()
         current_messages = {
             message.id: message.model_dump_json() for message in state.context
         }
         for message in state.context:
             serialized = current_messages[message.id]
-            if self._persisted_messages.get(message.id) == serialized:
+            previous = self._persisted_messages.get(message.id)
+            if previous == serialized:
                 continue
+            history = message
+            compressed = message.id in pruned_ids
+            if previous is not None and (
+                compressed or message.id in self._possible_prefix_ids
+            ):
+                history = await self._history_message(
+                    message,
+                    previous,
+                    compressed,
+                )
+                if history is message:
+                    self._possible_prefix_ids.discard(message.id)
+                else:
+                    self._possible_prefix_ids.add(message.id)
             await self.storage.upsert_message(
                 self.user_id,
                 self.session_id,
-                message,
+                history,
             )
             self._persisted_messages[message.id] = serialized
         await self.storage.update_session_state(
@@ -412,12 +472,11 @@ class WebRTCSession:
             state=state,
         )
         removed_ids = self._persisted_messages.keys() - current_messages.keys()
-        pruned_ids = state.pruned_message_ids or set()
         for message_id in sorted(removed_ids):
             # Both Live segments and compacted Chat messages can leave the
             # model window without being deleted from history.
             if message_id not in pruned_ids and not message_id.startswith(
-                ("live:user:", "live:assistant:"),
+                _LIVE_PREFIXES,
             ):
                 await self.storage.delete_message(
                     self.user_id,
@@ -425,5 +484,6 @@ class WebRTCSession:
                     message_id,
                 )
             self._persisted_messages.pop(message_id, None)
+            self._possible_prefix_ids.discard(message_id)
         if self.agent.state.pruned_message_ids:
             self.agent.state.pruned_message_ids.difference_update(pruned_ids)

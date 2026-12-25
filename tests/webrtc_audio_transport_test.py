@@ -56,8 +56,12 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    ContentBlock,
+    TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
     ToolResultState,
+    Usage,
     UserMsg,
 )
 from agentscope.realtime import (
@@ -1797,9 +1801,31 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         """Reload compacted state and complete history from one session."""
+        for prefix in (
+            [],
+            [TextBlock(text="earlier " * 30)],
+            [
+                ToolCallBlock(id="read", name="Read", input="{}"),
+                ToolResultBlock(
+                    id="read",
+                    name="Read",
+                    output="contents " * 100,
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        ):
+            with self.subTest(prefix=[block.type for block in prefix]):
+                await self._check_compressed_history(prefix)
+
+    async def _check_compressed_history(
+        self,
+        prefix: list[ContentBlock],
+    ) -> None:
+        """Compress an old turn and optionally part of the next reply."""
         backend = _make_usage_recording_compression_agent()
         reply = backend.state.context[1]
         reply.finished_reason = ReplyFinishedReason.COMPLETED
+        reply.content[:0] = prefix
         backend.state.context.append(UserMsg("user", "partial", id="draft"))
         agent = RealtimeAgent(
             "Friday",
@@ -1833,7 +1859,18 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             )
             await session._persist_state()
             before, _ = await storage.list_messages("alice", "session-1")
-            self.assertEqual([m.id for m in before], ["1", "2", "3", "draft"])
+            self.assertEqual(before, agent.state.context)
+            old, original, recent, _ = before
+            compact = original.model_copy(
+                update={"content": original.content[-1:]},
+            )
+            # Compression usage belongs to the last retained message.
+            recent.usage = Usage(
+                input_tokens=123,
+                output_tokens=45,
+                cache_input_tokens=6,
+                cache_creation_input_tokens=7,
+            )
             # The same checkpoint must still delete a withdrawn draft.
             backend.state.context.pop()
             await backend.compress_context()
@@ -1845,11 +1882,46 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             row = await storage.get_session("alice", "agent-1", "session-1")
             assert row is not None
             self.assertTrue(row.state.summary)
-            self.assertEqual([m.id for m in row.state.context], ["2", "3"])
+            self.assertEqual(row.state.context, [compact, recent])
+            self.assertIsNone(row.state.pruned_message_ids)
+            self.assertEqual(agent.state.pruned_message_ids, set())
             history, _ = await storage.list_messages("alice", "session-1")
-            self.assertEqual([m.id for m in history], ["1", "2", "3"])
-            self.assertEqual(history[0].get_text_content(), "1" * 120)
-            self.assertEqual(set(session._persisted_messages), {"2", "3"})
+            self.assertEqual(history, [old, original, recent])
+            self.assertEqual(
+                session._persisted_messages,
+                {m.id: m.model_dump_json() for m in [compact, recent]},
+            )
+
+            # A subsequent edit must update the tail without losing history.
+            extra = TextBlock(text="continued")
+            agent.state.context[0].content.append(extra)
+            await session._persist_state()
+            updated = await storage.get_message("alice", "session-1", "2")
+            original.content.append(extra)
+            self.assertEqual(updated, original)
+
+            # Reconnect from the compact state, then edit the visible tail.
+            row = await storage.get_session("alice", "agent-1", "session-1")
+            assert row is not None
+            compact.content.append(extra)
+            self.assertEqual(row.state.context, [compact, recent])
+            resumed = _make_session(
+                agent_factory=AsyncMock(),
+                storage=storage,
+                message_bus=InMemoryMessageBus(),
+                on_closed=lambda _: None,
+            )
+            agent.state = row.state
+            resumed.agent = agent
+            resumed._persisted_messages = {
+                msg.id: msg.model_dump_json() for msg in row.state.context
+            }
+            replacement = TextBlock(text="edited")
+            agent.state.context[0].content = [replacement]
+            await resumed._persist_state()
+            edited = await storage.get_message("alice", "session-1", "2")
+            original.content = [*prefix, replacement]
+            self.assertEqual(edited, original)
 
     async def test_pruned_live_segments_remain_in_message_history(
         self,

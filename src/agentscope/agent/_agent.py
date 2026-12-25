@@ -757,9 +757,8 @@ class Agent:
             current_reply_usage = self._get_reply_usage()
 
             # Update the context and summary
-            self.state.record_compression(msgs_to_compress)
             self.state.summary = new_summary
-            self.state.context = msgs_to_reserve
+            self.state.apply_compression(msgs_to_compress, msgs_to_reserve)
 
             if (
                 current_reply_usage is not None
