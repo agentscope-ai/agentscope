@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Regression tests for Content-Type dispatch and indexing status."""
+import base64
 from io import BytesIO
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -18,7 +19,12 @@ from rag_parser_test_support.fixtures import (
 )
 from utils import AnyString
 
-from agentscope.app._service._index_worker import IndexWorker
+from agentscope.app._service._index_worker import (
+    IndexWorker,
+    _sanitise_error,
+)
+from agentscope.app.message_bus import InMemoryMessageBus
+from agentscope.app.storage import KnowledgeDocumentData
 from agentscope.rag import (
     Chunk,
     ExcelParser,
@@ -68,7 +74,8 @@ class _Storage:
     ) -> None:
         self.record = SimpleNamespace(
             status="pending",
-            data=SimpleNamespace(
+            processing_node="test-lease",
+            data=KnowledgeDocumentData(
                 content_type=content_type,
                 filename=filename,
                 blob_uri=f"blob://{filename}",
@@ -76,6 +83,11 @@ class _Storage:
             ),
         )
         self.statuses: list[str] = []
+
+    async def renew_knowledge_document_lease(self, **kwargs: object) -> bool:
+        """Keep this isolated pipeline's lease valid."""
+        del kwargs
+        return True
 
     async def get_knowledge_document(self, *args: str) -> object:
         """Return the document carrying the parameterised content type."""
@@ -96,7 +108,7 @@ class _Storage:
 
 
 class _Knowledge:
-    """Minimal vector-store facade used by the worker."""
+    """Expose only the original upload methods of a custom handle."""
 
     def __init__(self) -> None:
         self.inserted_chunks: list[Chunk] = []
@@ -117,10 +129,10 @@ class _Knowledge:
         document_id: str,
         document_metadata: dict[str, object],
     ) -> None:
-        """Record the chunks and metadata produced for the document."""
+        """Capture the chunks and metadata supplied by the upload worker."""
         del document_id
-        self.inserted_chunks = chunks
         self.inserted_metadata = document_metadata
+        self.inserted_chunks = chunks
 
 
 class _Manager:
@@ -134,7 +146,10 @@ class _Manager:
         del args
         return SimpleNamespace(
             id="kb-1",
-            data=SimpleNamespace(chunker_config=None),
+            data=SimpleNamespace(
+                chunker_config=None,
+                deletion_pending=False,
+            ),
         )
 
     async def get_knowledge(self, *args: str) -> _Knowledge:
@@ -150,7 +165,7 @@ class _TestIndexWorker(IndexWorker):
 
     async def run_pipeline(self) -> None:
         """Expose the pipeline entry point for the regression test."""
-        await self._run_pipeline("user-1", "kb-1", "doc-1")
+        await self._run_pipeline("user-1", "kb-1", "doc-1", "test-lease")
 
     async def _read_blob(self, blob_uri: str) -> bytes:
         """Return the in-memory payload used by the test."""
@@ -174,6 +189,7 @@ class IndexWorkerContentTypeTest(IsolatedAsyncioTestCase):
                 manager = _Manager()
                 parser = _Parser()
                 worker = _TestIndexWorker(
+                    message_bus=InMemoryMessageBus(),
                     storage=storage,  # type: ignore[arg-type]
                     blob_store=object(),  # type: ignore[arg-type]
                     knowledge_base_manager=manager,  # type: ignore[arg-type]
@@ -220,6 +236,7 @@ class IndexWorkerContentTypeTest(IsolatedAsyncioTestCase):
                 )
                 manager = _Manager()
                 worker = _TestIndexWorker(
+                    message_bus=InMemoryMessageBus(),
                     storage=storage,  # type: ignore[arg-type]
                     blob_store=object(),  # type: ignore[arg-type]
                     knowledge_base_manager=manager,  # type: ignore[arg-type]
@@ -305,6 +322,7 @@ def _worker(
     """Build a worker over the given storage and parser registry."""
     manager = _Manager()
     worker = _TestIndexWorker(
+        message_bus=InMemoryMessageBus(),
         storage=storage,  # type: ignore[arg-type]
         blob_store=object(),  # type: ignore[arg-type]
         knowledge_base_manager=manager,  # type: ignore[arg-type]
@@ -480,6 +498,10 @@ class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
             [text[:2048], text[1848:]],
         )
 
+    def test_error_without_message_uses_class_once(self) -> None:
+        """Empty exception messages should not duplicate the class name."""
+        self.assertEqual(_sanitise_error(TimeoutError()), "TimeoutError")
+
     async def test_empty_text_document_reports_error(self) -> None:
         """Empty and whitespace-only text fail before vector indexing."""
         for payload in (b"", b" \t\n"):
@@ -501,7 +523,7 @@ class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
                         release_knowledge_document_lease=AsyncMock(),
                         create=True,
                     ),
-                    patch.object(manager, "get_knowledge") as get_knowledge,
+                    patch.object(manager, "get_knowledge") as get_writer,
                 ):
                     await worker.process("user-1", "kb-1", "doc-1")
 
@@ -513,7 +535,7 @@ class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
                     "no indexable content",
                     update.await_args.kwargs["error"],
                 )
-                get_knowledge.assert_not_awaited()
+                get_writer.assert_not_awaited()
 
     async def test_index_status_reflects_searchable_pdf_content(self) -> None:
         """A scan needs OCR, while a mixed file indexes its text page."""
@@ -684,6 +706,64 @@ class IndexWorkerGenericContentTypeTest(IsolatedAsyncioTestCase):
                             "size_bytes": 7,
                         },
                     },
+                )
+
+    async def test_webp_fallback_without_system_mime_mapping(self) -> None:
+        """Index WebP even when the host has no mapping for the suffix."""
+        # One lossless WebP pixel, independent of Pillow's codec support.
+        pixel = "UklGRhoAAABXRUJQVlA4TA4AAAAvAAAAAAcQEf0PRET/Aw=="
+        payload = base64.b64decode(pixel)
+        for content_type in (None, "", "application/octet-stream"):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="photo.WEBP",
+                    size=len(payload),
+                )
+                worker, manager = _worker(storage, [ImageParser()])
+                worker.blob_content = payload
+                manager.knowledge.embedding_model.supports_multimodal = True
+
+                with patch("mimetypes.guess_type", return_value=(None, None)):
+                    await worker.run_pipeline()
+
+                self.assertListEqual(
+                    storage.statuses,
+                    ["parsing", "chunking", "indexing", "ready"],
+                )
+                self.assertDictEqual(
+                    manager.knowledge.inserted_metadata,
+                    {
+                        "filename": "photo.WEBP",
+                        "media_type": "image/webp",
+                        "size_bytes": len(payload),
+                    },
+                )
+                self.assertEqual(
+                    [
+                        chunk.model_dump()
+                        for chunk in manager.knowledge.inserted_chunks
+                    ],
+                    [
+                        {
+                            "content": {
+                                "type": "data",
+                                "id": AnyString(),
+                                "created_at": AnyString(),
+                                "finished_at": None,
+                                "source": {
+                                    "type": "base64",
+                                    "data": pixel,
+                                    "media_type": "image/webp",
+                                },
+                                "name": "photo.WEBP",
+                            },
+                            "source": "photo.WEBP",
+                            "chunk_index": 0,
+                            "total_chunks": 1,
+                            "metadata": {"media_type": "image/webp"},
+                        },
+                    ],
                 )
 
     async def test_xlsx_fallback_without_system_mime_mapping(self) -> None:

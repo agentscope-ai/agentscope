@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._utils._audio import (
     _build_streaming_wav_header,
@@ -20,7 +20,14 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._utils import _chat_finish_reason, _iter_chat_choices
+from .._utils import (
+    _chat_choice,
+    _chat_finish_reason,
+    _iter_chat_choices,
+    _openai_provider,
+    _response_model,
+    _sdk_model_name,
+)
 from ...credential import OpenAICredential
 from ...exception import ContentBlockedPhase
 from ...formatter import FormatterBase, OpenAIChatFormatter
@@ -45,7 +52,9 @@ else:
 class OpenAIChatModel(ChatModelBase):
     """The OpenAI Chat Completions model."""
 
-    class Parameters(BaseModel):
+    _provider = "openai"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the OpenAI Chat model."""
 
         max_tokens: int | None = Field(
@@ -68,7 +77,8 @@ class OpenAIChatModel(ChatModelBase):
         )
 
         reasoning_effort: (
-            Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None
+            Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+            | None
         ) = Field(
             default=None,
             title="Reasoning Effort",
@@ -76,7 +86,7 @@ class OpenAIChatModel(ChatModelBase):
                 "Controls the depth of reasoning for reasoning models "
                 "(e.g. o3, o4-mini, gpt-5.5). Supported values are "
                 "model-dependent and may include: none, minimal, low, "
-                "medium, high, xhigh."
+                "medium, high, xhigh, max."
             ),
             json_schema_extra={
                 "x-reset-hidden-on-change": {"thinking_enable": None},
@@ -203,6 +213,8 @@ class OpenAIChatModel(ChatModelBase):
             base_url=self.credential.base_url,
             **self.client_kwargs,
         )
+        if self._provider == "openai":
+            self._provider = _openai_provider(str(self.client.base_url))
 
     @classmethod
     def _get_retryable_exceptions(cls) -> tuple[Type[Exception], ...]:
@@ -234,6 +246,10 @@ class OpenAIChatModel(ChatModelBase):
             phase=ContentBlockedPhase.INPUT,
         )
         return normalized or error
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs, self.extra_body)
 
     async def _call_api(
         self,
@@ -383,8 +399,9 @@ class OpenAIChatModel(ChatModelBase):
         has_output = False
 
         async with response as stream:
-            async for chunk, choice in _iter_chat_choices(stream):
+            async for chunk, choice, terminal in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -412,12 +429,11 @@ class OpenAIChatModel(ChatModelBase):
                     )
 
                 if choice is None:
-                    if usage:
+                    if usage is not None or delta_res.response_model:
                         delta_res.usage = usage
                         yield delta_res
                     continue
 
-                delta_res.finished_reason = _chat_finish_reason([choice])
                 blocked_error = _openai_compatible_response_block_error(
                     choice,
                     include_content_filter=self.raise_on_content_filter,
@@ -428,6 +444,12 @@ class OpenAIChatModel(ChatModelBase):
                 )
                 if blocked_error is not None:
                     raise blocked_error
+                if terminal:
+                    delta_res.finished_reason = _chat_finish_reason(
+                        choice,
+                        "openai",
+                        response_id,
+                    )
                 delta = choice.delta
 
                 # Thinking
@@ -514,6 +536,7 @@ class OpenAIChatModel(ChatModelBase):
 
                 if (
                     delta_res.content
+                    or delta_res.response_model
                     or usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
                 ):
@@ -546,17 +569,22 @@ class OpenAIChatModel(ChatModelBase):
             TextBlock | ToolCallBlock | ThinkingBlock | DataBlock
         ] = []
 
-        if response.choices:
-            choice = response.choices[0]
-            blocked_error = _openai_compatible_response_block_error(
-                choice,
-                include_content_filter=self.raise_on_content_filter,
-                provider="openai",
-                request_id=getattr(response, "id", None),
-                include_refusal=self.raise_on_refusal,
-            )
-            if blocked_error is not None:
-                raise blocked_error
+        choice = _chat_choice(response)
+        blocked_error = _openai_compatible_response_block_error(
+            choice,
+            include_content_filter=self.raise_on_content_filter,
+            provider="openai",
+            request_id=getattr(response, "id", None),
+            include_refusal=self.raise_on_refusal,
+        )
+        if blocked_error is not None:
+            raise blocked_error
+        reason = _chat_finish_reason(
+            choice,
+            "openai",
+            getattr(response, "id", None),
+        )
+        if choice is not None:
             reasoning = getattr(choice.message, "reasoning_content", None)
             if not isinstance(reasoning, str):
                 reasoning = getattr(choice.message, "reasoning", None)
@@ -637,7 +665,8 @@ class OpenAIChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
-            "finished_reason": _chat_finish_reason(response.choices),
+            "response_model": _response_model(response),
+            "finished_reason": reason,
             "content": content_blocks,
             "is_last": True,
             "usage": usage,

@@ -35,8 +35,8 @@ class CreateKnowledgeBaseRequest(BaseModel):
         default=None,
         description=(
             "Chunker configuration determining how uploaded documents "
-            "are split into chunks.  Pinned at creation time and "
-            "cannot be changed afterwards.  Defaults to the first "
+            "are split into chunks. It can later be changed through "
+            "PATCH, which reindexes existing documents. Defaults to the first "
             "configured chunker with its default parameters."
         ),
     )
@@ -53,9 +53,10 @@ class CreateKnowledgeBaseResponse(BaseModel):
 class UpdateKnowledgeBaseRequest(BaseModel):
     """Request body for updating a knowledge base.
 
-    Only mutable fields can be set here.  The embedding model
-    configuration is pinned at creation time and cannot be changed —
-    switching it would invalidate every previously inserted vector.
+    The embedding model configuration is pinned at creation time and
+    cannot be changed — switching it would invalidate every previously
+    inserted vector. Changing the chunker configuration rebuilds every
+    existing document's index.
     """
 
     name: str | None = Field(
@@ -65,6 +66,13 @@ class UpdateKnowledgeBaseRequest(BaseModel):
     description: str | None = Field(
         default=None,
         description="New free-form description; omit to leave unchanged.",
+    )
+    chunker_config: ChunkerConfig | None = Field(
+        default=None,
+        description=(
+            "New chunker configuration; omit to leave unchanged. "
+            "Changing it reindexes every existing document."
+        ),
     )
 
 
@@ -275,25 +283,22 @@ class KbMiddlewareParametersSchemaResponse(BaseModel):
 class ListSupportedContentTypesResponse(BaseModel):
     """Response body advertising the parser-supported upload types.
 
-    Aggregated across every parser registered on the app — the union of
-    each parser's :attr:`supported_media_types` and
-    :meth:`supported_extensions`.  The front-end uses this to populate
+    Explicit Excel routes are advertised only for lowercase keys.
+    Standard types select individual workbook extensions. Custom aliases
+    retain all extensions declared by the parser.
+    The front-end uses this to populate
     ``<input accept>`` and to reject unsupported drops on the client
     before the file leaves the browser.
     """
 
     media_types: list[str] = Field(
-        description=(
-            "Union of IANA media types every registered parser claims "
-            "to handle.  Deduplicated and sorted."
-        ),
+        description="Registered media types, deduplicated and sorted.",
     )
     extensions: list[str] = Field(
         description=(
-            "Filename extensions (each starting with `.`) every "
-            "registered parser claims to handle.  Deduplicated and "
-            "sorted.  Derived from `mimetypes` by the base parser; "
-            "subclasses may override the default."
+            "Advertised filename extensions (each starting with `.`). "
+            "Deduplicated and sorted. The base parser uses `mimetypes` "
+            "unless a subclass overrides the default."
         ),
     )
 
@@ -313,6 +318,9 @@ class ChunkerInfo(BaseModel):
 class ListChunkersResponse(BaseModel):
     """Response body listing the available chunker types."""
 
+    chunker_updates_enabled: bool = Field(
+        description="Whether existing knowledge bases allow chunker updates.",
+    )
     chunkers: list[ChunkerInfo] = Field(
         description="The available chunker types, in configured order.",
     )

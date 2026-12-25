@@ -378,6 +378,7 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
             "head -n 10 file.txt",
             "tail -f log.txt",
             "grep pattern file.txt",
+            "grep 'k=v' file.txt",
             "find . -name '*.py'",
             "find . -name '-delete'",
             "find . -path './-fprint'",
@@ -538,6 +539,10 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
             "chmod +x script.sh",
             "mkdir new_dir",
             "touch file.txt",
+            "PATH=/tmp/evil ls",
+            "LD_PRELOAD=/tmp/evil.so ls",
+            "BASH_ENV=/tmp/evil ls",
+            "NODE_ENV=prod ls",
         ]
         for cmd in non_read_only_commands:
             with self.subTest(cmd=cmd):
@@ -555,6 +560,7 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
             "cat file1.txt || cat file2.txt",
             "ls; pwd; cat file.txt",
             "git diff | grep pattern",
+            "echo a=b && pwd",
         ]
         for cmd in compound_commands:
             with self.subTest(cmd=cmd):
@@ -572,6 +578,7 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
             "git status && git push",
             "pwd || mkdir new_dir",
             "ls; touch file.txt",
+            "ls\nLANG=C TZ=UTC cat file.txt",
         ]
         for cmd in mixed_commands:
             with self.subTest(cmd=cmd):

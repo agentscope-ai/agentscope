@@ -1,6 +1,15 @@
 # -*- coding: utf-8 -*-
 """Round-trip upstream tool names through the sandbox gateway routes."""
-from unittest import IsolatedAsyncioTestCase
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -22,10 +31,24 @@ from agentscope.workspace._gateway_client import (
     GatewayMCPClient,
     GatewayMCPTool,
 )
+from agentscope.workspace._gateway_shim import (
+    BODY_INLINE_LIMIT,
+    SHIM_SCRIPT,
+)
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _build_app,
     _State,
 )
+
+
+def _listing(*names: str) -> bytes:
+    """Encode a bound gateway catalog for the requested tools."""
+    return json.dumps(
+        {
+            "tools": [{"name": n, "inputSchema": {}} for n in names],
+            "bindings": {n: f"binding-{n}" for n in names},
+        },
+    ).encode()
 
 
 class GatewayDispatchTest(IsolatedAsyncioTestCase):
@@ -34,7 +57,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
     async def test_reusing_proxy_does_not_revive_old_tool(self) -> None:
         """A handle survives a failed close and expires on deregistration."""
         request = AsyncMock(
-            return_value=(200, b'[{"name":"read","inputSchema":{}}]'),
+            return_value=(200, _listing("read")),
         )
         proxy = GatewayMCPClient(
             name="files",
@@ -71,6 +94,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
         ]
         state = _State()
         state.clients[("agent", "session")] = {"files": client}
+        state.registration_ids["agent", "session", "files"] = "files-id"
         app = _build_app(state)
         http = await self.enterAsyncContext(
             httpx.AsyncClient(
@@ -92,7 +116,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
         )
         with patch.object(
             MCPClient,
-            "_discover_tools",
+            "list_all_raw_tools",
             AsyncMock(return_value=raw),
         ):
             self.assertEqual(await proxy.list_raw_tools(), raw[:1])
@@ -103,7 +127,10 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             self.assertEqual(await proxy.list_all_raw_tools(), raw)
             proxy.set_tool_enabled("write", True)
             self.assertEqual(await proxy.list_raw_tools(), raw)
-            legacy = Mock(spec=["list_raw_tools"])
+            legacy = Mock(
+                spec=["list_raw_tools", "_runtime_headers_generation"],
+                _runtime_headers_generation=0,
+            )
             legacy.list_raw_tools = AsyncMock(return_value=raw[:1])
             state.clients[("agent", "session")]["files"] = legacy
             self.assertEqual(await proxy.list_raw_tools(), raw[:1])
@@ -153,7 +180,7 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
             body = kwargs.pop("body", None)
             response = await http.request(method, path, json=body, **kwargs)
             if method == "GET":
-                sizes.append(len(response.json()))
+                sizes.append(len(response.json()["tools"]))
             return response.status_code, response.content
 
         proxy = GatewayMCPClient(
@@ -207,12 +234,9 @@ class GatewayDispatchTest(IsolatedAsyncioTestCase):
         ) -> tuple[int, bytes]:
             queries.append(params.get("include_disabled"))
             if "include_disabled" in params:
-                return 200, (
-                    b'[{"name":"read","inputSchema":{}},'
-                    b'{"name":"write","inputSchema":{}}]'
-                )
+                return 200, _listing("read", "write")
             proxy.set_tool_enabled("write", True)
-            return 200, b'[{"name":"read","inputSchema":{}}]'
+            return 200, _listing("read")
 
         proxy.attach(Mock(exec_request=relay), connected=True)
         proxy.set_tool_enabled("read", False)
@@ -412,7 +436,7 @@ class GatewayPermissionTest(IsolatedAsyncioTestCase):
     """Check permission rules after gateway tools receive aliases."""
 
     async def test_gateway_legacy_permission_rules(self) -> None:
-        """Old restrictions outrank new grants, even in BYPASS."""
+        """Legacy ASK overrides grants and DENY also survives BYPASS."""
         raw = mcp.types.Tool(name="read.file", inputSchema={})
         tool = GatewayMCPTool("files", raw, gateway=Mock())
         old = "mcp__files__read.file"
@@ -435,7 +459,7 @@ class GatewayPermissionTest(IsolatedAsyncioTestCase):
                     behavior=behavior,
                 ),
             )
-            if behavior != allow:
+            if behavior == deny:
                 context.mode = PermissionMode.BYPASS
             with self.subTest(name=name, behavior=behavior):
                 decision = await engine.check_permission(tool, {})
@@ -459,3 +483,309 @@ class GatewayPermissionTest(IsolatedAsyncioTestCase):
         decision = await engine.check_permission(tool, {})
         self.assertNotEqual(tool.name, "mcp__files__readxfile")
         self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+
+
+class GatewayShimTest(TestCase):
+    """Verify the loopback gateway shim ignores proxy configuration."""
+
+    def _start_server(
+        self,
+        handler_cls: type[BaseHTTPRequestHandler],
+    ) -> int:
+        """Start a local HTTP server on an ephemeral loopback port.
+
+        Args:
+            handler_cls (`type[BaseHTTPRequestHandler]`):
+                Request handler class to bind to the server.
+
+        Returns:
+            `int`:
+                The bound TCP port on ``127.0.0.1``.
+        """
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            handler_cls,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def _cleanup() -> None:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(_cleanup)
+        return int(server.server_address[1])
+
+    def _run_shim(
+        self,
+        *,
+        method: str,
+        url: str,
+        tmp_dir: str,
+        proxy_url: str,
+        body_file: str = "",
+        auth_token: str = "",
+    ) -> dict[str, object]:
+        """Run ``SHIM_SCRIPT`` in a subprocess with proxy env vars set.
+
+        Args:
+            method (`str`):
+                HTTP verb to send.
+            url (`str`):
+                Loopback gateway URL.
+            tmp_dir (`str`):
+                Temporary directory for oversized response spilling.
+            proxy_url (`str`):
+                Fake proxy URL injected into proxy environment variables.
+            body_file (`str`, optional):
+                Optional request body file path.
+            auth_token (`str`, optional):
+                Optional bearer token for the gateway request.
+
+        Returns:
+            `dict[str, object]`:
+                Decoded JSON envelope printed by the shim.
+        """
+        env = os.environ.copy()
+        env.pop("REQUEST_METHOD", None)
+        for key in (
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ):
+            env[key] = proxy_url
+        env["NO_PROXY"] = ""
+        env["no_proxy"] = ""
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                SHIM_SCRIPT,
+                method,
+                url,
+                body_file,
+                str(BODY_INLINE_LIMIT),
+                tmp_dir,
+                auth_token,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_shim_bypasses_proxy_env_and_preserves_bearer_auth(self) -> None:
+        """Loopback GET/POST calls must bypass HTTP_PROXY and never leak."""
+        gw_hits: list[tuple[str, str, str | None, str | None, bytes]] = []
+        proxy_hits: list[tuple[str, str, str | None]] = []
+
+        class _GatewayHandler(BaseHTTPRequestHandler):
+            """Record direct loopback gateway requests."""
+
+            def _record(self) -> None:
+                """Capture request metadata and return a 200 JSON payload."""
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length else b""
+                gw_hits.append(
+                    (
+                        self.command,
+                        self.path,
+                        self.headers.get("Authorization"),
+                        self.headers.get("Content-Type"),
+                        body,
+                    ),
+                )
+                payload = (
+                    b'{"mcps":[]}' if self.command == "GET" else b'{"ok":true}'
+                )
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self) -> None:
+                """Handle GET requests."""
+                self._record()
+
+            def do_POST(self) -> None:
+                """Handle POST requests."""
+                self._record()
+
+            def log_message(self, *_args: object) -> None:
+                """Silence request logging during unit tests."""
+
+        class _ProxyHandler(BaseHTTPRequestHandler):
+            """Fail loudly if the shim routes loopback traffic via a proxy."""
+
+            def _record_proxy(self) -> None:
+                """Capture unexpected proxied traffic and respond 502."""
+                proxy_hits.append(
+                    (
+                        self.command,
+                        self.path,
+                        self.headers.get("Authorization"),
+                    ),
+                )
+                self.send_response(502)
+                self.end_headers()
+                self.wfile.write(b"proxy rejected loopback")
+
+            def do_GET(self) -> None:
+                """Handle proxied GET requests."""
+                self._record_proxy()
+
+            def do_POST(self) -> None:
+                """Handle proxied POST requests."""
+                self._record_proxy()
+
+            def log_message(self, *_args: object) -> None:
+                """Silence request logging during unit tests."""
+
+        gw_port = self._start_server(_GatewayHandler)
+        proxy_port = self._start_server(_ProxyHandler)
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            get_env = self._run_shim(
+                method="GET",
+                url=f"http://127.0.0.1:{gw_port}/mcps",
+                tmp_dir=tmp_dir,
+                proxy_url=proxy_url,
+                auth_token="secret-gw-token",
+            )
+            body_path = Path(tmp_dir) / "req.json"
+            body_bytes = b'{"arguments":{"path":"README.md"}}'
+            body_path.write_bytes(body_bytes)
+            post_env = self._run_shim(
+                method="POST",
+                url=f"http://127.0.0.1:{gw_port}/mcps/files/tools/read",
+                tmp_dir=tmp_dir,
+                proxy_url=proxy_url,
+                body_file=str(body_path),
+                auth_token="secret-gw-token",
+            )
+
+        self.assertEqual(
+            get_env,
+            {
+                "status": 200,
+                "body": base64.b64encode(b'{"mcps":[]}').decode("ascii"),
+            },
+        )
+        self.assertEqual(
+            post_env,
+            {
+                "status": 200,
+                "body": base64.b64encode(b'{"ok":true}').decode("ascii"),
+            },
+        )
+        self.assertEqual(
+            gw_hits,
+            [
+                ("GET", "/mcps", "Bearer secret-gw-token", None, b""),
+                (
+                    "POST",
+                    "/mcps/files/tools/read",
+                    "Bearer secret-gw-token",
+                    "application/json",
+                    body_bytes,
+                ),
+            ],
+        )
+        self.assertEqual(proxy_hits, [])
+
+    def test_shim_preserves_http_error_and_unauthenticated_probes(
+        self,
+    ) -> None:
+        """Non-2xx gateway responses and health probes still work cleanly."""
+        gw_hits: list[tuple[str, str, str | None]] = []
+        proxy_hits: list[tuple[str, str]] = []
+
+        class _GatewayHandler(BaseHTTPRequestHandler):
+            """Serve a 200 health probe and a 401 error response."""
+
+            def do_GET(self) -> None:
+                """Handle GET requests."""
+                gw_hits.append(
+                    (
+                        self.command,
+                        self.path,
+                        self.headers.get("Authorization"),
+                    ),
+                )
+                if self.path == "/health":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"ok"}')
+                    return
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"detail":"invalid token"}')
+
+            def log_message(self, *_args: object) -> None:
+                """Silence request logging during unit tests."""
+
+        class _ProxyHandler(BaseHTTPRequestHandler):
+            """Record any unexpected proxied traffic."""
+
+            def do_GET(self) -> None:
+                """Handle proxied GET requests."""
+                proxy_hits.append((self.command, self.path))
+                self.send_response(502)
+                self.end_headers()
+                self.wfile.write(b"proxy rejected loopback")
+
+            def log_message(self, *_args: object) -> None:
+                """Silence request logging during unit tests."""
+
+        gw_port = self._start_server(_GatewayHandler)
+        proxy_port = self._start_server(_ProxyHandler)
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            health_env = self._run_shim(
+                method="GET",
+                url=f"http://127.0.0.1:{gw_port}/health",
+                tmp_dir=tmp_dir,
+                proxy_url=proxy_url,
+                auth_token="",
+            )
+            error_env = self._run_shim(
+                method="GET",
+                url=f"http://127.0.0.1:{gw_port}/mcps",
+                tmp_dir=tmp_dir,
+                proxy_url=proxy_url,
+                auth_token="wrong-token",
+            )
+
+        self.assertEqual(
+            health_env,
+            {
+                "status": 200,
+                "body": base64.b64encode(b'{"status":"ok"}').decode("ascii"),
+            },
+        )
+        self.assertEqual(
+            error_env,
+            {
+                "status": 401,
+                "body": base64.b64encode(
+                    b'{"detail":"invalid token"}',
+                ).decode("ascii"),
+            },
+        )
+        self.assertEqual(
+            gw_hits,
+            [
+                ("GET", "/health", None),
+                ("GET", "/mcps", "Bearer wrong-token"),
+            ],
+        )
+        self.assertEqual(proxy_hits, [])
