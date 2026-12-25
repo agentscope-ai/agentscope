@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The grep tool in agentscope."""
 import fnmatch
+import os
 import shutil
 import sysconfig
 from typing import Any, List, Literal
@@ -38,15 +39,25 @@ def _resolve_ripgrep_executable() -> str:
     is not activated. Prefer PATH so an explicitly installed ripgrep and
     user overrides keep working, then fall back to the bundled binary.
     """
-    on_path = shutil.which("rg")
-    if on_path is not None:
-        return on_path
+    if os.name != "nt":
+        return (
+            shutil.which("rg")
+            or shutil.which("rg", path=sysconfig.get_path("scripts"))
+            or "rg"
+        )
 
-    bundled = shutil.which(
-        "rg",
-        path=sysconfig.get_path("scripts"),
-    )
-    return bundled if bundled is not None else "rg"
+    # which() can prepend the current directory and select batch files
+    # via PATHEXT. Only look for rg.exe in explicit PATH entries.
+    for directory in os.get_exec_path():
+        if not directory:
+            continue
+        candidate = os.path.join(directory, "rg.exe")
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+
+    # Keep the path explicit even when missing so CreateProcess cannot
+    # restart the search in the current directory.
+    return os.path.join(sysconfig.get_path("scripts"), "rg.exe")
 
 
 class RipgrepTimeoutError(Exception):

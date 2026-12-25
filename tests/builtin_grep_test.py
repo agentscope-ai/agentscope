@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import sysconfig
 import tempfile
+from pathlib import Path
+from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from pytest import MonkeyPatch
@@ -16,6 +18,62 @@ from agentscope.permission import (
     PermissionBehavior,
     PermissionRule,
 )
+from agentscope.tool._builtin import _backend, _grep
+from agentscope.tool._builtin._grep import _resolve_ripgrep_executable
+
+
+class RipgrepResolutionTest(IsolatedAsyncioTestCase):
+    """Check command selection without running any fixture executables."""
+
+    def test_windows_uses_only_explicit_exe_paths(self) -> None:
+        """Ignore the implicit current directory and PATHEXT wrappers."""
+        with tempfile.TemporaryDirectory() as root:
+            scripts = Path(root, "scripts")
+            first = Path(root, "first")
+            second = Path(root, "second")
+            for directory in (scripts, first, second):
+                directory.mkdir()
+            override = second / "rg.exe"
+            bundled = scripts / "rg.exe"
+            Path(root, "rg.exe").touch()
+            (first / "rg.cmd").touch()
+            (first / "rg.bat").touch()
+            override.touch()
+            bundled.touch()
+
+            with MonkeyPatch.context() as env:
+                env.chdir(root)
+                env.setenv("PATH", os.pathsep.join((str(first), str(second))))
+                env.setenv("PATHEXT", ".CMD;.BAT;.EXE")
+                env.setattr(sysconfig, "get_path", lambda name: str(scripts))
+                env.setattr(os, "name", "nt")
+                self.assertEqual(_resolve_ripgrep_executable(), str(override))
+                env.setenv("PATH", str(first))
+                self.assertEqual(_resolve_ripgrep_executable(), str(bundled))
+                bundled.unlink()
+                self.assertEqual(_resolve_ripgrep_executable(), str(bundled))
+
+    async def test_remote_uses_its_own_ripgrep(self) -> None:
+        """Remote commands must not consult the host installation."""
+        backend = mock.Mock(spec=_backend.BackendBase)
+        backend.exec_shell.return_value = _backend.ExecResult(
+            0,
+            b"hit\n",
+            b"",
+        )
+        grep = Grep(backend=backend)
+        with mock.patch.object(
+            _grep,
+            "_resolve_ripgrep_executable",
+        ) as lookup:
+            # pylint: disable-next=protected-access
+            lines = await grep._run_ripgrep(["hit"], "/data")
+        lookup.assert_not_called()
+        backend.exec_shell.assert_awaited_once_with(
+            ["rg", "--no-config", "hit", "--", "/data"],
+            timeout=30.0,
+        )
+        self.assertEqual(lines, ["hit"])
 
 
 # pylint: disable=too-many-public-methods
@@ -266,11 +324,12 @@ class GrepToolTest(IsolatedAsyncioTestCase):
 
         with MonkeyPatch.context() as env:
             env.setenv("RIPGREP_CONFIG_PATH", config)
+            rg = _resolve_ripgrep_executable()
             # The config really does reach a plain ripgrep invocation, so
             # the assertion below is about the tool's isolation rather than
             # about a config ripgrep would ignore anyway.
             raw = subprocess.run(
-                ["rg", "-l", r"error\d+", "--", target],
+                [rg, "-l", r"error\d+", "--", target],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -298,11 +357,13 @@ class GrepToolTest(IsolatedAsyncioTestCase):
         ``sysconfig.get_path('scripts')``.  When that directory is absent
         from PATH, Grep still has to find the binary (issue #4741).
         """
-        real_rg = shutil.which("rg")
-        if real_rg is None:
-            self.skipTest("ripgrep is required for the Grep tool tests")
-
-        scripts_dir = os.path.dirname(real_rg)
+        scripts_dir = sysconfig.get_path("scripts")
+        name = "rg.exe" if os.name == "nt" else "rg"
+        if not os.path.isfile(os.path.join(scripts_dir, name)):
+            real_rg = shutil.which(name)
+            if real_rg is None:
+                self.skipTest("ripgrep is required for the Grep tool tests")
+            scripts_dir = os.path.dirname(real_rg)
         empty_path = os.path.join(self.temp_dir, "empty-path")
         os.makedirs(empty_path)
         target = os.path.join(self.temp_dir, "bundled-rg.txt")
