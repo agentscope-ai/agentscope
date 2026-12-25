@@ -1076,6 +1076,60 @@ class WordParserTest(IsolatedAsyncioTestCase):
                     ),
                 )
 
+    async def test_deleted_paragraph_mark_in_table_cell(self) -> None:
+        """Join the order ID but keep the ordinary break in the next cell."""
+        from docx import Document
+
+        doc = Document()
+        order, status = doc.add_table(rows=1, cols=2).rows[0].cells
+        order.text = "PO-"
+        _delete_paragraph_mark(order.paragraphs[0])
+        order.add_paragraph("1042")
+        status.text = "Ready"
+        status.add_paragraph("today")
+        content = _document_bytes(doc)
+        expected = {
+            "markdown": "| PO-1042 | Ready<br>today |\n| --- | --- |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            '</system-info>\n[["PO-1042", "Ready\\ntoday"]]',
+        }
+        for fmt, text in expected.items():
+            with self.subTest(table_format=fmt):
+                sections = await WordParser(table_format=fmt).parse(
+                    content,
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(text),
+                )
+
+    async def test_deleted_marks_in_nested_table_cells(self) -> None:
+        """A chain of edits stops at the next cell or nested table."""
+        from docx import Document
+
+        doc = Document()
+        outer = doc.add_table(rows=1, cols=1).cell(0, 0)
+        outer.text = "Before"
+        _delete_paragraph_mark(outer.paragraphs[0])
+        left, right = outer.add_table(rows=1, cols=2).rows[0].cells
+        left.text = "New "
+        _delete_paragraph_mark(left.paragraphs[0], 2)
+        _delete_paragraph_mark(left.add_paragraph(), 3)
+        _delete_paragraph_mark(left.add_paragraph("York"), 4)
+        right.text = "City"
+        _delete_paragraph_mark(right.paragraphs[0], 5)
+        outer.paragraphs[-1].text = "After"
+
+        sections = await WordParser(table_format="json").parse(
+            _document_bytes(doc),
+            "demo.docx",
+        )
+        self.assertEqual(
+            json.loads(sections[0].content.text.split("\n", 1)[1]),
+            [["Before\nNew York\nCity\nAfter"]],
+        )
+
     async def test_table_cell_keeps_interior_blank_paragraphs(self) -> None:
         """A missing price must not shift the next price up a line."""
         from docx import Document
