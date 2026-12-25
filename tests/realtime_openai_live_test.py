@@ -2312,6 +2312,7 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 ],
             ),
         )
+        parent.pending_pruning = {}
         model = MockModel(context_size=100)
         model.set_structured_response(
             StructuredResponse(
@@ -2351,9 +2352,12 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
                         output="contents " * 100,
                         state=ToolResultState.SUCCESS,
                     ),
+                    TextBlock(text="tail"),
                 ],
             ),
         )
+        tool_reply = backend.state.context[2].model_copy(deep=True)
+        tool_reply.content = tool_reply.content[-1:]
         parent._sync_delegation_state(delegation)
         self.assertIn("tool_reply", [msg.id for msg in parent.state.context])
         await parent._on_model_event(
@@ -2364,8 +2368,11 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 end_ms=10,
             ),
         )
-        await backend.compress_context()
-        self.assertEqual([msg.id for msg in backend.state.context], ["recent"])
+        async with delegation.compression.observe(backend):
+            await backend.compress_context()
+        # Only the text tail survives, so the parent loses the entire
+        # tool-only projection of this message.
+        self.assertEqual(backend.state.context, [tool_reply, recent])
         self.assertNotEqual(backend.state.summary, "old summary")
         await parent._on_model_event(
             TimelineTranscriptDeltaEvent(
@@ -2379,6 +2386,14 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
         parent._sync_delegation_state(delegation)
         # Repeated checkpoints must not reintroduce compacted tool messages.
         parent._sync_delegation_state(delegation)
+        assert parent.pending_pruning is not None
+        self.assertEqual(
+            {
+                key: marker.boundary
+                for key, marker in parent.pending_pruning.items()
+            },
+            {"old1": None, "old2": None, "tool_reply": None},
+        )
         self.assertEqual(
             {
                 "summary": parent.state.summary,
