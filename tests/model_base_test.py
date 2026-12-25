@@ -6,11 +6,15 @@ import base64
 import json
 import struct
 from typing import Any, AsyncGenerator
+from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from pydantic import ValidationError
 from utils import AnyString, MockModel
 
+from agentscope.asr import ASRModelBase
+from agentscope.classifier import ClassifierModelBase
 from agentscope.message import (
     Base64Source,
     DataBlock,
@@ -32,7 +36,30 @@ from agentscope.exception import (
     ContentBlockedPhase,
     StructuredOutputError,
 )
+from agentscope.realtime import RealtimeModelBase
 from agentscope.tool import ToolChoice
+from agentscope.tts import TTSModelBase
+
+
+class ModelParametersTest(TestCase):
+    """Check the parameter policy shared by model adapters."""
+
+    def test_unknown_parameter_rejected(self) -> None:
+        """Report the misspelled field when constructing parameters."""
+        for cls in (
+            ChatModelBase,
+            RealtimeModelBase,
+            ASRModelBase,
+            TTSModelBase,
+            ClassifierModelBase,
+        ):
+            with self.subTest(model=cls.__name__):
+                with self.assertRaises(ValidationError) as raised:
+                    cls.Parameters(temprature=0.5)
+                self.assertEqual(
+                    [(e["loc"], e["type"]) for e in raised.exception.errors()],
+                    [(("temprature",), "extra_forbidden")],
+                )
 
 
 class _BadRequestError(Exception):

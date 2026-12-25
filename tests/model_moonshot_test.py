@@ -1184,6 +1184,7 @@ class MoonshotK3Test(IsolatedAsyncioTestCase):
                         },
                         "parameter_schema": {
                             "type": "object",
+                            "additionalProperties": False,
                             "required": [],
                             "properties": {
                                 "max_continuations": {

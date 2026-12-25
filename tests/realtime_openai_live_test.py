@@ -403,6 +403,7 @@ class OpenAILivePayloadTest(unittest.TestCase):
             cards[0].parameter_schema,
             {
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "voice": {
                         "default": "marin",
