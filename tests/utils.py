@@ -114,6 +114,7 @@ class MockModel(ChatModelBase):
         mock_chat_responses: list | None = None,
         mock_structured_response: Any = None,
         formatter: FormatterBase | None = None,
+        max_retries: int = 3,
     ) -> None:
         """Initialize the mock model."""
         super().__init__(
@@ -122,6 +123,7 @@ class MockModel(ChatModelBase):
             stream=stream,
             parameters=MockModel.Parameters(),
             context_size=context_size,
+            max_retries=max_retries,
         )
         # Mirror real models, which each expose a formatter; the agent reads
         # ``formatter.supported_input_media_types`` on every incoming message.
@@ -242,3 +244,22 @@ class FakeWorkspaceManager(WorkspaceManagerBase):
 
     async def close_all(self) -> None:
         """No-op."""
+
+
+def expected_hitl_messages(base: dict, messages: list[dict]) -> list[dict]:
+    """Include the outstanding prompt IDs in the expected reply metadata."""
+    result = []
+    for message in messages:
+        item = {**base, **message}
+        pending = {
+            call["id"]: AnyString()
+            for call in item["content"]
+            if call.get("type") == "tool_call" and call["state"] == "asking"
+        }
+        if pending:
+            item["metadata"] = {
+                **item["metadata"],
+                "pending_confirmations": pending,
+            }
+        result.append(item)
+    return result

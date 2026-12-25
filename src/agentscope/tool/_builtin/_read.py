@@ -179,12 +179,7 @@ Usage:
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permissions for file reading.
-
-        Read is a read-only tool. In EXPLORE mode the engine already handles
-        the ALLOW via _check_explore_mode, so here we just return PASSTHROUGH
-        to let the engine continue with rule matching.
-        """
+        """Let the engine apply permission rules to this read-only tool."""
         return PermissionDecision(
             behavior=PermissionBehavior.PASSTHROUGH,
             message="File reading is read-only.",

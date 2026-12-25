@@ -12,7 +12,7 @@ from utils import MockModel
 
 from agentscope.agent import Agent
 from agentscope.app.middleware import AGUIProtocolMiddleware
-from agentscope.event import ModelCallEndEvent
+from agentscope.event import ModelCallEndEvent, ModelCallStartEvent
 from agentscope.exception import ContentBlockedError
 from agentscope.credential import (
     CredentialBase,
@@ -32,6 +32,7 @@ from agentscope.message import (
 )
 from agentscope.model import (
     ChatResponse,
+    ChatUsage,
     DeepSeekChatModel,
     FinishedReason,
     OllamaChatModel,
@@ -43,6 +44,275 @@ from agentscope.tool import FunctionTool, Toolkit
 
 class ContinuationTest(IsolatedAsyncioTestCase):
     """Exercise each provider's real SDK using a local HTTP transport."""
+
+    async def test_wire_model_identity(self) -> None:
+        """Compare attribution to the SDK body, including replacement."""
+        sent = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(request.content)["model"])
+            return self._respond(request, 2)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ) as client:
+            for stream in (False, True):
+                model = OpenAIChatModel(
+                    model="configured",
+                    credential=OpenAICredential(api_key="test"),
+                    extra_body={"model": "default"},
+                    client_kwargs={"http_client": client},
+                    stream=stream,
+                )
+                for opts, expected in (
+                    ({}, "default"),
+                    ({"extra_body": {"model": "actual"}}, "actual"),
+                    ({"extra_body": {}}, "alias"),
+                    ({"extra_body": None}, "alias"),
+                ):
+                    with self.subTest(stream=stream, opts=opts):
+                        result = await model([], model="alias", **opts)
+                        chunks = (
+                            [c async for c in result] if stream else [result]
+                        )
+                        self.assertEqual(
+                            (sent[-1], {c.model_name for c in chunks}),
+                            (expected, {expected}),
+                        )
+                agent = Agent(name="test", system_prompt="", model=model)
+                events = [
+                    (type(e), e.model_name)
+                    async for e in agent.reply_stream(UserMsg("u", "hi"))
+                    if isinstance(e, (ModelCallStartEvent, ModelCallEndEvent))
+                ]
+                self.assertEqual(
+                    (sent[-1], events),
+                    (
+                        "default",
+                        [
+                            (ModelCallStartEvent, "configured"),
+                            (ModelCallEndEvent, "default"),
+                        ],
+                    ),
+                )
+
+    async def test_continuation_identity(self) -> None:
+        """Never inherit an earlier request's revision, even for one alias."""
+        for stream in (False, True):
+            for name, provider in (("a", "first"), ("b", "second")):
+                with self.subTest(stream=stream, name=name):
+                    first = ChatResponse(
+                        [TextBlock(id="a", text="A")],
+                        not stream,
+                        finished_reason=FinishedReason.LENGTH,
+                        model_name="a",
+                        provider="first",
+                        response_model="a-v1",
+                    )
+                    second = ChatResponse(
+                        [TextBlock(id="b", text="B")],
+                        not stream,
+                        model_name=name,
+                        provider=provider,
+                    )
+                    model = MockModel()
+                    model.max_continuations = 1
+                    model.set_responses(
+                        [[first], [second]] if stream else [first, second],
+                    )
+                    result = await model([])
+                    if stream:
+                        result = [chunk async for chunk in result][-1]
+                    self.assertEqual(
+                        (
+                            result.model_name,
+                            result.provider,
+                            result.response_model,
+                        ),
+                        (name, provider, None),
+                    )
+
+    async def test_usage_across_continuations(self) -> None:
+        """Preserve the final alias even when totals have no single owner."""
+        for names, reported, mixed in (
+            ("AB", (True, False), True),
+            ("AB", (False, True), False),
+            ("ABB", (True, True, True), True),
+            ("ABA", (True, True, True), True),
+        ):
+            with self.subTest(names=names, reported=reported):
+                parts = [
+                    ChatResponse(
+                        [TextBlock(text=name)],
+                        True,
+                        model_name=name,
+                        provider=name.lower(),
+                        usage=ChatUsage(10, 2, 0.1) if used else None,
+                        finished_reason=FinishedReason.LENGTH,
+                        metadata={"source": "cache"},
+                    )
+                    for name, used in zip(names, reported)
+                ]
+                parts[-1].finished_reason = FinishedReason.COMPLETED
+                model = MockModel(mock_chat_responses=parts)
+                model.max_continuations = len(parts) - 1
+                result = await model([])
+                self.assertEqual(
+                    (
+                        result.model_name,
+                        result.has_mixed_model_usage,
+                        result.has_mixed_provider_usage,
+                        result.usage.input_tokens,
+                        result.usage.output_tokens,
+                        parts[0].metadata,
+                    ),
+                    (
+                        names[-1],
+                        mixed,
+                        mixed,
+                        10 * sum(reported),
+                        2 * sum(reported),
+                        {"source": "cache"},
+                    ),
+                )
+
+    async def test_failed_continuation_identity(self) -> None:
+        """An empty failed attempt cannot replace the previous identity."""
+        model = MockModel()
+        model.max_continuations = 1
+        first = ChatResponse(
+            [TextBlock(text="A")],
+            False,
+            finished_reason=FinishedReason.LENGTH,
+            model_name="a",
+            provider="first",
+            response_model="a-v1",
+        )
+        model.set_responses([[first], [RuntimeError("failed")]])
+        result = [chunk async for chunk in await model([])][-1]
+        self.assertEqual(
+            (
+                result.model_name,
+                result.provider,
+                result.response_model,
+                result.finished_reason,
+            ),
+            ("a", "first", "a-v1", FinishedReason.LENGTH),
+        )
+
+    async def test_cancelled_continuation_identity(self) -> None:
+        """Only a continuation with content or usage takes ownership."""
+        first = ("a", "first", "a-v1")
+        second = ("b", "second", "b-v1")
+        usage = ChatUsage(input_tokens=3, output_tokens=0, time=0.1)
+        for mode, identity, text, tokens in (
+            ("nonstream", first, "A", None),
+            ("stream", first, "A", None),
+            ("metadata", first, "A", None),
+            ("partial", second, "AB", None),
+            ("usage", second, "A", usage),
+        ):
+            with self.subTest(mode=mode):
+                result = await self._cancel_continuation(mode)
+                self.assertEqual(
+                    (
+                        (
+                            result.model_name,
+                            result.provider,
+                            result.response_model,
+                        ),
+                        [block.text for block in result.content],
+                        result.usage,
+                        result.finished_reason,
+                    ),
+                    (identity, [text], tokens, FinishedReason.INTERRUPTED),
+                )
+
+    async def _cancel_continuation(self, mode: str) -> ChatResponse:
+        """Cancel the second request at a deterministic await point."""
+        stream = mode != "nonstream"
+        first = ChatResponse(
+            [TextBlock(text="A")],
+            not stream,
+            finished_reason=FinishedReason.LENGTH,
+            model_name="a",
+            provider="first",
+            response_model="a-v1",
+        )
+        model = MockModel(stream=stream)
+        model.max_continuations = 1
+        model.set_responses([[first] if stream else first])
+        original = model._call_api
+        waiting = asyncio.Event()
+
+        async def continuation() -> AsyncIterator[ChatResponse]:
+            if mode != "stream":
+                yield ChatResponse(
+                    [TextBlock(text="B")] if mode == "partial" else [],
+                    False,
+                    model_name="b",
+                    provider="second",
+                    response_model="b-v1",
+                    usage=ChatUsage(3, 0, 0.1) if mode == "usage" else None,
+                )
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def request(
+            *args: object,
+            **kwargs: object,
+        ) -> ChatResponse | AsyncIterator[ChatResponse]:
+            if not model.cnt:
+                return await original(*args, **kwargs)
+            if not stream:
+                waiting.set()
+                await asyncio.Event().wait()
+            return continuation()
+
+        async def consume() -> ChatResponse:
+            result = await model([])
+            if isinstance(result, ChatResponse):
+                return result
+            return [chunk async for chunk in result][-1]
+
+        with patch.object(model, "_call_api", side_effect=request) as api:
+            task = asyncio.create_task(consume())
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            task.cancel()
+            result = await asyncio.wait_for(task, timeout=2)
+            self.assertEqual(api.await_count, 2)
+            return result
+
+    async def test_cached_continuation(self) -> None:
+        """Preserve both cached segments when joining adjacent text."""
+        for mode in ("plain", "deltas", "snapshots"):
+            with self.subTest(mode=mode):
+                first = ChatResponse(
+                    [TextBlock(id="a", text="A")],
+                    mode != "deltas",
+                    finished_reason=FinishedReason.LENGTH,
+                )
+                second = ChatResponse(
+                    [TextBlock(id="b", text="B")],
+                    mode != "deltas",
+                )
+                model = MockModel()
+                model.max_continuations = 1
+                model.set_responses(
+                    [first, second]
+                    if mode == "plain"
+                    else [[first], [second]],
+                )
+                result = await model([])
+                if mode != "plain":
+                    result = [chunk async for chunk in result][-1]
+                self.assertEqual(
+                    [
+                        [(b.id, b.text) for b in r.content]
+                        for r in (result, first, second)
+                    ],
+                    [[("a", "AB")], [("a", "A")], [("b", "B")]],
+                )
 
     async def test_replay_preserves_independent_text_blocks(self) -> None:
         """Continue B with C and keep neighboring source blocks distinct."""
@@ -217,10 +487,16 @@ class ContinuationTest(IsolatedAsyncioTestCase):
         usage = {"prompt_tokens": 10, "completion_tokens": 2}
         reason = "stop" if index == 2 else "length"
         choice = {"index": 0, "finish_reason": reason, "message": message}
-        data = {"id": f"r{index}", "choices": [choice], "usage": usage}
+        data = {
+            "id": f"r{index}",
+            "model": f"revision-{index}",
+            "choices": [choice],
+            "usage": usage,
+        }
         if not body["stream"]:
             return httpx.Response(200, json=data)
         frames: list[dict] = [
+            {"choices": [], "model": data["model"]},
             {"choices": [{"index": 0, "delta": message}]},
             {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]},
             {"choices": [], "usage": usage},
@@ -611,6 +887,18 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                                 ],
                                 list("ABC"),
                             )
+                    self.assertEqual(
+                        (
+                            result.model_name,
+                            result.provider,
+                            result.response_model,
+                        ),
+                        (
+                            name,
+                            account.type.removesuffix("_credential"),
+                            "revision-2",
+                        ),
+                    )
                     self.assertEqual(
                         [m.model_dump() for m in messages],
                         original,

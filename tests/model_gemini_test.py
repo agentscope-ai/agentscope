@@ -543,7 +543,10 @@ class TestGeminiApiVersion(IsolatedAsyncioTestCase):
                                     '[{"finishReason":"STOP"}]}\n\n'
                                 ),
                             )
-                        return httpx2.Response(200, json={"candidates": []})
+                        return httpx2.Response(
+                            200,
+                            json={"candidates": [{"finishReason": "STOP"}]},
+                        )
 
                     client_options = {
                         "api_version": client_version,
@@ -960,7 +963,10 @@ class TestGemini4Hydrogen(TestGemini4Argon):
 
         def handle(request: httpx.Request) -> httpx.Response:
             captured.append(json.loads(request.content))
-            return httpx.Response(200, json={"candidates": []})
+            return httpx.Response(
+                200,
+                json={"candidates": [{"finishReason": "STOP"}]},
+            )
 
         model = GeminiChatModel(
             credential=GeminiCredential(api_key="test"),
@@ -1498,12 +1504,18 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
                 finish_reason="STOP",
             ),
         ]
+        chunks[0].model_version = "gemini-2.5-flash-001"
         self.mock_client.aio.models.generate_content_stream = AsyncMock(
             return_value=_MockAsyncStream(chunks),
         )
 
         gen = await self.model([])
         responses = [r async for r in gen]
+
+        self.assertEqual(
+            [(r.provider, r.response_model) for r in responses],
+            [("gemini", "gemini-2.5-flash-001")] * 3,
+        )
 
         self.assertListEqual(
             [(r.is_last, r.content) for r in responses],

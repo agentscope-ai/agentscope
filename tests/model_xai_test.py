@@ -548,6 +548,7 @@ class TestXAIStream(IsolatedAsyncioTestCase):
     async def test_stream_text(self, mock_client_cls: MagicMock) -> None:
         """Stream text yields deltas then final with full content."""
         final_response = _mock_completion(text="Hello world")
+        final_response.proto.model = "grok-3-revision"
         final_response.tool_calls = None
         final_response.usage = MagicMock()
         final_response.usage.prompt_tokens = 10
@@ -565,6 +566,11 @@ class TestXAIStream(IsolatedAsyncioTestCase):
 
         gen = await self.model([])
         responses = [r async for r in gen]
+
+        self.assertEqual(
+            [(r.provider, r.response_model) for r in responses],
+            [("xai", None), ("xai", None), ("xai", "grok-3-revision")],
+        )
 
         self.assertListEqual(
             [(r.is_last, r.content) for r in responses],

@@ -16,6 +16,35 @@ from agentscope.permission import (
 )
 
 
+def _create_files(
+    root: str,
+    relatives: tuple[str, ...],
+    mtimes: dict[str, int] | None = None,
+) -> dict[str, str]:
+    """Create empty files under *root* and return their absolute paths.
+
+    Args:
+        root: Directory that will contain the files.
+        relatives: Slash-separated paths relative to *root*.
+        mtimes: Optional modification times keyed by relative path.
+            Files without an entry keep their original timestamps.
+
+    Returns:
+        A mapping from each relative path to its absolute path.
+    """
+    created: dict[str, str] = {}
+    for relative in relatives:
+        target = os.path.join(root, *relative.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8"):
+            pass
+        if mtimes is not None and relative in mtimes:
+            timestamp = mtimes[relative]
+            os.utime(target, (timestamp, timestamp))
+        created[relative] = target
+    return created
+
+
 # pylint: disable=too-many-public-methods
 class GlobToolTest(IsolatedAsyncioTestCase):
     """The glob tool test case."""
@@ -162,6 +191,123 @@ class GlobToolTest(IsolatedAsyncioTestCase):
         self.assertIn("test1.py", content)
         self.assertIn("test2.py", content)
         self.assertIn("test3.py", content)
+
+    async def test_overlapping_recursive_patterns_are_unique(self) -> None:
+        """Overlapping ``**`` segments must not repeat the same path."""
+        simple = os.path.join(self.temp_dir, "simple")
+        simple_files = _create_files(
+            simple,
+            ("root.py", "sub/child.py", "sub/deep/leaf.py"),
+        )
+        repeated = os.path.join(self.temp_dir, "repeated_subdir")
+        repeated_files = _create_files(
+            repeated,
+            (
+                "root.py",
+                "subdir/top.py",
+                "subdir/mid/subdir/leaf.py",
+                "other/subdir/side.py",
+                "other/skip.py",
+            ),
+        )
+        cases = (
+            (
+                "**/**/*.py",
+                simple,
+                {
+                    simple_files["root.py"],
+                    simple_files["sub/child.py"],
+                    simple_files["sub/deep/leaf.py"],
+                },
+            ),
+            (
+                "**/**/**/*.py",
+                simple,
+                {
+                    simple_files["root.py"],
+                    simple_files["sub/child.py"],
+                    simple_files["sub/deep/leaf.py"],
+                },
+            ),
+            (
+                "**/subdir/**/*.py",
+                repeated,
+                {
+                    repeated_files["subdir/top.py"],
+                    repeated_files["subdir/mid/subdir/leaf.py"],
+                    repeated_files["other/subdir/side.py"],
+                },
+            ),
+            (
+                "subdir/**/**/*.py",
+                repeated,
+                {
+                    repeated_files["subdir/top.py"],
+                    repeated_files["subdir/mid/subdir/leaf.py"],
+                },
+            ),
+        )
+        for pattern, base_dir, expected in cases:
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=base_dir,
+                    head_limit=0,
+                )
+                paths = chunk.content[0].text.splitlines()
+                self.assertEqual(chunk.state, "running")
+                self.assertEqual(len(paths), len(set(paths)))
+                self.assertEqual(set(paths), expected)
+
+    async def test_overlapping_recursive_patterns_do_not_consume_pages(
+        self,
+    ) -> None:
+        """A newer duplicate must not occupy two pagination slots."""
+        root = os.path.join(self.temp_dir, "paged_overlap")
+        oldest = "subdir/old.py"
+        middle = "subdir/mid.py"
+        newest = "subdir/subdir/new.py"
+        files = _create_files(
+            root,
+            (oldest, middle, newest),
+            mtimes={oldest: 1_000, middle: 2_000, newest: 3_000},
+        )
+
+        first_page = await self.glob_tool(
+            pattern="**/subdir/**/*.py",
+            path=root,
+            head_limit=2,
+        )
+        self.assertEqual(
+            first_page.content[0].text,
+            f"{files[newest]}\n{files[middle]}\n\n"
+            "[Showing results with pagination = limit: 2]",
+        )
+
+        last_page = await self.glob_tool(
+            pattern="**/subdir/**/*.py",
+            path=root,
+            head_limit=1,
+            offset=2,
+        )
+        self.assertEqual(last_page.content[0].text, files[oldest])
+
+    async def test_single_double_star_pattern_stays_unique(self) -> None:
+        """A single ``**`` segment still returns each match once."""
+        root = os.path.join(self.temp_dir, "single_star")
+        files = _create_files(
+            root,
+            ("root.py", "sub/child.py", "sub/deep/leaf.py"),
+        )
+
+        chunk = await self.glob_tool(
+            pattern="**/*.py",
+            path=root,
+            head_limit=0,
+        )
+        paths = chunk.content[0].text.splitlines()
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertEqual(set(paths), set(files.values()))
 
     async def test_current_directory_segments(self) -> None:
         """Standalone dot segments do not change the matched files."""
@@ -437,6 +583,32 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             "\n".join([expected_paths[1], expected_paths[0]]),
         )
 
+    async def test_offset_beyond_matches_is_reported(self) -> None:
+        """Distinguish an empty page from no matches."""
+        for offset in (3, 99):
+            with self.subTest(offset=offset):
+                chunk = await self.glob_tool(
+                    pattern="**/*.py",
+                    path=self.temp_dir,
+                    offset=offset,
+                )
+                self.assertEqual(chunk.state, "running")
+                self.assertEqual(
+                    chunk.content[0].text,
+                    f"[Offset {offset} is beyond the 3 matching "
+                    "file(s); no results on this page.]",
+                )
+
+        chunk = await self.glob_tool(
+            pattern="*.rs",
+            path=self.temp_dir,
+            offset=99,
+        )
+        self.assertEqual(
+            chunk.content[0].text,
+            "No files found matching pattern: *.rs",
+        )
+
     async def test_negative_offset_returns_error(self) -> None:
         """Test a negative offset returns an error."""
         chunk = await self.glob_tool(
@@ -450,6 +622,35 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             chunk.content[0].text,
             "Error: offset must be non-negative.",
         )
+
+    async def test_consecutive_globstars_do_not_duplicate(self) -> None:
+        """Consecutive ``**`` segments match each file once before paging."""
+        paths = [
+            os.path.join(self.temp_dir, "subdir", "test3.py"),
+            os.path.join(self.temp_dir, "test2.py"),
+            os.path.join(self.temp_dir, "test1.py"),
+        ]
+        for index, path in enumerate(reversed(paths), start=1):
+            os.utime(path, (index, index))
+
+        for pattern in (
+            "**/**/*.py",
+            os.path.join(self.temp_dir, "**", "**", "**", "*.py"),
+        ):
+            with self.subTest(pattern=pattern):
+                chunk = await self.glob_tool(
+                    pattern=pattern,
+                    path=self.temp_dir,
+                )
+                self.assertEqual(chunk.content[0].text, "\n".join(paths))
+
+        chunk = await self.glob_tool(
+            pattern="**/**/*.py",
+            path=self.temp_dir,
+            head_limit=1,
+            offset=2,
+        )
+        self.assertEqual(chunk.content[0].text, paths[2])
 
     async def test_windows_style_separator_pattern(self) -> None:
         """Test glob patterns that use backslashes as path separators."""

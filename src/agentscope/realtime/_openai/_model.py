@@ -62,6 +62,7 @@ class OpenAIRealtimeModel(RealtimeModelBase):
 
     type = "openai_realtime"
     supports_text_input = True
+    requires_explicit_tool_followup = True
 
     @property
     def input_transcription_enabled(self) -> bool:

@@ -26,6 +26,7 @@ from uuid import UUID
 
 import anyio
 import mcp.types
+from mcp.shared.exceptions import MCPError
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -58,6 +59,7 @@ from agentscope.message import (
     URLSource,
 )
 from agentscope.tool import (
+    MCPTool,
     Toolkit,
     ToolBase,
     ToolChunk,
@@ -72,6 +74,8 @@ from agentscope.permission import (
     PermissionBehavior,
 )
 from agentscope.exception import (
+    ContentBlockedError,
+    ModelGenerationError,
     ToolNotFoundError,
     ToolGroupInactiveError,
 )
@@ -279,6 +283,43 @@ class ToolkitTest(IsolatedAsyncioTestCase):
                     },
                 },
             ],
+        )
+
+    async def test_clear_keeps_the_basic_group(self) -> None:
+        """Clearing resets the toolkit to its initial state, so the reserved
+        "basic" group is still there and accepts tools afterwards."""
+        toolkit = Toolkit(
+            tools=[Tool1()],
+            tool_groups=[
+                ToolGroup(
+                    name="extra",
+                    description="A group for testing.",
+                    tools=[Tool2()],
+                ),
+            ],
+        )
+        self.assertListEqual(
+            [_.name for _ in toolkit.tool_groups],
+            ["basic", "extra"],
+        )
+
+        toolkit.clear()
+
+        self.assertListEqual(
+            [_.name for _ in toolkit.tool_groups],
+            ["basic"],
+        )
+        self.assertListEqual(toolkit.tool_groups[0].tools, [])
+
+        # Adding a tool still works, and the meta tool sees the reset groups
+        await toolkit.add_tool(Tool1())
+        self.assertListEqual(
+            [_.name for _ in toolkit.tool_groups[0].tools],
+            ["tool_1"],
+        )
+        self.assertNotIn(
+            "extra",
+            toolkit.builtin_meta_tool.tool.input_schema["properties"],
         )
 
     async def test_tool_state_injection_is_opt_in(self) -> None:
@@ -566,6 +607,94 @@ class ToolkitTest(IsolatedAsyncioTestCase):
                 "id": "test_2",
             },
         )
+
+    async def test_fatal_tool_errors_propagate(self) -> None:
+        """Expose the original failure without a synthetic final result."""
+        cause = RuntimeError("upstream")
+        progress = ToolChunk(content=[TextBlock(text="partial")])
+
+        async def fail() -> None:
+            """Fail before returning a result."""
+            raise error from cause
+
+        async def stream() -> AsyncGenerator[ToolChunk, None]:
+            """Fail after emitting progress."""
+            yield progress
+            await fail()
+
+        toolkit = Toolkit(tools=[FunctionTool(fail), FunctionTool(stream)])
+        for name, expected in (("fail", []), ("stream", [progress])):
+            for error in (
+                ModelGenerationError(
+                    "paused",
+                    provider="anthropic",
+                    reason="pause_turn",
+                    fallback_allowed=False,
+                ),
+                ModelGenerationError(
+                    "partial",
+                    provider="mock",
+                    reason="server_error",
+                    retryable=True,
+                    partial_output=True,
+                ),
+                ModelGenerationError(
+                    "no retry",
+                    provider="mock",
+                    reason="cancelled",
+                ),
+                ModelGenerationError(
+                    "no fallback",
+                    provider="mock",
+                    reason="limited",
+                    retryable=True,
+                    fallback_allowed=False,
+                ),
+                ContentBlockedError("blocked", requires_review=True),
+            ):
+                with self.subTest(tool=name, error=str(error)):
+                    call = ToolCallBlock(id="1", name=name, input="{}")
+                    seen = []
+                    results = toolkit.call_tool(call, AgentState())
+                    with self.assertRaises(type(error)) as caught:
+                        async for item in results:
+                            seen.append(item)
+                    self.assertIs(caught.exception, error)
+                    self.assertIs(caught.exception.__cause__, cause)
+                    self.assertEqual(seen, expected)
+
+    async def test_handled_tool_failures_keep_final_result(self) -> None:
+        """Handled failures still produce a chunk and one final response."""
+
+        async def fail() -> None:
+            """Raise a handled error."""
+            raise error
+
+        toolkit = Toolkit(tools=[FunctionTool(fail)])
+        for error, state in (
+            (RuntimeError("boom"), ToolResultState.ERROR),
+            (
+                ModelGenerationError(
+                    "bad",
+                    provider="openai",
+                    reason="server_error",
+                    retryable=True,
+                ),
+                ToolResultState.ERROR,
+            ),
+            (MCPError(-32602, "invalid"), ToolResultState.ERROR),
+            (asyncio.CancelledError(), ToolResultState.INTERRUPTED),
+        ):
+            with self.subTest(error=type(error).__name__):
+                call = ToolCallBlock(id="1", name="fail", input="{}")
+                results = toolkit.call_tool(call, AgentState())
+                chunk, result = [item async for item in results]
+                self.assertIsInstance(chunk, ToolChunk)
+                self.assertEqual(chunk.state, state)
+                self.assertEqual(
+                    result,
+                    ToolResponse(id="1", content=chunk.content, state=state),
+                )
 
     async def test_tool_error_text(self) -> None:
         """Test error text for bare, ordinary, and grouped exceptions."""
@@ -2671,6 +2800,45 @@ The tool instructions are a collection of suggestions, rules and notifications a
                     "id": "call",
                 },
             ],
+        )
+
+    async def test_local_mcp_aliases_dispatch_by_raw_name(self) -> None:
+        """Reordered tools keep distinct aliases and call the raw names."""
+        names = ["read.file", "read/file", "readxfile", "a" * 52, "a" * 53]
+        session = AsyncMock()
+        session.call_tool.return_value = mcp.types.CallToolResult(content=[])
+
+        def catalog(raw_names: list[str]) -> Toolkit:
+            return Toolkit(
+                tools=[
+                    MCPTool(
+                        "files",
+                        mcp.types.Tool(name=n, description=n, inputSchema={}),
+                        session=session,
+                    )
+                    for n in raw_names
+                ],
+            )
+
+        schemas = await catalog(names).get_tool_schemas()
+        aliases = {
+            s["function"]["description"]: s["function"]["name"]
+            for s in schemas
+        }
+        self.assertEqual(set(aliases), set(names))
+        self.assertEqual(len(set(aliases.values())), len(names))
+        for literal in ("readxfile", "a" * 52):
+            self.assertEqual(aliases[literal], f"mcp__files__{literal}")
+
+        toolkit = catalog(names[::-1])
+        for name in names:
+            alias = aliases[name]
+            self.assertRegex(alias, r"^[a-zA-Z0-9_-]{1,64}$")
+            tool = await toolkit.check_tool_available(alias, [])
+            await tool()
+        self.assertEqual(
+            [call.args[0] for call in session.call_tool.await_args_list],
+            names,
         )
 
     async def test_mcp_tool_order_is_deterministic(self) -> None:

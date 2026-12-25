@@ -447,14 +447,14 @@ class ContentBlockCompatibilityTest(IsolatedAsyncioTestCase):
         with patch(
             "agentscope.model._gemini._model._gemini_content_block_error",
         ) as inspect_block:
-            parsed = model._parse_completion_response(datetime.now(), response)
+            with self.assertRaises(EOFError):
+                model._parse_completion_response(datetime.now(), response)
             with self.assertRaises(EOFError):
                 async for _ in model._parse_stream_response(
                     datetime.now(),
                     _Stream([response]),
                 ):
                     pass
-        self.assertEqual(parsed.content, [])
         inspect_block.assert_not_called()
 
     async def test_default_gemini_and_responses_filters_are_not_errors(

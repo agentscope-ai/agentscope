@@ -82,7 +82,7 @@ class GeminiTTSModel(TTSModelBase):
     <https://ai.google.dev/gemini-api/docs/speech-generation>`_.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(TTSModelBase.Parameters):
         """Frontend-exposed parameters for Gemini TTS models."""
 
         voice: str = Field(

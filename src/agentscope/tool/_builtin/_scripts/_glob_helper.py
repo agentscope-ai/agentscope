@@ -168,15 +168,23 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
         base_dir: Absolute path of the directory to search from.
 
     Returns:
-        A list of absolute file paths that match *pattern*.  The
-        list is unsorted; callers should sort as needed (e.g. by
-        modification time).
+        A list of unique absolute file paths that match *pattern*.
+        When overlapping ``**`` segments match a path more than once,
+        its first occurrence is kept.  Callers can sort the paths as
+        needed (e.g. by modification time).
     """
     absolute = os.path.isabs(pattern)
     if absolute:
         drive, pattern = os.path.splitdrive(pattern)
         base_dir = drive + os.sep
     parts = [p for p in re.split(r"[\\/]+", pattern) if p and p != "."]
+    # Consecutive ``**`` segments match the same directories as one,
+    # but recursing through each of them reports files repeatedly.
+    parts = [
+        part
+        for index, part in enumerate(parts)
+        if part != "**" or index == 0 or parts[index - 1] != "**"
+    ]
     start = 0
     if absolute:
         for part in parts[:-1]:
@@ -187,7 +195,8 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
 
     results: list[str] = []
     _match_parts(parts, start, base_dir, results)
-    return results
+    # Non-adjacent globstars can still overlap, e.g. ``**/subdir/**``.
+    return list(dict.fromkeys(results))
 
 
 # ── entry point ───────────────────────────────────────────────────

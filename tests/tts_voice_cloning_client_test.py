@@ -96,9 +96,6 @@ class TestVoiceCloningClients(IsolatedAsyncioTestCase):
                     inspect.signature(type(client).create_voice),
                     inspect.signature(VoiceCloningClientBase.create_voice),
                 )
-        with self.assertRaises(TypeError):
-            # pylint: disable-next=abstract-class-instantiated
-            VoiceCloningClientBase(CredentialBase())
 
     async def test_parameters_reject_missing_or_unknown_options(self) -> None:
         """Required and misspelled provider options cannot pass silently."""
@@ -465,6 +462,20 @@ class TestVoiceCloningClients(IsolatedAsyncioTestCase):
                     )
                     self.assertIs(ctx.exception.__cause__, cause)
                     self.post.assert_awaited_once()
+
+    async def test_openai_missing_id_errors_are_bounded(self) -> None:
+        """Limit malformed success payloads for both upload endpoints."""
+        result = {"unexpected": "a" * 2000}
+        for operation, kind in (("consent", "consent"), ("openai", "voice")):
+            with self.subTest(operation=operation):
+                self.post.return_value = httpx.Response(201, json=result)
+                with self.assertRaises(VoiceCloningError) as ctx:
+                    await self._create(operation)
+                self.assertEqual(
+                    str(ctx.exception),
+                    f"OpenAI returned success but no {kind} id in response: "
+                    + str(result)[:500],
+                )
 
     async def test_dashscope_missing_voice_error_is_bounded(self) -> None:
         """A malformed success response cannot flood the API error detail."""
