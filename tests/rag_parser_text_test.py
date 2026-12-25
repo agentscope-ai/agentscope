@@ -102,3 +102,26 @@ class TextParserTest(IsolatedAsyncioTestCase):
                 f.write(b"\xef\xbb\xbfname,age\n")
             sections = await parser.parse(path, "x.csv")
         self.assertEqual(sections[0].content.text, "name,age\n")
+
+    async def test_utf16_byte_order_mark_is_honoured(self) -> None:
+        """UTF-16 files that carry a byte order mark are decoded."""
+        parser = TextParser()
+        text = "名称\t价格\r\nA\t1\r\n"
+        for raw in (
+            b"\xff\xfe" + text.encode("utf-16-le"),
+            b"\xfe\xff" + text.encode("utf-16-be"),
+        ):
+            with self.subTest(bom=raw[:2]):
+                sections = await parser.parse(raw, "x.tsv")
+                self.assertEqual(sections[0].content.text, text)
+
+    async def test_undecodable_byte_order_mark_input_raises(self) -> None:
+        """Damaged UTF-16 and UTF-32 input still raise ``ValueError``."""
+        parser = TextParser()
+        for raw in (
+            b"\xff\xfea",
+            b"\xff\xfe\x00\x00a\x00\x00\x00",
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    await parser.parse(raw, "x.txt")
