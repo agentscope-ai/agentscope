@@ -836,5 +836,113 @@ class TestDockerWorkspaceLifecycle(CheckoutWheelTestCase):
             await ws.close()
 
 
+class TestDockerWorkspaceListSkillsUnit(unittest.IsolatedAsyncioTestCase):
+    """Unit tests for ``DockerWorkspace.list_skills`` without a daemon."""
+
+    async def test_bind_mount_reads_host_partition(self) -> None:
+        """Bind-mounted ``list_skills`` skips ``get_archive`` and returns
+        container-side ``Skill.dir`` paths.
+        """
+        from unittest.mock import AsyncMock, MagicMock
+
+        with tempfile.TemporaryDirectory(prefix="as_docker_ls_") as tmp:
+            partition = os.path.join(tmp, "skills", "agent_a")
+            os.makedirs(os.path.join(partition, "skill_one"))
+            with open(
+                os.path.join(partition, "skill_one", "SKILL.md"),
+                "wb",
+            ) as fp:
+                fp.write(
+                    b"\xef\xbb\xbf---\nname: skill_one\n"
+                    b"description: first skill\n---\n\nbody\n",
+                )
+
+            # Nested SKILL.md inside a skill subdir must be ignored.
+            nested = os.path.join(partition, "skill_one", "nested")
+            os.makedirs(nested)
+            with open(
+                os.path.join(nested, "SKILL.md"),
+                "w",
+                encoding="utf-8",
+            ) as fp:
+                fp.write(
+                    "---\nname: nested\ndescription: ignored\n---\n",
+                )
+
+            # Missing description must be skipped.
+            os.makedirs(os.path.join(partition, "incomplete"))
+            with open(
+                os.path.join(partition, "incomplete", "SKILL.md"),
+                "w",
+                encoding="utf-8",
+            ) as fp:
+                fp.write("---\nname: incomplete\n---\n")
+
+            ws = DockerWorkspace(
+                workspace_id="unit-bind",
+                host_workdir=tmp,
+            )
+            backend = MagicMock()
+            backend.list_dir = AsyncMock(
+                side_effect=AssertionError("should not call backend.list_dir"),
+            )
+            backend.read_file = AsyncMock(
+                side_effect=AssertionError(
+                    "should not call backend.read_file",
+                ),
+            )
+            ws._backend = backend
+            ws._equip_partition = AsyncMock(
+                return_value="/workspace/skills/agent_a",
+            )
+
+            skills = await ws.list_skills(agent_id="agent_a")
+
+            ws._equip_partition.assert_awaited_once_with("agent_a")
+            backend.list_dir.assert_not_called()
+            backend.read_file.assert_not_called()
+            self.assertEqual(len(skills), 1)
+            self.assertEqual(skills[0].name, "skill_one")
+            self.assertEqual(skills[0].description, "first skill")
+            self.assertEqual(
+                skills[0].dir,
+                "/workspace/skills/agent_a/skill_one",
+            )
+            self.assertEqual(skills[0].markdown.strip(), "body")
+
+    async def test_ephemeral_falls_back_to_backend(self) -> None:
+        """Without ``host_workdir``, ``list_skills`` uses ``WorkspaceBase``."""
+        from unittest.mock import AsyncMock, patch
+
+        ws = DockerWorkspace(workspace_id="unit-ephemeral", host_workdir=None)
+        with patch(
+            "agentscope.workspace._base.WorkspaceBase.list_skills",
+            new_callable=AsyncMock,
+            return_value=[],
+        ) as base_list:
+            result = await ws.list_skills(agent_id="agent_a")
+
+        self.assertEqual(result, [])
+        base_list.assert_awaited_once_with(agent_id="agent_a")
+
+    async def test_bind_mount_purged_agent_returns_empty(self) -> None:
+        """Purged agent returns an empty list on the bind-mount fast path."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from agentscope.workspace._purge import AgentPurgedError
+
+        with tempfile.TemporaryDirectory(prefix="as_docker_purged_") as tmp:
+            ws = DockerWorkspace(
+                workspace_id="unit-purged",
+                host_workdir=tmp,
+            )
+            ws._backend = MagicMock()
+            ws._equip_partition = AsyncMock(
+                side_effect=AgentPurgedError("agent_x"),
+            )
+
+            self.assertEqual(await ws.list_skills(agent_id="agent_x"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
