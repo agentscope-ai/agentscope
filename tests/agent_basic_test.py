@@ -141,6 +141,19 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             "reply_id": reply_id,
         }
 
+    async def test_observe_mixed_case_image(self) -> None:
+        """Preserve supported images without mutating the incoming message."""
+        source = Base64Source(data="aW1hZ2U=", media_type="Image/Png")
+        msg = UserMsg("user", [DataBlock(source=source)])
+        await self.agent.observe(msg)
+
+        stored = self.agent.state.context[-1].content[0]
+        self.assertIsInstance(stored, DataBlock)
+        self.assertEqual(stored.source.media_type, "image/png")
+        formatted = await self.model.formatter.format(self.agent.state.context)
+        self.assertEqual(formatted[0]["content"][0]["type"], "image_url")
+        self.assertEqual(msg.content[0].source.media_type, "Image/Png")
+
     async def test_rejected_batch_skips_attachment_offload(self) -> None:
         """Validate every input before saving any of its attachments."""
         offloader = AsyncMock()

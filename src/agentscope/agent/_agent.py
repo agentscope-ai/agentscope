@@ -11,7 +11,6 @@ from asyncio import Queue
 from collections.abc import Collection
 from copy import deepcopy
 from contextlib import AsyncExitStack, aclosing
-from fnmatch import fnmatch
 from datetime import datetime
 from itertools import groupby
 from typing import (
@@ -2493,12 +2492,13 @@ class Agent:
 
             removed_authority = False
             for msg in copied_msgs:
-                supported = self.model.formatter.supported_input_media_types
+                formatter = self.model.formatter
                 for i, block in enumerate(msg.content):
-                    if not isinstance(block, DataBlock) or any(
-                        fnmatch(block.source.media_type, pattern)
-                        for pattern in supported
-                    ):
+                    if not isinstance(block, DataBlock):
+                        continue
+                    supported = formatter.normalize_input_block(block)
+                    if supported is not None:
+                        msg.content[i] = supported
                         continue
 
                     # Convert unsupported input data block into a text block,
