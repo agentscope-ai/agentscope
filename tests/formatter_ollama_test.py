@@ -347,6 +347,78 @@ class TestOllamaFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_chat_formatter_out_of_order_tool_results(
+        self,
+    ) -> None:
+        """Same-tool results arriving out of order are reordered to
+        match their calls. Ollama tool messages carry only the tool
+        name, so position is the only correlation the model has."""
+        fmt = OllamaChatFormatter()
+        msgs = [
+            AssistantMsg(
+                name="assistant",
+                content=[
+                    ToolCallBlock(
+                        id="call_oak",
+                        name="lookup_price",
+                        input='{"item": "Oak"}',
+                    ),
+                    ToolCallBlock(
+                        id="call_maple",
+                        name="lookup_price",
+                        input='{"item": "Maple"}',
+                    ),
+                    # Maple finished first, so its result comes first.
+                    ToolResultBlock(
+                        id="call_maple",
+                        name="lookup_price",
+                        output="45",
+                        state=ToolResultState.SUCCESS,
+                    ),
+                    ToolResultBlock(
+                        id="call_oak",
+                        name="lookup_price",
+                        output="20",
+                        state=ToolResultState.SUCCESS,
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "lookup_price",
+                                "arguments": {"item": "Oak"},
+                            },
+                        },
+                        {
+                            "function": {
+                                "name": "lookup_price",
+                                "arguments": {"item": "Maple"},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_name": "lookup_price",
+                    "content": "20",
+                },
+                {
+                    "role": "tool",
+                    "tool_name": "lookup_price",
+                    "content": "45",
+                },
+            ],
+            res,
+        )
+
     async def test_chat_formatter_content_between_parallel_tool_calls(
         self,
     ) -> None:
