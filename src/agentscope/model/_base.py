@@ -53,6 +53,24 @@ from ..tool import ToolChoice
 
 _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
+# ``ThinkingBlock`` metadata that formatters echo back to the provider.
+# It is not part of ``ThinkingBlock.thinking`` but is sent upstream, so the
+# token estimate has to include it. ``reasoning_item_raw`` is handled
+# separately because it embeds the visible summary/content text.
+_THINKING_BLOCK_METADATA_FIELDS = ("signature", "redacted_thinking_data")
+
+
+def _is_replayable_reasoning_item(
+    reasoning_item_id: Any,
+    reasoning_item_raw: Any,
+) -> bool:
+    """Whether the Responses formatter replays the raw reasoning item."""
+    return (
+        bool(reasoning_item_id)
+        and isinstance(reasoning_item_raw, dict)
+        and reasoning_item_raw.get("type") == "reasoning"
+        and reasoning_item_raw.get("id") == reasoning_item_id
+    )
 
 
 def _skip_model_retry(
@@ -818,6 +836,10 @@ class ChatModelBase:
         """A quick and unified method to estimate the token count of the
         model input by dividing the total input size in bytes by 4.
 
+        Provider-bound ``ThinkingBlock`` metadata that formatters send
+        upstream, such as encrypted reasoning items or thinking signatures,
+        is included in the estimate.
+
         Note a standard way to count the tokens is first formatting the input
         messages into the API required format, then use the tokenizer of the
         underlying API to count the tokens.
@@ -840,12 +862,56 @@ class ChatModelBase:
         acc_texts = []
         data_blocks = []
         for msg in messages:
+            # The Responses formatter replays one reasoning item per
+            # ``reasoning_item_id`` in a message, even when the item's
+            # summary and raw content arrive in separate ThinkingBlocks.
+            replayed_reasoning_items: set[str] = set()
             for block in msg.get_content_blocks():
                 if isinstance(block, TextBlock):
                     acc_texts.append(block.text)
 
                 elif isinstance(block, ThinkingBlock):
-                    acc_texts.append(block.thinking)
+                    reasoning_item_id = getattr(
+                        block,
+                        "reasoning_item_id",
+                        None,
+                    )
+                    reasoning_item_raw = getattr(
+                        block,
+                        "reasoning_item_raw",
+                        None,
+                    )
+                    replay_reasoning_item = True
+                    if reasoning_item_id:
+                        if reasoning_item_id in replayed_reasoning_items:
+                            replay_reasoning_item = False
+                        else:
+                            replayed_reasoning_items.add(reasoning_item_id)
+
+                    if replay_reasoning_item:
+                        if _is_replayable_reasoning_item(
+                            reasoning_item_id,
+                            reasoning_item_raw,
+                        ):
+                            # The raw item already contains the summary/
+                            # content text held in ``thinking``; count the
+                            # complete payload once instead of counting both.
+                            acc_texts.append(
+                                json.dumps(
+                                    reasoning_item_raw,
+                                    ensure_ascii=False,
+                                    default=str,
+                                ),
+                            )
+                        else:
+                            acc_texts.append(block.thinking)
+                            if reasoning_item_id:
+                                acc_texts.append(reasoning_item_id)
+
+                    for field in _THINKING_BLOCK_METADATA_FIELDS:
+                        value = getattr(block, field, None)
+                        if isinstance(value, str) and value:
+                            acc_texts.append(value)
 
                 elif isinstance(block, HintBlock):
                     # ``hint`` may be a plain string or a list of
