@@ -603,6 +603,28 @@ class ToolBase(ABC):
         """
         return [tool_input]
 
+    async def get_write_paths(
+        self,
+        tool_input: dict[str, Any],
+    ) -> list[str]:
+        """Return the absolute paths this invocation writes.
+
+        Tools whose input already carries a path (Write, Edit) are matched
+        against their own glob rules. Shell tools name paths as command
+        arguments or redirection targets, so they return the resolved paths
+        here and deny rules written for Write and Edit apply to them too.
+
+        Args:
+            tool_input (`dict[str, Any]`):
+                The tool input data for this invocation.
+
+        Returns:
+            `list[str]`:
+                Absolute paths the invocation may modify. Empty when the
+                tool does not expose write paths.
+        """
+        return []
+
     async def match_rule(
         self,
         rule_content: str | None,
