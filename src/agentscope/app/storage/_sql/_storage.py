@@ -17,7 +17,7 @@ timezone, while staying tz-naive so the plain ``DateTime`` columns
 need no dialect-specific timezone handling.
 """
 import sqlite3
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
@@ -901,25 +901,56 @@ class AsyncSQLAlchemyStorage(StorageBase):
     # Installed MCPs and skills
     #
     # ``(user_id, name)`` is unique on both tables. The pre-write lookup
-    # below turns the common case into the same ``ValueError`` the Redis
-    # backend raises; the constraint is the backstop that closes the
-    # read-then-write window between concurrent writers.
+    # turns sequential clashes into ``ValueError`` before hitting the DB,
+    # and the constraint-violation fallback translates concurrent races
+    # into the same ``ValueError`` contract as the Redis backend.
     # ------------------------------------------------------------------
+
+    async def _upsert_named_row(
+        self,
+        *,
+        row_cls: type,
+        user_id: str,
+        record: MCPRecord | SkillRecord,
+        name: str,
+        lookup_by_name: Callable[[str, str], Awaitable[Any]],
+        conflict_message: str,
+    ) -> str:
+        """Persist a record whose ``(user_id, name)`` is unique per user."""
+        holder = await lookup_by_name(user_id, name)
+        if holder is not None and holder.id != record.id:
+            raise ValueError(conflict_message)
+
+        candidate = record.model_copy(update={"user_id": user_id})
+        try:
+            await self._write_row(row_cls, candidate)
+        except (sa.exc.IntegrityError, sa.exc.NoResultFound) as exc:
+            holder = await lookup_by_name(user_id, name)
+            if holder is not None and holder.id != record.id:
+                raise ValueError(conflict_message) from exc
+            raise
+
+        record.user_id = user_id
+        record.created_at = candidate.created_at
+        record.updated_at = candidate.updated_at
+        return record.id
 
     async def upsert_mcp(self, user_id: str, mcp_record: MCPRecord) -> str:
         """Create or update an installed-MCP record for *user_id*.
 
         Same contract as :meth:`RedisStorage.upsert_mcp`.
         """
-        holder = await self.get_mcp_by_name(user_id, mcp_record.name)
-        if holder is not None and holder.id != mcp_record.id:
-            raise ValueError(
+        return await self._upsert_named_row(
+            row_cls=MCPRow,
+            user_id=user_id,
+            record=mcp_record,
+            name=mcp_record.name,
+            lookup_by_name=self.get_mcp_by_name,
+            conflict_message=(
                 f"An MCP named {mcp_record.name!r} already exists for "
-                f"this user.",
-            )
-        mcp_record.user_id = user_id
-        await self._write_row(MCPRow, mcp_record)
-        return mcp_record.id
+                f"this user."
+            ),
+        )
 
     async def list_mcps(self, user_id: str) -> list[MCPRecord]:
         """Return every installed-MCP record for *user_id*."""
@@ -987,15 +1018,17 @@ class AsyncSQLAlchemyStorage(StorageBase):
 
         Same contract as :meth:`RedisStorage.upsert_skill`.
         """
-        holder = await self.get_skill_by_name(user_id, skill_record.name)
-        if holder is not None and holder.id != skill_record.id:
-            raise ValueError(
+        return await self._upsert_named_row(
+            row_cls=SkillRow,
+            user_id=user_id,
+            record=skill_record,
+            name=skill_record.name,
+            lookup_by_name=self.get_skill_by_name,
+            conflict_message=(
                 f"A skill named {skill_record.name!r} already exists for "
-                f"this user.",
-            )
-        skill_record.user_id = user_id
-        await self._write_row(SkillRow, skill_record)
-        return skill_record.id
+                f"this user."
+            ),
+        )
 
     async def list_skills(self, user_id: str) -> list[SkillRecord]:
         """Return every installed-skill record for *user_id*."""
