@@ -225,7 +225,7 @@ class OllamaChatModel(ChatModelBase):
         start_datetime = datetime.now()
         response = await self.client.chat(**kwargs)
 
-        if self.stream:
+        if kwargs["stream"]:
             return self._parse_stream_response(start_datetime, response)
 
         return await self._parse_completion_response(start_datetime, response)
