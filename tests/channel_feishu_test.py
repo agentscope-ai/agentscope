@@ -3,11 +3,14 @@
 
 # pylint: disable=protected-access,missing-function-docstring
 import asyncio
+import base64
 import json
 from types import SimpleNamespace
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
+
+import httpx
 
 from agentscope.app.channel import FeishuChannel
 from agentscope.app.channel._base import (
@@ -64,6 +67,111 @@ def _text_event(text: str, mentions: list[tuple[str, str, str]]) -> Any:
 
 class FeishuResponseTest(IsolatedAsyncioTestCase):
     """Partial Feishu responses must not interrupt message delivery."""
+
+    async def test_expired_token_on_inbound_file(self) -> None:
+        """An attachment can be the first request after a long idle."""
+        channel = _channel()
+        channel._user_name_cache["ou-1"] = "Ada"
+        channel._token = "old"
+        event = _text_event("", [])
+        message = event.event.message
+        message.chat_type = "p2p"
+        message.message_type = "file"
+        message.content = json.dumps({"file_key": "fk", "file_name": "a.json"})
+        calls = []
+        payload = b'{"code":99991663}'
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            calls.append(
+                (request.method, request.headers.get("authorization")),
+            )
+            if request.method == "POST":
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "tenant_access_token": "new"},
+                )
+            if request.headers["authorization"] == "Bearer old":
+                return httpx.Response(400, json={"code": 99991663})
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"content-type": "application/json"},
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ) as channel._http:
+            result = await channel._normalize(event)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.content[0].name, "a.json")
+        self.assertEqual(
+            base64.b64decode(result.content[0].source.data),
+            payload,
+        )
+        self.assertEqual(
+            calls,
+            [("GET", "Bearer old"), ("POST", None), ("GET", "Bearer new")],
+        )
+
+    async def test_resource_retry_is_limited_to_token_expiry(self) -> None:
+        for code, refresh, gets, posts in [
+            (99991663, 0, 2, 1),  # Still rejected after renewal
+            (99991663, 10002, 1, 1),  # Renewal failed
+            (99991672, 0, 1, 0),  # No permission
+        ]:
+            with self.subTest(code=code, refresh=refresh):
+                channel = _channel()
+                channel._token = "old"
+                channel._http = AsyncMock()
+                channel._http.get.return_value = httpx.Response(
+                    400,
+                    json={"code": code},
+                )
+                token_response: dict[str, Any] = {"code": refresh}
+                if refresh == 0:
+                    token_response["tenant_access_token"] = "new"
+                channel._http.post.return_value = httpx.Response(
+                    200,
+                    json=token_response,
+                )
+                self.assertIsNone(
+                    await channel._download_resource(
+                        "om",
+                        "key",
+                        "image",
+                        "image/png",
+                        "photo",
+                    ),
+                )
+                self.assertEqual(channel._http.get.await_count, gets)
+                self.assertEqual(channel._http.post.await_count, posts)
+
+    async def test_download_reuses_token_refreshed_in_flight(self) -> None:
+        """A late rejection should not invalidate a newer cached token."""
+        channel = _channel()
+        channel._token = "old"
+        calls = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            calls.append(request.headers.get("authorization"))
+            if len(calls) == 1:
+                # Another request refreshed the token while this GET ran.
+                channel._token = "new"
+                return httpx.Response(400, json={"code": 99991663})
+            return httpx.Response(200, content=b"photo")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ) as channel._http:
+            block = await channel._download_resource(
+                "om",
+                "key",
+                "image",
+                "image/png",
+                "photo",
+            )
+        self.assertIsNotNone(block)
+        self.assertEqual(calls, ["Bearer old", "Bearer new"])
 
     async def test_ws_exit_skips_pending_bot_retry(self) -> None:
         """A thread that exits during sleep must go straight to backoff."""

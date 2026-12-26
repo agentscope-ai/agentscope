@@ -1487,12 +1487,24 @@ class FeishuChannel(ChannelBase):
             f"/resources/{key}?type={resource_type}"
         )
         try:
-            resp = await self._http.get(
-                url,
-                headers={"Authorization": f"Bearer {self._token}"},
-            )
-            if resp.status_code != 200:
-                return None
+            for attempt in range(2):
+                token = self._token
+                resp = await self._http.get(
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                # A successful download can itself be a JSON file.
+                if resp.status_code == 200:
+                    break
+                if (
+                    attempt
+                    or resp.json().get("code") not in _TOKEN_EXPIRED_CODES
+                ):
+                    return None
+                if self._token == token:
+                    await self._refresh_token()
+                if not self._token or self._token == token:
+                    return None
             return DataBlock(
                 source=Base64Source(
                     data=base64.b64encode(resp.content).decode("ascii"),
