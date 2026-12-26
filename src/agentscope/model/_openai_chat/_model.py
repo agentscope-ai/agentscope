@@ -329,7 +329,9 @@ class OpenAIChatModel(ChatModelBase):
             kwargs["tool_choice"] = fmt_tool_choice
 
         if self.stream:
-            kwargs["stream_options"] = {"include_usage": True}
+            options = kwargs.get("stream_options", {})
+            if isinstance(options, Mapping):
+                kwargs["stream_options"] = {"include_usage": True, **options}
 
         start_datetime = datetime.now()
         response = await self.client.chat.completions.create(**kwargs)
