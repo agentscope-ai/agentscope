@@ -6,7 +6,10 @@ from contextvars import ContextVar
 from dataclasses import replace
 from typing import AsyncGenerator, AsyncIterator, Callable, TYPE_CHECKING
 
-from ..exception import AgentOrientedException
+from ..exception import (
+    AgentOrientedException,
+    DeveloperOrientedException,
+)
 from ..message import TextBlock, ToolResultState
 from ..permission import PermissionBehavior, PermissionDecision
 from ..tool import ToolChunk, ToolResponse
@@ -131,7 +134,10 @@ async def dispatch_stream(
             yield chunk
             yield ToolResponse().append_chunk(chunk)
             return
+        received_response = False
         for item in buffered:
+            if isinstance(item, ToolResponse):
+                received_response = True
             yield item
         while True:
             try:
@@ -143,8 +149,14 @@ async def dispatch_stream(
             if item is end:
                 break
             slot.release()
+            if isinstance(item, ToolResponse):
+                received_response = True
             yield item
         await task
+        if not received_response:
+            raise DeveloperOrientedException(
+                "The acting stream ended without yielding a ToolResponse.",
+            )
 
     task = asyncio.create_task(produce())
     try:
