@@ -66,6 +66,19 @@ def _document_bytes(document: Any) -> bytes:
     return buffer.getvalue()
 
 
+def _delete_paragraph_mark(paragraph: Any, index: int = 1) -> None:
+    """Track deletion of the mark at the end of a Word paragraph."""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    paragraph._p.get_or_add_pPr().append(  # pylint: disable=protected-access
+        parse_xml(
+            f'<w:rPr {nsdecls("w")}>'
+            f'<w:del w:id="{index}" w:author="Test"/></w:rPr>',
+        ),
+    )
+
+
 def _mark_row_deleted(row: Any, index: int) -> None:
     """Mark a Word table row as deleted with change tracking."""
     from docx.oxml import parse_xml
@@ -208,6 +221,7 @@ def _make_docx_with_text_box(
     before: str = "Paragraph text",
     inside: str = "Callout",
     text_box_count: int = 1,
+    blank_after: bool = False,
 ) -> bytes:
     """Build a paragraph anchoring independently created text boxes."""
     import docx
@@ -225,11 +239,10 @@ def _make_docx_with_text_box(
         # Each template ends with the run that anchors its text box.
         paragraph.append(etree.fromstring(xml)[-1])
     body.insert(len(body) - 1, paragraph)
+    if blank_after:
+        document.add_paragraph()
     document.add_paragraph("After")
-
-    buffer = io.BytesIO()
-    document.save(buffer)
-    return buffer.getvalue()
+    return _document_bytes(document)
 
 
 def _make_docx_with_table_text_box(
@@ -770,6 +783,145 @@ class WordParserTest(IsolatedAsyncioTestCase):
                     [expected],
                 )
 
+    async def test_deleted_paragraph_marks_join_visible_text(self) -> None:
+        """Join runs across deleted marks while keeping boundary spaces."""
+        from docx import Document
+
+        cases = (
+            (["foo", "bar"], [0], "foobar"),
+            (["foo", "bar"], [], "foo\nbar"),
+            (["foo ", "bar"], [0], "foo bar"),
+            (["foo", " bar"], [0], "foo bar"),
+            (["foo ", " ", " bar"], [0, 1], "foo   bar"),
+            (["foo", "bar"], [0, 1], "foobar"),
+            (["one", "two", "three", "four"], [0, 1], "onetwothree\nfour"),
+            (["one", "", "three"], [0], "one\nthree"),
+            (["one", "", "three"], [1], "one\nthree"),
+            (["one", "", "three"], [0, 1], "onethree"),
+        )
+        for texts, deleted, expected in cases:
+            with self.subTest(texts=texts, deleted=deleted):
+                doc = Document()
+                for index, text in enumerate(texts):
+                    paragraph = doc.add_paragraph(text)
+                    if index in deleted:
+                        _delete_paragraph_mark(paragraph, index)
+                sections = await WordParser().parse(
+                    _document_bytes(doc),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(expected),
+                )
+
+    async def test_paragraph_marks_across_range_markers(self) -> None:
+        """Body-level bookmarks and comments do not create line breaks."""
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        # Place the start, the end, or both between the two paragraphs.
+        for kind in ("bookmark", "commentRange"):
+            for start_at, end_at in ((1, 3), (0, 2), (1, 2)):
+                with self.subTest(kind=kind, start=start_at, end=end_at):
+                    doc = Document()
+                    first = doc.add_paragraph("foo")
+                    doc.add_paragraph("bar")
+                    start = OxmlElement(f"w:{kind}Start")
+                    end = OxmlElement(f"w:{kind}End")
+                    start.set(qn("w:id"), "2")
+                    end.set(qn("w:id"), "2")
+                    if kind == "bookmark":
+                        start.set(qn("w:name"), "target")
+                    doc.element.body.insert(start_at, start)
+                    doc.element.body.insert(end_at, end)
+
+                    original = _document_bytes(doc)
+                    _delete_paragraph_mark(first)
+                    for data, expected in (
+                        (original, "foo\nbar"),
+                        (_document_bytes(doc), "foobar"),
+                    ):
+                        sections = await WordParser().parse(
+                            data,
+                            "demo.docx",
+                        )
+                        self.assertEqual(
+                            [section.model_dump() for section in sections],
+                            _expected_word_sections(expected),
+                        )
+
+    async def test_deleted_paragraph_mark_before_table(self) -> None:
+        """A table ends a pending paragraph join."""
+        from docx import Document
+
+        doc = Document()
+        _delete_paragraph_mark(doc.add_paragraph("Before"))
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "Cell"
+        doc.add_paragraph("After")
+        sections = await WordParser(separate_table=True).parse(
+            _document_bytes(doc),
+            "demo.docx",
+        )
+        self.assertEqual(
+            [section.model_dump() for section in sections],
+            [
+                *_expected_word_sections("Before"),
+                *_expected_word_sections("| Cell |\n| --- |\n"),
+                *_expected_word_sections("After"),
+            ],
+        )
+
+    async def test_deleted_paragraph_mark_after_text_box(self) -> None:
+        """A text-only drawing must not prevent a paragraph join."""
+        from docx import Document
+
+        for name, template in (
+            ("modern", _DOCX_MODERN_TEXT_BOX),
+            ("with_fallback", _DOCX_TEXT_BOX_WITH_VML_FALLBACK),
+        ):
+            doc = Document(io.BytesIO(_make_docx_with_text_box(template)))
+            _delete_paragraph_mark(doc.paragraphs[0])
+            data = _document_bytes(doc)
+            expected = _expected_word_sections("Paragraph textAfter\nCallout")
+            for include_image in (True, False):
+                with self.subTest(shape=name, include_image=include_image):
+                    parser = WordParser(include_image=include_image)
+                    sections = await parser.parse(data, "demo.docx")
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        expected,
+                    )
+
+    async def test_deleted_paragraph_mark_after_picture(self) -> None:
+        """Only an emitted picture separates the surrounding text."""
+        from docx import Document
+
+        doc = Document()
+        paragraph = doc.add_paragraph("Before")
+        paragraph.add_run().add_picture(io.BytesIO(_PNG_PIXEL))
+        _delete_paragraph_mark(paragraph)
+        doc.add_paragraph("After")
+        data = _document_bytes(doc)
+
+        sections = await WordParser().parse(data, "demo.docx")
+        self.assertEqual(
+            [section.model_dump() for section in sections],
+            _expected_word_picture_sections(
+                "Before",
+                [(_PNG_PIXEL_B64, "image/png")],
+            ),
+        )
+        sections = await WordParser(include_image=False).parse(
+            data,
+            "demo.docx",
+        )
+        self.assertEqual(
+            [section.model_dump() for section in sections],
+            _expected_word_sections("BeforeAfter"),
+        )
+
     async def test_table_merges_by_default(self) -> None:
         """``separate_table=False`` merges the table into surrounding
         text."""
@@ -897,6 +1049,32 @@ class WordParserTest(IsolatedAsyncioTestCase):
                             ["", "", "tail", ""],
                         ],
                     )
+
+    async def test_wide_rows_keep_all_cells_in_markdown(self) -> None:
+        """Keep data cells beyond a short or empty header."""
+        from docx import Document
+
+        for width, header in ((1, "| H |  |"), (0, "|  |  |")):
+            with self.subTest(header_width=width):
+                doc = Document()
+                table = doc.add_table(rows=2, cols=2)
+                table.cell(0, 0).text = "H"
+                table.cell(1, 0).text = "a"
+                table.cell(1, 1).text = "b"
+                row = table.rows[0]._tr  # pylint: disable=protected-access
+                for cell in row.tc_lst[width:]:
+                    row.remove(cell)
+
+                sections = await WordParser(separate_table=True).parse(
+                    _document_bytes(doc),
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_sections(
+                        f"{header}\n| --- | --- |\n| a | b |\n",
+                    ),
+                )
 
     async def test_table_cell_keeps_interior_blank_paragraphs(self) -> None:
         """A missing price must not shift the next price up a line."""
@@ -1269,6 +1447,51 @@ class WordParserTest(IsolatedAsyncioTestCase):
 class WordParserInlineSeparatorTest(IsolatedAsyncioTestCase):
     """Regression coverage for inline character elements such as tabs and
     breaks in Word paragraphs and table cells."""
+
+    async def test_positional_tabs_in_paragraph_and_cell(self) -> None:
+        """Preserve visible positional tabs without reviving deleted ones."""
+        from docx import Document
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        doc = Document()
+        tab = (
+            '<w:ptab w:alignment="right" w:relativeTo="margin" '
+            'w:leader="none"/>'
+        )
+        for paragraph in (
+            doc.add_paragraph(),
+            doc.add_table(rows=1, cols=1).cell(0, 0).paragraphs[0],
+        ):
+            paragraph._element.append(  # pylint: disable=protected-access
+                parse_xml(
+                    f'<w:r {nsdecls("w")}><w:t>Invoice</w:t>{tab}</w:r>',
+                ),
+            )
+            paragraph._element.append(  # pylint: disable=protected-access
+                parse_xml(
+                    f'<w:del {nsdecls("w")} w:id="1" w:author="test">'
+                    f"<w:r>{tab}</w:r></w:del>",
+                ),
+            )
+            paragraph.add_run("2026")
+
+        sections = await WordParser(
+            include_image=False,
+            separate_table=True,
+            table_format="json",
+        ).parse(_document_bytes(doc), "demo.docx")
+
+        self.assertEqual(
+            [section.model_dump() for section in sections],
+            [
+                *_expected_word_sections("Invoice\t2026"),
+                *_expected_word_sections(
+                    "<system-info>A table loaded as a JSON "
+                    "array:</system-info>\n" + json.dumps([["Invoice\t2026"]]),
+                ),
+            ],
+        )
 
     async def test_table_cell_preserves_run_tab(self) -> None:
         """Keep ordinary and inserted tabs, excluding deleted tabs/settings."""
@@ -1730,15 +1953,18 @@ class WordParserParagraphTest(IsolatedAsyncioTestCase):
             ("modern", _DOCX_MODERN_TEXT_BOX),
             ("with_fallback", _DOCX_TEXT_BOX_WITH_VML_FALLBACK),
         ):
-            with self.subTest(shape=name):
-                sections = await WordParser(include_image=False).parse(
-                    _make_docx_with_text_box(template),
-                    "demo.docx",
-                )
-                self.assertEqual(
-                    [section.model_dump() for section in sections],
-                    _expected_word_sections("Paragraph text\nCallout\nAfter"),
-                )
+            payload = _make_docx_with_text_box(template, blank_after=True)
+            expected = _expected_word_sections(
+                "Paragraph text\nCallout\n\nAfter",
+            )
+            for include_image in (True, False):
+                with self.subTest(shape=name, include_image=include_image):
+                    parser = WordParser(include_image=include_image)
+                    sections = await parser.parse(payload, "demo.docx")
+                    self.assertEqual(
+                        [section.model_dump() for section in sections],
+                        expected,
+                    )
 
     async def test_text_box_paragraph_boundaries_are_preserved(self) -> None:
         """Separate text-box paragraphs while joining runs within each."""
@@ -2072,6 +2298,13 @@ class WordParserPictureRevisionTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [section.model_dump() for section in sections],
             _expected_word_sections("Before\nAfter"),
+        )
+
+        _delete_paragraph_mark(doc.paragraphs[0], 2)
+        sections = await WordParser().parse(_document_bytes(doc), "demo.docx")
+        self.assertEqual(
+            [section.model_dump() for section in sections],
+            _expected_word_sections("BeforeAfter"),
         )
 
     async def test_table_pictures_respect_revision_ancestry(self) -> None:

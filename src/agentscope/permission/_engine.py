@@ -8,7 +8,11 @@ from typing import Any, Awaitable, Callable, List, TYPE_CHECKING
 
 from ._context import PermissionContext
 from ._rule import PermissionRule
-from ._decision import PermissionDecision, PermissionBehavior
+from ._decision import (
+    PermissionDecision,
+    PermissionBehavior,
+    _WorkspaceEditGrant,
+)
 from ._types import PermissionMode
 from ._review import (
     PermissionReview,
@@ -68,6 +72,23 @@ async def _instruction_fields(source: InstructionSource | None) -> dict:
     return fields
 
 
+def _check_delegation(
+    decision: PermissionDecision,
+    active: Callable[[], bool] | None,
+) -> PermissionDecision:
+    """Check the session after the last asynchronous policy lookup."""
+    if (
+        decision.behavior == PermissionBehavior.ALLOW
+        and active is not None
+        and not active()
+    ):
+        return PermissionDecision(
+            behavior=PermissionBehavior.DENY,
+            message="The delegation ended before tool execution.",
+        )
+    return decision
+
+
 class PermissionEngine:
     """Enforce current policy around independent approval review."""
 
@@ -89,6 +110,7 @@ class PermissionEngine:
         self.context_provider = context_provider
         self.authorization_provider = authorization_provider
         self.rule_context_provider = rule_context_provider
+        self.delegation_active: Callable[[], bool] | None = None
 
     def add_rule(self, rule: PermissionRule) -> None:
         """Add a rule to its corresponding policy layer."""
@@ -487,17 +509,33 @@ class PermissionEngine:
             return deny, None
 
         async def current_decision() -> PermissionDecision | None:
-            ask = await self._check_ask_rules(tool, tool_input, operations)
-            if ask:
-                return ask
-            if (
-                tool_decision.behavior == PermissionBehavior.ASK
-                and tool_decision.bypass_immune
-            ):
-                return tool_decision
-            allow = await self._check_allow_rules(tool, tool_input, operations)
-            if allow:
-                return allow
+            nonlocal tool_decision
+            rule = await self._check_ask_rules(tool, tool_input, operations)
+            if rule is None:
+                if (
+                    tool_decision.behavior == PermissionBehavior.ASK
+                    and tool_decision.bypass_immune
+                ):
+                    return tool_decision
+                rule = await self._check_allow_rules(
+                    tool,
+                    tool_input,
+                    operations,
+                )
+            if isinstance(tool_decision, _WorkspaceEditGrant):
+                policy = (
+                    self.context_provider()
+                    if self.context_provider
+                    else self.context
+                )
+                if not tool_decision.is_current(policy):
+                    # Review and recheck must see the same ungranted result.
+                    tool_decision = PermissionDecision(
+                        behavior=PermissionBehavior.PASSTHROUGH,
+                        message="",
+                    )
+            if rule is not None:
+                return rule
             if tool_decision.behavior == PermissionBehavior.ALLOW:
                 return tool_decision
             return None
@@ -783,7 +821,7 @@ class PermissionEngine:
 
         self.context = live_context()
         if self.context == approved:
-            return decision
+            return _check_delegation(decision, self.delegation_active)
         policy = self.context.model_copy(deep=True)
         current, _ = await self._evaluate(tool, deepcopy(arguments))
         # A new rule for another tool does not revoke this review.
@@ -810,7 +848,7 @@ class PermissionEngine:
                 behavior=PermissionBehavior.DENY,
                 message="Authorization changed before tool dispatch.",
             )
-        return current
+        return _check_delegation(current, self.delegation_active)
 
     def _authorization_basis(self, context: dict[str, Any]) -> tuple:
         """Snapshot original instructions and any mutable scope or media."""

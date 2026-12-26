@@ -101,6 +101,7 @@ class DashScopeRealtimeModel(RealtimeModelBase):
 
     type = "dashscope_omni_realtime"
     supports_text_input = False
+    requires_explicit_tool_followup = True
 
     @property
     def input_transcription_enabled(self) -> bool:

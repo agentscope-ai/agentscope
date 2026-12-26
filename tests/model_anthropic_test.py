@@ -1090,6 +1090,7 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
 
         message = MagicMock()
         message.id = "msg-1"
+        message.model = "claude-opus-4-5-revision"
         message.usage = msg_usage
 
         delta1 = MagicMock()
@@ -1128,6 +1129,11 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
 
         gen = await self.model([])
         responses = [r async for r in gen]
+
+        self.assertEqual(
+            [(r.provider, r.response_model) for r in responses],
+            [("anthropic", "claude-opus-4-5-revision")] * 3,
+        )
 
         self.assertListEqual(
             [(r.is_last, r.content) for r in responses],
@@ -1356,6 +1362,8 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                     responses,
                     [
                         ChatResponse(
+                            model_name="claude-opus-4-5",
+                            provider="anthropic",
                             id=f"msg-empty-{label}",
                             created_at=A,
                             content=[],
@@ -1417,6 +1425,8 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
             responses,
             [
                 ChatResponse(
+                    model_name="claude-opus-4-5",
+                    provider="anthropic",
                     id="msg-immutable",
                     created_at=A,
                     content=[
@@ -1434,6 +1444,8 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                     ),
                 ),
                 ChatResponse(
+                    model_name="claude-opus-4-5",
+                    provider="anthropic",
                     id="msg-immutable",
                     created_at=A,
                     content=[
@@ -1505,6 +1517,8 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
             responses,
             [
                 ChatResponse(
+                    model_name="claude-opus-4-5",
+                    provider="anthropic",
                     id="msg-no-usage",
                     created_at=A,
                     content=[
@@ -1518,6 +1532,8 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
                     usage=None,
                 ),
                 ChatResponse(
+                    model_name="claude-opus-4-5",
+                    provider="anthropic",
                     id="msg-no-usage",
                     created_at=A,
                     content=[

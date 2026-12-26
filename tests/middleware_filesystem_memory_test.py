@@ -150,9 +150,14 @@ class _DummyTool(ToolBase):
                 The fixed tool output.
         """
         # Let retrieval land before the next reasoning step polls it.
-        task = self.memory._retrieval_task  # pylint: disable=protected-access
-        if task is not None:
-            await asyncio.wait_for(task, timeout=10)
+        tasks = list(  # pylint: disable=protected-access
+            self.memory._retrieval_tasks.values(),
+        )
+        if tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks),
+                timeout=10,
+            )
         return ToolChunk(content=[TextBlock(text="tool result")])
 
 
@@ -363,6 +368,40 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 manifest = middleware._format_manifest(headers)
                 self.assertEqual(manifest, f"- {tag}tea.md (unknown){detail}")
 
+    async def test_list_md_files_handles_utf8_bom(self) -> None:
+        """Topic files with a UTF-8 BOM expose the same manifest fields."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        _write_memory_file(
+            memory_dir,
+            "plain.md",
+            "User likes tea",
+            "user",
+            "Body.",
+        )
+        _write_memory_file(
+            memory_dir,
+            "bom.md",
+            "User likes tea",
+            "user",
+            "Body.",
+        )
+        bom_path = os.path.join(memory_dir, "bom.md")
+        with open(bom_path, "rb") as f:
+            content = f.read()
+        with open(bom_path, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + content)
+
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        # pylint: disable-next=protected-access
+        headers = await middleware._list_md_files()
+        self.assertDictEqual(
+            {h.filename: (h.description, h.type) for h in headers},
+            {
+                "plain.md": ("User likes tea", "user"),
+                "bom.md": ("User likes tea", "user"),
+            },
+        )
+
     async def test_retrieval_input_skips_messages_without_text_blocks(
         self,
     ) -> None:
@@ -418,6 +457,150 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                     retrieve.await_args_list,
                     [call(agent, text) for text in expected],
                 )
+
+    async def test_shared_retrieval_is_isolated_per_agent(self) -> None:
+        """A shared middleware must not give one agent another's retrieval."""
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent_a = self._make_agent(_RecordingMockModel(), middleware)
+        agent_b = self._make_agent(_RecordingMockModel(), middleware)
+        agent_a.name = "agent-a"
+        agent_b.name = "agent-b"
+        gates = {
+            "query a": asyncio.Event(),
+            "query b": asyncio.Event(),
+        }
+        finished = {
+            "query a": asyncio.Event(),
+            "query b": asyncio.Event(),
+        }
+
+        async def retrieve(_agent: Agent, query: str) -> str:
+            key = query.rsplit(": ", 1)[-1]
+            await gates[key].wait()
+            finished[key].set()
+            return f"memory for {key}"
+
+        async def empty_reasoning(**_kwargs: Any) -> AsyncGenerator:
+            for item in ():
+                yield item
+
+        async def collect(stream: AsyncGenerator) -> list[Any]:
+            return [item async for item in stream]
+
+        release_reply = asyncio.Event()
+
+        async def hold_reply(**_kwargs: Any) -> AsyncGenerator:
+            await release_reply.wait()
+            yield "done"
+
+        with patch.object(
+            middleware,
+            "_retrieve_relevant_files",
+            new=retrieve,
+        ):
+            reply_a = asyncio.create_task(
+                collect(
+                    middleware.on_reply(
+                        agent_a,
+                        {"inputs": UserMsg("user", "query a")},
+                        hold_reply,
+                    ),
+                ),
+            )
+            await asyncio.sleep(0)
+            reply_b = asyncio.create_task(
+                collect(
+                    middleware.on_reply(
+                        agent_b,
+                        {"inputs": UserMsg("user", "query b")},
+                        hold_reply,
+                    ),
+                ),
+            )
+            await asyncio.sleep(0)
+
+            gates["query b"].set()
+            await finished["query b"].wait()
+            await collect(
+                middleware.on_reasoning(
+                    agent_a,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            self.assertEqual(_hint_texts(agent_a), [])
+
+            gates["query a"].set()
+            await finished["query a"].wait()
+            await collect(
+                middleware.on_reasoning(
+                    agent_a,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            await collect(
+                middleware.on_reasoning(
+                    agent_b,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            self.assertEqual(
+                _hint_texts(agent_a),
+                ["memory for query a"],
+            )
+            self.assertEqual(
+                _hint_texts(agent_b),
+                ["memory for query b"],
+            )
+
+            release_reply.set()
+            self.assertEqual(await reply_a, ["done"])
+            self.assertEqual(await reply_b, ["done"])
+
+    async def test_overlapping_replies_only_cancel_their_own_lookup(
+        self,
+    ) -> None:
+        """An older reply ending must leave the newer lookup available."""
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(_RecordingMockModel(), middleware)
+        pending: dict[str, asyncio.Future] = {}
+
+        async def retrieve(_agent: Agent, query: str) -> str:
+            lookup = asyncio.get_running_loop().create_future()
+            pending[query] = lookup
+            return await lookup
+
+        async def pause(**_kwargs: Any) -> AsyncGenerator:
+            await asyncio.sleep(0)
+            yield "paused"
+
+        def reply(text: str) -> AsyncGenerator:
+            return middleware.on_reply(
+                agent,
+                {"inputs": UserMsg("user", text)},
+                pause,
+            )
+
+        with patch.object(middleware, "_retrieve_relevant_files", retrieve):
+            first, second = reply("a"), reply("b")
+            try:
+                await anext(first)
+                await anext(second)
+                await first.aclose()
+                self.assertFalse(pending["user: b"].cancelled())
+                self.assertTrue(pending["user: a"].cancelled())
+                pending["user: b"].set_result("memory for b")
+                await asyncio.sleep(0)
+                async for _ in middleware.on_reasoning(agent, {}, pause):
+                    pass
+                self.assertEqual(_hint_texts(agent), ["memory for b"])
+            finally:
+                await first.aclose()
+                await second.aclose()
+                for lookup in pending.values():
+                    lookup.cancel()
 
     def _make_agent(
         self,
@@ -717,6 +900,52 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_agent_strips_utf8_bom_from_recalled_memory(self) -> None:
+        """Recall drops a leading UTF-8 BOM and keeps manifest metadata."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        os.makedirs(memory_dir)
+        _write_memory_file(
+            memory_dir,
+            "user_profile.md",
+            "User profile details",
+            "user",
+            "The user prefers concise Chinese answers.",
+        )
+        memory_path = os.path.join(memory_dir, "user_profile.md")
+        with open(memory_path, "rb") as f:
+            content = f.read()
+        with open(memory_path, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + content)
+
+        model = _RecordingMockModel()
+        model.set_structured_response(
+            _structured_response(["user_profile.md"]),
+        )
+        model.set_responses([_tool_response(), _text_response("recalled")])
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(
+            model,
+            middleware,
+            toolkit=Toolkit(tools=[_DummyTool(middleware)]),
+        )
+
+        await agent.reply(UserMsg("user", "what do you remember?"))
+
+        self.assertEqual(
+            _hint_texts(agent),
+            [
+                f"Memory (saved today): {memory_path}:\n\n"
+                "---\nname: user_profile.md\n"
+                "description: User profile details\n"
+                "type: user\n"
+                "---\n\n"
+                "The user prefers concise Chinese answers.\n",
+            ],
+        )
+        manifest = model.structured_messages[0][1].get_text_content()
+        self.assertIn("[user] user_profile.md (", manifest)
+        self.assertIn("): User profile details", manifest)
+
     async def test_agent_does_not_inject_hint_when_no_file_selected(
         self,
     ) -> None:
@@ -861,6 +1090,25 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 "has_memory_path": True,
             },
         )
+
+    async def test_get_memory_md_content_strips_utf8_bom(self) -> None:
+        """Read ``MEMORY.md`` without a leading UTF-8 BOM."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        os.makedirs(memory_dir)
+        expected = "- [User profile](user_profile.md) — User profile.\n"
+        with open(
+            os.path.join(memory_dir, "MEMORY.md"),
+            "w",
+            encoding="utf-8-sig",
+            newline="\n",
+        ) as f:
+            f.write(expected)
+
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        # pylint: disable-next=protected-access
+        content = await middleware._get_memory_md_content()
+        self.assertEqual(content, expected)
+        self.assertNotIn("\ufeff", content)
 
     async def test_agent_skips_retrieval_when_async_retrieval_disabled(
         self,
@@ -1062,3 +1310,46 @@ class FrontmatterParseTest(TestCase):
         # pylint: disable-next=protected-access
         snippet = AgenticMemoryMiddleware._frontmatter_snippet(raw, 1024)
         self.assertEqual(snippet, raw.decode())
+
+    def test_overlong_frontmatter_with_utf8_bom(self) -> None:
+        """Recover fields from BOM-prefixed frontmatter past the byte cap."""
+        description = "Cumulative notes about the billing migration. " * 40
+        raw = (
+            "\ufeff---\n"
+            f"description: {description}\n"
+            "type: project\n"
+            "---\n"
+            "\n# Body\n\nirrelevant"
+        ).encode("utf-8")
+        cap = 256 * 4  # default retrieval_max_tokens_per_frontmatter
+        # pylint: disable-next=protected-access
+        snippet = AgenticMemoryMiddleware._frontmatter_snippet(raw, cap)
+        self.assertNotIn("\ufeff", snippet)
+        self.assertIn("\n---", snippet)
+        # pylint: disable-next=protected-access
+        fields = AgenticMemoryMiddleware._parse_frontmatter_fields(snippet)
+        self.assertEqual(
+            fields,
+            {"description": description.strip(), "type": "project"},
+        )
+
+    def test_parse_frontmatter_fields_strips_utf8_bom(self) -> None:
+        """Direct parsing accepts a frontmatter string with a UTF-8 BOM."""
+        content = (
+            "\ufeff---\n"
+            "name: tea.md\n"
+            "description: User likes tea\n"
+            "type: user\n"
+            "---\n"
+            "\nThey drink tea daily.\n"
+        )
+        # pylint: disable-next=protected-access
+        fields = AgenticMemoryMiddleware._parse_frontmatter_fields(content)
+        self.assertDictEqual(
+            fields,
+            {
+                "name": "tea.md",
+                "description": "User likes tea",
+                "type": "user",
+            },
+        )

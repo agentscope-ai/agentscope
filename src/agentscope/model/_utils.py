@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Internal utilities for the model module."""
 import base64
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, Self, TypeAlias
+from urllib.parse import urlparse
 
 from pydantic import Field
 
@@ -24,6 +25,61 @@ from ..message import (
 # The name the chat-model adapters record for a tool-call delta that carries
 # no name; it is replaced as soon as a delta supplies the real one.
 _UNKNOWN_TOOL_NAME = "unknown"
+
+_OPENAI_ENDPOINTS = (
+    ("api.openai.com", "openai"),
+    ("dashscope", "dashscope"),
+    ("deepseek", "deepseek"),
+    ("moonshot", "moonshot"),
+    ("minimax.io", "minimax"),
+    ("minimax.cn", "minimax"),
+    ("minimaxi.com", "minimax"),
+    ("volces.com", "volcengine"),
+    ("bigmodel.cn", "zhipu"),
+    ("z.ai", "zhipu"),
+    ("generativelanguage.googleapis.com", "gemini"),
+    ("openai.azure.com", "azure_openai"),
+    ("amazonaws.com", "bedrock"),
+    ("api.x.ai", "xai"),
+)
+
+
+def _openai_provider(base_url: str) -> str:
+    """Identify a known compatible endpoint without exposing its URL."""
+    try:
+        hostname = urlparse(base_url).hostname
+        if hostname is None and "://" not in base_url:
+            hostname = urlparse(f"//{base_url}").hostname
+    except ValueError:
+        return "openai"
+    host = (hostname or "").rstrip(".").lower()
+    for pattern, provider in _OPENAI_ENDPOINTS:
+        if "." in pattern:
+            if host == pattern or host.endswith(f".{pattern}"):
+                return provider
+        elif pattern in host:
+            return provider
+    return "openai"
+
+
+def _sdk_model_name(
+    configured: str,
+    kwargs: dict,
+    default_body: dict | None = None,
+) -> str:
+    """Resolve OpenAI and Anthropic SDK model overrides in wire order."""
+    # Per-call extra_body replaces the default, even when empty or None.
+    body = kwargs.get("extra_body", default_body)
+    model = kwargs.get("model", configured)
+    if isinstance(body, Mapping):
+        model = body.get("model", model)
+    return model if isinstance(model, str) else configured
+
+
+def _response_model(response: Any, field: str = "model") -> str | None:
+    """Read a provider-reported model without inferring it from the alias."""
+    value = getattr(response, field, None)
+    return value if isinstance(value, str) and value else None
 
 
 def _chat_choice(response: Any) -> Any:
@@ -288,8 +344,26 @@ class _StreamAccumulator:
         self.usage: ChatUsage | None = None
         """The usage of the latest delta that reported one, if any."""
 
+        self.model_name: str | None = None
+        self.provider: str | None = None
+        self.response_model: str | None = None
+
         self.finished_reason: FinishedReason = FinishedReason.COMPLETED
         """The finished reason to report in ``build``."""
+
+    @classmethod
+    async def collect(
+        cls,
+        chunks: AsyncIterator[ChatResponse],
+    ) -> ChatResponse:
+        """Return the explicit final response or combine raw deltas."""
+        result = cls()
+        async for chunk in chunks:
+            if chunk.is_last:
+                return chunk
+            result.append_chat_response(chunk)
+            result.id = chunk.id
+        return result.build()
 
     def append_chat_response(self, chat_response: ChatResponse) -> Self:
         """Collect one delta chunk in constant time per block.
@@ -333,6 +407,12 @@ class _StreamAccumulator:
         if chat_response.usage:
             self.usage = chat_response.usage
 
+        self.model_name = chat_response.get("model_name") or self.model_name
+        self.provider = chat_response.get("provider") or self.provider
+        self.response_model = (
+            chat_response.get("response_model") or self.response_model
+        )
+
         if chat_response.finished_reason != FinishedReason.COMPLETED:
             self.finished_reason = chat_response.finished_reason
 
@@ -347,6 +427,9 @@ class _StreamAccumulator:
         return ChatResponse(
             content=[_.build() for _ in self._blocks.values()],
             is_last=True,
+            model_name=self.model_name,
+            provider=self.provider,
+            response_model=self.response_model,
             usage=self.usage,
             finished_reason=self.finished_reason,
             **kwargs,

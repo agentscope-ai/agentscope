@@ -92,7 +92,15 @@ class LocalSkillLoader(SkillLoaderBase):
             name = content.get("name")
             description = content.get("description")
 
-            if not name or not description:
+            # YAML may parse these fields as a list/dict/number, and a
+            # whitespace-only string is truthy; both count as missing
+            # rather than being stringified into a skill name.
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or not isinstance(description, str)
+                or not description.strip()
+            ):
                 logger.warning(
                     "SKILL.md in %s is missing required fields "
                     "(name or description). Skipping.",
@@ -101,8 +109,8 @@ class LocalSkillLoader(SkillLoaderBase):
                 return None
 
             skill = Skill(
-                name=str(name),
-                description=str(description),
+                name=name,
+                description=description,
                 dir=skill_root,
                 markdown=content.content,
                 updated_at=updated_at,

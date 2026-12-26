@@ -1504,12 +1504,18 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
                 finish_reason="STOP",
             ),
         ]
+        chunks[0].model_version = "gemini-2.5-flash-001"
         self.mock_client.aio.models.generate_content_stream = AsyncMock(
             return_value=_MockAsyncStream(chunks),
         )
 
         gen = await self.model([])
         responses = [r async for r in gen]
+
+        self.assertEqual(
+            [(r.provider, r.response_model) for r in responses],
+            [("gemini", "gemini-2.5-flash-001")] * 3,
+        )
 
         self.assertListEqual(
             [(r.is_last, r.content) for r in responses],

@@ -17,6 +17,9 @@ from ..message import (
 )
 from ..types import JSONSerializableObject
 
+_MIXED_MODEL_USAGE = "agentscope.mixed_model_usage"
+_MIXED_PROVIDER_USAGE = "agentscope.mixed_provider_usage"
+
 
 class FinishedReason(StrEnum):
     """The finished reason of the model response."""
@@ -70,6 +73,26 @@ class ChatResponse(DictMixin):
         default_factory=lambda: {},
     )
     """The metadata of the chat response"""
+
+    model_name: str | None = field(default_factory=lambda: None)
+    """The requested model name or alias for the attempt that produced
+    this response, after routing or fallback."""
+
+    provider: str | None = field(default_factory=lambda: None)
+    """The adapter's provider, including recognized compatible endpoints."""
+
+    response_model: str | None = field(default_factory=lambda: None)
+    """The model or version reported by the provider, if supplied."""
+
+    @property
+    def has_mixed_model_usage(self) -> bool:
+        """Whether cumulative usage cannot be assigned to the final model."""
+        return self.metadata.get(_MIXED_MODEL_USAGE) is True
+
+    @property
+    def has_mixed_provider_usage(self) -> bool:
+        """Whether cumulative usage spans different providers."""
+        return self.metadata.get(_MIXED_PROVIDER_USAGE) is True
 
     def __post_init__(self) -> None:
         """A filtered message can contain unfinished tool arguments."""
@@ -331,6 +354,12 @@ class ChatResponse(DictMixin):
         # Override the chat usage
         if chat_response.usage:
             self.usage = chat_response.usage
+
+        self.model_name = chat_response.model_name or self.model_name
+        self.provider = chat_response.provider or self.provider
+        self.response_model = (
+            chat_response.response_model or self.response_model
+        )
 
         return self
 
