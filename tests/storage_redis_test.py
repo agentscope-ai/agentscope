@@ -1496,6 +1496,28 @@ class TestTeamCascade(IsolatedAsyncioTestCase):
         self.assertFalse(result)
 
 
+class PausingFakeRedis(fakeredis.aioredis.FakeRedis):
+    """FakeRedis that can hold the next ``SET`` until told to resume."""
+
+    def __init__(self) -> None:
+        super().__init__(decode_responses=True)
+        self._armed = False
+        self.paused = asyncio.Event()
+        self.resume = asyncio.Event()
+
+    def pause_next_set(self) -> None:
+        """Hold the next ``SET`` call until ``resume`` is set."""
+        self._armed = True
+
+    async def set(self, *args: Any, **kwargs: Any) -> Any:
+        """Write the value, after waiting for ``resume`` if armed."""
+        if self._armed:
+            self._armed = False
+            self.paused.set()
+            await self.resume.wait()
+        return await super().set(*args, **kwargs)
+
+
 def make_mcp_record(
     user_id: str,
     name: str = "deepwiki",
@@ -1564,6 +1586,56 @@ class TestMCP(IsolatedAsyncioTestCase):
                 self.user_id,
                 make_mcp_record(self.user_id),
             )
+
+    async def test_concurrent_creation_with_the_same_name_is_rejected(
+        self,
+    ) -> None:
+        """A creation that overlaps another with the same name fails.
+
+        The first call is held just before it writes its record, and the
+        second runs to completion meanwhile, so both have passed any
+        separate check before either has written.
+        """
+        client = PausingFakeRedis()
+        self.storage._client = client
+        first = make_mcp_record(self.user_id)
+        second = make_mcp_record(self.user_id)
+
+        client.pause_next_set()
+        first_call = asyncio.create_task(
+            self.storage.upsert_mcp(self.user_id, first),
+        )
+        await client.paused.wait()
+        with self.assertRaises(ValueError):
+            await self.storage.upsert_mcp(self.user_id, second)
+        client.resume.set()
+        await first_call
+
+        self.assertEqual(len(await self.storage.list_mcps(self.user_id)), 1)
+        found = await self.storage.get_mcp_by_name(
+            self.user_id,
+            first.client.name,
+        )
+        self.assertEqual(found.id, first.id)
+
+    async def test_failed_write_releases_the_name(self) -> None:
+        """A creation that fails after claiming the name gives it back."""
+        record = make_mcp_record(self.user_id)
+        with patch.object(
+            self.storage,
+            "_set_with_ttl",
+            side_effect=RedisConnectionError("down"),
+        ):
+            with self.assertRaises(RedisConnectionError):
+                await self.storage.upsert_mcp(self.user_id, record)
+
+        retry = make_mcp_record(self.user_id)
+        await self.storage.upsert_mcp(self.user_id, retry)
+        found = await self.storage.get_mcp_by_name(
+            self.user_id,
+            retry.client.name,
+        )
+        self.assertEqual(found.id, retry.id)
 
     async def test_same_name_across_users_allowed(self) -> None:
         """Uniqueness is per user, not global."""
@@ -1688,6 +1760,56 @@ class TestSkill(IsolatedAsyncioTestCase):
                 self.user_id,
                 make_skill_record(self.user_id),
             )
+
+    async def test_concurrent_creation_with_the_same_name_is_rejected(
+        self,
+    ) -> None:
+        """A creation that overlaps another with the same name fails.
+
+        The first call is held just before it writes its record, and the
+        second runs to completion meanwhile, so both have passed any
+        separate check before either has written.
+        """
+        client = PausingFakeRedis()
+        self.storage._client = client
+        first = make_skill_record(self.user_id)
+        second = make_skill_record(self.user_id)
+
+        client.pause_next_set()
+        first_call = asyncio.create_task(
+            self.storage.upsert_skill(self.user_id, first),
+        )
+        await client.paused.wait()
+        with self.assertRaises(ValueError):
+            await self.storage.upsert_skill(self.user_id, second)
+        client.resume.set()
+        await first_call
+
+        self.assertEqual(len(await self.storage.list_skills(self.user_id)), 1)
+        found = await self.storage.get_skill_by_name(
+            self.user_id,
+            first.name,
+        )
+        self.assertEqual(found.id, first.id)
+
+    async def test_failed_write_releases_the_name(self) -> None:
+        """A creation that fails after claiming the name gives it back."""
+        record = make_skill_record(self.user_id)
+        with patch.object(
+            self.storage,
+            "_set_with_ttl",
+            side_effect=RedisConnectionError("down"),
+        ):
+            with self.assertRaises(RedisConnectionError):
+                await self.storage.upsert_skill(self.user_id, record)
+
+        retry = make_skill_record(self.user_id)
+        await self.storage.upsert_skill(self.user_id, retry)
+        found = await self.storage.get_skill_by_name(
+            self.user_id,
+            retry.name,
+        )
+        self.assertEqual(found.id, retry.id)
 
     async def test_same_name_across_users_allowed(self) -> None:
         """Uniqueness is per user, not global."""
