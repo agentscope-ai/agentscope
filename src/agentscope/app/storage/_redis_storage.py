@@ -80,6 +80,34 @@ def _index_member(value: str | bytes) -> str:
     return value.decode() if isinstance(value, bytes) else value
 
 
+async def _claim_name(
+    client: Any,
+    name_key: str,
+    name: str,
+    record_id: str,
+) -> bool:
+    """Atomically claim ``name`` for ``record_id`` in the name index.
+
+    ``HSETNX`` makes the claim itself the uniqueness check, so two
+    concurrent creations with the same name cannot both pass (the
+    previous read-then-write sequence let both through). Returns
+    ``True`` when this call newly claimed the name, ``False`` when the
+    record already held it (an update or rename back), and raises
+    ``ValueError`` when a different record holds it.
+    """
+    for _ in range(3):
+        if await client.hsetnx(name_key, name, record_id):
+            return True
+        holder = await client.hget(name_key, name)
+        if holder is None:
+            # The holder released the name between the two calls; retry.
+            continue
+        if _index_member(holder) == record_id:
+            return False
+        raise ValueError(name)
+    raise ValueError(name)
+
+
 class RedisStorage(StorageBase):
     """The Redis storage implementation."""
 
@@ -494,13 +522,6 @@ class RedisStorage(StorageBase):
             self.key_config.mcp_name_index,
             user_id=user_id,
         )
-        holder = await self._client.hget(name_key, mcp_record.client.name)
-        if holder is not None and holder != mcp_record.id:
-            raise ValueError(
-                f"An MCP named {mcp_record.client.name!r} already exists "
-                f"for this user.",
-            )
-
         key = self._key(
             self.key_config.mcp,
             user_id=user_id,
@@ -508,20 +529,35 @@ class RedisStorage(StorageBase):
         )
         raw = await self._client.get(key)
 
+        try:
+            claimed = await _claim_name(
+                self._client,
+                name_key,
+                mcp_record.client.name,
+                mcp_record.id,
+            )
+        except ValueError:
+            raise ValueError(
+                f"An MCP named {mcp_record.client.name!r} already exists "
+                f"for this user.",
+            ) from None
+
         mcp_record.user_id = user_id
         if raw:
             mcp_record.updated_at = datetime.now()
 
-        await self._set_with_ttl(key, mcp_record.model_dump_json())
-        await self._client.sadd(
-            self._key(self.key_config.mcp_index, user_id=user_id),
-            mcp_record.id,
-        )
-        await self._client.hset(
-            name_key,
-            mcp_record.client.name,
-            mcp_record.id,
-        )
+        try:
+            await self._set_with_ttl(key, mcp_record.model_dump_json())
+            await self._client.sadd(
+                self._key(self.key_config.mcp_index, user_id=user_id),
+                mcp_record.id,
+            )
+        except Exception:
+            if claimed:
+                # Do not leave a name claim pointing at a record that
+                # was never written.
+                await self._client.hdel(name_key, mcp_record.client.name)
+            raise
 
         if raw:
             previous = MCPRecord.model_validate_json(raw).client.name
@@ -629,13 +665,6 @@ class RedisStorage(StorageBase):
             self.key_config.skill_name_index,
             user_id=user_id,
         )
-        holder = await self._client.hget(name_key, skill_record.name)
-        if holder is not None and holder != skill_record.id:
-            raise ValueError(
-                f"A skill named {skill_record.name!r} already exists for "
-                f"this user.",
-            )
-
         key = self._key(
             self.key_config.skill,
             user_id=user_id,
@@ -643,16 +672,35 @@ class RedisStorage(StorageBase):
         )
         raw = await self._client.get(key)
 
+        try:
+            claimed = await _claim_name(
+                self._client,
+                name_key,
+                skill_record.name,
+                skill_record.id,
+            )
+        except ValueError:
+            raise ValueError(
+                f"A skill named {skill_record.name!r} already exists for "
+                f"this user.",
+            ) from None
+
         skill_record.user_id = user_id
         if raw:
             skill_record.updated_at = datetime.now()
 
-        await self._set_with_ttl(key, skill_record.model_dump_json())
-        await self._client.sadd(
-            self._key(self.key_config.skill_index, user_id=user_id),
-            skill_record.id,
-        )
-        await self._client.hset(name_key, skill_record.name, skill_record.id)
+        try:
+            await self._set_with_ttl(key, skill_record.model_dump_json())
+            await self._client.sadd(
+                self._key(self.key_config.skill_index, user_id=user_id),
+                skill_record.id,
+            )
+        except Exception:
+            if claimed:
+                # Do not leave a name claim pointing at a record that
+                # was never written.
+                await self._client.hdel(name_key, skill_record.name)
+            raise
 
         if raw:
             previous = SkillRecord.model_validate_json(raw).name
