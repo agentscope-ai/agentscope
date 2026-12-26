@@ -692,6 +692,7 @@ class Msg(BaseModel):
                         if call_block.state != ToolCallState.SUBMITTED:
                             continue
                         call_block.state = ToolCallState.FINISHED
+                    existing_ids.add(result.id)
                     if result.finished_at is None:
                         result.finished_at = event.created_at
                     self.content.append(result)
