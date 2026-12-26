@@ -28,6 +28,59 @@ from .._overwrite import WriteUnconfirmedError, overwrite_command
 from ...tool import BackendBase, ExecResult
 
 
+def _parse_int_exit_code(value: Any) -> int | None:
+    """Parse an exit code value without accepting booleans."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_exec_status(payload: bytes) -> int:
+    """Parse a Kubernetes channel-3 exec Status JSON frame into an exit code.
+
+    Returns ``0`` on ``"Success"``, the reported integer exit code (or ``1``
+    when missing/unparseable) on ``"Failure"``, and ``-1`` on malformed or
+    unrecognized status frames.
+    """
+    try:
+        status = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return -1
+
+    if not isinstance(status, dict):
+        return -1
+
+    state = status.get("status")
+    if state == "Success":
+        return 0
+    if state != "Failure":
+        return -1
+
+    details = status.get("details")
+    causes = details.get("causes") if isinstance(details, dict) else None
+    if isinstance(causes, list):
+        fallback: int | None = None
+        for cause in causes:
+            if not isinstance(cause, dict):
+                continue
+            code = _parse_int_exit_code(cause.get("message"))
+            if code is None:
+                continue
+            if cause.get("reason") == "ExitCode":
+                return code
+            if fallback is None and cause.get("reason") is None:
+                fallback = code
+        if fallback is not None:
+            return fallback
+    return 1
+
 class K8sBackend(BackendBase):
     """Backend that delegates to a running Kubernetes Pod.
 
@@ -142,7 +195,7 @@ class K8sBackend(BackendBase):
                 )
                 stdout_parts: list[bytes] = []
                 stderr_parts: list[bytes] = []
-                exit_code = 0
+                exit_code: int | None = None
 
                 async with ws as sock:
                     async for msg in sock:
@@ -164,31 +217,12 @@ class K8sBackend(BackendBase):
                             elif channel == 2:  # stderr
                                 stderr_parts.append(payload)
                             elif channel == 3:  # error/status
-                                try:
-                                    status = json.loads(
-                                        payload.decode("utf-8"),
-                                    )
-                                    if status.get("status") != "Success":
-                                        exit_code = int(
-                                            status.get(
-                                                "details",
-                                                {},
-                                            )
-                                            .get("causes", [{}])[0]
-                                            .get("message", "1"),
-                                        )
-                                except (
-                                    json.JSONDecodeError,
-                                    ValueError,
-                                    IndexError,
-                                    KeyError,
-                                ):
-                                    exit_code = 1
+                                exit_code = _parse_exec_status(payload)
                         else:
                             break
 
                 return ExecResult(
-                    exit_code=exit_code,
+                    exit_code=-1 if exit_code is None else exit_code,
                     stdout=b"".join(stdout_parts),
                     stderr=b"".join(stderr_parts),
                 )

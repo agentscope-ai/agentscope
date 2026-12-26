@@ -291,6 +291,169 @@ class TestK8sOverwrite(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(WriteUnconfirmedError):
                 await pod.overwrite_file("/work/doc", b"draft")
 
+class TestK8sExecShellStatus(unittest.IsolatedAsyncioTestCase):
+    """Verify K8sBackend.exec_shell channel-3 status and transport handling."""
+
+    async def _run_with_frames(
+        self,
+        frames: list[SimpleNamespace],
+    ) -> tuple[int, bytes, bytes]:
+        """Run exec_shell against a mocked WebSocket emitting *frames*."""
+        client = MagicMock()
+        api = client.CoreV1Api.return_value
+        socket_context = MagicMock()
+        socket = socket_context.__aenter__.return_value
+        socket.__aiter__.return_value = frames
+        api.connect_get_namespaced_pod_exec = AsyncMock(
+            return_value=socket_context,
+        )
+        pod = K8sBackend(MagicMock(), "ns", "pod", "container", "/work")
+        modules = {
+            "kubernetes_asyncio": SimpleNamespace(client=client),
+            "kubernetes_asyncio.stream": SimpleNamespace(
+                WsApiClient=MagicMock(),
+            ),
+        }
+        with patch.dict("sys.modules", modules):
+            result = await pod.exec_shell(["echo", "hi"])
+        return result.exit_code, result.stdout, result.stderr
+
+    async def test_exec_shell_status_frames(self) -> None:
+        """Channel-3 status frames map to accurate exit codes safely."""
+        cases = (
+            (
+                "success",
+                [
+                    SimpleNamespace(type=2, data=b"\x01ok\n"),
+                    SimpleNamespace(type=2, data=b'\x03{"status":"Success"}'),
+                ],
+                0,
+                b"ok\n",
+            ),
+            (
+                "exit_code_cause",
+                [
+                    SimpleNamespace(
+                        type=2,
+                        data=(
+                            b'\x03{"status":"Failure","details":{"causes":'
+                            b'[{"reason":"ExitCode","message":"42"}]}}'
+                        ),
+                    ),
+                ],
+                42,
+                b"",
+            ),
+            (
+                "exit_code_not_first_cause",
+                [
+                    SimpleNamespace(
+                        type=2,
+                        data=(
+                            b'\x03{"status":"Failure","details":{"causes":'
+                            b'[{"reason":"Other","message":"boom"},'
+                            b'{"reason":"ExitCode","message":"137"}]}}'
+                        ),
+                    ),
+                ],
+                137,
+                b"",
+            ),
+            (
+                "details_null",
+                [
+                    SimpleNamespace(
+                        type=2,
+                        data=b'\x03{"status":"Failure","details":null}',
+                    ),
+                ],
+                1,
+                b"",
+            ),
+            (
+                "causes_null",
+                [
+                    SimpleNamespace(
+                        type=2,
+                        data=(
+                            b'\x03{"status":"Failure",'
+                            b'"details":{"causes":null}}'
+                        ),
+                    ),
+                ],
+                1,
+                b"",
+            ),
+            (
+                "message_null",
+                [
+                    SimpleNamespace(
+                        type=2,
+                        data=(
+                            b'\x03{"status":"Failure","details":{"causes":'
+                            b'[{"reason":"ExitCode","message":null}]}}'
+                        ),
+                    ),
+                ],
+                1,
+                b"",
+            ),
+            (
+                "message_bool",
+                [
+                    SimpleNamespace(
+                        type=2,
+                        data=(
+                            b'\x03{"status":"Failure","details":{"causes":'
+                            b'[{"reason":"ExitCode","message":true}]}}'
+                        ),
+                    ),
+                ],
+                1,
+                b"",
+            ),
+            (
+                "malformed_json",
+                [SimpleNamespace(type=2, data=b'\x03{"status":')],
+                -1,
+                b"",
+            ),
+            (
+                "non_dict_json",
+                [SimpleNamespace(type=2, data=b"\x03null")],
+                -1,
+                b"",
+            ),
+            (
+                "missing_status_field",
+                [SimpleNamespace(type=2, data=b"\x03{}")],
+                -1,
+                b"",
+            ),
+        )
+        for name, frames, expected_code, expected_stdout in cases:
+            with self.subTest(case=name):
+                code, stdout, _ = await self._run_with_frames(frames)
+                self.assertEqual(code, expected_code)
+                self.assertEqual(stdout, expected_stdout)
+
+    async def test_exec_shell_missing_terminal_status_returns_error(
+        self,
+    ) -> None:
+        """A dropped or errored socket without channel-3 must not report 0."""
+        for name, frames in (
+            ("empty_stream", []),
+            (
+                "ws_error_after_stdout",
+                [
+                    SimpleNamespace(type=1, data=b"\x01partial"),
+                    SimpleNamespace(type=258, data=None),
+                ],
+            ),
+        ):
+            with self.subTest(case=name):
+                code, _, _ = await self._run_with_frames(frames)
+                self.assertEqual(code, -1)
 
 @unittest.skipUnless(
     os.name == "posix" and shutil.which("tar") is not None,
