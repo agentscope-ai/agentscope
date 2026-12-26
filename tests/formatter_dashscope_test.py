@@ -34,6 +34,37 @@ from agentscope.message import (
 _FIXED_ID = "TESTID1234567"
 
 
+class TestDashScopeMediaOnlyHistory(IsolatedAsyncioTestCase):
+    """Check history framing independently of shared text fixtures."""
+
+    async def test_multiagent_formatter_media_only_first_turn(self) -> None:
+        """A media-only first turn still carries the history framing."""
+        fmt = DashScopeMultiAgentFormatter()
+        res = await fmt.format(
+            [
+                UserMsg(
+                    name="user",
+                    content=[
+                        DataBlock(
+                            source=URLSource(
+                                url="https://example.com/image.png",
+                                media_type="image/png",
+                            ),
+                        ),
+                    ],
+                ),
+            ],
+        )
+        self.assertEqual(len(res), 1)
+        content = res[0]["content"]
+        self.assertTrue(
+            content[0]["text"].startswith(fmt.conversation_history_prompt),
+        )
+        self.assertIn("<history>", content[0]["text"])
+        self.assertIn("</history>", content[0]["text"])
+        self.assertEqual(content[1]["type"], "image_url")
+
+
 class TestDashScopeFormatter(IsolatedAsyncioTestCase):
     """Comprehensive tests for DashScope Chat and MultiAgent formatters."""
 
