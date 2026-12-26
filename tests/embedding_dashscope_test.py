@@ -2,6 +2,7 @@
 # pylint: disable=protected-access,unused-argument
 """Unit tests for DashScopeEmbeddingModel."""
 import asyncio
+import os
 import tempfile
 from dataclasses import asdict
 from tempfile import TemporaryDirectory
@@ -339,6 +340,55 @@ class DashScopeEndpointTest(IsolatedAsyncioTestCase):
 
 class DashScopeTextCallTest(IsolatedAsyncioTestCase):
     """Test DashScope text embedding API calls."""
+
+    @patch("dashscope.embeddings.TextEmbedding.call")
+    async def test_invalid_text_batches_are_not_cached(self, sdk: Any) -> None:
+        """Reject incomplete or ambiguous mappings before writing a cache."""
+        for indices in ([0], [0, 0], [0, 2], [-1, 1], [True, 0], [0, None]):
+            with (
+                self.subTest(indices=indices),
+                tempfile.TemporaryDirectory() as path,
+            ):
+                model = DashScopeEmbeddingModel(
+                    credential=_cred(),
+                    model="text-embedding-v4",
+                    dimensions=1,
+                    max_retries=0,
+                    embedding_cache=FileEmbeddingCache(path),
+                )
+                response = _text_resp(
+                    [[float(i)] for i in range(len(indices))],
+                )
+                for row, index in zip(response.output["embeddings"], indices):
+                    if index is not None:
+                        row["text_index"] = index
+                sdk.return_value = response
+                with self.assertRaises(ValueError):
+                    await model(["a", "b"])
+                self.assertEqual(os.listdir(path), [])
+
+    @patch("dashscope.embeddings.TextEmbedding.call")
+    async def test_refresh_short_text_cache(self, sdk: Any) -> None:
+        """Replace a legacy short batch only after a valid response."""
+        with tempfile.TemporaryDirectory() as path:
+            cache = FileEmbeddingCache(path)
+            model = DashScopeEmbeddingModel(
+                credential=_cred(),
+                model="text-embedding-v4",
+                dimensions=1,
+                embedding_cache=cache,
+            )
+            sdk.return_value = _text_resp([[1.0], [2.0]])
+            await model(["a", "b"])
+            identifier = dict(sdk.call_args.kwargs)
+            identifier.pop("api_key")
+            await cache.store([[1.0]], identifier, overwrite=True)
+            result = await model(["a", "b"])
+            self.assertEqual(result.source, "api")
+            cached = await model(["a", "b"])
+            self.assertEqual(cached.source, "cache")
+            self.assertEqual(cached.embeddings, [[1.0], [2.0]])
+            self.assertEqual(sdk.call_count, 2)
 
     @patch("dashscope.embeddings.TextEmbedding.call")
     async def test_text_endpoint_overrides(self, sdk: Any) -> None:
