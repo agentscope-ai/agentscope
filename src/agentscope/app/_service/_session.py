@@ -551,13 +551,16 @@ class SessionService:
             `bool`:
                 ``True`` if the agent record existed and was deleted.
         """
-        if self._workspace_manager is None:
-            return await self._delete_agent(user_id, agent_id, {})
-        async with self._workspace_manager.agent_deletion_bindings(
-            user_id,
-            agent_id,
-        ) as workspaces:
-            return await self._delete_agent(user_id, agent_id, workspaces)
+        async with self._bus.acquire_lock(
+            MessageBusKeys.agent_lock(user_id, agent_id),
+        ):
+            if self._workspace_manager is None:
+                return await self._delete_agent(user_id, agent_id, {})
+            async with self._workspace_manager.agent_deletion_bindings(
+                user_id,
+                agent_id,
+            ) as workspaces:
+                return await self._delete_agent(user_id, agent_id, workspaces)
 
     async def _delete_agent(
         self,

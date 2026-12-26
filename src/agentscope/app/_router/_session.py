@@ -494,6 +494,7 @@ async def create_session(
     storage: StorageBase = Depends(get_storage),
     workspace_manager: WorkspaceManagerBase = Depends(get_workspace_manager),
     access: ResourceAccessService = Depends(get_resource_access_service),
+    message_bus: MessageBus = Depends(get_message_bus),
 ) -> CreateSessionResponse:
     """Create (or resume) a session for a given agent and workspace.
 
@@ -510,6 +511,8 @@ async def create_session(
             :meth:`WorkspaceManagerBase.assign_workspace_id` to fill in
             ``workspace_id`` when the request body omits it.
         access (`ResourceAccessService`): Injected access service.
+        message_bus (`MessageBus`): Injected message bus; used to
+            serialize session creation with concurrent agent deletion.
 
     Returns:
         `CreateSessionResponse`: The session identifier.
@@ -519,41 +522,49 @@ async def create_session(
             is not visible to the caller.
     """
     # Agent must be visible to the caller (own or shared).
-    await access.resolve_agent(user_id, body.agent_id)
+    agent = await access.resolve_agent(user_id, body.agent_id)
 
-    await _validate_session_config(body, user_id, access, storage)
+    async with message_bus.acquire_lock(
+        MessageBusKeys.agent_lock(agent.user_id, body.agent_id),
+    ):
+        # Re-check after acquiring the per-agent lock so a concurrent
+        # agent deletion that committed first cannot be followed by an
+        # orphaned session write.
+        await access.resolve_agent(user_id, body.agent_id)
+        await _validate_session_config(body, user_id, access, storage)
 
-    # Resolve the workspace binding for this session. Explicit
-    # ``body.workspace_id`` always wins (used by team invite / borrow
-    # flows to force sharing); otherwise defer to the manager's
-    # isolation policy — see ``WorkspaceManagerBase.assign_workspace_id``.
-    resolved_workspace_id = body.workspace_id or (
-        await workspace_manager.assign_workspace_id(
+        # Resolve the workspace binding for this session. Explicit
+        # ``body.workspace_id`` always wins (used by team invite / borrow
+        # flows to force sharing); otherwise defer to the manager's
+        # isolation policy — see
+        # ``WorkspaceManagerBase.assign_workspace_id``.
+        resolved_workspace_id = body.workspace_id or (
+            await workspace_manager.assign_workspace_id(
+                user_id=user_id,
+                agent_id=body.agent_id,
+                session_id=_generate_id(),
+            )
+        )
+
+        session_record = await storage.upsert_session(
             user_id=user_id,
             agent_id=body.agent_id,
-            session_id=_generate_id(),
+            config=SessionConfig(
+                workspace_id=resolved_workspace_id,
+                chat_model_config=body.chat_model_config,
+                fallback_chat_model_config=body.fallback_chat_model_config,
+                tts_model_config=body.tts_model_config,
+                pipeline_voice_config=body.pipeline_voice_config,
+                asr_model_config=body.asr_model_config,
+                realtime_model_config=body.realtime_model_config,
+                knowledge_config=body.knowledge_config,
+                # A caller that named the session owns that name; anything
+                # else starts on the creation timestamp and is the server's
+                # to replace once the conversation says what it is about.
+                naming=SessionNaming(auto=body.name is None),
+                **({"name": body.name} if body.name is not None else {}),
+            ),
         )
-    )
-
-    session_record = await storage.upsert_session(
-        user_id=user_id,
-        agent_id=body.agent_id,
-        config=SessionConfig(
-            workspace_id=resolved_workspace_id,
-            chat_model_config=body.chat_model_config,
-            fallback_chat_model_config=body.fallback_chat_model_config,
-            tts_model_config=body.tts_model_config,
-            pipeline_voice_config=body.pipeline_voice_config,
-            asr_model_config=body.asr_model_config,
-            realtime_model_config=body.realtime_model_config,
-            knowledge_config=body.knowledge_config,
-            # A caller that named the session owns that name; anything
-            # else starts on the creation timestamp and is the server's
-            # to replace once the conversation says what it is about.
-            naming=SessionNaming(auto=body.name is None),
-            **({"name": body.name} if body.name is not None else {}),
-        ),
-    )
     return CreateSessionResponse(session_id=session_record.id)
 
 
