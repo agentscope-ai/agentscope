@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -433,18 +434,16 @@ class InMemoryMessageBus(
             return []
         if since is None:
             return log[:max_count]
-        # Find the first entry with id > since.  Entry ids are
-        # "<seq>-0" strings; integer comparison on the seq prefix is
-        # sufficient because our ids are monotonic.
-        since_seq = int(since.split("-")[0])
-        start = 0
-        for i, (eid, _) in enumerate(log):
-            if int(eid.split("-")[0]) > since_seq:
-                start = i
-                break
-        else:
-            # All entries are <= since.
+        # Replay completion and idle heartbeats often ask after the tail.
+        if since == log[-1][0]:
             return []
+        # IDs increase across keys, so gaps and trimmed cursors are normal.
+        # Numeric order crosses digit boundaries such as 9-0 and 10-0.
+        start = bisect_right(
+            log,
+            int(since.split("-")[0]),
+            key=lambda entry: int(entry[0].partition("-")[0]),
+        )
         return log[start : start + max_count]
 
     async def log_trim(

@@ -182,6 +182,30 @@ class TestLogPrimitive(IsolatedAsyncioTestCase):
         first = await self.bus.log_read("k", max_count=3)
         self.assertEqual([p["i"] for _id, p in first], [0, 1, 2])
 
+    async def test_read_across_gaps_and_trimmed_cursors(self) -> None:
+        """Look up exclusive numeric cursors even when no entry matches."""
+        ids = []
+        gaps = []
+        for i in range(12):
+            ids.append(await self.bus.log_append("k", {"i": i}, max_len=8))
+            gaps.append(await self.bus.log_append("other", {"i": i}))
+
+        for since, expected in (
+            (ids[0], [4, 5]),  # Evicted by max_len.
+            (ids[4], [5, 6]),  # The next stored ID crosses 9 -> 11.
+            (gaps[4], [5, 6]),  # ID 10 belongs to another key.
+            (ids[9], [10, 11]),
+            (ids[-1], []),
+            (gaps[-1], []),
+        ):
+            with self.subTest(since=since):
+                rows = await self.bus.log_read("k", since=since, max_count=2)
+                self.assertEqual([row["i"] for _, row in rows], expected)
+
+        await self.bus.log_trim("k", before_id=ids[10])
+        rows = await self.bus.log_read("k", since=ids[9])
+        self.assertEqual([entry for entry, _ in rows], ids[10:])
+
     async def test_read_is_non_destructive(self) -> None:
         """Multiple reads on the same log return the same data."""
         await self.bus.log_append("k", {"i": 1})
