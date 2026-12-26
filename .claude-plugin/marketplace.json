@@ -1,0 +1,25 @@
+{
+  "name": "agentscope",
+  "description": "Agent skills marketplace for AgentScope",
+  "owner": {
+    "name": "AgentScope",
+    "email": "gaodawei.gdw@alibaba-inc.com"
+  },
+  "plugins": [
+    {
+      "name": "agentscope",
+      "displayName": "AgentScope",
+      "source": "./plugins/agentscope",
+      "description": "Build and run AgentScope agents: install the SDK, compose tools and chat models, and use MCP clients and Skill Hub.",
+      "category": "development",
+      "keywords": [
+        "agentscope",
+        "agents",
+        "llm",
+        "mcp",
+        "skills",
+        "python"
+      ]
+    }
+  ]
+}
