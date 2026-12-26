@@ -1513,6 +1513,102 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_whitespace_only_text_is_dropped(self) -> None:
+        """Whitespace-only text must be skipped like empty text.
+
+        Anthropic rejects a message whose only text is whitespace with a 400
+        ("text content blocks must contain non-whitespace text"). The message
+        stays in the history, so every later turn would fail as well.
+        """
+        conversation = [
+            UserMsg(name="user", content="hi"),
+            UserMsg(name="user", content="still there?"),
+        ]
+        blank = " \n\n"
+
+        for fmt in (AnthropicChatFormatter(), AnthropicMultiAgentFormatter()):
+            expected = await fmt.format(conversation)
+            for msg in (
+                AssistantMsg(
+                    name="assistant",
+                    content=[HintBlock(hint=blank)],
+                ),
+                AssistantMsg(
+                    name="assistant",
+                    content=[HintBlock(hint=[TextBlock(text=blank)])],
+                ),
+            ):
+                res = await fmt.format([*conversation, msg])
+                self.assertListEqual(expected, res)
+
+            res = await fmt.format(
+                [SystemMsg(name="system", content=blank), *conversation],
+            )
+            self.assertListEqual(expected, res)
+
+        fmt = AnthropicChatFormatter()
+        for msg in (
+            UserMsg(name="user", content=blank),
+            AssistantMsg(name="assistant", content=blank),
+        ):
+            res = await fmt.format([conversation[0], msg, conversation[1]])
+            self.assertListEqual(await fmt.format(conversation), res)
+
+    async def test_whitespace_only_tool_output_uses_placeholder(self) -> None:
+        """A whitespace-only tool output becomes the placeholder text."""
+        fmt = AnthropicChatFormatter()
+        for output in (" \n", [TextBlock(text=" \n")]):
+            res = await fmt.format(
+                [
+                    AssistantMsg(
+                        name="assistant",
+                        content=[
+                            ToolResultBlock(
+                                id="call_1",
+                                name="run",
+                                output=output,
+                                state=ToolResultState.SUCCESS,
+                            ),
+                        ],
+                    ),
+                ],
+            )
+            self.assertListEqual(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "call_1",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": "(empty tool output)",
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+                res,
+            )
+
+    async def test_surrounding_whitespace_is_kept(self) -> None:
+        """Text that has other characters is forwarded unchanged."""
+        res = await AnthropicChatFormatter().format(
+            [UserMsg(name="user", content="  indented\n")],
+        )
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "  indented\n"}],
+                },
+            ],
+            res,
+        )
+
     async def test_empty_tool_result_text_is_dropped(self) -> None:
         """Empty text inside a tool result is skipped too.
 

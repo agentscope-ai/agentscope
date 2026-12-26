@@ -76,11 +76,10 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                     has_tool_result = False
 
                 if isinstance(block, TextBlock):
-                    # Anthropic rejects empty text blocks with a 400
-                    # ("text blocks must be non-empty"). Empty TextBlocks
-                    # occur after a tool-call-only assistant turn whose
-                    # streamed text is empty, so drop them here.
-                    if block.text:
+                    # Anthropic rejects empty or whitespace-only text with a
+                    # 400. Both occur when a turn streams no real text, so
+                    # drop them here.
+                    if block.text.strip():
                         content_blocks.append(
                             {"type": "text", "text": block.text},
                         )
@@ -129,14 +128,14 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                     if isinstance(block.hint, str):
                         hint_parts = (
                             [{"type": "text", "text": block.hint}]
-                            if block.hint
+                            if block.hint.strip()
                             else []
                         )
                     else:
                         hint_parts = []
                         for sub in block.hint:
                             if isinstance(sub, TextBlock):
-                                if sub.text:
+                                if sub.text.strip():
                                     hint_parts.append(
                                         {"type": "text", "text": sub.text},
                                     )
@@ -201,16 +200,16 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                     tool_result_content: list[dict] = []
                     output = block.output
                     if isinstance(output, str):
-                        if output:
+                        if output.strip():
                             tool_result_content.append(
                                 {"type": "text", "text": output},
                             )
                     else:
                         for out_block in output:
                             if isinstance(out_block, TextBlock):
-                                # Skip empty text — Anthropic rejects
+                                # Skip blank text — Anthropic rejects
                                 # {"type": "text", "text": ""}.
-                                if out_block.text:
+                                if out_block.text.strip():
                                     tool_result_content.append(
                                         {
                                             "type": "text",
@@ -454,7 +453,7 @@ class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
             system_msg = await self._format_system_message(msgs[0])
             # Anthropic rejects empty text blocks with a 400, so drop an
             # empty system prompt as the chat formatter does.
-            if system_msg["content"][0]["text"]:
+            if system_msg["content"][0]["text"].strip():
                 formatted_msgs.append(system_msg)
             start_index = 1
 
