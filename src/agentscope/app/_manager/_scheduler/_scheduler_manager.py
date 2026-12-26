@@ -150,6 +150,12 @@ class SchedulerManager:
 
         Returns:
             `Self`: This manager instance.
+
+        Raises:
+            `Exception`:
+                The subscription's error if it fails before it is live,
+                or `RuntimeError` if it ends cleanly before then.
+                Started tasks are cleaned up, as on a cancelled startup.
         """
         if not self._enabled:
             logger.info(
@@ -164,15 +170,42 @@ class SchedulerManager:
         # notification published in between would otherwise be lost, and
         # the schedule behind it would wait for the periodic pass.
         ready = asyncio.Event()
+        listener = asyncio.create_task(
+            self._listen(ready),
+            name="schedule-lifecycle",
+        )
         self._tasks = [
-            asyncio.create_task(
-                self._listen(ready),
-                name="schedule-lifecycle",
-            ),
+            listener,
             asyncio.create_task(self._periodic(), name="schedule-reconcile"),
         ]
-        await ready.wait()
-        await self.reconcile()
+        ready_waiter = asyncio.create_task(ready.wait())
+        try:
+            await asyncio.wait(
+                {listener, ready_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            ready_waiter.cancel()
+            await asyncio.gather(ready_waiter, return_exceptions=True)
+            if not ready.is_set():
+                # The listener stopped before it was live: surface its own
+                # error, or fail cleanly when it ends without one.
+                await listener
+                raise RuntimeError(
+                    "Schedule lifecycle subscription ended before it was "
+                    "ready.",
+                )
+            await self.reconcile()
+        except BaseException:
+            # __aexit__ does not run when __aenter__ raises or is
+            # cancelled, so stop everything started here.
+            tasks = [ready_waiter, *self._tasks]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._tasks.clear()
+            if self._scheduler.running:
+                self._scheduler.shutdown()
+            raise
         logger.info("SchedulerManager APScheduler started")
         return self
 
@@ -185,7 +218,9 @@ class SchedulerManager:
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        self._scheduler.shutdown()
+        self._tasks.clear()
+        if self._scheduler.running:
+            self._scheduler.shutdown()
         logger.info("SchedulerManager APScheduler shut down")
 
     # ------------------------------------------------------------------
@@ -577,7 +612,24 @@ class SchedulerManager:
             except asyncio.CancelledError:  # pylint: disable=try-except-raise
                 raise
             except Exception:  # pylint: disable=broad-except
+                if not ready.is_set():
+                    # Nothing has subscribed successfully yet, so there is
+                    # no working listener to retry: fail startup instead
+                    # of leaving it waiting on a signal that never comes.
+                    raise
                 logger.warning("schedule lifecycle subscription lost")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+            else:
+                # The subscription ended without raising. Before it was
+                # ever ready that is a failed startup; afterwards reconnect
+                # with backoff rather than spinning on a closed stream.
+                if not ready.is_set():
+                    raise RuntimeError(
+                        "Schedule lifecycle subscription ended before it "
+                        "was ready.",
+                    )
+                logger.warning("schedule lifecycle subscription closed")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
 
