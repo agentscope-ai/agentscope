@@ -461,7 +461,11 @@ class PermissionEngine:
         def operations() -> list[dict[str, Any]]:
             return tool.get_permission_inputs(tool_input)
 
-        deny = await self._check_deny_rules(tool, tool_input, operations)
+        @cache
+        def restricted() -> list[dict[str, Any]]:
+            return self._restriction_inputs(tool, tool_input, operations())
+
+        deny = await self._check_deny_rules(tool, tool_input, restricted)
         if deny:
             return deny, None
 
@@ -484,7 +488,7 @@ class PermissionEngine:
             return result, await self._check_deny_rules(
                 tool,
                 tool_input,
-                operations,
+                restricted,
             )
 
         read_only = None
@@ -504,13 +508,13 @@ class PermissionEngine:
         if self.context.read_only and read_only is None:
             read_only, deny = await classify_read_only()
         else:
-            deny = await self._check_deny_rules(tool, tool_input, operations)
+            deny = await self._check_deny_rules(tool, tool_input, restricted)
         if deny:
             return deny, None
 
         async def current_decision() -> PermissionDecision | None:
             nonlocal tool_decision
-            rule = await self._check_ask_rules(tool, tool_input, operations)
+            rule = await self._check_ask_rules(tool, tool_input, restricted)
             if rule is None:
                 if (
                     tool_decision.behavior == PermissionBehavior.ASK
@@ -976,6 +980,20 @@ class PermissionEngine:
             return current + rules.get(legacy, [])
         return current
 
+    @staticmethod
+    def _restriction_inputs(
+        tool: "ToolBase",
+        input_data: dict[str, Any],
+        operations: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Extend raw operations with the tool's optional normalized forms."""
+        normalize = getattr(tool, "get_normalized_permission_inputs", None)
+        if normalize is None:
+            return operations
+        return operations + [
+            item for item in normalize(input_data) if item not in operations
+        ]
+
     async def _check_deny_rules(
         self,
         tool: "ToolBase",
@@ -1121,7 +1139,11 @@ class PermissionEngine:
             inputs = (
                 operations()
                 if operations is not None
-                else tool.get_permission_inputs(input_data)
+                else self._restriction_inputs(
+                    tool,
+                    input_data,
+                    tool.get_permission_inputs(input_data),
+                )
             )
         for operation in inputs:
             matched = await _execute_async_or_sync_func(

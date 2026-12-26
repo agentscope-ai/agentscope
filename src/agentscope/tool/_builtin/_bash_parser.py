@@ -88,6 +88,21 @@ _WRAPPER_OPTIONS: dict[str, tuple[set[str], set[str]]] = {
     "exec": ({"-c", "-l"}, {"-a"}),
 }
 
+# Wrappers removed before matching deny and ask rules.
+_NORMALIZED_WRAPPERS = {"command", "env", "exec", "builtin"}
+
+# Git global options whose value is the following argument.
+_GIT_VALUE_OPTIONS = {
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+    "--attr-source",
+}
+
 # Safe environment variables that can be skipped when extracting command prefix
 SAFE_ENV_VARS = {
     "NODE_ENV",
@@ -1355,6 +1370,126 @@ class BashCommandParser:
         except Exception:
             # Keep the original input for the tool's safety check.
             return [command]
+
+    def normalize_subcommand(self, subcommand: str) -> str:
+        """Rewrite a simple command to the program it effectively invokes.
+
+        Drops leading assignments, ``command``/``env``/``exec``/``builtin``
+        wrappers, the program's directory and git global options, and
+        collapses whitespace between words. Quoted text is preserved.
+
+        Args:
+            subcommand (`str`):
+                A single subcommand from :meth:`split_into_subcommands`
+
+        Returns:
+            `str`:
+                The normalized command, e.g., ``"git commit"`` for
+                ``"X=1 /usr/bin/git -C /tmp commit"``, or ``subcommand``
+                unchanged when it is not a simple command or cannot be parsed
+        """
+        try:
+            root = self.parser.parse(subcommand.encode("utf8")).root_node
+            if root.has_error or len(root.named_children) != 1:
+                return subcommand
+            node: Optional[Node] = root.named_children[0]
+            redirects = []
+            if node is not None and node.type == "redirected_statement":
+                redirects = node.children_by_field_name("redirect")
+                node = node.child_by_field_name("body")
+            if node is None or node.type != "command":
+                return subcommand
+            redirects = node.children_by_field_name("redirect") + redirects
+            return " ".join(
+                [
+                    self._normalize_command_words(node),
+                    *(self._redirect_text(item) for item in redirects),
+                ],
+            )
+        except Exception:
+            # The raw text is still matched, so keep it as the fallback.
+            return subcommand
+
+    def _normalize_command_words(self, node: Node) -> str:
+        """Join a command's words from its effective program onwards."""
+        name = node.child_by_field_name("name")
+        words = [name, *self._command_arg_words(node)]
+        texts = [word.text.decode("utf8") for word in words]
+        # Dynamic words keep their spelling, so they cannot hide the program.
+        args: list[Optional[str]] = []
+        for word, text in zip([name.named_children[0], *words[1:]], texts):
+            value = self._dangerous_command_word(word)
+            args.append(text if value is None else value)
+
+        index = 0
+        while True:
+            program = (args[index] or "").rsplit("/", 1)[-1]
+            if program not in _NORMALIZED_WRAPPERS:
+                break
+            child = self._unwrapped_command_index(program, args, index + 1)
+            if child >= len(args):
+                # The wrapper runs nothing, e.g. "command -v cp".
+                break
+            index = child
+
+        start = index + 1
+        if program == "git":
+            start = self._git_subcommand_index(args, start)
+            if start < len(args) and not re.search(r"\s", args[start] or " "):
+                texts[start] = args[start] or ""
+        # A quoted name containing spaces is still one word.
+        if program and not re.search(r"\s", program):
+            texts[index] = program
+
+        result = texts[index]
+        previous = words[index]
+        for word, text in zip(words[start:], texts[start:]):
+            # The grammar can split one shell word into adjacent nodes.
+            gap = "" if previous.end_byte == word.start_byte else " "
+            result += gap + text
+            previous = word
+        return result
+
+    @classmethod
+    def _unwrapped_command_index(
+        cls,
+        wrapper: str,
+        args: list[Optional[str]],
+        index: int,
+    ) -> int:
+        """Return the wrapped program's index, skipping unknown options."""
+        child = (
+            cls._wrapper_command_index(wrapper, args, index)
+            if wrapper in _WRAPPER_OPTIONS
+            else None
+        )
+        if child is not None:
+            return child
+        while index < len(args):
+            arg = args[index] or ""
+            if not arg.startswith("-") and not (
+                wrapper == "env" and "=" in arg
+            ):
+                break
+            index += 1
+        return index
+
+    @staticmethod
+    def _git_subcommand_index(args: list[Optional[str]], start: int) -> int:
+        """Skip git global options unless no subcommand follows them."""
+        index = start
+        while index < len(args) and (args[index] or "").startswith("-"):
+            index += 2 if args[index] in _GIT_VALUE_OPTIONS else 1
+        return index if index < len(args) else start
+
+    def _redirect_text(self, node: Node) -> str:
+        """Return a redirection without the command arguments after it."""
+        text = node.text
+        if node.type == "file_redirect":
+            target, _ = self._redirect_words(node)
+            if target is not None:
+                text = text[: target.end_byte - node.start_byte]
+        return text.decode("utf8")
 
     def split_compound_command(self, root: Node, command: str) -> List[str]:
         """Split compound commands using tree-sitter for precise parsing.
