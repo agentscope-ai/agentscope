@@ -17,7 +17,7 @@ timezone, while staying tz-naive so the plain ``DateTime`` columns
 need no dialect-specific timezone handling.
 """
 import sqlite3
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
@@ -964,6 +964,91 @@ class AsyncSQLAlchemyStorage(StorageBase):
             ).scalar_one_or_none()
         return None if row is None else _to_record(row, MCPRecord)
 
+    def _next_updated_at(self, previous: datetime) -> datetime:
+        """Return a naive UTC timestamp strictly greater than *previous*.
+
+        Guarantees optimistic compare-and-swap writes advance
+        ``updated_at`` even for back-to-back updates within the same
+        clock tick or on MySQL whole-second ``DATETIME`` columns.
+        """
+        assert self._engine is not None
+        dialect = self._engine.sync_engine.dialect.name
+        now = _utcnow()
+        if dialect in ("mysql", "mariadb"):
+            now = now.replace(microsecond=0)
+            step = timedelta(seconds=1)
+        else:
+            step = timedelta(microseconds=1)
+        if now <= previous:
+            return previous + step
+        return now
+
+    async def update_mcp(
+        self,
+        user_id: str,
+        mcp_id: str,
+        updater: Callable[[MCPRecord], MCPRecord],
+    ) -> MCPRecord | None:
+        """Atomically update an existing MCP record via optimistic CAS."""
+        for _ in range(16):
+            async with self._session() as sess:
+                row = await sess.get(MCPRow, mcp_id)
+            if row is None or row.user_id != user_id:
+                return None
+
+            prev_updated_at = row.updated_at
+            prev_name = row.name
+            orig_created_at = row.created_at
+            current = _to_record(row, MCPRecord)
+            updated = updater(current)
+            updated.user_id = user_id
+            updated.created_at = orig_created_at
+            updated.updated_at = self._next_updated_at(prev_updated_at)
+            new_row = _from_record(MCPRow, updated)
+
+            async with self._session() as sess:
+                if new_row.name != prev_name:
+                    holder = await sess.scalar(
+                        sa.select(MCPRow.id).where(
+                            MCPRow.user_id == user_id,
+                            MCPRow.name == new_row.name,
+                        ),
+                    )
+                    if holder is not None and holder != mcp_id:
+                        raise ValueError(
+                            f"An MCP named {new_row.name!r} already exists "
+                            f"for this user.",
+                        )
+                try:
+                    result = await sess.execute(
+                        sa.update(MCPRow)
+                        .where(
+                            MCPRow.id == mcp_id,
+                            MCPRow.user_id == user_id,
+                            MCPRow.updated_at == prev_updated_at,
+                            MCPRow.name == prev_name,
+                        )
+                        .values(
+                            name=new_row.name,
+                            payload=new_row.payload,
+                            updated_at=new_row.updated_at,
+                        )
+                        .execution_options(synchronize_session=False),
+                    )
+                    await sess.commit()
+                except sa.exc.IntegrityError as exc:
+                    await sess.rollback()
+                    raise ValueError(
+                        f"An MCP named {new_row.name!r} already exists for "
+                        f"this user.",
+                    ) from exc
+            if result.rowcount > 0:
+                return updated
+
+        raise RuntimeError(
+            f"Concurrent modification conflict updating MCP {mcp_id!r}.",
+        )
+
     async def delete_mcp(self, user_id: str, mcp_id: str) -> bool:
         """Delete an installed-MCP record; owner-scoped."""
         from sqlalchemy import delete
@@ -1111,6 +1196,51 @@ class AsyncSQLAlchemyStorage(StorageBase):
         if row is None or row.user_id != user_id:
             return None
         return _to_record(row, AgentRecord)
+
+    async def update_agent(
+        self,
+        user_id: str,
+        agent_id: str,
+        updater: Callable[[AgentRecord], AgentRecord],
+    ) -> AgentRecord | None:
+        """Atomically update an existing agent record via optimistic CAS."""
+        for _ in range(16):
+            async with self._session() as sess:
+                row = await sess.get(AgentRow, agent_id)
+            if row is None or row.user_id != user_id:
+                return None
+
+            prev_updated_at = row.updated_at
+            orig_created_at = row.created_at
+            current = _to_record(row, AgentRecord)
+            updated = updater(current)
+            updated.user_id = user_id
+            updated.created_at = orig_created_at
+            updated.updated_at = self._next_updated_at(prev_updated_at)
+            new_row = _from_record(AgentRow, updated)
+
+            async with self._session() as sess:
+                result = await sess.execute(
+                    sa.update(AgentRow)
+                    .where(
+                        AgentRow.id == agent_id,
+                        AgentRow.user_id == user_id,
+                        AgentRow.updated_at == prev_updated_at,
+                    )
+                    .values(
+                        source=new_row.source,
+                        payload=new_row.payload,
+                        updated_at=new_row.updated_at,
+                    )
+                    .execution_options(synchronize_session=False),
+                )
+                await sess.commit()
+            if result.rowcount > 0:
+                return updated
+
+        raise RuntimeError(
+            f"Concurrent modification conflict updating agent {agent_id!r}.",
+        )
 
     async def delete_agent(self, user_id: str, agent_id: str) -> bool:
         """Delete an agent + cascade sessions, schedules, team refs.

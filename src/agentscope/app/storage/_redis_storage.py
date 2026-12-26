@@ -6,7 +6,7 @@ import asyncio
 import json
 import warnings
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta
 from itertools import islice
 from random import uniform
@@ -576,8 +576,90 @@ class RedisStorage(StorageBase):
         )
         return await self.get_mcp(user_id, mcp_id) if mcp_id else None
 
+    async def update_mcp(
+        self,
+        user_id: str,
+        mcp_id: str,
+        updater: Callable[[MCPRecord], MCPRecord],
+    ) -> MCPRecord | None:
+        """Atomically update an existing MCP record using Redis WATCH.
+
+        Watches both the record key and the per-user name index so
+        concurrent updates merge cleanly on retry, a concurrent delete
+        aborts the write and returns ``None``, and concurrent renames
+        cannot claim the same name.
+
+        Args:
+            user_id (`str`): The owner user id.
+            mcp_id (`str`): The id of the MCP record to update.
+            updater (`Callable[[MCPRecord], MCPRecord]`):
+                Pure transformation applied to the latest stored record.
+
+        Returns:
+            `MCPRecord | None`:
+                The updated record, or ``None`` if the record does not
+                exist.
+
+        Raises:
+            `ValueError`:
+                When another record already uses the updated name.
+        """
+        key = self._key(
+            self.key_config.mcp,
+            user_id=user_id,
+            mcp_id=mcp_id,
+        )
+        index_key = self._key(self.key_config.mcp_index, user_id=user_id)
+        name_key = self._key(self.key_config.mcp_name_index, user_id=user_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for attempt in range(16):
+                try:
+                    await pipe.watch(key, name_key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return None
+                    current = MCPRecord.model_validate_json(raw)
+                    old_name = current.client.name
+                    try:
+                        updated = updater(current)
+                    except Exception:
+                        await pipe.unwatch()
+                        raise
+                    new_name = updated.client.name
+                    if new_name != old_name:
+                        holder = await pipe.hget(name_key, new_name)
+                        if (
+                            holder is not None
+                            and _index_member(holder) != mcp_id
+                        ):
+                            await pipe.unwatch()
+                            raise ValueError(
+                                f"An MCP named {new_name!r} already exists "
+                                f"for this user.",
+                            )
+                    updated.user_id = user_id
+                    updated.updated_at = datetime.now()
+                    pipe.multi()
+                    pipe.set(key, updated.model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    pipe.sadd(index_key, updated.id)
+                    if new_name != old_name:
+                        pipe.hset(name_key, new_name, updated.id)
+                        pipe.hdel(name_key, old_name)
+                    await pipe.execute()
+                    return updated
+                except _watch_error():
+                    if attempt == 15:
+                        raise
+        return None
+
     async def delete_mcp(self, user_id: str, mcp_id: str) -> bool:
         """Delete an installed-MCP record and drop it from both indexes.
+
+        Uses ``WATCH`` on the record key and name index so a concurrent
+        rename cannot leave a stale entry behind in the name index.
 
         Args:
             user_id (`str`): The owner user id.
@@ -586,25 +668,33 @@ class RedisStorage(StorageBase):
         Returns:
             `bool`: ``True`` if the record existed and was deleted.
         """
-        record = await self.get_mcp(user_id, mcp_id)
-
-        deleted = await self._client.delete(
-            self._key(
-                self.key_config.mcp,
-                user_id=user_id,
-                mcp_id=mcp_id,
-            ),
+        key = self._key(
+            self.key_config.mcp,
+            user_id=user_id,
+            mcp_id=mcp_id,
         )
-        await self._client.srem(
-            self._key(self.key_config.mcp_index, user_id=user_id),
-            mcp_id,
-        )
-        if record:
-            await self._client.hdel(
-                self._key(self.key_config.mcp_name_index, user_id=user_id),
-                record.client.name,
-            )
-        return deleted > 0
+        index_key = self._key(self.key_config.mcp_index, user_id=user_id)
+        name_key = self._key(self.key_config.mcp_name_index, user_id=user_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for attempt in range(16):
+                try:
+                    await pipe.watch(key, name_key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        await self._client.srem(index_key, mcp_id)
+                        return False
+                    record = MCPRecord.model_validate_json(raw)
+                    pipe.multi()
+                    pipe.delete(key)
+                    pipe.srem(index_key, mcp_id)
+                    pipe.hdel(name_key, record.client.name)
+                    deleted, *_ = await pipe.execute()
+                    return deleted > 0
+                except _watch_error():
+                    if attempt == 15:
+                        raise
+        return False
 
     async def upsert_skill(
         self,
@@ -817,6 +907,63 @@ class RedisStorage(StorageBase):
                     records.append(record)
         return records
 
+    async def update_agent(
+        self,
+        user_id: str,
+        agent_id: str,
+        updater: Callable[[AgentRecord], AgentRecord],
+    ) -> AgentRecord | None:
+        """Atomically update an existing agent record using Redis WATCH.
+
+        Retries on concurrent modifications so updates merge cleanly and
+        returns ``None`` if the agent does not exist or was concurrently
+        deleted.
+
+        Args:
+            user_id (`str`): The owner user id.
+            agent_id (`str`): The id of the agent record to update.
+            updater (`Callable[[AgentRecord], AgentRecord]`):
+                Pure transformation applied to the latest stored record.
+
+        Returns:
+            `AgentRecord | None`:
+                The updated record, or ``None`` if the record does not
+                exist.
+        """
+        key = self._key(
+            self.key_config.agent,
+            user_id=user_id,
+            agent_id=agent_id,
+        )
+        index_key = self._key(self.key_config.agent_index, user_id=user_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for attempt in range(16):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return None
+                    current = AgentRecord.model_validate_json(raw)
+                    try:
+                        updated = updater(current)
+                    except Exception:
+                        await pipe.unwatch()
+                        raise
+                    updated.user_id = user_id
+                    updated.updated_at = datetime.now()
+                    pipe.multi()
+                    pipe.set(key, updated.model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    pipe.sadd(index_key, updated.id)
+                    await pipe.execute()
+                    return updated
+                except _watch_error():
+                    if attempt == 15:
+                        raise
+        return None
+
     async def get_agent(
         self,
         user_id: str,
@@ -907,8 +1054,10 @@ class RedisStorage(StorageBase):
             agent_id=agent_id,
         )
         index_key = self._key(self.key_config.agent_index, user_id=user_id)
-        deleted = await self._client.delete(key)
-        await self._client.srem(index_key, agent_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.delete(key)
+            pipe.srem(index_key, agent_id)
+            deleted, *_ = await pipe.execute()
         return deleted > 0
 
     async def upsert_session(

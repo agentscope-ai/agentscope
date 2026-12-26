@@ -4,7 +4,7 @@
 import asyncio
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Any, Self
 
@@ -212,6 +212,45 @@ class StorageBase(ABC):
                 True if deleted, False if not found.
         """
 
+    async def update_mcp(
+        self,
+        user_id: str,
+        mcp_id: str,
+        updater: Callable[[MCPRecord], MCPRecord],
+    ) -> MCPRecord | None:
+        """Atomically read, transform, and persist an existing MCP record.
+
+        Returns ``None`` without writing if the record does not exist
+        (including when a concurrent delete removed it). Backends
+        override this with compare-and-swap / transaction semantics so
+        concurrent updates cannot clobber one another or resurrect a
+        deleted record.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            mcp_id (`str`):
+                The MCP record id.
+            updater (`Callable[[MCPRecord], MCPRecord]`):
+                Pure transformation applied to the latest stored record.
+                May be re-invoked on optimistic retry.
+
+        Returns:
+            `MCPRecord | None`:
+                The persisted record, or ``None`` if not found.
+
+        Raises:
+            `ValueError`:
+                When another record of this user already uses the new
+                name.
+        """
+        current = await self.get_mcp(user_id, mcp_id)
+        if current is None:
+            return None
+        updated = updater(current)
+        await self.upsert_mcp(user_id, updated)
+        return updated
+
     @abstractmethod
     async def upsert_skill(
         self,
@@ -373,6 +412,40 @@ class StorageBase(ABC):
             `bool`:
                 True if deleted, False if not found.
         """
+
+    async def update_agent(
+        self,
+        user_id: str,
+        agent_id: str,
+        updater: Callable[[AgentRecord], AgentRecord],
+    ) -> AgentRecord | None:
+        """Atomically read, transform, and persist an existing agent record.
+
+        Returns ``None`` without writing if the record does not exist
+        (including when a concurrent delete removed it). Backends
+        override this with compare-and-swap / transaction semantics so
+        concurrent updates cannot clobber one another or resurrect a
+        deleted record.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            agent_id (`str`):
+                The agent record id.
+            updater (`Callable[[AgentRecord], AgentRecord]`):
+                Pure transformation applied to the latest stored record.
+                May be re-invoked on optimistic retry.
+
+        Returns:
+            `AgentRecord | None`:
+                The persisted record, or ``None`` if not found.
+        """
+        current = await self.get_agent(user_id, agent_id)
+        if current is None:
+            return None
+        updated = updater(current)
+        await self.upsert_agent(user_id, updated)
+        return updated
 
     @abstractmethod
     async def upsert_session(
