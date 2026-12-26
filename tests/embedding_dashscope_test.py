@@ -344,7 +344,15 @@ class DashScopeTextCallTest(IsolatedAsyncioTestCase):
     @patch("dashscope.embeddings.TextEmbedding.call")
     async def test_invalid_text_batches_are_not_cached(self, sdk: Any) -> None:
         """Reject incomplete or ambiguous mappings before writing a cache."""
-        for indices in ([0], [0, 0], [0, 2], [-1, 1], [True, 0], [0, None]):
+        cases: list[list[int | None]] = [
+            [0],
+            [0, 0],
+            [0, 2],
+            [-1, 1],
+            [True, 0],
+            [0, None],
+        ]
+        for indices in cases:
             with (
                 self.subTest(indices=indices),
                 tempfile.TemporaryDirectory() as path,
