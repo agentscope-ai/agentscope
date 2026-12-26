@@ -5,16 +5,20 @@ various protocols."""
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import AsyncGenerator, Callable
+from typing import Annotated, AsyncGenerator, Callable
 
 from fastapi import Request, Response
 from fastapi.responses import StreamingResponse
+from pydantic import Field, TypeAdapter
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
 
 from agentscope.event import AgentEvent
 
 _SSE_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+_EVENT_ADAPTER: TypeAdapter[AgentEvent] = TypeAdapter(
+    Annotated[AgentEvent, Field(discriminator="type")],
+)
 
 
 class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
@@ -229,15 +233,7 @@ class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
         Raises:
             ValueError: If event type is unknown or deserialization fails.
         """
-        from pydantic import Field, TypeAdapter
-        from typing import Annotated
-
-        # Use Pydantic's discriminated union to automatically deserialize
-        # based on the 'type' field
-        adapter = TypeAdapter(
-            Annotated[AgentEvent, Field(discriminator="type")],
-        )
-        return adapter.validate_python(event_dict)
+        return _EVENT_ADAPTER.validate_python(event_dict)
 
     @abstractmethod
     def _convert_to_protocol(self, event: AgentEvent) -> dict:

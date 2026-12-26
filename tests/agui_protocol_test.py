@@ -5,7 +5,7 @@
 import json
 from typing import AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
 from agentscope.app.middleware import AGUIProtocolMiddleware
+from agentscope.app.middleware._protocol import _base as protocol_base
 from agentscope.event import (
     ConfirmResult,
     DataBlockDeltaEvent,
@@ -105,6 +106,42 @@ class AGUIProtocolStreamTest(IsolatedAsyncioTestCase):
         self.assertEqual(data["threadId"], "sess_1")
         self.assertEqual(data["runId"], "reply_1")
         self.assertNotIn("session_id", data)
+
+    async def test_reuse_adapter_across_sse_frames(self) -> None:
+        """Reuse the module validator across streams without rebuilding it."""
+        first = TextBlockDeltaEvent(
+            reply_id="r1",
+            block_id="b1",
+            delta="first",
+        )
+        second = first.model_copy(update={"delta": "second"})
+        unknown = 'data: {"type":"UNKNOWN"}\n\n'
+        with (
+            patch.object(
+                protocol_base,
+                "_EVENT_ADAPTER",
+                wraps=protocol_base._EVENT_ADAPTER,
+            ) as adapter,
+            patch.object(protocol_base, "TypeAdapter") as local_build,
+            patch("pydantic.TypeAdapter") as pydantic_build,
+        ):
+            body = await _collect_stream(
+                self.mw,
+                [f"data: {first.model_dump_json()}\n\n"],
+            )
+            followup = await _collect_stream(
+                AGUIProtocolMiddleware(app=MagicMock()),
+                [unknown, f"data: {second.model_dump_json()}\n\n"],
+            )
+
+        local_build.assert_not_called()
+        pydantic_build.assert_not_called()
+        self.assertEqual(adapter.validate_python.call_count, 3)
+        payload = body.removeprefix("data: ")
+        self.assertEqual(json.loads(payload)["delta"], "first")
+        self.assertTrue(followup.startswith(unknown))
+        payload = followup.removeprefix(unknown).removeprefix("data: ")
+        self.assertEqual(json.loads(payload)["delta"], "second")
 
     async def test_truncated_reply_ends_with_length_error(self) -> None:
         """Expose truncation to AG-UI clients."""
