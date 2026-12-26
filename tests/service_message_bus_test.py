@@ -14,6 +14,7 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+import anyio
 import fakeredis.aioredis
 from message_bus_test_support import MessageBusContract
 from utils import AnyString
@@ -853,6 +854,307 @@ class TestLockPrimitive(IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.55)
                     async with peer.acquire_lock_if_available("retry") as got:
                         self.assertFalse(got)
+
+    async def test_release_under_anyio_cancel_scope_deletes_key(
+        self,
+    ) -> None:
+        """Cancelling via an AnyIO scope must still release the Redis key."""
+        evaluate = self.fr.eval
+        task = asyncio.current_task()
+        assert task is not None
+
+        async def async_eval(script: str, *args: Any) -> Any:
+            await asyncio.sleep(0)
+            return await evaluate(script, *args)
+
+        with patch.object(self.fr, "eval", async_eval):
+            with anyio.CancelScope() as scope:
+                async with self.bus.acquire_lock("scope-release", ttl_secs=60):
+                    scope.cancel()
+                    await anyio.sleep(10)
+
+        self.assertIsNone(await self.fr.get("scope-release"))
+        self.assertEqual(task.cancelling(), 0)
+        self.assertEqual(self.bus._lock_cleanup_tasks, set())
+        async with self.bus.acquire_lock_if_available("scope-release") as got:
+            self.assertTrue(got)
+
+    async def test_repeated_cancel_during_release_completes_cleanup(
+        self,
+    ) -> None:
+        """Repeated cancellation during release must not strand the lock."""
+        entered = asyncio.Event()
+        releasing = asyncio.Event()
+        allow_release = asyncio.Event()
+        evaluate = self.fr.eval
+
+        async def slow_release(script: str, *args: Any) -> Any:
+            if "DEL" in script:
+                releasing.set()
+                await allow_release.wait()
+            return await evaluate(script, *args)
+
+        async def holder() -> None:
+            async with self.bus.acquire_lock("repeat-release", ttl_secs=60):
+                entered.set()
+                await asyncio.sleep(10)
+
+        with patch.object(self.fr, "eval", slow_release):
+            task = asyncio.create_task(holder())
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            await asyncio.wait_for(releasing.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            allow_release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+
+        self.assertIsNone(await self.fr.get("repeat-release"))
+        self.assertEqual(self.bus._lock_cleanup_tasks, set())
+
+    async def test_repeated_cancel_during_release_preserves_new_owner(
+        self,
+    ) -> None:
+        """Shielded release checks its token and leaves replacement owners."""
+        entered = asyncio.Event()
+        releasing = asyncio.Event()
+        allow_release = asyncio.Event()
+        evaluate = self.fr.eval
+
+        async def slow_release(script: str, *args: Any) -> Any:
+            if "DEL" in script:
+                releasing.set()
+                await allow_release.wait()
+            return await evaluate(script, *args)
+
+        async def holder() -> None:
+            async with self.bus.acquire_lock("owner-release", ttl_secs=60):
+                entered.set()
+                await asyncio.sleep(10)
+
+        with patch.object(self.fr, "eval", slow_release):
+            task = asyncio.create_task(holder())
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            await asyncio.wait_for(releasing.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            await self.fr.set("owner-release", "replacement", ex=60)
+            allow_release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+
+        self.assertEqual(await self.fr.get("owner-release"), "replacement")
+
+    async def test_cancel_during_normal_release_releases_and_propagates(
+        self,
+    ) -> None:
+        """A cancel arriving during normal exit releases and is not lost."""
+        releasing = asyncio.Event()
+        allow_release = asyncio.Event()
+        after_lock = False
+        evaluate = self.fr.eval
+
+        async def slow_release(script: str, *args: Any) -> Any:
+            if "DEL" in script:
+                releasing.set()
+                await allow_release.wait()
+            return await evaluate(script, *args)
+
+        async def holder() -> None:
+            nonlocal after_lock
+            async with self.bus.acquire_lock("normal-release", ttl_secs=60):
+                pass
+            after_lock = True
+
+        with patch.object(self.fr, "eval", slow_release):
+            task = asyncio.create_task(holder())
+            await asyncio.wait_for(releasing.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+            allow_release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+
+        self.assertFalse(after_lock)
+        self.assertIsNone(await self.fr.get("normal-release"))
+        self.assertEqual(self.bus._lock_cleanup_tasks, set())
+
+    async def test_stalled_release_after_lease_loss_honors_timeout(
+        self,
+    ) -> None:
+        """A silent Redis connection cannot hang lock exit after lease loss."""
+        unblock = asyncio.Event()
+
+        async def stalled_eval(*_args: Any, **_kwargs: Any) -> None:
+            await unblock.wait()
+
+        self.bus._lock_cleanup_timeout_secs = 0.03
+        with patch.object(self.fr, "eval", stalled_eval):
+            try:
+                async with asyncio.timeout(2):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "Lost Redis lock",
+                    ):
+                        async with self.bus.acquire_lock(
+                            "stalled-exit",
+                            ttl_secs=1,
+                        ):
+                            await asyncio.Event().wait()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertEqual(self.bus._lock_cleanup_tasks, set())
+            finally:
+                unblock.set()
+
+    async def test_stalled_release_under_repeated_cancel_has_deadline(
+        self,
+    ) -> None:
+        """Repeated cancellation cannot extend a stalled release wait."""
+        entered = asyncio.Event()
+        releasing = asyncio.Event()
+        unblock = asyncio.Event()
+
+        async def stalled_release(script: str, *_args: Any) -> None:
+            if "DEL" in script:
+                releasing.set()
+            await unblock.wait()
+
+        async def holder() -> None:
+            async with self.bus.acquire_lock("stalled-cancel", ttl_secs=60):
+                entered.set()
+                await asyncio.sleep(10)
+
+        self.bus._lock_cleanup_timeout_secs = 0.03
+        with patch.object(self.fr, "eval", stalled_release):
+            task = asyncio.create_task(holder())
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                task.cancel()
+                await asyncio.wait_for(releasing.wait(), 1)
+                for _ in range(3):
+                    await asyncio.sleep(0.015)
+                    if not task.done():
+                        task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=0.3)
+                self.assertEqual(done, {task})
+                self.assertTrue(task.cancelled())
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertEqual(self.bus._lock_cleanup_tasks, set())
+            finally:
+                unblock.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_asyncio_timeout_releases_lock_and_raises_timeout(
+        self,
+    ) -> None:
+        """Single asyncio.timeout cancel releases the lock cleanly."""
+        evaluate = self.fr.eval
+
+        async def async_eval(script: str, *args: Any) -> Any:
+            await asyncio.sleep(0)
+            return await evaluate(script, *args)
+
+        with patch.object(self.fr, "eval", async_eval):
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.02):
+                    async with self.bus.acquire_lock(
+                        "timeout-release",
+                        ttl_secs=60,
+                    ):
+                        await asyncio.sleep(10)
+
+        self.assertIsNone(await self.fr.get("timeout-release"))
+        self.assertEqual(self.bus._lock_cleanup_tasks, set())
+
+    async def test_acquisition_cancel_under_anyio_scope_releases_key(
+        self,
+    ) -> None:
+        """Cancelling acquisition via an AnyIO scope resolves the SET."""
+        committed = asyncio.Event()
+        release_response = asyncio.Event()
+        original_set = self.fr.set
+        original_eval = self.fr.eval
+
+        async def delayed_set(*args: Any, **kwargs: Any) -> object:
+            result = await original_set(*args, **kwargs)
+            committed.set()
+            await release_response.wait()
+            return result
+
+        async def async_eval(script: str, *args: Any) -> Any:
+            await asyncio.sleep(0)
+            return await original_eval(script, *args)
+
+        with patch.object(self.fr, "set", delayed_set), patch.object(
+            self.fr,
+            "eval",
+            async_eval,
+        ):
+            with anyio.CancelScope() as scope:
+
+                async def cancel_after_commit() -> None:
+                    await committed.wait()
+                    scope.cancel()
+                    await asyncio.sleep(0.01)
+                    release_response.set()
+
+                canceller = asyncio.create_task(cancel_after_commit())
+                try:
+                    async with self.bus.acquire_lock(
+                        "scope-acquire",
+                        ttl_secs=60,
+                    ):
+                        self.fail("Cancelled acquisition entered the body.")
+                finally:
+                    await canceller
+
+        self.assertIsNone(await self.fr.get("scope-acquire"))
+        self.assertEqual(self.bus._lock_cleanup_tasks, set())
+
+    async def test_stalled_heartbeat_timeout_does_not_start_late_release(
+        self,
+    ) -> None:
+        """Timing out while heartbeat unwinds must not start a late DEL."""
+        hb_entered = asyncio.Event()
+        unblock_hb = asyncio.Event()
+        hb_done = asyncio.Event()
+        del_called = False
+        evaluate = self.fr.eval
+
+        async def sticky_eval(script: str, *args: Any) -> Any:
+            nonlocal del_called
+            if "EXPIRE" in script:
+                hb_entered.set()
+                try:
+                    await unblock_hb.wait()
+                except asyncio.CancelledError:
+                    try:
+                        await unblock_hb.wait()
+                    finally:
+                        hb_done.set()
+                    raise
+            if "DEL" in script:
+                del_called = True
+            return await evaluate(script, *args)
+
+        self.bus._lock_cleanup_timeout_secs = 0.03
+        with patch.object(self.fr, "eval", sticky_eval):
+            try:
+                async with self.bus.acquire_lock("sticky-hb", ttl_secs=1):
+                    await asyncio.wait_for(hb_entered.wait(), 1)
+                await asyncio.wait_for(hb_done.wait(), 1)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            finally:
+                unblock_hb.set()
+
+        self.assertFalse(del_called)
+        self.assertEqual(self.bus._lock_cleanup_tasks, set())
 
 
 class TestSessionRunAutoTrimsLog(IsolatedAsyncioTestCase):
