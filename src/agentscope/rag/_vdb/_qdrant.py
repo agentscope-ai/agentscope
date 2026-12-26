@@ -13,7 +13,6 @@ constructor arguments:
 - ``path="/path/to/db"`` — in-process, persisted to local disk
 - ``url="http://localhost:6333"`` — remote Qdrant server / cloud
 """
-import math
 import uuid
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -22,6 +21,7 @@ from ._vector_store import (
     VectorRecord,
     VectorSearchResult,
     VectorStoreBase,
+    _reject_non_finite_metadata_values,
 )
 from .._document import Chunk
 
@@ -361,6 +361,7 @@ class QdrantStore(VectorStoreBase):
             `list[VectorSearchResult]`:
                 Results ordered by descending similarity score.
         """
+        query_filter = self._build_metadata_filter(metadata_filter)
         client = self.get_client()
         from qdrant_client import models
 
@@ -380,7 +381,7 @@ class QdrantStore(VectorStoreBase):
             query=query_vector,
             limit=top_k,
             with_payload=True,
-            query_filter=self._build_metadata_filter(metadata_filter),
+            query_filter=query_filter,
         )
         # ``Euclid`` / ``Manhattan`` are distances, so negate them to
         # keep ``score`` higher-is-better like ``Cosine`` / ``Dot``.
@@ -562,6 +563,7 @@ class QdrantStore(VectorStoreBase):
         """
         if not metadata_filter:
             return None
+        _reject_non_finite_metadata_values(metadata_filter)
 
         from qdrant_client import models
 
@@ -576,10 +578,6 @@ class QdrantStore(VectorStoreBase):
                 )
                 continue
             if isinstance(value, float):
-                if not math.isfinite(value):
-                    raise ValueError(
-                        "Metadata filter float values must be finite.",
-                    )
                 # MatchValue supports only strings, integers, and booleans.
                 condition = models.FieldCondition(
                     key=field,

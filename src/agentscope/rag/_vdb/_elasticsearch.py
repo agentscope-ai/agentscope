@@ -13,6 +13,7 @@ from ._vector_store import (
     VectorRecord,
     VectorSearchResult,
     VectorStoreBase,
+    _reject_non_finite_metadata_values,
     _reject_none_metadata_values,
 )
 
@@ -294,6 +295,7 @@ class ElasticsearchStore(VectorStoreBase):
         metadata_filter: dict[str, Any] | None = None,
     ) -> list[DocumentSummary]:
         """Aggregate documents with paginated composite buckets."""
+        query = self._filter_query(metadata_filter)
         summaries: list[DocumentSummary] = []
         after: dict[str, Any] | None = None
 
@@ -314,7 +316,7 @@ class ElasticsearchStore(VectorStoreBase):
             response = await self.get_client().search(
                 index=collection,
                 size=0,
-                query=self._filter_query(metadata_filter),
+                query=query,
                 aggs={
                     "documents": {
                         "composite": composite,
@@ -480,6 +482,7 @@ class ElasticsearchStore(VectorStoreBase):
         ``null``, so it cannot tell an explicit null from a missing key.
         """
         _reject_none_metadata_values("ElasticsearchStore", metadata_filter)
+        _reject_non_finite_metadata_values(metadata_filter)
         return [
             {"term": {f"metadata.{key}": value}}
             for key, value in (metadata_filter or {}).items()
