@@ -81,6 +81,28 @@ class AskUserTest(IsolatedAsyncioTestCase):
                 },
             )
 
+    def test_only_the_whole_other_label_is_reserved(self) -> None:
+        """Ignore case and outer whitespace only for the reserved label."""
+        labels = ["Others", "Other options", "其他"]
+        options = [{"label": label, "description": "d"} for label in labels]
+        question = {
+            "question": "Which?",
+            "header": "Pick",
+            "options": options,
+        }
+        params = AskUserParams.model_validate({"questions": [question]})
+        self.assertEqual(
+            [option.label for option in params.questions[0].options],
+            labels,
+        )
+        for label in ("other", "OTHER", " Other ", "\toThEr\n"):
+            with self.subTest(label=label):
+                options[0]["label"] = label
+                with self.assertRaisesRegex(ValidationError, "reserved"):
+                    AskUserParams.model_validate(
+                        {"questions": [{**question, "multi_select": True}]},
+                    )
+
     async def test_runtime_rejects_invalid_questions_before_execution(
         self,
     ) -> None:
@@ -108,6 +130,20 @@ class AskUserTest(IsolatedAsyncioTestCase):
                     ],
                 },
                 "option labels must be unique within a question",
+            ),
+            (
+                {
+                    "questions": [
+                        {
+                            **question,
+                            "options": [
+                                {"label": "A", "description": "First"},
+                                {"label": "Other", "description": "Custom"},
+                            ],
+                        },
+                    ],
+                },
+                "'Other' is reserved for free-text input",
             ),
             (
                 {"questions": [question, {**question, "header": "Again"}]},
