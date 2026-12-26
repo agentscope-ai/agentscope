@@ -287,19 +287,6 @@ class BubblewrapWorkspace(SandboxedWorkspaceBase):
         if created or make_private:
             os.chmod(path, 0o700)
 
-    async def initialize(self) -> None:
-        """Initialize and clean up partial resources on failure."""
-        try:
-            await super().initialize()
-        except BaseException:
-            try:
-                await asyncio.shield(self.close())
-            except BaseException:
-                logger.exception(
-                    "Bubblewrap cleanup after init failure failed",
-                )
-            raise
-
     async def _teardown_backend(self) -> None:
         """Terminate the gateway process and clean ephemeral directories."""
         try:
