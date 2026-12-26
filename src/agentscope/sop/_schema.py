@@ -23,6 +23,7 @@ from ..event import (
 )
 from ..message import Msg, TextBlock, UserMsg
 from ..pipeline import PipelineProtocol
+from ..state import AgentState
 from ..types import ReplyFinishedReason
 
 
@@ -245,6 +246,14 @@ class SOPStep(SOPStepBase):
             parked = (
                 self.executor if state.submission is None else self.verifier
             )
+            # An Agent ignores a delayed stop for an earlier reply. Keep
+            # the current attempt and its submission intact in that case.
+            parked_state = getattr(parked, "state", None)
+            if (
+                isinstance(parked_state, AgentState)
+                and inputs.reply_id != parked_state.reply_id
+            ):
+                return
             async for event in parked.reply_stream(inputs=inputs):
                 yield event
             state.submission = None
