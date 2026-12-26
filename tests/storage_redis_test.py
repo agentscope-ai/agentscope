@@ -1565,6 +1565,26 @@ class TestMCP(IsolatedAsyncioTestCase):
                 make_mcp_record(self.user_id),
             )
 
+    async def test_concurrent_duplicate_name_only_one_wins(self) -> None:
+        """Two concurrent creations with one name store only one record."""
+        results = await asyncio.gather(
+            self.storage.upsert_mcp(
+                self.user_id,
+                make_mcp_record(self.user_id),
+            ),
+            self.storage.upsert_mcp(
+                self.user_id,
+                make_mcp_record(self.user_id),
+            ),
+            return_exceptions=True,
+        )
+        errors = [r for r in results if isinstance(r, ValueError)]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(len(await self.storage.list_mcps(self.user_id)), 1)
+        self.assertIsNotNone(
+            await self.storage.get_mcp_by_name(self.user_id, "deepwiki"),
+        )
+
     async def test_same_name_across_users_allowed(self) -> None:
         """Uniqueness is per user, not global."""
         await self.storage.upsert_mcp(
@@ -1688,6 +1708,26 @@ class TestSkill(IsolatedAsyncioTestCase):
                 self.user_id,
                 make_skill_record(self.user_id),
             )
+
+    async def test_concurrent_duplicate_name_only_one_wins(self) -> None:
+        """Two concurrent creations with one name store only one record."""
+        results = await asyncio.gather(
+            self.storage.upsert_skill(
+                self.user_id,
+                make_skill_record(self.user_id),
+            ),
+            self.storage.upsert_skill(
+                self.user_id,
+                make_skill_record(self.user_id),
+            ),
+            return_exceptions=True,
+        )
+        errors = [r for r in results if isinstance(r, ValueError)]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(len(await self.storage.list_skills(self.user_id)), 1)
+        self.assertIsNotNone(
+            await self.storage.get_skill_by_name(self.user_id, "gifgrep"),
+        )
 
     async def test_same_name_across_users_allowed(self) -> None:
         """Uniqueness is per user, not global."""
