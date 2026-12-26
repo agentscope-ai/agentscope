@@ -4,6 +4,7 @@
 from ._base import MiddlewareBase
 from ._rag import RAGMiddleware
 from ._budget import ReplyBudgetControlMiddleware
+from ._tool_repetition import ToolRepetitionHintMiddleware
 from ._longterm_memory import (
     AgenticMemoryMiddleware,
     Mem0Middleware,
@@ -29,6 +30,7 @@ __all__ = [
     "RAGMiddleware",
     "TracingMiddleware",
     "ReplyBudgetControlMiddleware",
+    "ToolRepetitionHintMiddleware",
     "TTSMiddleware",
     "ChatModelCandidate",
     "ModelRouterMiddleware",
