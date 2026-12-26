@@ -130,6 +130,16 @@ class OpenAITTSModel(TTSModelBase):
             base_url=self.credential.base_url,
         )
 
+    async def close(self) -> None:
+        """Close the HTTP client this model owns.
+
+        The client is created in the constructor and keeps a connection
+        pool, so a model that goes out of use without this call leaks its
+        sockets and background tasks. Idempotent: the SDK ignores a second
+        close.
+        """
+        await self.client.close()
+
     async def synthesize(
         self,
         text: str | None = None,

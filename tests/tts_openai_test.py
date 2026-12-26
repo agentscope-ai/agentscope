@@ -177,6 +177,18 @@ class TestOpenAITTSModel(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_context_exit_closes_the_owned_client(self) -> None:
+        """Leaving the context manager closes the eagerly built client."""
+        model = self._make_model(stream=False)
+        mock_client = _make_mock_client(b"", [])
+        mock_client.close = AsyncMock()
+        model.client = mock_client
+
+        async with model:
+            pass
+
+        mock_client.close.assert_awaited_once()
+
     async def test_empty_string_short_circuits(self) -> None:
         """``synthesize("")`` returns an empty response without touching
         the API."""
