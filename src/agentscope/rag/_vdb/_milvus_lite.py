@@ -9,7 +9,11 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
+from collections import Counter
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from ._vector_store import (
     DocumentSummary,
@@ -22,6 +26,11 @@ from .._document import Chunk
 
 if TYPE_CHECKING:
     from pymilvus import MilvusClient
+
+# Milvus Lite runs one server per absolute path. Serialize client creation
+# with the last release to avoid connecting to a server during shutdown.
+_LITE_LOCK = threading.Lock()
+_LITE_USERS: Counter[str] = Counter()
 
 
 class MilvusLiteStore(VectorStoreBase):
@@ -80,20 +89,38 @@ class MilvusLiteStore(VectorStoreBase):
         self._client_kwargs = client_kwargs or {}
         self._batch_size = batch_size
         self._client: "MilvusClient | None" = None
-        self._is_lite_uri = self._is_local_db_uri(uri)
+        self._lite_path: str | None = None
 
     def get_client(self) -> "MilvusClient":
         """Lazily create and cache the Milvus client."""
         if self._client is None:
             try:
-                from pymilvus import MilvusClient
+                import pymilvus
             except ModuleNotFoundError as error:
                 raise ImportError(
                     "MilvusLiteStore requires pymilvus. "
                     'Install it with: pip install "agentscope[vdb-milvus]"',
                 ) from error
 
-            self._client = MilvusClient(uri=self._uri, **self._client_kwargs)
+            local = self._is_local_db_uri(self._uri)
+            with _LITE_LOCK if local else nullcontext():
+                if self._client is None:
+                    uri = os.path.abspath(self._uri) if local else self._uri
+                    kwargs = self._client_kwargs
+                    # Some PyMilvus 2.x clients share a URI-named connection
+                    # that either client's close() would disconnect.
+                    if (
+                        local
+                        and _LITE_USERS[uri]
+                        and pymilvus.__version__.startswith("2.")
+                        and pymilvus.connections.has_connection(uri)
+                    ):
+                        kwargs = {"alias": uuid4().hex, **kwargs}
+                    client = pymilvus.MilvusClient(uri=uri, **kwargs)
+                    if local:
+                        _LITE_USERS[uri] += 1
+                        self._lite_path = uri
+                    self._client = client
         return self._client
 
     async def __aexit__(
@@ -106,13 +133,23 @@ class MilvusLiteStore(VectorStoreBase):
         if self._client is None:
             return
 
-        client = self._client
-        self._client = None
-        close = getattr(client, "close", None)
-        if close is not None:
-            await asyncio.to_thread(close)
-        if self._is_lite_uri:
-            await asyncio.to_thread(self._release_lite_server)
+        client, path = self._client, self._lite_path
+        self._client = self._lite_path = None
+
+        def _close() -> None:
+            try:
+                close = getattr(client, "close", None)
+                if close is not None:
+                    close()
+            finally:
+                if path is not None:
+                    self._release_lite_server(path)
+
+        # Submit before yielding. Cancelling a queued close would leave
+        # this detached client counted against every subsequent reopen.
+        await asyncio.shield(
+            asyncio.get_running_loop().run_in_executor(None, _close),
+        )
 
     # ------------------------------------------------------------------
     # Collection management
@@ -633,10 +670,16 @@ class MilvusLiteStore(VectorStoreBase):
             os.path.splitext(uri)[1] == ".db"
         )
 
-    def _release_lite_server(self) -> None:
-        """Release the embedded Milvus Lite server for local ``.db`` URIs."""
-        try:
-            from milvus_lite import server_manager_instance
-        except ImportError:
-            return
-        server_manager_instance.release_server(self._uri)
+    @staticmethod
+    def _release_lite_server(path: str) -> None:
+        """Stop a local server only after its last store has closed."""
+        with _LITE_LOCK:
+            _LITE_USERS[path] -= 1
+            if _LITE_USERS[path]:
+                return
+            del _LITE_USERS[path]
+            try:
+                from milvus_lite import server_manager_instance
+            except ImportError:
+                return
+            server_manager_instance.release_server(path)

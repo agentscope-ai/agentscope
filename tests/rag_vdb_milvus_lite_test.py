@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """Unit tests for the MilvusLiteStore class."""
+import asyncio
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from importlib.util import find_spec
 from pathlib import Path
@@ -401,6 +404,70 @@ class MilvusLiteStoreTest(IsolatedAsyncioTestCase):
             metadata_filter={"kb_scope": "kb-b"},
         )
         self.assertEqual([s.document_id for s in summaries], ["doc-2"])
+
+    async def test_search_survives_another_store_closing(self) -> None:
+        """Closing an importer must leave a reader of the same file usable."""
+        from milvus_lite import server_manager_instance
+
+        # A store on a different file must not delay the final release.
+        await self.store.has_collection("policies")
+        path = self._tmpdir / "shared.db"
+        record = _make_record("Refund policy", [1.0, 0.0, 0.0], "refunds")
+        with patch.object(
+            server_manager_instance,
+            "release_server",
+            wraps=server_manager_instance.release_server,
+        ) as release:
+            async with MilvusLiteStore(str(path)) as reader:
+                await reader.create_collection("policies", dimensions=3)
+                # Both spellings resolve to the same embedded server.
+                async with MilvusLiteStore(
+                    f"{self._tmpdir}/./shared.db",
+                ) as importer:
+                    await importer.insert("policies", [record])
+
+                # Avoid waiting for SDK connection retries on a dead server.
+                release.assert_not_called()
+                [hit] = await reader.search("policies", record.vector)
+                self.assertEqual(hit.document_id, record.document_id)
+
+            release.assert_called_once_with(str(path))
+
+    async def test_cancelled_queued_close_allows_reopen(self) -> None:
+        """A close cancelled before its worker starts still releases once."""
+        from milvus_lite import server_manager_instance
+
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        self.store.get_client()
+        path = str(self._tmpdir / "test.db")
+
+        # Keep the only worker busy until a new reader has joined.
+        gate = threading.Event()
+        busy = loop.run_in_executor(None, gate.wait, 10)
+        try:
+            closing = asyncio.create_task(
+                self.store.__aexit__(None, None, None),
+            )
+            await asyncio.sleep(0)
+            closing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+
+            with patch.object(
+                server_manager_instance,
+                "release_server",
+                wraps=server_manager_instance.release_server,
+            ) as release:
+                async with MilvusLiteStore(path) as reader:
+                    reader.get_client()
+                    gate.set()
+                    self.assertFalse(await reader.has_collection("missing"))
+                    release.assert_not_called()
+                release.assert_called_once_with(path)
+        finally:
+            gate.set()
+            await busy
 
     async def test_persists_records_after_reopen(self) -> None:
         """KnowledgeBase reads load existing collections after reopening."""
