@@ -134,9 +134,10 @@ class WorkspaceManagerBase(ABC):
         * ``PER_AGENT`` → the id an earlier session of this
           ``(user, agent)`` already bound, else a fresh one. A team
           worker's binding is its leader's workspace, which the team
-          flow assigns on purpose. Without a storage backend the
-          binding cannot be read, so a deterministic BLAKE2b of
-          ``user::agent`` stands in for it.
+          flow assigns on purpose. SOP workspaces belong to their runs
+          and are closed when the runs are deleted, so they are skipped.
+          Without a storage backend the binding cannot be read, so a
+          deterministic BLAKE2b of ``user::agent`` stands in for it.
           A minted id is held until a session record carries it, since
           that write lands after this returns. Both the serialisation
           and the reservation are process-local: two app workers
@@ -176,13 +177,18 @@ class WorkspaceManagerBase(ABC):
                 digest_size=8,
             ).hexdigest()
         async with self._bind_locks[(user_id, agent_id)]:
-            for record in await self._storage.list_sessions(
-                user_id,
-                agent_id,
-            ):
-                if record.config.workspace_id:
+            sessions = await self._storage.list_sessions(user_id, agent_id)
+            # An earlier chat may already have inherited a run's binding.
+            run_workspaces = {
+                record.config.workspace_id
+                for record in sessions
+                if record.origin.type == "sop"
+            }
+            for record in sessions:
+                workspace_id = record.config.workspace_id
+                if workspace_id and workspace_id not in run_workspaces:
                     self._reserved.pop((user_id, agent_id), None)
-                    return record.config.workspace_id
+                    return workspace_id
             reserved = self._reserved.get((user_id, agent_id))
             if reserved:
                 return reserved
