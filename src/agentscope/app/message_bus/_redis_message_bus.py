@@ -1208,6 +1208,12 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                         ttl_secs,
                     )
                 except Exception:
+                    if retry == self._LOCK_RETRY_DELAY_SECS:
+                        logger.warning(
+                            "Lock heartbeat renewal failed for %s; retrying.",
+                            key,
+                            exc_info=True,
+                        )
                     # The holder's last confirmed deadline bounds retries,
                     # including a renewal whose reply never arrives.
                     wake_at = loop.time() + retry
