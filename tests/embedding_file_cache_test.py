@@ -74,6 +74,35 @@ def _vectors(count: int) -> list:
 class FileEmbeddingCacheEvictionTest(IsolatedAsyncioTestCase):
     """The size limit must never cost more entries than it stores."""
 
+    async def test_eviction_before_open_is_a_cache_miss(self) -> None:
+        """Another worker can evict the entry just before it is opened."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            await cache.store(_vectors(1), "entry")
+            path = next(Path(cache_dir).glob("*.npy"))
+            real_open = open
+
+            def evict_then_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+                if file in (path, str(path)):
+                    path.unlink()
+                return real_open(file, *args, **kwargs)
+
+            with patch("builtins.open", side_effect=evict_then_open):
+                self.assertIsNone(await cache.retrieve("entry"))
+
+    async def test_retrieve_propagates_read_errors(self) -> None:
+        """Permission errors and invalid data are not cache misses."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            await cache.store(_vectors(1), "entry")
+            with patch("builtins.open", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    await cache.retrieve("entry")
+
+            next(Path(cache_dir).glob("*.npy")).write_bytes(b"invalid")
+            with self.assertRaises(ValueError):
+                await cache.retrieve("entry")
+
     async def test_unlimited_writes_skip_directory_scan(self) -> None:
         """Storing or replacing a vector needs no scan without limits."""
         with tempfile.TemporaryDirectory() as directory:
