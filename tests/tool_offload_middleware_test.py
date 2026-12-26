@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from utils import AnyString, MockModel
 
-from agentscope.agent import Agent
+from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.app.message_bus import (
     InMemoryMessageBus,
     MessageBus,
@@ -27,17 +27,20 @@ from agentscope.app._manager._background_task_manager import (
 )
 from agentscope.event import ReplyEndEvent
 from agentscope.message import (
+    AssistantMsg,
     TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
     ToolResultState,
     UserMsg,
 )
-from agentscope.model import ChatResponse
+from agentscope.model import ChatResponse, StructuredResponse
 from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
     PermissionBehavior,
 )
+from agentscope.state import AgentState
 from agentscope.tool import ToolBase, ToolChunk, Toolkit, ToolResponse
 
 
@@ -1036,3 +1039,186 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             task.result()
         self.assertListEqual(records, ["cancelled"])
+
+    async def test_compress_context_not_offloaded_and_keeps_later_tools(
+        self,
+    ) -> None:
+        """CompressContext mutates agent.state and must run synchronously so
+        ToolOffloadMiddleware cannot apply a stale pre-split snapshot late."""
+
+        class SlowSummaryModel(MockModel):
+            """MockModel whose summary generation exceeds offload timeout."""
+
+            async def _call_api_with_structured_output(
+                self,
+                model_name: str,
+                messages: list,
+                structured_model: Any,
+                **kwargs: Any,
+            ) -> StructuredResponse:
+                """Delay summary generation past the offload deadline."""
+                del model_name, messages, structured_model, kwargs
+                await asyncio.sleep(0.15)
+                return StructuredResponse(
+                    content={
+                        "task_overview": "earlier work",
+                        "current_state": "s",
+                        "important_discoveries": "d",
+                        "next_steps": "n",
+                        "context_to_preserve": "c",
+                    },
+                )
+
+        model = SlowSummaryModel(context_size=100_000, stream=False)
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        TextBlock(
+                            text="Done with the first task. " + "z" * 1200,
+                        ),
+                        ToolCallBlock(
+                            id="call_compress",
+                            name="CompressContext",
+                            input="{}",
+                        ),
+                    ],
+                    is_last=True,
+                ),
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="call_fast",
+                            name="fast_tool",
+                            input=json.dumps({"value": "step 2"}),
+                        ),
+                    ],
+                    is_last=True,
+                ),
+                ChatResponse(
+                    content=[TextBlock(text="step 3: done")],
+                    is_last=True,
+                ),
+            ],
+        )
+        middleware = ToolOffloadMiddleware(
+            bg_manager=self.bg_manager,
+            message_bus=InMemoryMessageBus(),
+            user_id="u",
+            agent_id="a",
+            timeout_secs=0.05,
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a helper.",
+            model=model,
+            context_config=ContextConfig(
+                compression_tool_enabled=True,
+                reserve_ratio=0.05,
+            ),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+            state=AgentState(
+                session_id="s1",
+                context=[
+                    UserMsg("user", "old request " + "x" * 6000, id="m1"),
+                    AssistantMsg(
+                        "Friday",
+                        "old answer " + "y" * 6000,
+                        id="m2",
+                    ),
+                ],
+            ),
+            toolkit=Toolkit(tools=[FastTool()]),
+            middlewares=[middleware],
+        )
+        tokens = await model.count_tokens(**await agent._prepare_model_input())
+        model.context_size = int(tokens / 0.66)
+
+        await agent.reply(UserMsg("user", "please continue", id="m3"))
+        if self.bg_manager.tasks:
+            await asyncio.gather(
+                *(
+                    task.asyncio_task
+                    for task in list(self.bg_manager.tasks.values())
+                ),
+                return_exceptions=True,
+            )
+
+        self.assertEqual(len(self.bg_manager.tasks), 0)
+        self.assertEqual(len(self.bg_manager._completion_tasks), 0)
+        self.assertIn("earlier work", agent.state.summary)
+
+        calls = [
+            block.id
+            for msg in agent.state.context
+            for block in msg.content
+            if isinstance(block, ToolCallBlock)
+        ]
+        results = {
+            block.id: block
+            for msg in agent.state.context
+            for block in msg.content
+            if isinstance(block, ToolResultBlock)
+        }
+        dangling = [call_id for call_id in calls if call_id not in results]
+        self.assertEqual(dangling, [])
+        self.assertIn("call_compress", results)
+        self.assertIn("call_fast", calls)
+        self.assertIn("call_fast", results)
+        compress_output = results["call_compress"].output
+        self.assertIn("Context compressed successfully.", str(compress_output))
+        self.assertIn("FastTool: step 2", str(results["call_fast"].output))
+        self.assertTrue(agent._compression_tool.is_state_injected)
+        self.assertEqual(
+            agent._compression_tool.input_schema,
+            {"type": "object", "properties": {}},
+        )
+
+    async def test_compress_context_accepts_injected_and_direct_calls(
+        self,
+    ) -> None:
+        """CompressContext works both via toolkit state injection and direct
+        zero-argument invocation without exposing _agent_state in schema."""
+        toolkit = Toolkit()
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a helper.",
+            model=MockModel(context_size=100_000, stream=False),
+            context_config=ContextConfig(compression_tool_enabled=True),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+            state=AgentState(
+                session_id="s2",
+                context=[UserMsg("user", "short", id="m1")],
+            ),
+            toolkit=toolkit,
+        )
+        await agent._prepare_model_input()
+
+        tool = await toolkit.get_tool("CompressContext")
+        self.assertIsNotNone(tool)
+        assert tool is not None
+        self.assertTrue(tool.is_state_injected)
+        self.assertEqual(
+            tool.input_schema,
+            {"type": "object", "properties": {}},
+        )
+
+        direct = await agent._compress_context_tool()
+        self.assertEqual(direct.state, ToolResultState.SUCCESS)
+
+        via_toolkit = [
+            chunk
+            async for chunk in toolkit.call_tool(
+                ToolCallBlock(
+                    id="call_direct_tk",
+                    name="CompressContext",
+                    input="{}",
+                ),
+                agent.state,
+            )
+        ]
+        self.assertEqual(via_toolkit[-1].state, ToolResultState.SUCCESS)
+        self.assertIn(
+            "not long enough to compress",
+            str(via_toolkit[-1].content),
+        )
