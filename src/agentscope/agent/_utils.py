@@ -4,13 +4,19 @@ import asyncio
 from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, AsyncGenerator, Callable, Literal
+from typing import Any, AsyncGenerator, Callable, Literal, Sequence
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel
 
 from ..tool import ToolChoice
-from ..message import ToolCallBlock, HintBlock, Msg
+from ..message import (
+    HintBlock,
+    Msg,
+    ThinkingBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+)
 from ..event import AgentEvent
 from ..exception import (
     ContentBlockedError,
@@ -222,3 +228,92 @@ async def _stream_through_middleware(
         async with aclosing(hook(next_handler)) as own:
             async for item in own:
                 yield item
+
+
+def _get_split_thinking_start(
+    content: Sequence[Any],
+    block_index: int,
+) -> int | None:
+    """Return the first thinking block index separated from its response
+    when splitting after ``block_index``, or ``None`` if intact."""
+    if block_index < 0 or block_index + 1 >= len(content):
+        return None
+    non_response = (ToolResultBlock, HintBlock, ThinkingBlock)
+    if not isinstance(content[block_index], ThinkingBlock) and isinstance(
+        content[block_index + 1],
+        non_response,
+    ):
+        return None
+    index = block_index
+    while index >= 0 and not isinstance(content[index], non_response):
+        index -= 1
+    if index < 0 or not isinstance(content[index], ThinkingBlock):
+        return None
+    while index > 0 and isinstance(content[index - 1], ThinkingBlock):
+        index -= 1
+    return index
+
+
+def _adjust_compression_split_index(
+    content: Sequence[Any],
+    block_index: int,
+    unfinished_block_indexes: Sequence[int],
+) -> int:
+    """Adjust ``block_index`` so tool call/result pairs and thinking blocks
+    stay with the response blocks they lead. Once moved backward to preserve
+    an unfinished tool call, never moves forward again."""
+    non_response = (ToolResultBlock, HintBlock, ThinkingBlock)
+    min_unfinished = (
+        min(unfinished_block_indexes) if unfinished_block_indexes else None
+    )
+    reserve_only = False
+    while True:
+        remain_result_ids: dict[str, int] = {}
+        for i in range(len(content) - 1, block_index, -1):
+            block = content[i]
+            if isinstance(block, ToolResultBlock):
+                remain_result_ids[block.id] = i
+            elif isinstance(block, ToolCallBlock):
+                remain_result_ids.pop(block.id, None)
+
+        if remain_result_ids:
+            new_index = max(remain_result_ids.values())
+            if reserve_only or (
+                min_unfinished is not None and new_index >= min_unfinished
+            ):
+                # Ignore orphan results whose calls are not compressed.
+                reserve_only = True
+                call_indexes = [
+                    idx
+                    for idx, blk in enumerate(content[: block_index + 1])
+                    if isinstance(blk, ToolCallBlock)
+                    and blk.id in remain_result_ids
+                ]
+                if call_indexes:
+                    block_index = min(call_indexes) - 1
+                    continue
+            else:
+                block_index = new_index
+                continue
+
+        thinking_start = _get_split_thinking_start(content, block_index)
+        if thinking_start is None:
+            return block_index
+
+        end = block_index + 1
+        while end < len(content) and isinstance(content[end], ThinkingBlock):
+            end += 1
+        while end < len(content) and not isinstance(
+            content[end],
+            non_response,
+        ):
+            end += 1
+        new_index = max(end - 1, block_index + 1)
+
+        if reserve_only or (
+            min_unfinished is not None and new_index >= min_unfinished
+        ):
+            reserve_only = True
+            block_index = thinking_start - 1
+        else:
+            block_index = new_index

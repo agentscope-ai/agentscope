@@ -30,11 +30,16 @@ from agentscope.exception import (
     ModelGenerationError,
     StructuredOutputError,
 )
+from agentscope.formatter import (
+    AnthropicChatFormatter,
+    OpenAIResponseFormatter,
+)
 from agentscope.state import AgentState
 from agentscope.message import (
     UserMsg,
     AssistantMsg,
     TextBlock,
+    ThinkingBlock,
     ToolCallBlock,
     ToolResultBlock,
     ToolResultState,
@@ -305,6 +310,52 @@ def _has_instruction_hint(
             if hint_block.id == instructions.id:
                 return hint_block.hint == instructions.hint
     return False
+
+
+def _thinking(block_id: str, size: int = 8, **kwargs: Any) -> ThinkingBlock:
+    """Build a thinking block for split tests."""
+    return ThinkingBlock(thinking="1" * size, id=block_id, **kwargs)
+
+
+def _tool_result(call_id: str) -> ToolResultBlock:
+    """Build a finished tool result block for split tests."""
+    return ToolResultBlock(
+        id=call_id,
+        name="Read",
+        output=[TextBlock(text="b" * 8)],
+        state=ToolResultState.SUCCESS,
+    )
+
+
+def _tool_pair(call_id: str) -> list[ToolCallBlock | ToolResultBlock]:
+    """Build a tool call and its finished result."""
+    return [
+        ToolCallBlock(id=call_id, name="Read", input="a" * 8),
+        _tool_result(call_id),
+    ]
+
+
+def _make_split_agent(blocks: list[Any], *, old: bool = True) -> Agent:
+    """Build an agent for boundary-split tests with an empty prompt."""
+    ctx: list[Msg] = [UserMsg("User", "old", id="old")] if old else []
+    ctx.append(AssistantMsg("Friday", blocks, id="reply-1"))
+    agent = Agent(
+        name="Friday",
+        system_prompt="",
+        model=MockModel(context_size=1_000),
+        state=AgentState(session_id="think-split", context=ctx),
+        toolkit=Toolkit(),
+    )
+    agent.state.reply_id = "reply-1"
+    return agent
+
+
+def _block_tags(msg: Msg) -> list[str]:
+    """Return concise block labels preserving call/result distinction."""
+    return [
+        f"res:{b.id}" if isinstance(b, ToolResultBlock) else b.id
+        for b in msg.content
+    ]
 
 
 class ContextCompressionTest(IsolatedAsyncioTestCase):
@@ -2061,6 +2112,144 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 ("ToolResultBlock", "a"),
             ],
         )
+
+    async def test_split_keeps_thinking_paired_at_boundary(self) -> None:
+        """Token split boundaries keep thinking blocks with their responses."""
+        agent = _make_split_agent(
+            [
+                _thinking("th1", signature="sig-1"),
+                *_tool_pair("tc1"),
+                _thinking("th2", signature="sig-2"),
+                *_tool_pair("tc2"),
+                _thinking("th3", signature="sig-3"),
+                TextBlock(text="e" * 8, id="final"),
+            ],
+        )
+        comp, res = await agent._split_context_for_compression(8, [])
+        self.assertEqual([msg.id for msg in comp], ["old", "reply-1"])
+        self.assertEqual(
+            _block_tags(comp[-1]),
+            ["th1", "tc1", "res:tc1", "th2", "tc2", "res:tc2"],
+        )
+        self.assertEqual(_block_tags(res[0]), ["th3", "final"])
+        self.assertLessEqual(await agent.model.count_tokens(res, []), 8)
+
+        # Consecutive visible and redacted thinking blocks move together.
+        redacted = _make_split_agent(
+            [
+                _thinking("th1", signature="sig-1"),
+                _thinking("rd1", 0, redacted_thinking_data="enc1"),
+                *_tool_pair("tc1"),
+                _thinking("th2", 12, signature="sig-2"),
+                _thinking("rd2", 0, redacted_thinking_data="enc2"),
+                *_tool_pair("tc2"),
+                TextBlock(text="e" * 8, id="final"),
+            ],
+        )
+        r_comp, r_res = await redacted._split_context_for_compression(6, [])
+        self.assertEqual(
+            _block_tags(r_comp[-1]),
+            ["th1", "rd1", "tc1", "res:tc1", "th2", "rd2", "tc2", "res:tc2"],
+        )
+        self.assertEqual(_block_tags(r_res[0]), ["final"])
+        self.assertLessEqual(await redacted.model.count_tokens(r_res, []), 6)
+
+    async def test_split_acting_keeps_thinking_with_unfinished_calls(
+        self,
+    ) -> None:
+        """Acting splits keep leading thinking blocks with unfinished calls."""
+        acting = _make_split_agent(
+            [
+                _thinking("th1", signature="sig-1", reasoning_item_id="rs-1"),
+                _thinking("rd1", 0, redacted_thinking_data="enc1"),
+                *_tool_pair("tc1"),
+                _thinking(
+                    "th2",
+                    12,
+                    signature="sig-2",
+                    reasoning_item_id="rs-2",
+                ),
+                _thinking("rd2", 0, redacted_thinking_data="enc2"),
+                ToolCallBlock(id="tc-unf", name="Read", input="c" * 8),
+            ],
+        )
+        comp, res = await acting._split_context_for_compression(1, [])
+        self.assertEqual(
+            _block_tags(comp[-1]),
+            ["th1", "rd1", "tc1", "res:tc1"],
+        )
+        self.assertEqual(_block_tags(res[0]), ["th2", "rd2", "tc-unf"])
+
+        # Provider formatters see paired thinking/reasoning in both halves.
+        comp_msgs = comp + [UserMsg("user", "Summarize")]
+        anth = AnthropicChatFormatter()
+        for msg in await anth.format(comp_msgs):
+            if msg["role"] == "assistant":
+                self.assertTrue(
+                    {b["type"] for b in msg["content"]}
+                    - {"thinking", "redacted_thinking"},
+                )
+        anth_res = [b["type"] for b in (await anth.format(res))[0]["content"]]
+        self.assertIn("thinking", anth_res[: anth_res.index("tool_use")])
+
+        oai = OpenAIResponseFormatter()
+        items = await oai.format(comp_msgs)
+        for idx, item in enumerate(items):
+            if item.get("type") == "reasoning":
+                self.assertLess(idx + 1, len(items))
+                self.assertNotEqual(
+                    items[idx + 1].get("type"),
+                    "function_call_output",
+                )
+                self.assertNotEqual(items[idx + 1].get("role"), "user")
+        oai_res = [item.get("type") for item in await oai.format(res)]
+        self.assertLess(
+            oai_res.index("reasoning"),
+            oai_res.index("function_call"),
+        )
+
+        # Parallel finished and unfinished calls share their leading thinking.
+        parallel = _make_split_agent(
+            [
+                _thinking("th1", signature="sig-1"),
+                ToolCallBlock(id="tc-a", name="Read", input="a" * 8),
+                ToolCallBlock(id="tc-unf", name="Read", input="b" * 8),
+                _tool_result("tc-a"),
+            ],
+        )
+        p_comp, p_res = await parallel._split_context_for_compression(1, [])
+        self.assertEqual([msg.id for msg in p_comp], ["old"])
+        self.assertEqual(
+            _block_tags(p_res[0]),
+            ["th1", "tc-a", "tc-unf", "res:tc-a"],
+        )
+
+    async def test_split_orphan_tool_result_with_unfinished_call(self) -> None:
+        """Orphan tool results beside unfinished calls never crash or loop."""
+        cases = (
+            (
+                [
+                    _thinking("th1", signature="sig-1"),
+                    ToolCallBlock(id="tc-unf", name="Read", input="a" * 8),
+                    _tool_result("orphan"),
+                ],
+                ["th1", "tc-unf", "res:orphan"],
+            ),
+            (
+                [
+                    ToolCallBlock(id="tc-a", name="Read", input="a" * 8),
+                    _tool_result("orphan"),
+                    ToolCallBlock(id="tc-unf", name="Read", input="c" * 8),
+                    _tool_result("tc-a"),
+                ],
+                ["tc-a", "res:orphan", "tc-unf", "res:tc-a"],
+            ),
+        )
+        for blocks, expected in cases:
+            agent = _make_split_agent(blocks, old=False)
+            comp, res = await agent._split_context_for_compression(1, [])
+            self.assertEqual(comp, [])
+            self.assertEqual(_block_tags(res[0]), expected)
 
     async def test_compression_tool_registration_tracks_config(self) -> None:
         """The compression tool is exposed only when it's enabled, and the
