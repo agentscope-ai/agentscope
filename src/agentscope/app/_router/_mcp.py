@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from ..deps import get_current_user_id, get_mcp_hubs, get_storage
 from ..hub import MCPHubBase
 from .._service import MCPRenderError, render_mcp
-from ..storage import StorageBase
+from ..storage import MCPRecord, StorageBase
 from ...mcp import MCPClient
 from ._schema import MCPView, UpdateMCPRequest
 
@@ -53,14 +53,14 @@ async def update_mcp(
             name is taken, or 422 if the name is not made of
             ``[a-zA-Z0-9_-]``.
     """
-    record = await storage.get_mcp(user_id, mcp_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No installed MCP with id {mcp_id!r}.",
-        )
-
+    card = None
     if body.values is not None:
+        record = await storage.get_mcp(user_id, mcp_id)
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No installed MCP with id {mcp_id!r}.",
+            )
         hub = hubs.get(record.hub_id or "")
         if hub is None or record.card_id is None:
             raise HTTPException(
@@ -81,50 +81,62 @@ async def update_mcp(
                 ),
             ) from e
 
-        # Merged, not replaced: the client sends only what changed, and
-        # a write-only field the form did not echo back must survive.
-        merged = {**record.values, **body.values}
-        try:
-            record.client = render_mcp(
-                card,
-                merged,
-                body.name or record.client.name,
-            )
-        except MCPRenderError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(e),
-            ) from e
-        record.values = merged
-        record.version = card.version
-    elif body.name is not None:
-        # ``MCPClient`` checks its name in ``model_post_init``, which a
-        # plain attribute assignment skips; rebuild the client through
-        # ``model_validate`` so an illegal name is refused here. Stored
-        # as-is it would fail the same check on the next read, turning
-        # every route that loads the library into a 500.
-        try:
-            record.client = MCPClient.model_validate(
-                {**record.client.model_dump(), "name": body.name},
-            )
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=str(exc),
-            ) from exc
+    def _apply_update(current: MCPRecord) -> MCPRecord:
+        updated = current.model_copy(deep=True)
+        if body.values is not None:
+            assert card is not None
+            # Merged, not replaced: the client sends only what changed, and
+            # a write-only field the form did not echo back must survive.
+            merged = {**updated.values, **body.values}
+            try:
+                updated.client = render_mcp(
+                    card,
+                    merged,
+                    body.name or updated.client.name,
+                )
+            except MCPRenderError as e:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(e),
+                ) from e
+            updated.values = merged
+            updated.version = card.version
+        elif body.name is not None:
+            # ``MCPClient`` checks its name in ``model_post_init``, which a
+            # plain attribute assignment skips; rebuild the client through
+            # ``model_validate`` so an illegal name is refused here. Stored
+            # as-is it would fail the same check on the next read, turning
+            # every route that loads the library into a 500.
+            try:
+                updated.client = MCPClient.model_validate(
+                    {**updated.client.model_dump(), "name": body.name},
+                )
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
 
-    if body.enabled is not None:
-        record.enabled = body.enabled
+        if body.enabled is not None:
+            updated.enabled = body.enabled
+
+        return updated
 
     try:
-        await storage.upsert_mcp(user_id, record)
+        updated = await storage.update_mcp(user_id, mcp_id, _apply_update)
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(e),
         ) from e
 
-    return MCPView.from_record(record)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No installed MCP with id {mcp_id!r}.",
+        )
+
+    return MCPView.from_record(updated)
 
 
 @mcp_router.delete("/{mcp_id}", status_code=status.HTTP_204_NO_CONTENT)
