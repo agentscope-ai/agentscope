@@ -173,6 +173,12 @@ class ToolCallBlock(BaseModel):
     """The name of the tool to be called."""
     input: str
     """The raw JSON string input of the tool, accumulated during streaming."""
+    google_thought_signature: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        repr=False,
+    )
+    """Opaque Gemini signature to replay with this call in OpenAI history."""
     state: ToolCallState = ToolCallState.PENDING
     """The tool call state
     - 'pending': the initial state when the tool call hasn't been processed
@@ -205,6 +211,11 @@ class ToolCallBlock(BaseModel):
     """The creation time of the block"""
     finished_at: str | None = None
     """The finished time of the block"""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat tool calls from older pickles as unsigned."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("google_thought_signature", None)
 
 
 class ToolResultState(StrEnum):

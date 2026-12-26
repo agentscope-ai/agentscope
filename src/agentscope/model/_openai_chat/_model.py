@@ -49,6 +49,14 @@ else:
     AsyncStream = Any
 
 
+def _google_thought_signature(tool_call: Any) -> str | None:
+    """Extract only the Gemini signature from an OpenAI tool call or delta."""
+    match getattr(tool_call, "extra_content", None):
+        case {"google": {"thought_signature": str() as signature}}:
+            return signature or None
+    return None
+
+
 class OpenAIChatModel(ChatModelBase):
     """The OpenAI Chat Completions model."""
 
@@ -532,6 +540,9 @@ class OpenAIChatModel(ChatModelBase):
                         block_id=tool_call.id or stored_id,
                         name=delta_name or stored_name,
                         input=delta_args or "",
+                        google_thought_signature=_google_thought_signature(
+                            tool_call,
+                        ),
                     )
 
                 if (
@@ -643,6 +654,9 @@ class OpenAIChatModel(ChatModelBase):
                         id=tool_call.id,
                         name=tool_call.function.name,
                         input=tool_call.function.arguments,
+                        google_thought_signature=_google_thought_signature(
+                            tool_call,
+                        ),
                     ),
                 )
 

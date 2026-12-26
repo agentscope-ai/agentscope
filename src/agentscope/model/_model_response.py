@@ -180,9 +180,8 @@ class ChatResponse(DictMixin):
             input (`str`):
                 The incremental JSON string arguments to append.
             **extra_fields (`Any`):
-                Additional provider-specific fields to attach to the
-                ``ToolCallBlock`` (e.g. OpenAI Responses API's
-                ``call_id``). Only non-``None`` values are applied.
+                Optional fields such as ``google_thought_signature``.
+                Only non-``None`` values are applied.
         """
         for block in self.content:
             if isinstance(block, ToolCallBlock) and block.id == block_id:
@@ -302,9 +301,10 @@ class ChatResponse(DictMixin):
 
                 elif isinstance(block, ToolCallBlock):
                     block.input += delta_block.input
-                    # Provider-specific extras (e.g. OpenAI Responses
-                    # API's ``call_id``) may be attached on the delta
-                    # block via pydantic's ``extra="allow"``.
+                    signature = delta_block.google_thought_signature
+                    if signature:
+                        block.google_thought_signature = signature
+                    # Custom tool call blocks may also allow extra fields.
                     for key, value in (delta_block.model_extra or {}).items():
                         if value is not None:
                             setattr(block, key, value)
