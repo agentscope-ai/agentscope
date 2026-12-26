@@ -9,6 +9,7 @@ import marshal
 import os
 import uuid
 from abc import abstractmethod, ABC
+from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
@@ -154,7 +155,7 @@ async def _run_tool_middlewares(
     handler: Callable,
     kwargs: dict[str, Any],
 ) -> ToolChunk | AsyncGenerator[ToolChunk, None]:
-    """Run the middleware chain with a per-call terminal handler."""
+    """Run a tool call and close its middleware streams on exit."""
     # Subclasses may omit super().__init__().
     middlewares = getattr(tool, "_middlewares", [])
     active = _legacy_body.get()
@@ -163,6 +164,8 @@ async def _run_tool_middlewares(
     ):
         result = handler(**kwargs)
         return await result if inspect.isawaitable(result) else result
+
+    streams = AsyncExitStack()
 
     # Keep the private cursor separate from tool arguments named "index".
     async def execute_chain(
@@ -176,6 +179,7 @@ async def _run_tool_middlewares(
             if inspect.isawaitable(result):
                 result = await result
             if isinstance(result, AsyncGenerator):
+                streams.push_async_callback(result.aclose)
                 async for chunk in result:
                     yield chunk
             else:
@@ -184,20 +188,31 @@ async def _run_tool_middlewares(
             mw = middlewares[index]
             input_kwargs = dict(chain_kwargs)
 
-            async def next_handler(
+            def next_handler(
                 **kw: Any,
             ) -> AsyncGenerator[ToolChunk, None]:
-                async for chunk in execute_chain(index + 1, **kw):
-                    yield chunk
+                stream = execute_chain(index + 1, **kw)
+                streams.push_async_callback(stream.aclose)
+                return stream
 
-            async for chunk in mw.on_tool_call(
+            stream = mw.on_tool_call(
                 tool=tool,
                 input_kwargs=input_kwargs,
                 next_handler=next_handler,
-            ):
+            )
+            streams.push_async_callback(stream.aclose)
+            async for chunk in stream:
                 yield chunk
 
-    return execute_chain(**kwargs)
+    async def stream_tool_result() -> AsyncGenerator[ToolChunk, None]:
+        # Own forwarded streams even when middleware only iterates them.
+        async with streams:
+            stream = execute_chain(**kwargs)
+            streams.push_async_callback(stream.aclose)
+            async for chunk in stream:
+                yield chunk
+
+    return stream_tool_result()
 
 
 class ToolBase(ABC):
@@ -376,21 +391,7 @@ class ToolBase(ABC):
                 f"{type(self).__name__} must be called with keyword arguments "
                 f"only, but got {len(args)} positional argument(s).",
             )
-        # ``getattr`` with a default so the no-middleware path keeps working
-        # even if a subclass overrides ``__init__`` without calling
-        # ``super().__init__()``.
-        middlewares = getattr(self, "_middlewares", [])
-        active = _legacy_body.get()
-        if not middlewares or (
-            active
-            and active[0] is self
-            and active[1] is asyncio.current_task()
-        ):
-            if inspect.isasyncgenfunction(self.call):
-                return self.call(**kwargs)
-            return await self.call(**kwargs)
-
-        return self._run_middlewares(kwargs, middlewares)
+        return await _run_tool_middlewares(self, self.call, kwargs)
 
     def _run_middlewares(
         self,
