@@ -163,6 +163,36 @@ class GoalPipeline:
                     "the pending reply first.",
                 )
 
+    def _resume_target(
+        self,
+        event: UserConfirmResultEvent
+        | UserInterruptEvent
+        | ExternalExecutionResultEvent,
+    ) -> Agent | None:
+        """Route a continuation and ignore previously handled results."""
+        if event.reply_id == self.executor.state.reply_id:
+            participant = self.executor
+        elif event.reply_id == self.verifier.state.reply_id:
+            participant = self.verifier
+        else:
+            raise ValueError(
+                f"Invalid inputs with reply_id: {event.reply_id}. ",
+            )
+
+        # A finished reply keeps its ID. Do not mistake a replayed
+        # result for a failed attempt to produce structured output.
+        state, name = participant.state, participant.name
+        if isinstance(event, UserConfirmResultEvent):
+            if state.confirmation_status(name, event) == "stale":
+                return None
+        elif (
+            isinstance(event, ExternalExecutionResultEvent)
+            and state.get_reply_message(name) is not None
+            and state.pending_external_results(name, event) is None
+        ):
+            return None
+        return participant
+
     async def reply_stream(
         self,
         inputs: Msg
@@ -237,25 +267,22 @@ class GoalPipeline:
                 ExternalExecutionResultEvent,
             ),
         ):
-            if inputs.reply_id == self.executor.state.reply_id:
-                executor_inputs = inputs
-            elif inputs.reply_id == self.verifier.state.reply_id:
-                verifier_inputs = inputs
-            else:
-                raise ValueError(
-                    f"Invalid inputs with reply_id: {inputs.reply_id}. ",
-                )
+            participant = self._resume_target(inputs)
+            if participant is None:
+                return
 
-        if isinstance(inputs, UserInterruptEvent):
-            parked = (
-                self.verifier if verifier_inputs is not None else self.executor
-            )
-            async with aclosing(
-                parked.reply_stream(inputs=inputs),
-            ) as stream:
-                async for _ in stream:
-                    yield _
-            return
+            if isinstance(inputs, UserInterruptEvent):
+                async with aclosing(
+                    participant.reply_stream(inputs=inputs),
+                ) as stream:
+                    async for _ in stream:
+                        yield _
+                return
+
+            if participant is self.executor:
+                executor_inputs = inputs
+            else:
+                verifier_inputs = inputs
 
         # Start the pipeline loop
         while True:
