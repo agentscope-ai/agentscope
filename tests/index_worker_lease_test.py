@@ -186,6 +186,41 @@ class IndexWorkerLeaseTest(IsolatedAsyncioTestCase):
                 active.cancel()
                 await asyncio.gather(active, return_exceptions=True)
 
+    async def test_queued_document_waits_for_lease_release(self) -> None:
+        """A queued caller can acquire only after the first slot is freed."""
+        storage = _LeaseStorage()
+        worker = _SlowPipelineWorker(storage, 0, max_concurrency=1)
+        releasing = asyncio.Event()
+        finish = asyncio.Event()
+        release = storage.release_knowledge_document_lease
+
+        async def hold_release(**kwargs: Any) -> None:
+            releasing.set()
+            await finish.wait()
+            await release(**kwargs)
+
+        with patch.object(
+            storage,
+            "release_knowledge_document_lease",
+            hold_release,
+        ), patch.object(
+            storage,
+            "acquire_knowledge_document_lease",
+            wraps=storage.acquire_knowledge_document_lease,
+        ) as acquire:
+            async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+                group.create_task(worker.process("u", "kb", "first"))
+                await releasing.wait()
+                group.create_task(worker.process("u", "kb", "second"))
+                await asyncio.sleep(0)
+                self.assertEqual(acquire.await_count, 1)
+                finish.set()
+
+        self.assertEqual(
+            [c.kwargs["document_id"] for c in acquire.await_args_list],
+            ["first", "second"],
+        )
+
     async def test_lost_lease_cancels_pipeline_without_marking_error(
         self,
     ) -> None:
