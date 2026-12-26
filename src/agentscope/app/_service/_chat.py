@@ -1169,7 +1169,9 @@ class ChatService:
 
         Broadcast to interrupt a running task. A parked reply also needs a
         queued interrupt addressed to that reply: configuration writers
-        share the session lock, and a broadcast alone cannot resume it.
+        share the session lock, and a broadcast alone cannot resume it. An
+        idle session with no pending tool calls is left alone — no resume
+        trigger is enqueued.
 
         Args:
             user_id (`str`):
@@ -1193,9 +1195,10 @@ class ChatService:
         if session is None:
             raise LookupError(f"Session '{session_id}' not found.")
 
+        awaiting = session.state.has_awaiting_tool_calls(None)
         parked = (
             reply_id is None or reply_id == session.state.reply_id
-        ) and session.state.has_awaiting_tool_calls(None)
+        ) and awaiting
         if parked:
             await self._message_bus.registry_set(
                 MessageBusKeys.session_interrupts(session_id),
@@ -1214,6 +1217,16 @@ class ChatService:
             )
             if not parked:
                 return
+
+        if not awaiting:
+            # Nothing to unwind: with no tool call left open, the resume
+            # run the trigger would start has no cleanup to perform. It
+            # would only take the session's run slot, so a caller that
+            # interrupts and immediately resends — the natural
+            # "interrupt the previous turn, then send a new one" — hits
+            # ``ChatRunRegistry.spawn``'s "already has an active chat
+            # run" while that empty run drains.
+            return
 
         await enqueue_run_trigger(
             self._message_bus,
