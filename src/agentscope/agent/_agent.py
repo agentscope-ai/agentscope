@@ -2432,11 +2432,9 @@ class Agent:
                 ):
                     yield evt
 
-                if tool_result.id in running:
-                    index, _ = running[tool_result.id]
-                    last_msg.content[index] = tool_result
-                else:
-                    self._save_to_context([tool_result])
+                slot = running.get(tool_result.id)
+                idx = slot[0] if slot else None
+                await self._save_tool_result(tool_result, idx)
                 self._update_tool_call_state(
                     tool_result.id,
                     ToolCallState.FINISHED,
@@ -3816,7 +3814,11 @@ class Agent:
             reserved_file_paths=reserved_paths,
         )
 
-    async def _save_tool_result(self, result: ToolResultBlock) -> None:
+    async def _save_tool_result(
+        self,
+        result: ToolResultBlock,
+        index: int | None = None,
+    ) -> None:
         """Save the bounded output before the reply adds failure notices."""
         reserved = None
         path = None
@@ -3827,12 +3829,13 @@ class Agent:
             ) = await self._split_tool_result_for_compression(result)
             if remainder is not None and self.offloader:
                 if remainder.state == ToolResultState.RUNNING:
-                    # The history prefix stays open until the closing events.
                     remainder.state = ToolResultState.INTERRUPTED
                 path = await self.offloader.offload_tool_result(
                     self.state.session_id,
                     remainder,
                 )
+            if remainder is not None:
+                self._append_truncation_notice(reserved, path)
         except (Exception, asyncio.CancelledError):
             # Close this result in the reply's error handler. If counting
             # failed there is no known safe prefix.
@@ -3840,12 +3843,14 @@ class Agent:
                 reserved = result.model_copy(update={"output": []})
             reserved.state = ToolResultState.RUNNING
             self._append_truncation_notice(reserved, None)
-            self._save_to_context([reserved])
             raise
-
-        if remainder is not None:
-            self._append_truncation_notice(reserved, path)
-        self._save_to_context([reserved])
+        finally:
+            if reserved is not None:
+                msg = self.state.get_reply_message(self.name)
+                if index is not None and msg is not None:
+                    msg.content[index] = reserved
+                else:
+                    self._save_to_context([reserved])
 
     @staticmethod
     def _append_truncation_notice(
@@ -3899,17 +3904,17 @@ class Agent:
         # Use a copied block for token counting
         copied_tool_result = deepcopy(tool_result)
 
-        # Normalized into content blocks
-        if isinstance(copied_tool_result.output, str):
-            copied_tool_result.output = [
-                TextBlock(text=copied_tool_result.output),
-            ]
+        output_blocks = (
+            [TextBlock(text=copied_tool_result.output)]
+            if isinstance(copied_tool_result.output, str)
+            else copied_tool_result.output
+        )
 
         # Keep the longest prefix of whole blocks that fits the limit.
         boundary_index = 0
         budget_exhausted = False
-        for i in range(len(copied_tool_result.output) - 1, 0, -1):
-            copied_tool_result.output = tool_result.output[:i]
+        for i in range(len(output_blocks) - 1, 0, -1):
+            copied_tool_result.output = output_blocks[:i]
             cur_tokens = await self.model.count_tokens(
                 [
                     AssistantMsg(
@@ -3927,14 +3932,14 @@ class Agent:
         # The blocks to reserve and offload (deep copy to avoid
         # modifying original)
         reserved_blocks: list = [
-            deepcopy(b) for b in tool_result.output[:boundary_index]
+            deepcopy(b) for b in output_blocks[:boundary_index]
         ]
         offload_blocks: list = [
-            deepcopy(b) for b in tool_result.output[boundary_index + 1 :]
+            deepcopy(b) for b in output_blocks[boundary_index + 1 :]
         ]
 
         # Only split the next text block if there is still room for it.
-        boundary_block = tool_result.output[boundary_index]
+        boundary_block = output_blocks[boundary_index]
         if isinstance(boundary_block, TextBlock) and not budget_exhausted:
             # Truncate it
             truncated_text = boundary_block.text
