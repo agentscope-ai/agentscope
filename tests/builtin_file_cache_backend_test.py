@@ -93,6 +93,7 @@ class BackendAwareCacheTest(IsolatedAsyncioTestCase):
                     "updated_at": 1000.001,
                     "bytes": 6 / 1024,
                     "file_path": "/workspace/test.txt",
+                    "line_ending": "\n",
                 },
             ],
         )
@@ -212,6 +213,7 @@ class UnknownBackendMtimeTest(IsolatedAsyncioTestCase):
                     "lines": lines,
                     "updated_at": mtime,
                     "bytes": len("".join(lines).encode("utf-8")) / 1024,
+                    "line_ending": "\n",
                 },
             ],
         )
