@@ -473,6 +473,32 @@ easier to review tool calls and give permission.
             for subcommand in self._bash_parser.split_into_subcommands(command)
         ]
 
+    def get_normalized_permission_inputs(
+        self,
+        tool_input: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Return normalized subcommands for deny and ask rules.
+
+        The permission engine matches these in addition to
+        :meth:`get_permission_inputs`, so that spellings such as
+        ``X=1 cp``, ``/bin/cp`` or ``git -C /tmp commit`` cannot evade a
+        restriction. Allow rules only see the raw subcommands.
+
+        Args:
+            tool_input (`dict[str, Any]`):
+                The tool input containing "command" key
+
+        Returns:
+            `list[dict[str, Any]]`:
+                One input per subcommand, with its command normalized
+        """
+        command = tool_input.get("command", "")
+        parser = self._bash_parser
+        return [
+            {**tool_input, "command": parser.normalize_subcommand(subcommand)}
+            for subcommand in parser.split_into_subcommands(command)
+        ]
+
     async def match_rule(
         self,
         rule_content: str | None,
