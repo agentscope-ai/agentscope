@@ -401,6 +401,50 @@ class TestIndexTaskConsumerDispatch(IsolatedAsyncioTestCase):
 class TestIndexTaskConsumerLifecycle(IsolatedAsyncioTestCase):
     """Tests covering the ``__aenter__`` / ``__aexit__`` ACM behaviour."""
 
+    async def test_terminated_subscription_fails_startup(self) -> None:
+        """A cancelled subscription must not leave a dead listener."""
+        bus = _FakeBus()
+        consumer = IndexTaskConsumer(bus, _RecordingWorker())
+        with patch.object(
+            bus,
+            "subscribe",
+            side_effect=asyncio.CancelledError,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "index-task"):
+                async with consumer:
+                    pass
+        self.assertIsNone(consumer._task)
+        self.assertIsNone(consumer._dispatcher)
+
+    async def test_initial_subscription_error_can_reconnect(self) -> None:
+        """A recoverable first failure can still deliver later signals."""
+        bus = _FakeBus()
+        worker = _RecordingWorker()
+        subscribe = bus.subscribe
+        first = True
+
+        def retry(
+            key: str,
+            *,
+            on_ready: Callable[[], None],
+        ) -> AsyncGenerator[dict, None]:
+            nonlocal first
+            if first:
+                first = False
+                raise ConnectionError("redis unavailable")
+            return subscribe(key, on_ready=on_ready)
+
+        with patch.object(bus, "subscribe", retry):
+            async with IndexTaskConsumer(bus, worker):
+                job = {
+                    "user_id": "u",
+                    "knowledge_base_id": "kb",
+                    "document_id": "d",
+                }
+                await bus.queue_push(MessageBusKeys.index_tasks_queue(), job)
+                await asyncio.wait_for(worker.notify.wait(), 2)
+                self.assertEqual(worker.calls, [job])
+
     async def test_reconnect_drains_missed_work(self) -> None:
         """Resume a broken subscription even without a new publication."""
         bus = _FakeBus()
