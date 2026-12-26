@@ -544,11 +544,18 @@ async def chat(
 
     Raises:
         `HTTPException`:
-            HTTP 404 if a message or continuation targets a missing or
-            unowned session; HTTP 409 for a conflicting continuation;
+            HTTP 404 if the target session is missing or not owned by the
+            caller; HTTP 409 for a conflicting continuation;
             HTTP 429 when a queue quota is full; or HTTP 503 when queue
             mutation is temporarily busy.
     """
+    session = await _ensure_session(
+        storage,
+        user_id,
+        request.agent_id,
+        request.session_id,
+    )
+
     # ------------------------------------------------------------------
     # HITL resume — route to the owning session, then enqueue.
     #
@@ -641,12 +648,6 @@ async def chat(
     # path for both idle and busy sessions removes the check-then-spawn
     # race and gives rapid submissions a stable order.
     if isinstance(request.input, (Msg, list)):
-        session = await _ensure_session(
-            storage,
-            user_id,
-            request.agent_id,
-            request.session_id,
-        )
         try:
             chat_config = None
             tts_config = None
@@ -696,12 +697,6 @@ async def chat(
     # ------------------------------------------------------------------
     # ``None`` continuation — retain the direct legacy path.
     # ------------------------------------------------------------------
-    session = await _ensure_session(
-        storage,
-        user_id,
-        request.agent_id,
-        request.session_id,
-    )
     try:
         task = chat_run_registry.spawn(
             chat_service.run(
