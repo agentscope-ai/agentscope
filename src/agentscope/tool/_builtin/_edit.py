@@ -327,11 +327,8 @@ Usage:
                     is_last=True,
                 )
 
-        # Count occurrences
-        occurrences = content.count(old_string)
-
-        # If occurrences == 0, raise error
-        if occurrences == 0:
+        first_match = content.find(old_string)
+        if first_match == -1:
             return ToolChunk(
                 content=[
                     TextBlock(
@@ -342,27 +339,32 @@ Usage:
                 is_last=True,
             )
 
-        # If occurrences > 1 and not replace_all, raise error
-        if occurrences > 1 and not replace_all:
+        # Start one character later so overlapping matches are not skipped.
+        if not replace_all and content.find(old_string, first_match + 1) != -1:
+            occurrences = content.count(old_string)
+            if occurrences == 1:
+                message = (
+                    "Error: old_string has overlapping matches in "
+                    f"{file_path}. Make old_string more specific."
+                )
+            else:
+                message = (
+                    f"Error: old_string appears {occurrences} times in "
+                    f"{file_path}. Set replace_all=true to replace all "
+                    "occurrences, or make old_string more specific."
+                )
             return ToolChunk(
-                content=[
-                    TextBlock(
-                        text=(
-                            f"Error: old_string appears {occurrences} "
-                            f"times in {file_path}. Set replace_all=true "
-                            f"to replace all occurrences, or make "
-                            f"old_string more specific."
-                        ),
-                    ),
-                ],
+                content=[TextBlock(text=message)],
                 state=ToolResultState.ERROR,
                 is_last=True,
             )
 
         # Perform replacement
         if replace_all:
+            occurrences = content.count(old_string)
             updated_content = content.replace(old_string, new_string)
         else:
+            occurrences = 1
             updated_content = content.replace(
                 old_string,
                 new_string,
@@ -423,6 +425,6 @@ Usage:
             metadata={
                 "diff": diff_text,
                 "file_path": file_path,
-                "occurrences": occurrences if replace_all else 1,
+                "occurrences": occurrences,
             },
         )
