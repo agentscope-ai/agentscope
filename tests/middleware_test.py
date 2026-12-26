@@ -11,7 +11,13 @@ from typing import Any, AsyncGenerator, Awaitable, Callable, Union
 from utils import AnyString, MockModel
 from pydantic import BaseModel
 from agentscope.state._state import ToolApproval
-from agentscope.event import AgentEvent, ReplyEndEvent, ReplyStartEvent
+from agentscope.event import (
+    AgentEvent,
+    ReplyEndEvent,
+    ReplyStartEvent,
+    ToolResultEndEvent,
+)
+from agentscope.exception import DeveloperOrientedException
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.agent._utils import _stream_through_middleware
 from agentscope.middleware import MiddlewareBase
@@ -213,6 +219,130 @@ class TestActingMiddleware(IsolatedAsyncioTestCase):
                 "outer_after",
             ],
         )
+
+    async def test_on_acting_missing_tool_response_fails_once(self) -> None:
+        """An on_acting hook that ends without a ToolResponse fails fast
+        instead of re-executing the tool in an endless loop."""
+
+        class CountingTool(ToolBase):
+            """Record every execution."""
+
+            name: str = "echo"
+            description: str = "Echo."
+            input_schema: dict = {"type": "object", "properties": {}}
+            is_read_only: bool = True
+
+            def __init__(
+                self,
+                counts: dict[str, int],
+                concurrency_safe: bool,
+            ) -> None:
+                super().__init__()
+                self.counts = counts
+                self.is_concurrency_safe = concurrency_safe
+
+            async def check_permissions(
+                self,
+                tool_input: dict[str, Any],
+                context: PermissionContext,
+            ) -> PermissionDecision:
+                """Always allow."""
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ALLOW,
+                    message="allowed",
+                )
+
+            async def call(self) -> ToolChunk:
+                """Count invocation and return one chunk."""
+                self.counts["tool"] += 1
+                return ToolChunk(content=[TextBlock(text="echo")])
+
+        class BrokenActing(MiddlewareBase):
+            """Omit the terminal ToolResponse."""
+
+            def __init__(self, counts: dict[str, int], mode: str) -> None:
+                self.counts = counts
+                self.mode = mode
+
+            async def on_acting(
+                self,
+                agent: Agent,
+                input_kwargs: dict[str, Any],
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator[ToolChunk | ToolResponse, None]:
+                """Either return empty or stop after one chunk."""
+                self.counts["mw"] += 1
+                if self.mode == "empty":
+                    return
+                async for item in next_handler(**input_kwargs):
+                    yield item
+                    break
+
+        for mode, concurrency_safe in product(
+            ("empty", "chunk_only"),
+            (False, True),
+        ):
+            with self.subTest(mode=mode, concurrency_safe=concurrency_safe):
+                counts = {"mw": 0, "tool": 0}
+                call = ToolCallBlock(id="call_1", name="echo", input="{}")
+                model = MockModel()
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="recovered")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    name="test_agent",
+                    system_prompt="test prompt",
+                    model=model,
+                    toolkit=Toolkit(
+                        tools=[CountingTool(counts, concurrency_safe)],
+                    ),
+                    middlewares=[BrokenActing(counts, mode)],
+                    injection_config=InjectionConfig(
+                        inject_runtime_state=False,
+                    ),
+                )
+
+                events: list[AgentEvent | Msg] = []
+                expected_exc: type[Exception] = (
+                    ExceptionGroup
+                    if concurrency_safe
+                    else DeveloperOrientedException
+                )
+                with self.assertRaises(expected_exc) as caught:
+                    async for evt in agent.reply_stream(
+                        UserMsg("user", "run"),
+                    ):
+                        events.append(evt)
+
+                if isinstance(caught.exception, ExceptionGroup):
+                    self.assertEqual(len(caught.exception.exceptions), 1)
+                    leaf = caught.exception.exceptions[0]
+                else:
+                    leaf = caught.exception
+                self.assertIsInstance(leaf, DeveloperOrientedException)
+                self.assertIn("ToolResponse", str(leaf))
+
+                self.assertEqual(
+                    counts,
+                    {"mw": 1, "tool": 0 if mode == "empty" else 1},
+                )
+                self.assertEqual(
+                    agent.state.get_unfinished_tool_calls(agent.name),
+                    [],
+                )
+                self.assertIsInstance(events[-2], ToolResultEndEvent)
+                self.assertIsInstance(events[-1], ReplyEndEvent)
+                assert isinstance(events[-1], ReplyEndEvent)
+                self.assertEqual(events[-1].finished_reason, "error")
+
+                follow_up = await agent.reply(UserMsg("user", "next"))
+                self.assertEqual(follow_up.get_text_content(), "recovered")
 
 
 class TestMiddleware(IsolatedAsyncioTestCase):
