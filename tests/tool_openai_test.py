@@ -635,15 +635,18 @@ class TestOpenAIAudioToText:
 
     def test_audio_to_text_file_not_found(self) -> None:
         """Test error handling when local file not found"""
-        with patch(
+        mock_openai = MagicMock()
+        with patch.dict("sys.modules", {"openai": mock_openai}), patch(
             "agentscope.tool._multi_modality._openai_tools.os.path.exists",
-        ) as mock_exists:
-            mock_exists.return_value = False
-
+            return_value=False,
+        ):
             result = openai_audio_to_text(
                 audio_file_url="./nonexistent.mp3",
                 api_key="test_key",
             )
+
+        client = mock_openai.OpenAI.return_value
+        client.audio.transcriptions.create.assert_not_called()
 
         assert isinstance(result, ToolResponse)
         assert result.content == [
