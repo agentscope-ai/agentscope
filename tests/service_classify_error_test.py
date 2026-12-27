@@ -13,7 +13,7 @@ import unittest
 
 import httpx
 
-from agentscope.app._service._errors import (
+from agentscope.exception._classification import (
     _classify_error,
     _classify_type,
     _extract_status,

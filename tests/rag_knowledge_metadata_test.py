@@ -9,7 +9,13 @@ from unittest.mock import AsyncMock
 
 from agentscope.embedding import EmbeddingModelBase, EmbeddingResponse
 from agentscope.message import TextBlock
-from agentscope.rag import Chunk, KnowledgeBase, QdrantStore
+from agentscope.rag import (
+    Chunk,
+    KnowledgeBase,
+    MarkdownHeaderChunker,
+    QdrantStore,
+    TextParser,
+)
 
 
 @skipUnless(find_spec("qdrant_client"), "qdrant-client is not installed")
@@ -50,6 +56,41 @@ class KnowledgeMetadataTest(IsolatedAsyncioTestCase):
             collection="documents",
             metadata_filter={"corpus": scope} if scope else None,
         )
+
+    async def test_existing_collection_search_without_dimensions(self) -> None:
+        """Searching a ready collection only needs the model's embeddings."""
+        del self.embedding.dimensions
+        self.assertEqual(await self._knowledge().search(["query"]), [])
+
+    async def test_markdown_heading_context(self) -> None:
+        """Only the headings distinguish these otherwise identical bodies."""
+
+        async def embed(inputs: list[TextBlock]) -> EmbeddingResponse:
+            """Make the ranking depend on words in the embedded text."""
+            return EmbeddingResponse(
+                embeddings=[
+                    [
+                        float(word in block.text)
+                        for word in ("Linux", "Windows", "setup")
+                    ]
+                    for block in inputs
+                ],
+            )
+
+        self.embedding.side_effect = embed
+        knowledge = self._knowledge()
+        sections = await TextParser().parse(
+            b"# Guide\n## Linux\nRun setup\n## Windows\nRun setup",
+            "guide.md",
+        )
+        chunks = await MarkdownHeaderChunker().chunk(sections)
+        await knowledge.insert_document(chunks, document_id="doc")
+        for index, system in enumerate(("Linux", "Windows")):
+            hits = await knowledge.search([TextBlock(text=system)], top_k=1)
+            self.assertEqual(
+                [hit.chunk.model_dump() for hit in hits],
+                [chunks[index].model_dump()],
+            )
 
     async def test_reused_chunks_keep_document_metadata_independent(
         self,

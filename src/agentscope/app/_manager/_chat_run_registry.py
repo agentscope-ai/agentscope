@@ -37,6 +37,7 @@ class ChatRunRegistry:
         self._tasks: dict[str, asyncio.Task] = {}
         self._reply_ids: dict[asyncio.Task, str] = {}
         self._queue_ids: dict[asyncio.Task, str] = {}
+        self._closing = False
 
     def spawn(
         self,
@@ -70,10 +71,15 @@ class ChatRunRegistry:
 
         Raises:
             `RuntimeError`:
-                When a non-finished task is already registered for
-                ``session_id``. Callers are expected to coordinate via
-                the distributed session lock before spawning.
+                When the registry is shutting down or a non-finished task
+                is already registered for ``session_id``. Callers are
+                expected to coordinate via the distributed session lock
+                before spawning.
         """
+        if self._closing:
+            coro.close()
+            raise RuntimeError("Chat run registry is shutting down.")
+
         existing = self._tasks.get(session_id)
         if existing is not None and not existing.done():
             coro.close()
@@ -167,20 +173,22 @@ class ChatRunRegistry:
         return task
 
     async def __aenter__(self) -> Self:
-        """No-op enter; the registry has no startup work.
+        """Allow new runs for the current application lifespan.
 
         Returns:
             `Self`: This registry instance.
         """
+        self._closing = False
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        """Cancel every still-running task on application shutdown.
+        """Reject new runs and cancel active tasks on application shutdown.
 
         Each task is cancelled and awaited so its ``finally`` blocks
         and any ``async with`` cleanups (notably the bus's session
         run-lock release) execute before the process exits.
         """
+        self._closing = True
         if not self._tasks:
             return
         logger.info(

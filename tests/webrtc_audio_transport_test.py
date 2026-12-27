@@ -6,7 +6,7 @@ import asyncio
 import json
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from fractions import Fraction
 from itertools import count
 from types import SimpleNamespace
@@ -17,9 +17,14 @@ import numpy as np
 from aiortc import MediaStreamTrack
 from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame as AVAudioFrame
+from compress_context_test import _make_usage_recording_compression_agent
 from fastapi import HTTPException
 
 from agentscope.agent import RealtimeAgent, TurnAggregator
+from agentscope.agent._realtime._agent import (
+    _ClientDelegation,
+    _DelegationCompression,
+)
 from agentscope.credential import GeminiCredential
 from agentscope.app._router._realtime import _create_realtime_offer
 from agentscope.app._router._schema import (
@@ -33,7 +38,12 @@ from agentscope.app._service._webrtc_audio_transport import (
 from agentscope.app._service._webrtc_session import WebRTCSession
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
 from agentscope.app._bus_ops import enqueue_chat_input
-from agentscope.app.storage import CredentialRecord, RealtimeModelConfig
+from agentscope.app.storage import (
+    AsyncSQLAlchemyStorage,
+    CredentialRecord,
+    RealtimeModelConfig,
+    SessionConfig,
+)
 from agentscope.credential import OpenAICredential
 from agentscope.event import (
     DataBlockDeltaEvent,
@@ -49,13 +59,19 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    ContentBlock,
+    Msg,
+    TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
     ToolResultState,
+    Usage,
     UserMsg,
 )
 from agentscope.realtime import (
     AudioFrame,
     DashScopeAudioRealtimeModel,
+    DashScopeLiveModel,
     GeminiRealtimeModel,
     OpenAILiveModel,
     RealtimeModelBase,
@@ -65,6 +81,7 @@ from agentscope.realtime import (
 from agentscope.realtime import _events as me
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
+from agentscope.types import ReplyFinishedReason
 
 
 class _FakeDataChannel:
@@ -145,7 +162,7 @@ class _FakeAgent:
         context_message = (
             _FakeMessage(message) if isinstance(message, dict) else message
         )
-        self.state = SimpleNamespace(context=[context_message])
+        self.state = AgentState.model_construct(context=[context_message])
         self.events = event if isinstance(event, list) else [event]
 
     async def __aenter__(self) -> "_FakeAgent":
@@ -671,6 +688,35 @@ class WebRTCAudioTransportTest(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_resampling_keeps_queued_items_separate(self) -> None:
+        """Two 10 ms chunks fill one frame and leave the next item silent."""
+        chunk = np.full(240, 12_345, dtype="<i2").tobytes()
+        await self.transport.send_audio(chunk, "item-1")
+        await self.transport.send_audio(chunk, "item-1")
+        await self.transport.send_audio(bytes(2 * len(chunk)), "item-2")
+
+        frames = []
+        for _ in range(2):
+            frame = await self.transport.output_track.recv()
+            nonzero = np.count_nonzero(frame.to_ndarray())
+            item_id = self.transport.playout().item_id
+            frames.append((item_id, frame.pts, nonzero))
+        self.assertEqual(frames, [("item-1", 0, 960), ("item-2", 960, 0)])
+
+    async def test_resampling_does_not_replay_a_drained_item(self) -> None:
+        """A new item must not bring back the tail of a drained item."""
+        pcm = np.full(480, 12_345, dtype="<i2").tobytes()
+        await self.transport.send_audio(pcm, "item-1")
+        await self.transport.output_track.recv()
+
+        await self.transport.send_audio(bytes(len(pcm)), "item-2")
+        frame = await self.transport.output_track.recv()
+        nonzero = np.count_nonzero(frame.to_ndarray())
+        self.assertEqual(
+            (self.transport.playout().item_id, nonzero),
+            ("item-2", 0),
+        )
+
     async def test_audio_duration_discards_completed_item_counts(self) -> None:
         """Only the current sequential output item keeps byte counts."""
         pcm = np.full((2_400,), 2_000, dtype="<i2").tobytes()
@@ -792,6 +838,40 @@ class WebRTCAudioTransportTest(unittest.IsolatedAsyncioTestCase):
                     "first_played_at": None,
                 },
             },
+        )
+
+    async def test_live_config_selects_session_chat(self) -> None:
+        """Select the duplex adapter from a persisted workspace config."""
+        access = AsyncMock()
+        access.resolve_credential.return_value = CredentialRecord(
+            user_id="alice",
+            data={
+                "type": "dashscope_credential",
+                "id": "credential-1",
+                "name": "DashScope",
+                "api_key": "secret",
+                "base_url": "https://demo.cn-beijing.maas.aliyuncs.com",
+            },
+        )
+        model = await get_realtime_model(
+            "alice",
+            RealtimeModelConfig(
+                type="dashscope_live",
+                credential_id="credential-1",
+                model="qwen-audio-3.1-live",
+                parameters={"voice": "zhixia"},
+            ),
+            access,
+        )
+        self.assertIsInstance(model, DashScopeLiveModel)
+        self.assertEqual(
+            (
+                model.card.delegation_backend,
+                model.parameters.voice,
+                model.input_sample_rate,
+                model.output_sample_rate,
+            ),
+            ("session_chat", "zhixia", 16000, 24000),
         )
 
     async def test_realtime_config_resolves_the_matching_adapter(self) -> None:
@@ -1019,7 +1099,7 @@ class RealtimeOfferTest(unittest.IsolatedAsyncioTestCase):
                         "status": 409,
                         "detail": (
                             "Complete the pending Chat confirmation or "
-                            "external execution before starting GPT Live."
+                            "external execution before starting Live."
                         ),
                         "negotiation_calls": 0,
                         "connections": {},
@@ -1097,6 +1177,162 @@ class RealtimeOfferTest(unittest.IsolatedAsyncioTestCase):
         self.runner.close.assert_awaited_once_with()
         self.transport.close.assert_awaited_once_with()
         self.peer.close.assert_awaited_once_with()
+
+
+class QueuedCompressionTest(unittest.IsolatedAsyncioTestCase):
+    """Exercise checkpoints produced faster than WebRTC can persist them."""
+
+    async def asyncSetUp(self) -> None:
+        self.storage = await self.enterAsyncContext(
+            AsyncSQLAlchemyStorage("sqlite+aiosqlite:///:memory:"),
+        )
+        self.blocks = {key: TextBlock(text=key) for key in "ABCDE"}
+        self.original = AssistantMsg(
+            "Friday",
+            [self.blocks[key] for key in "ABC"],
+            id="m",
+            finished_reason=ReplyFinishedReason.COMPLETED,
+        )
+        self.backend = _make_usage_recording_compression_agent()
+        self.backend.state.context = [self.original.model_copy(deep=True)]
+        self.agent = RealtimeAgent(
+            "Friday",
+            "Be brief.",
+            OpenAILiveModel("gpt-live-1", OpenAICredential(api_key="fake")),
+            state=self.backend.state.model_copy(deep=True),
+            delegation_agent_factory=lambda _: self.backend,
+        )
+        self.session = _make_session(
+            agent_factory=AsyncMock(),
+            storage=self.storage,
+            message_bus=InMemoryMessageBus(),
+            on_closed=lambda _: None,
+        )
+        self.session.agent = self.agent
+        await self.storage.upsert_session(
+            "alice",
+            "agent-1",
+            SessionConfig(workspace_id="test"),
+            self.agent.state,
+            session_id="session-1",
+        )
+        await self.session._persist_state()
+
+    async def _compress(self, size: int) -> None:
+        """Run a delegated compression with a deterministic split."""
+        msg = self.backend.state.context[0]
+        cut = msg.model_copy(update={"content": msg.content[:size]})
+        tail = msg.model_copy(update={"content": msg.content[size:]})
+        self.backend.model.mock_structured_response.usage = None
+
+        async def reply(*_args: Any, **_kwargs: Any) -> AsyncIterator[Msg]:
+            await self.backend.compress_context()
+            yield AssistantMsg("Friday", "Done")
+
+        with (
+            patch.object(self.backend, "reply_stream", reply),
+            patch.object(self.backend.model, "count_tokens", return_value=100),
+            patch.object(
+                self.backend,
+                "_split_context_for_compression",
+                return_value=([cut], [tail] if tail.content else []),
+            ),
+            patch.object(self.agent.model, "send_delegation_result"),
+        ):
+            self.agent._start_client_delegation("task")
+            await asyncio.gather(*self.agent._tasks)
+        self.assertEqual(self.backend._compress_context_middlewares, [])
+
+    def _queue(self) -> None:
+        self.agent._emit(ReplyEndEvent(session_id="session-1", reply_id="m"))
+
+    def _snapshots(self) -> Iterator[AgentState]:
+        for event in self.agent.drain_events():
+            snapshot = self.agent.checkpoint_snapshot(event)
+            assert snapshot is not None
+            yield snapshot
+
+    async def _assert_saved(self, history: str, visible: str) -> None:
+        row = await self.storage.get_session("alice", "agent-1", "session-1")
+        assert row is not None
+        messages, _ = await self.storage.list_messages("alice", "session-1")
+
+        def expected(keys: str) -> list[Msg]:
+            content = [self.blocks[key] for key in keys]
+            return [self.original.model_copy(update={"content": content})]
+
+        self.assertEqual(
+            (messages, row.state.context),
+            (expected(history), expected(visible) if visible else []),
+        )
+
+    async def test_older_snapshot_preserves_new_removal(self) -> None:
+        """Saving an older tail must not clear a later full removal."""
+        await self._compress(1)
+        self._queue()
+        await self._compress(2)
+        snapshots = self._snapshots()
+        first = next(snapshots)
+        await self.session._checkpoint_state("1-0", first)
+        await self.session._persist_state()
+        await self._assert_saved("ABC", "")
+
+    async def test_queued_edits_consume_one_boundary(self) -> None:
+        """Each queued edit replaces the preceding visible content."""
+        await self._compress(1)
+        self._queue()
+        for key in "DE":
+            self.agent.state.context[0].content = [self.blocks[key]]
+            self._queue()
+        snapshots = self._snapshots()
+        await self.session._checkpoint_state("1-0", next(snapshots))
+        await self.session._checkpoint_state("2-0", next(snapshots))
+        await self._assert_saved("AD", "D")
+        await self.session._checkpoint_state("3-0", next(snapshots))
+        await self._assert_saved("AE", "E")
+
+    async def test_skipped_checkpoint_keeps_original_boundary(self) -> None:
+        """The first durable snapshot can already contain a different tail."""
+        await self._compress(1)
+        self._queue()
+        self.agent.state.context[0].content = [self.blocks["D"]]
+        self._queue()
+        snapshots = self._snapshots()
+        next(snapshots)
+        await self.session._checkpoint_state("2-0", next(snapshots))
+        await self._assert_saved("AD", "D")
+
+    async def test_two_partial_compressions_before_edit(self) -> None:
+        """The second compression advances the boundary even after an edit."""
+        await self._compress(1)
+        self._queue()
+        await self._compress(1)
+        self.agent.state.context[0].content = [self.blocks["D"]]
+        self._queue()
+        snapshots = self._snapshots()
+        await self.session._checkpoint_state("1-0", next(snapshots))
+        await self._assert_saved("ABC", "BC")
+        await self.session._checkpoint_state("2-0", next(snapshots))
+        await self._assert_saved("ABD", "D")
+
+    async def test_failed_checkpoint_retries_boundary(self) -> None:
+        """Retry message and session writes without duplicating history."""
+        await self._compress(1)
+        self.agent.state.context[0].content = [self.blocks["D"]]
+        self._queue()
+        snapshots = self._snapshots()
+        first = next(snapshots)
+        marker = self.agent.pending_pruning["m"]
+        self.assertEqual(marker.boundary, ("text", self.blocks["B"].id))
+        for method in ("upsert_message", "update_session_state"):
+            with patch.object(self.storage, method, side_effect=OSError):
+                with self.assertRaises(OSError):
+                    await self.session._checkpoint_state("1-0", first)
+            self.assertEqual(self.agent.pending_pruning, {"m": marker})
+        self.agent.state.context[0].content = [self.blocks["E"]]
+        await self.session._persist_state()
+        await self._assert_saved("AE", "E")
+        self.assertEqual(self.agent.pending_pruning, {})
 
 
 # pylint: disable-next=too-many-public-methods
@@ -1428,6 +1664,11 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                     "key": MessageBusKeys.session_lock("session-1"),
                     "ttl_secs": MessageBusKeys.SESSION_RUN_TTL_SECS,
                 },
+                {
+                    "method": "acquire_lock",
+                    "key": MessageBusKeys.session_execution_lock("session-1"),
+                    "ttl_secs": MessageBusKeys.SESSION_RUN_TTL_SECS,
+                },
                 {"method": "agent_factory"},
                 {
                     "method": "log_append",
@@ -1643,11 +1884,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                     queued = agent._out.get_nowait()
                     event = queued.event
                     emitted[event.id] = event
-                    agent._yielded_checkpoint = (
-                        (event.id, queued.checkpoint)
-                        if queued.checkpoint is not None
-                        else None
-                    )
+                    agent._yielded_checkpoint = queued
                     try:
                         yield event
                     finally:
@@ -1784,6 +2021,162 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 ],
             },
         )
+
+    async def test_cancelled_compression_keeps_committed_cut(self) -> None:
+        """Cancellation can propagate after context replacement."""
+        backend = _make_usage_recording_compression_agent()
+        tracker = _DelegationCompression()
+
+        async def cancel(_messages: list[Msg]) -> None:
+            task.cancel()
+            await asyncio.sleep(0)
+
+        async with tracker.observe(backend):
+            with patch.object(
+                backend,
+                "_clear_unreserved_read_cache",
+                side_effect=cancel,
+            ):
+                task = asyncio.create_task(backend.compress_context())
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(
+            (
+                {key: m.boundary for key, m in tracker.markers.items()},
+                [m.id for m in backend.state.context],
+                backend._compress_context_middlewares,
+            ),
+            ({"1": None}, ["2", "3"], []),
+        )
+
+    async def test_delegated_compression_preserves_saved_history(
+        self,
+    ) -> None:
+        """Reload compacted state and complete history from one session."""
+        for prefix in (
+            [],
+            [TextBlock(text="earlier " * 30)],
+            [
+                ToolCallBlock(id="read", name="Read", input="{}"),
+                ToolResultBlock(
+                    id="read",
+                    name="Read",
+                    output="contents " * 100,
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        ):
+            with self.subTest(prefix=[block.type for block in prefix]):
+                await self._check_compressed_history(prefix)
+
+    async def _check_compressed_history(
+        self,
+        prefix: list[ContentBlock],
+    ) -> None:
+        """Compress an old turn and optionally part of the next reply."""
+        backend = _make_usage_recording_compression_agent()
+        reply = backend.state.context[1]
+        reply.finished_reason = ReplyFinishedReason.COMPLETED
+        reply.content[:0] = prefix
+        backend.state.context.append(UserMsg("user", "partial", id="draft"))
+        agent = RealtimeAgent(
+            "Friday",
+            "Be brief.",
+            OpenAILiveModel("gpt-live-1", OpenAICredential(api_key="fake")),
+            state=backend.state.model_copy(deep=True),
+        )
+        delegation = _ClientDelegation(
+            "task",
+            UserMsg("user", "Task"),
+            0,
+            agent=backend,
+            baseline_ids={msg.id for msg in backend.state.context},
+        )
+        async with AsyncSQLAlchemyStorage(
+            "sqlite+aiosqlite:///:memory:",
+        ) as storage:
+            session = _make_session(
+                agent_factory=AsyncMock(),
+                storage=storage,
+                message_bus=InMemoryMessageBus(),
+                on_closed=lambda _: None,
+            )
+            session.agent = agent
+            await storage.upsert_session(
+                "alice",
+                "agent-1",
+                SessionConfig(workspace_id="test"),
+                agent.state,
+                session_id="session-1",
+            )
+            await session._persist_state()
+            before, _ = await storage.list_messages("alice", "session-1")
+            self.assertEqual(before, agent.state.context)
+            old, original, recent, _ = before
+            compact = original.model_copy(
+                update={"content": original.content[-1:]},
+            )
+            # Compression usage belongs to the last retained message.
+            recent.usage = Usage(
+                input_tokens=123,
+                output_tokens=45,
+                cache_input_tokens=6,
+                cache_creation_input_tokens=7,
+            )
+            # The same checkpoint must still delete a withdrawn draft.
+            backend.state.context.pop()
+            async with delegation.compression.observe(backend):
+                await backend.compress_context()
+            agent._sync_delegation_state(delegation)
+            agent._emit(ReplyEndEvent(session_id="session-1", reply_id="2"))
+            for event in agent.drain_events():
+                snapshot = agent.checkpoint_snapshot(event)
+                assert snapshot is not None
+                await session._checkpoint_state("1-0", snapshot)
+            await session._persist_state()
+
+            row = await storage.get_session("alice", "agent-1", "session-1")
+            assert row is not None
+            self.assertTrue(row.state.summary)
+            self.assertEqual(row.state.context, [compact, recent])
+            self.assertEqual(agent.pending_pruning, {})
+            history, _ = await storage.list_messages("alice", "session-1")
+            self.assertEqual(history, [old, original, recent])
+            self.assertEqual(
+                session._persisted_messages,
+                {m.id: m.model_dump_json() for m in [compact, recent]},
+            )
+
+            # A subsequent edit must update the tail without losing history.
+            extra = TextBlock(text="continued")
+            agent.state.context[0].content.append(extra)
+            await session._persist_state()
+            updated = await storage.get_message("alice", "session-1", "2")
+            original.content.append(extra)
+            self.assertEqual(updated, original)
+
+            # Reconnect from the compact state, then edit the visible tail.
+            row = await storage.get_session("alice", "agent-1", "session-1")
+            assert row is not None
+            compact.content.append(extra)
+            self.assertEqual(row.state.context, [compact, recent])
+            resumed = _make_session(
+                agent_factory=AsyncMock(),
+                storage=storage,
+                message_bus=InMemoryMessageBus(),
+                on_closed=lambda _: None,
+            )
+            agent.state = row.state
+            resumed.agent = agent
+            resumed._persisted_messages = {
+                msg.id: msg.model_dump_json() for msg in row.state.context
+            }
+            replacement = TextBlock(text="edited")
+            agent.state.context[0].content = [replacement]
+            await resumed._persist_state()
+            edited = await storage.get_message("alice", "session-1", "2")
+            original.content = [*prefix, replacement]
+            self.assertEqual(edited, original)
 
     async def test_pruned_live_segments_remain_in_message_history(
         self,
@@ -2030,6 +2423,11 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                     "key": MessageBusKeys.session_lock("session-1"),
                     "ttl_secs": MessageBusKeys.SESSION_RUN_TTL_SECS,
                 },
+                {
+                    "method": "acquire_lock",
+                    "key": MessageBusKeys.session_execution_lock("session-1"),
+                    "ttl_secs": MessageBusKeys.SESSION_RUN_TTL_SECS,
+                },
                 {"method": "agent_factory"},
                 {
                     "method": "acquire_lock",
@@ -2139,6 +2537,8 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         """Owning the run lock does not make unfinished startup drainable."""
         entered = asyncio.Event()
         cancelled = asyncio.Event()
+        released = asyncio.Event()
+        lease = AsyncExitStack()
         transport = _FakeTransport()
         peer_connection = _FakePeerConnection()
         message_bus = _FakeMessageBus()
@@ -2146,6 +2546,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
         closed_sessions: list[WebRTCSession] = []
 
         async def _create_agent() -> _FakeAgent:
+            lease.callback(released.set)
             entered.set()
             try:
                 await asyncio.Event().wait()
@@ -2153,7 +2554,11 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
             raise AssertionError("The blocked factory must be cancelled.")
 
-        session = _make_session(
+        session = WebRTCSession(
+            user_id="user-1",
+            agent_id="agent-1",
+            session_id="session-1",
+            workspace_lease=lease,
             transport=transport,
             peer_connection=peer_connection,
             agent_factory=_create_agent,
@@ -2169,6 +2574,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
             close_task = asyncio.create_task(session.close())
             await asyncio.wait_for(asyncio.shield(close_task), timeout=1)
             self.assertTrue(cancelled.is_set())
+            self.assertTrue(released.is_set())
             self.assertTrue(transport.closed)
             self.assertTrue(peer_connection.closed)
             self.assertFalse(message_bus.held_locks)
@@ -2428,7 +2834,7 @@ class WebRTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 await super().update_session_state(**kwargs)
 
         agent = AsyncMock()
-        agent.state = SimpleNamespace(context=[])
+        agent.state = AgentState()
         agent.__aenter__.side_effect = RuntimeError("Setup failed.")
         agent.drain_events = MagicMock(return_value=iter(()))
         storage = BlockingStorage(message_bus)

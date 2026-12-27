@@ -1,11 +1,12 @@
+import type { ExternalExecutionResultEvent } from '@agentscope-ai/agentscope/event';
 import type { Msg } from '@agentscope-ai/agentscope/message';
 
-import { client, type ApiRequestOptions } from './client';
+import { client, type ApiRequestOptions } from './client.ts';
 import type { ChatRequest } from './types';
 import {
 	getEnabledClientBuiltinTools,
 	getEnabledClientExternalToolDefinitions,
-} from '@/lib/client-external-tool-store';
+} from '../lib/client-external-tool-store.ts';
 
 export interface ChatQueueItem {
 	/** Stable business id used by queue mutation endpoints. */
@@ -23,6 +24,21 @@ export interface ChatQueueItem {
 export interface ChatQueueResponse {
 	/** Complete editable pending queue in FIFO order. */
 	items: ChatQueueItem[];
+}
+
+function withClientTools(
+	body: ChatRequest,
+	toolSession: Pick<ChatRequest, 'agent_id' | 'session_id'> = body,
+) {
+	return {
+		...body,
+		client_builtin_tools:
+			body.client_builtin_tools ??
+			getEnabledClientBuiltinTools(toolSession.agent_id, toolSession.session_id),
+		client_external_tools:
+			body.client_external_tools ??
+			getEnabledClientExternalToolDefinitions(toolSession.agent_id, toolSession.session_id),
+	};
 }
 
 /**
@@ -68,25 +84,30 @@ export const chatApi = {
 	 * @param body - The chat request payload.
 	 * @returns Acceptance status (``queued`` for ordinary user turns).
 	 */
-	trigger: (body: ChatRequest, options?: ApiRequestOptions) =>
+	trigger: (
+		body: ChatRequest,
+		options?: ApiRequestOptions,
+		toolSession?: Pick<ChatRequest, 'agent_id' | 'session_id'>,
+	) =>
 		client.post<{
 			status: 'started' | 'queued';
 			session_id: string;
 			queue_item_id: string | null;
-		}>(
-			'/chat/',
-			{
-				...body,
-				client_builtin_tools:
-					body.client_builtin_tools ??
-					getEnabledClientBuiltinTools(body.agent_id, body.session_id),
-				client_external_tools:
-					body.client_external_tools ??
-					getEnabledClientExternalToolDefinitions(body.agent_id, body.session_id),
-			},
-			undefined,
-			options,
-		),
+		}>('/chat/', withClientTools(body, toolSession), undefined, options),
+
+	/** Only the SSE receipt confirms execution. Ignore the 2xx response body. */
+	submitExternalResult: async (
+		body: ChatRequest & { input: ExternalExecutionResultEvent },
+		options?: ApiRequestOptions,
+		toolSession?: Pick<ChatRequest, 'agent_id' | 'session_id'>,
+	) => {
+		const response = await client.stream('/chat/', {
+			method: 'POST',
+			body: withClientTools(body, toolSession),
+			...options,
+		});
+		await response.body?.cancel().catch(() => {});
+	},
 
 	/**
 	 * Read the complete editable pending queue.
