@@ -18,6 +18,7 @@ import posixpath
 import tempfile
 
 from ...tool import BackendBase, ExecResult
+from ._cli import run_container_cli
 
 
 class AppleContainerBackend(BackendBase):
@@ -92,7 +93,6 @@ class AppleContainerBackend(BackendBase):
         """
         workdir = cwd or self._workdir
         cli_cmd = [
-            "container",
             "exec",
             "--workdir",
             workdir,
@@ -100,28 +100,20 @@ class AppleContainerBackend(BackendBase):
         ] + list(command)
 
         try:
-            process = await asyncio.create_subprocess_exec(
+            returncode, stdout, stderr = await run_container_cli(
                 *cli_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                timeout=timeout,
             )
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=timeout,
-                )
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.communicate()
-                return ExecResult(
-                    exit_code=-1,
-                    stdout=b"",
-                    stderr=b"timed out",
-                )
             return ExecResult(
-                exit_code=process.returncode or 0,
+                exit_code=returncode or 0,
                 stdout=stdout,
                 stderr=stderr,
+            )
+        except asyncio.TimeoutError:
+            return ExecResult(
+                exit_code=-1,
+                stdout=b"",
+                stderr=b"timed out",
             )
         except FileNotFoundError:
             return ExecResult(
@@ -194,18 +186,14 @@ class AppleContainerBackend(BackendBase):
 
             # Copy the temp file into the container.
             container_path = f"{self._container_id}:{path}"
-            process = await asyncio.create_subprocess_exec(
-                "container",
+            returncode, _, stderr = await run_container_cli(
                 "cp",
                 tmp_path,
                 container_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
             )
-            _stdout, stderr = await process.communicate()
-            if process.returncode != 0:
+            if returncode != 0:
                 raise OSError(
-                    f"container cp failed (exit {process.returncode}): "
+                    f"container cp failed (exit {returncode}): "
                     f"{stderr.decode(errors='replace')}",
                 )
         finally:

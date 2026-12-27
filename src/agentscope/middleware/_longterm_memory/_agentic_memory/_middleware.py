@@ -374,6 +374,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         memory_max_tokens: int = Field(
             default=4_000,
+            ge=0,
             title="MEMORY.md Max Length",
             description=(
                 "The maximum tokens of the MEMORY.md inserted into the system "
@@ -412,6 +413,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         retrieval_max_tokens_per_md: int = Field(
             default=2_000,
+            ge=0,
             title="Retrieval Max Tokens Per File",
             description=(
                 "Maximum tokens read from each memory file that is surfaced "
@@ -422,6 +424,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         retrieval_max_files: int = Field(
             default=200,
+            ge=0,
             title="Retrieval Max Files",
             description=(
                 "The maximum number of Markdown memory files to consider "
@@ -431,10 +434,13 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         retrieval_max_tokens_per_frontmatter: int = Field(
             default=256,
+            ge=0,
             title="Retrieval Max Tokens per Frontmatter",
             description=(
-                "The maximum number of tokens to read from the beginning of "
-                "each Markdown file when parsing frontmatter."
+                "The maximum estimated tokens of type and description per "
+                "memory file included in relevance selection. Complete "
+                "frontmatter is parsed before truncation, retaining type "
+                "before description within the shared budget."
             ),
         )
 
@@ -476,11 +482,10 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         self._parameters = parameters or self.Parameters()
         self._backend = backend or LocalBackend()
 
-        self._cached_input: str | None = None
-        # The in-flight asynchronous retrieval task started in ``on_reply``
-        # and consumed in ``on_reasoning``. Kept on the instance so the
-        # reasoning hook can poll for completion across iterations.
-        self._retrieval_task: asyncio.Task | None = None
+        # Each agent may share this middleware instance. Keep the task for
+        # each active reply isolated so one agent cannot consume another
+        # agent's memory selection.
+        self._retrieval_tasks: dict[int, asyncio.Task] = {}
 
     @staticmethod
     def _truncate_if_needed(content: str, max_length: int) -> str:
@@ -528,6 +533,22 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             `str`:
                 The prompt with filesystem memory instructions appended.
         """
+        instructions, snapshot = await self._memory_prompt_parts()
+        return f"{current_prompt}\n\n{instructions}\n## MEMORY.md\n{snapshot}"
+
+    async def on_permission_prompt(
+        self,
+        agent: "Agent",
+        current_prompt: str,
+        untrusted_context: list[str],
+    ) -> str:
+        """Expose only configured memory instructions as application policy."""
+        instructions, snapshot = await self._memory_prompt_parts()
+        untrusted_context.append(snapshot)
+        return f"{current_prompt}\n\n{instructions}"
+
+    async def _memory_prompt_parts(self) -> tuple[str, str]:
+        """Read the configured instructions and the bounded file separately."""
         await self._ensure_layout()
         memory_md_content = await self._get_memory_md_content() or ""
 
@@ -559,11 +580,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             "{memory_dir}",
             self._get_memory_dir(),
         )
-        content = (
-            f"{memory_instructions}\n" f"## MEMORY.md\n{memory_md_truncated}"
-        )
-
-        return f"{current_prompt}\n\n{content}"
+        return memory_instructions, memory_md_truncated
 
     async def on_reply(
         self,
@@ -587,6 +604,9 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 Items yielded by ``next_handler``.
         """
 
+        agent_key = id(agent)
+        task: asyncio.Task | None = None
+        input_text: str | None = None
         if self._parameters.retrieval_async:
             inputs = input_kwargs.get("inputs")
 
@@ -599,38 +619,42 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 msgs = [inputs]
 
             if msgs is not None:
-                self._cached_input = "\n".join(
+                input_text = "\n".join(
                     [
-                        f"{_.name}: " + _.get_text_content()
+                        f"{_.name}: {_.get_text_content()}"
                         for _ in msgs
-                        if _.get_text_content() is not None
+                        if _.has_content_blocks("text")
                     ],
                 )
 
             # Start an asynchronous retrieval task that uses an LLM to decide
             # which memory files are relevant to the current user input. The
-            # result is consumed by ``on_reasoning``.
-            if self._cached_input:
-                self._retrieval_task = asyncio.create_task(
-                    self._retrieve_relevant_files(agent, self._cached_input),
+            # result is consumed by this agent's ``on_reasoning`` hook.
+            if input_text:
+                previous = self._retrieval_tasks.get(agent_key)
+                if previous is not None and not previous.done():
+                    previous.cancel()
+                task = asyncio.create_task(
+                    self._retrieve_relevant_files(agent, input_text),
                 )
+                self._retrieval_tasks[agent_key] = task
 
         try:
             async for _ in next_handler(**input_kwargs):
                 yield _
         finally:
-            # Ensure the retrieval task does not outlive the reply.
+            # A newer reply on this agent may already own the lookup.
             if (
-                self._retrieval_task is not None
-                and not self._retrieval_task.done()
+                task is not None
+                and self._retrieval_tasks.get(agent_key) is task
             ):
-                self._retrieval_task.cancel()
+                del self._retrieval_tasks[agent_key]
+            if task is not None and not task.done():
+                task.cancel()
                 try:
-                    await self._retrieval_task
+                    await task
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
-            self._retrieval_task = None
-            self._cached_input = None
 
     async def on_reasoning(
         self,
@@ -655,9 +679,10 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         """
         # Poll the in-flight retrieval task; if it has finished, consume its
         # result and inject it into the agent context exactly once.
-        if self._retrieval_task is not None and self._retrieval_task.done():
-            task = self._retrieval_task
-            self._retrieval_task = None
+        agent_key = id(agent)
+        task = self._retrieval_tasks.get(agent_key)
+        if task is not None and task.done():
+            del self._retrieval_tasks[agent_key]
             try:
                 retrieval_result = task.result()
             except (asyncio.CancelledError, Exception):
@@ -770,7 +795,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             h = header_by_filename[filename]
             try:
                 content = (await self._backend.read_file(h.path)).decode(
-                    "utf-8",
+                    "utf-8-sig",
                     errors="replace",
                 )
             except Exception:
@@ -857,21 +882,28 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         return (
             await self._backend.read_file(self._get_memory_md_path())
         ).decode(
-            "utf-8",
+            "utf-8-sig",
             errors="replace",
         )
 
+    # ``$`` covers a fence that ends the string. The discovery scan only
+    # reads a byte-capped prefix, so the newline after ``---`` is often
+    # outside that prefix; requiring it drops every field.
     _FRONTMATTER_RE = re.compile(
-        r"^\s*---\s*\n(?P<body>.*?)\n---\s*\n",
+        r"^\s*---\s*\n(?P<body>.*?)\n---\s*(?:\n|$)",
         re.DOTALL,
     )
-    _FIELD_RE = re.compile(r"^(?P<key>\w+)\s*:\s*(?P<value>.+)$", re.MULTILINE)
+    _FIELD_RE = re.compile(
+        r"^(?P<key>\w+)[ \t]*:[ \t]*(?P<value>.*)$",
+        re.MULTILINE,
+    )
 
     @classmethod
     def _parse_frontmatter_fields(cls, content: str) -> dict[str, str]:
         """Return a dict of YAML-like key/value pairs from the first
         frontmatter block.  Only scalar ``key: value`` lines are parsed;
-        nested structures are intentionally ignored.
+        nested structures are intentionally ignored.  The closing fence
+        may end the string. A leading UTF-8 BOM is ignored.
 
         Args:
             content (`str`):
@@ -882,13 +914,46 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 Parsed frontmatter fields, or an empty dict when no leading
                 frontmatter block is present.
         """
-        m = cls._FRONTMATTER_RE.match(content)
+        m = cls._FRONTMATTER_RE.match(content.removeprefix("\ufeff"))
         if not m:
             return {}
         return {
             fm.group("key"): fm.group("value").strip()
             for fm in cls._FIELD_RE.finditer(m.group("body"))
         }
+
+    @classmethod
+    def _frontmatter_snippet(
+        cls,
+        raw: bytes,
+        max_frontmatter_bytes: int,
+    ) -> str:
+        """Return the leading text to inspect for frontmatter.
+
+        Args:
+            raw (`bytes`):
+                The full file content. A leading UTF-8 BOM is stripped.
+            max_frontmatter_bytes (`int`):
+                The initial byte cap for the parsing prefix.
+
+        Returns:
+            `str`:
+                The decoded prefix to parse. When the frontmatter block is
+                longer than the cap, the window extends to the closing
+                fence so its fields survive. Files without a complete
+                leading frontmatter block keep the capped prefix. The
+                metadata budget is applied separately after parsing.
+        """
+        raw = raw.removeprefix(b"\xef\xbb\xbf")
+        snippet_end = min(len(raw), max_frontmatter_bytes)
+        match = re.match(
+            cls._FRONTMATTER_RE.pattern.encode("ascii"),
+            raw,
+            re.DOTALL,
+        )
+        if match:
+            snippet_end = max(snippet_end, match.end())
+        return raw[:snippet_end].decode("utf-8", errors="replace")
 
     async def _list_md_files(self) -> list[_MemoryFileHeader]:
         """Scan the memory directory for individual memory files.
@@ -929,15 +994,23 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
             try:
                 raw = await self._backend.read_file(full_path)
-                # Only parse the leading bytes to keep this cheap.
+                # Recover complete fields before limiting manifest metadata.
                 max_frontmatter_bytes = _estimate_bytes(
                     self._parameters.retrieval_max_tokens_per_frontmatter,
                 )
-                snippet = raw[:max_frontmatter_bytes].decode(
-                    "utf-8",
-                    errors="replace",
+                snippet = self._frontmatter_snippet(
+                    raw,
+                    max_frontmatter_bytes,
                 )
                 fields = self._parse_frontmatter_fields(snippet)
+                remaining_bytes = max(0, max_frontmatter_bytes)
+                for key in ("type", "description"):
+                    fields[key] = (
+                        fields.get(key, "")
+                        .encode("utf-8")[:remaining_bytes]
+                        .decode("utf-8", errors="ignore")
+                    )
+                    remaining_bytes -= len(fields[key].encode("utf-8"))
                 mtime = await self._backend.stat_mtime(full_path)
                 headers.append(
                     _MemoryFileHeader(

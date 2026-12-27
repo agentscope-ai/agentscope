@@ -28,6 +28,11 @@ scripts/model_examples/
 ├── anthropic_multimodal.py
 ├── anthropic_multiagent_multimodal.py
 │
+├── minimax_call.py                 # MiniMax M-series
+├── minimax_multiagent.py
+├── minimax_multimodal.py
+├── minimax_multiagent_multimodal.py
+│
 ├── dashscope_call.py               # Alibaba DashScope / Qwen
 ├── dashscope_multiagent.py
 ├── dashscope_multimodal.py
@@ -48,6 +53,7 @@ scripts/model_examples/
 │
 ├── volcengine_call.py               # Volcengine Ark / Doubao
 ├── volcengine_multiagent.py
+├── volcengine_multimodal.py         # Image, video, and audio input
 │
 ├── xai_call.py                     # xAI Grok
 ├── xai_multiagent.py
@@ -80,6 +86,7 @@ scripts/model_examples/
 | `openai_chat` | `OPENAI_API_KEY` | Chat Completions API – gpt-4.1, etc. |
 | `openai_response` | `OPENAI_API_KEY` | Responses API – o1, o3, o4-mini, etc. |
 | `anthropic` | `ANTHROPIC_API_KEY` | Claude models, supports extended thinking |
+| `minimax` | `MINIMAX_API_KEY` | MiniMax M-series via the Anthropic-compatible API |
 | `dashscope` | `DASHSCOPE_API_KEY` | Qwen series, supports `thinking_enable` |
 | `deepseek` | `DEEPSEEK_API_KEY` | Supports only `call` / `multiagent` (no multimodal) |
 | `gemini` | `GEMINI_API_KEY` | Gemini models, supports `thinking_budget` |
@@ -99,6 +106,7 @@ Set the environment variables for the providers you want to test:
 ```bash
 export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
+export MINIMAX_API_KEY="sk-..."
 export DASHSCOPE_API_KEY="sk-..."
 export DEEPSEEK_API_KEY="sk-..."
 export GEMINI_API_KEY="AIza..."
@@ -111,7 +119,8 @@ For Ollama, no API key is required. Just make sure the server is running:
 
 ```bash
 ollama serve
-ollama pull qwen3:14b   # pull the default model used in the scripts
+ollama pull qwen3:14b   # text model used by the call / multiagent scripts
+ollama pull llava:7b    # vision model used by the multimodal scripts
 ```
 
 ### 2. Check Provider Availability
@@ -220,7 +229,8 @@ Each script typically defines two or more async functions:
 - `example_structured_output()` – force a Pydantic-validated JSON output (in `_call.py` variants, uses a thinking-enabled model)
 - `example_image_url()` / `example_image_local_path()` / `example_image_base64()` – image + text input (in `_multimodal.py` variants)
 - `example_audio()` – audio input (e.g. `openai_chat_multimodal.py`, `dashscope_multimodal.py`)
-- `example_video()` – video input (e.g. `dashscope_multimodal.py`)
+- `example_video()` / `example_video_url()` – video input (e.g.
+  `dashscope_multimodal.py`, `minimax_multimodal.py`)
 
 ---
 
@@ -229,7 +239,8 @@ Each script typically defines two or more async functions:
 Ollama runs locally and requires no API key, but you must:
 
 1. Start the service: `ollama serve`
-2. Pull the model used by the scripts: `ollama pull qwen3:14b`
+2. Pull the models used by the scripts: `ollama pull qwen3:14b` (call /
+   multiagent) and `ollama pull llava:7b` (multimodal / multiagent_multimodal)
 3. If the service runs on a non-default address, set: `export OLLAMA_HOST=http://your-host:11434`
 
 `run_tests.py` pings the Ollama host before running any test. If the server is unreachable, all Ollama tests are automatically skipped.

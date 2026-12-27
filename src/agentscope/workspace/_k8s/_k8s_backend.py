@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import posixpath
 import shlex
 import tarfile
 from typing import Any, AsyncIterator
 
+from .._overwrite import WriteUnconfirmedError, overwrite_command
 from ...tool import BackendBase, ExecResult
 
 
@@ -74,6 +76,10 @@ class K8sBackend(BackendBase):
         self._pod_name = pod_name
         self._container_name = container_name
         self._workdir = workdir
+
+    async def getcwd(self) -> str:
+        """Return the same default directory used by Pod exec."""
+        return self._workdir
 
     # ── exec ───────────────────────────────────────────────────────
 
@@ -158,8 +164,6 @@ class K8sBackend(BackendBase):
                             elif channel == 2:  # stderr
                                 stderr_parts.append(payload)
                             elif channel == 3:  # error/status
-                                import json
-
                                 try:
                                     status = json.loads(
                                         payload.decode("utf-8"),
@@ -224,6 +228,11 @@ class K8sBackend(BackendBase):
         """
         dirname = posixpath.dirname(path) or "/"
         basename = posixpath.basename(path)
+
+        # Prefix option-like names with './'; BSD tar still interprets
+        # a bare '-C' specially even after an option terminator ('--').
+        if basename.startswith("-"):
+            basename = f"./{basename}"
 
         result = await self.exec_shell(
             ["tar", "cf", "-", "-C", dirname, basename],
@@ -297,6 +306,19 @@ class K8sBackend(BackendBase):
             path,
         )
 
+    async def overwrite_file(self, path: str, data: bytes) -> None:
+        """Update the existing inode without extracting tar metadata."""
+        from aiohttp import ClientError
+
+        try:
+            await self._exec_ws_stdin(
+                overwrite_command(path, len(data)),
+                [data],
+                path,
+            )
+        except (ClientError, OSError) as exc:
+            raise WriteUnconfirmedError(path) from exc
+
     async def write_stream(
         self,
         path: str,
@@ -360,7 +382,6 @@ class K8sBackend(BackendBase):
                 _preload_content=False,
             )
             stderr_parts: list[bytes] = []
-            exit_code = 0
 
             async with ws as sock:
                 if isinstance(stdin, list):
@@ -386,25 +407,19 @@ class K8sBackend(BackendBase):
                     if channel == 2:
                         stderr_parts.append(payload)
                     elif channel == 3:
-                        import json
-
                         try:
-                            status = json.loads(
-                                payload.decode("utf-8"),
-                            )
-                            if status.get("status") != "Success":
-                                exit_code = 1
-                        except (
-                            json.JSONDecodeError,
-                            ValueError,
-                        ):
-                            exit_code = 1
-
-            if exit_code != 0:
-                stderr_text = b"".join(stderr_parts).decode(
-                    errors="replace",
-                )
-                raise RuntimeError(
-                    f"write to {path!r} failed: "
-                    f"{command[0]} exited {exit_code}: {stderr_text}",
-                )
+                            status = json.loads(payload)
+                        except ValueError as exc:
+                            raise WriteUnconfirmedError(path) from exc
+                        if isinstance(status, dict):
+                            if status.get("status") == "Success":
+                                return
+                            if status.get("status") == "Failure":
+                                stderr = b"".join(stderr_parts).decode(
+                                    errors="replace",
+                                )
+                                raise RuntimeError(
+                                    f"write to {path!r} failed: {stderr}",
+                                )
+                        break
+            raise WriteUnconfirmedError(path)
