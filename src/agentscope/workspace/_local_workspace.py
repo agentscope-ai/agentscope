@@ -837,6 +837,17 @@ class LocalWorkspace(WorkspaceBase):
             _, raw_name, skill_hash = result
 
             skills_file = await self._load_skills_file(skills_dir)
+
+            current_mtime = await self._backend.stat_mtime(skills_dir)
+            if current_mtime is None:
+                current_mtime = 0.0
+            if current_mtime != skills_file["skills_dir_mtime"]:
+                skills_file = await self._reconcile_skills_dir(
+                    skills_dir,
+                    skills_file,
+                    current_mtime,
+                )
+
             existing: dict[str, _SkillEntry] = skills_file["skills"]
 
             existing_hashes: set[str] = {e["hash"] for e in existing.values()}

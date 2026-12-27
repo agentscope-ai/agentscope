@@ -3140,6 +3140,26 @@ class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
             os.path.isdir(os.path.join(self.skills_dir, "A", "a-skill")),
         )
 
+    async def test_add_skill_reinstalls_after_installed_dir_is_moved(self) -> None:
+        """A stale index must not hide a skill whose directory is gone."""
+        ws = await self._workspace()
+        for agent_id in (None, "A"):
+            with self.subTest(agent_id=agent_id):
+                source = self._make_skill(
+                    f"source-{agent_id}",
+                    f"skill-{agent_id}",
+                )
+                await ws.add_skill(source, agent_id=agent_id)
+                (skill,) = await ws.list_skills(agent_id=agent_id)
+                Path(skill.dir).rename(
+                    Path(self.temp_dir.name) / f"archive-{agent_id}",
+                )
+                await ws.add_skill(source, agent_id=agent_id)
+                self.assertEqual(
+                    [s.name for s in await ws.list_skills(agent_id=agent_id)],
+                    [f"skill-{agent_id}"],
+                )
+
     @skipUnless(_CASE_INSENSITIVE_FS, "requires case-insensitive FS")
     async def test_add_skill_case_only_directory_collision(self) -> None:
         """Case-only names get distinct paths without renaming the skills."""
