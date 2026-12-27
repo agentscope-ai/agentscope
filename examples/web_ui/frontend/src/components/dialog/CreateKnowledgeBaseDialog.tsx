@@ -34,6 +34,7 @@ import { useChunkers } from '@/hooks/useChunkers';
 import { useKbEmbeddingModels } from '@/hooks/useKbEmbeddingModels';
 import { useKnowledgeBases } from '@/hooks/useKnowledgeBases';
 import { useTranslation } from '@/i18n/useI18n.ts';
+import { chunkerRequestParameters } from '@/lib/chunker-parameters';
 import { explicitChunkerSeparators, formatChunkerSeparator } from '@/utils/chunker';
 import { isStringArray } from '@/utils/common';
 
@@ -193,7 +194,7 @@ export function CreateKnowledgeBaseDialog({
 				dimensions: dimension,
 				parameters: {},
 			};
-			const params: Record<string, unknown> = {};
+			const params: Record<string, SchemaFormValue> = {};
 			for (const [k, v] of Object.entries(chunkerParams)) {
 				if (v !== undefined && v !== null && v !== '') params[k] = v;
 			}
@@ -209,7 +210,7 @@ export function CreateKnowledgeBaseDialog({
 			}
 			const chunkerConfig: ChunkerConfig = {
 				type: selectedChunkerType,
-				parameters: params,
+				parameters: chunkerRequestParameters(chunkerParamSchema, {}, params),
 			};
 			const knowledgeBaseId = await create({
 				name: name.trim(),

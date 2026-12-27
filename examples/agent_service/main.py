@@ -104,8 +104,8 @@ app = create_app(
         storage=storage,
         vector_store=vector_store,
     ),
-    # Chunker classes users can pick from when creating a knowledge base;
-    # the chosen type and parameters are pinned on the knowledge base.
+    enable_chunker_updates=True,
+    # Chunkers available when creating or editing a knowledge base.
     knowledge_chunkers=[
         ApproxTokenChunker,
         RecursiveTokenChunker,
@@ -151,7 +151,8 @@ the other team members. Any other output you produce is invisible to them, \
 so anything you want them to see MUST be sent through `TeamSay`.""",
             permission_context=PermissionContext(
                 # Read-only
-                mode=PermissionMode.EXPLORE,
+                mode=PermissionMode.ASK,
+                read_only=True,
             ),
         ),
     ],

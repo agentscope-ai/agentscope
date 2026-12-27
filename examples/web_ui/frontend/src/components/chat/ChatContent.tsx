@@ -1,7 +1,4 @@
-import {
-	type ExternalExecutionResultEvent,
-	ReplyFinishedReason,
-} from '@agentscope-ai/agentscope/event';
+import { ReplyFinishedReason } from '@agentscope-ai/agentscope/event';
 import {
 	type ContentBlock,
 	type Msg,
@@ -24,7 +21,6 @@ import { ClientToolsMenu } from '@/components/chat/ClientToolsMenu';
 import { ConfirmCard } from '@/components/chat/ConfirmCard.tsx';
 import { ExternalExecutionCard } from '@/components/chat/ExternalExecutionCard.tsx';
 import { FlipCard } from '@/components/chat/FlipCard.tsx';
-import { ManualClientToolCard } from '@/components/chat/ManualClientToolCard';
 import { QueuedMessages } from '@/components/chat/QueuedMessages.tsx';
 import { TextInput, type TextInputRef } from '@/components/chat/TextInput.tsx';
 import { DiffStats } from '@/components/chat/tool-renderers/_shared';
@@ -116,10 +112,6 @@ interface ChatContentProps {
 		replyId: string,
 		onUnconfirmed?: (error: Error) => void,
 	) => Promise<void>;
-	onExternalExecutionResult: (
-		event: ExternalExecutionResultEvent,
-		onUnconfirmed?: (error: Error) => void,
-	) => Promise<void>;
 	autoComplete?: (input: string) => string | null;
 	className?: string;
 	/** Called when the user clicks the stop button. */
@@ -203,7 +195,6 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	onBackToLatest,
 	onUserConfirm,
 	onClientExternalToolResult,
-	onExternalExecutionResult,
 	autoComplete,
 	className,
 	onInterrupt,
@@ -312,10 +303,6 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	const pendingExternalToolRegistration = pendingExternalTool
 		? getClientExternalToolRegistration(pendingExternalTool.toolCall.name)
 		: undefined;
-	const PendingExternalToolComponent = pendingExternalToolRegistration?.PendingComponent;
-	const isManualClientTool =
-		pendingExternalTool?.toolCall.name.startsWith('client__') === true &&
-		!PendingExternalToolComponent;
 	const acceptsInput =
 		Boolean(pendingExternalToolRegistration?.composerResult) &&
 		(!pendingExternalToolRegistration?.canCompose ||
@@ -324,13 +311,6 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 				pendingExternalToolRegistration.canCompose(pendingExternalTool.toolCall),
 			));
 
-	const submitClientToolResult = (result: ClientExternalToolResult) => {
-		if (!pendingExternalTool) return Promise.resolve();
-		const { toolCall, replyId } = pendingExternalTool;
-		return waitForReceiptOrRetry((retry) =>
-			onClientExternalToolResult(toolCall, result, replyId, retry),
-		);
-	};
 	const handleSend = async (content: ContentBlock[], allowRetry?: () => void) => {
 		const pending = pendingExternalTool;
 		if (!pending || !acceptsInput) {
@@ -552,7 +532,11 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 					>
 						{toConfirmedToolCalls.length > 0 ? (
 							<ConfirmCard
-								key={`${toConfirmedToolCalls[0].replyId}:${toConfirmedToolCalls[0].toolCall.id}`}
+								key={JSON.stringify([
+									toConfirmedToolCalls[0].replyId,
+									toConfirmedToolCalls[0].toolCall.id,
+									toConfirmedToolCalls[0].requestId,
+								])}
 								toolCall={toConfirmedToolCalls[0].toolCall}
 								onUserConfirm={(confirm, rules) =>
 									onUserConfirm(
@@ -564,34 +548,25 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 								}
 							/>
 						) : pendingExternalTool ? (
-							PendingExternalToolComponent ? (
-								<PendingExternalToolComponent
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									toolCall={pendingExternalTool.toolCall}
-									onSubmit={submitClientToolResult}
-									onCancel={onInterrupt}
-									cancelling={phase === 'interrupting'}
-								/>
-							) : isManualClientTool ? (
-								<ManualClientToolCard
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									toolCall={pendingExternalTool.toolCall}
-									onSubmit={submitClientToolResult}
-									onCancel={onInterrupt}
-									cancelling={phase === 'interrupting'}
-								/>
-							) : (
-								<ExternalExecutionCard
-									key={`${pendingExternalTool.replyId}:${pendingExternalTool.toolCall.id}`}
-									replyId={pendingExternalTool.replyId}
-									toolCall={pendingExternalTool.toolCall}
-									onResult={(event) =>
-										waitForReceiptOrRetry((retry) =>
-											onExternalExecutionResult(event, retry),
-										)
-									}
-								/>
-							)
+							<ExternalExecutionCard
+								key={JSON.stringify([
+									pendingExternalTool.replyId,
+									pendingExternalTool.toolCall.id,
+								])}
+								toolCall={pendingExternalTool.toolCall}
+								onSubmit={(result) =>
+									waitForReceiptOrRetry((allowRetry) =>
+										onClientExternalToolResult(
+											pendingExternalTool.toolCall,
+											result,
+											pendingExternalTool.replyId,
+											allowRetry,
+										),
+									)
+								}
+								onCancel={onInterrupt}
+								cancelling={phase === 'interrupting'}
+							/>
 						) : (
 							footerSlot
 						)}

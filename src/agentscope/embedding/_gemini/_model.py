@@ -279,6 +279,19 @@ class GeminiEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
 
         return batches
 
+    def _is_retryable_error(self, error: Exception) -> bool:
+        """Retry only the transient HTTP statuses used by the Gemini SDK."""
+        from google.genai import errors
+
+        return isinstance(error, errors.APIError) and error.code in (
+            408,
+            429,
+            500,
+            502,
+            503,
+            504,
+        )
+
     # ------------------------------------------------------------------
     # _call_api — single batch
     # ------------------------------------------------------------------

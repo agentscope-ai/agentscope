@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Tests for the model router middleware."""
+from contextlib import aclosing
 from typing import Any, Mapping
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -32,6 +33,7 @@ from agentscope.middleware import (
     ChatModelCandidate,
     MiddlewareBase,
     ModelRouterMiddleware,
+    TracingMiddleware,
 )
 from agentscope.model import ChatModelBase, ChatResponse, StructuredResponse
 
@@ -167,6 +169,26 @@ class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
                 if isinstance(event, ModelCallStartEvent):
                     called.append(event.model_name)
         return agent, called
+
+    async def test_close_restores_routed_model_under_tracing(self) -> None:
+        """Restore the original model before the caller resumes."""
+        router = ModelRouterMiddleware(
+            _MockRoutingChatModel("fast"),
+            self.candidates,
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="Help the user.",
+            model=self.primary,
+            middlewares=[TracingMiddleware(), router],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            await anext(stream)
+            self.assertIs(agent.model, self.fast)
+        self.assertIs(agent.model, self.primary)
 
     async def test_classifier_routes_each_reply(self) -> None:
         """Each reply is routed by the classifier and the agent's own model

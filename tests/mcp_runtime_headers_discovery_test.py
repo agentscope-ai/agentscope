@@ -1,25 +1,32 @@
 # -*- coding: utf-8 -*-
 """Header-scoped tool discovery through a real Streamable HTTP MCP server."""
 import asyncio
-import socket
 import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Coroutine
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-import uvicorn
+import httpx2
 from fastapi import FastAPI
+from http_server_test_support import serve_http
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp.shared.exceptions import MCPError
 from mcp.types import ListToolsResult, Tool
 
 from agentscope.app._router import _workspace as routes
 from agentscope.mcp import HttpMCPConfig, MCPClient
+from agentscope.mcp._stateful_http import StatefulToolHTTPClient
 from agentscope.tool import MCPTool
 from agentscope.workspace import LocalWorkspace
+from agentscope.workspace._gateway_client import GatewayClient
+from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
+    _build_app,
+    _State,
+)
 
 
 def _expected_schema(tenant: str) -> dict[str, Any]:
@@ -44,6 +51,8 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         self.callers: list[asyncio.Task[Any]] = []
         self.clients: list[MCPClient] = []
         self.tool_requests: list[str] = []
+        self.called_tenants: list[str] = []
+        self.description_suffix = ""
         self.delays: dict[str, float] = {}
         mcp = MCPServer("header-catalogue", middleware=[self._catalogue])
 
@@ -52,38 +61,13 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
             """Provide an executable tool for overlapping connections."""
             return query_A or query_B
 
-        ready = asyncio.Event()
-
-        class ReadyServer(uvicorn.Server):
-            """Signal that lifespan and the bound listener are ready."""
-
-            async def startup(
-                self,
-                sockets: list[socket.socket] | None = None,
-            ) -> None:
-                """Notify the test once Uvicorn has opened its listener."""
-                await super().startup(sockets=sockets)
-                ready.set()
-
-        self.socket = socket.socket()
-        self.addCleanup(self.socket.close)
-        self.socket.bind(("127.0.0.1", 0))
-        self.socket.setblocking(False)
-        port = self.socket.getsockname()[1]
-        self.url = f"http://127.0.0.1:{port}/mcp"
         app = mcp.streamable_http_app(
             stateless_http=True,
             json_response=True,
         )
-        self.server = ReadyServer(
-            uvicorn.Config(app, log_level="error", access_log=False),
-        )
-        self.server_task = asyncio.create_task(
-            self.server.serve(sockets=[self.socket]),
-        )
+        url = await self.enterAsyncContext(serve_http(app))
+        self.url = f"{url}/mcp"
         self.addAsyncCleanup(self._stop)
-        await asyncio.wait_for(ready.wait(), 5)
-        self.assertTrue(self.server.started)
 
     async def _stop(self) -> None:
         """Drain clients before stopping the server, even after a failure."""
@@ -92,19 +76,13 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         for task in self.callers:
             if not task.done():
                 task.cancel()
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*self.callers, return_exceptions=True),
-                5,
-            )
-            for client in self.clients:
-                if client.is_connected:
-                    await asyncio.wait_for(client.close(), 5)
-        finally:
-            # Uvicorn defines this shutdown flag on its server instance.
-            # pylint: disable-next=attribute-defined-outside-init
-            self.server.should_exit = True
-            await asyncio.wait_for(self.server_task, 5)
+        await asyncio.wait_for(
+            asyncio.gather(*self.callers, return_exceptions=True),
+            5,
+        )
+        for client in self.clients:
+            if client.is_connected:
+                await asyncio.wait_for(client.close(), 5)
 
     async def _catalogue(
         self,
@@ -116,13 +94,16 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         if context.method in self.delays:
             await asyncio.sleep(self.delays[context.method])
         result = None
+        if context.method == "tools/call":
+            self.called_tenants.append(tenant)
         if context.method == "tools/list":
             self.tool_requests.append(tenant)
             result = ListToolsResult(
                 tools=[
                     Tool(
                         name="shared",
-                        description=f"Tenant {tenant}",
+                        description=f"Tenant {tenant}"
+                        + self.description_suffix,
                         input_schema={
                             "type": "object",
                             "properties": {
@@ -339,6 +320,115 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
                 (f"only_{tenant}", None, {"type": "object"}),
             ],
         )
+
+    async def test_approved_stateful_call_checks_headers_at_send(self) -> None:
+        """A rotation at the HTTP send boundary must reject the stale RPC."""
+        client = await self._client(stateful=True)
+        tool = await client.get_tool("shared")
+        identity = tool.approval_identity()
+        bound = tool.bind_for_dispatch()
+        entered, resume = asyncio.Event(), asyncio.Event()
+        send = StatefulToolHTTPClient.send
+
+        async def pause_send(
+            transport: StatefulToolHTTPClient,
+            request: httpx2.Request,
+            **kwargs: Any,
+        ) -> httpx2.Response:
+            if request.method == "POST" and b'"tools/call"' in request.content:
+                entered.set()
+                await resume.wait()
+            return await send(transport, request, **kwargs)
+
+        with patch.object(StatefulToolHTTPClient, "send", pause_send):
+            pending = self._start(bound(query_A="approved"))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                await client.set_runtime_headers({"X-Tenant": "B"})
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(MCPError, "credentials changed"):
+                await asyncio.wait_for(pending, 5)
+        self.assertNotEqual(identity, tool.approval_identity())
+        with self.assertRaisesRegex(MCPError, "credentials changed"):
+            await bound(query_A="approved before rotation")
+        self.assertEqual(self.called_tenants, [])
+        # A request already received by B can finish while headers rotate.
+        fresh = (await client.get_tool("shared")).bind_for_dispatch()
+        arrived, finish = self._gate("tools/call")
+        pending = self._start(fresh(query_B="new approval"))
+        await asyncio.wait_for(arrived.wait(), 5)
+        await client.set_runtime_headers({})
+        finish.set()
+        result = await asyncio.wait_for(pending, 5)
+        self.assertEqual(
+            (self.called_tenants, result.content[0].text),
+            (["B"], "new approval"),
+        )
+
+    async def test_gateway_verifies_discovered_target(self) -> None:
+        """Exercise the host proxy, gateway registry and real upstream."""
+        app = _build_app(_State())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://gateway",
+        ) as http:
+
+            async def relay(method: str, path: str, **kw: Any) -> tuple:
+                response = await http.request(
+                    method,
+                    path,
+                    params=kw.get("params"),
+                    json=kw.get("body"),
+                )
+                return response.status_code, response.content
+
+            gateway = GatewayClient(object(), 8000)
+            spec = MCPClient(
+                name="remote",
+                is_stateful=False,
+                mcp_config=HttpMCPConfig(url=self.url),
+            ).model_dump(mode="json")
+            proxy = gateway.make_client(spec)
+            with patch.object(gateway, "exec_request", relay):
+                await proxy.connect()
+                try:
+                    first = (
+                        await proxy.get_tool("shared")
+                    ).bind_for_dispatch()
+                    await first(query_A="first")
+                    entered, release = self._gate("tools/list")
+                    pending = self._start(first(query_A="in progress"))
+                    await asyncio.wait_for(entered.wait(), 5)
+                    try:
+                        await proxy.close()
+                        await proxy.connect()
+                    finally:
+                        release.set()
+                    raced = await asyncio.wait_for(pending, 5)
+                    with self.assertRaisesRegex(RuntimeError, "registration"):
+                        await first(query_A="old registration")
+                    await proxy.list_raw_tools()
+                    second = await proxy.get_tool("shared")
+                    self.description_suffix = " changed"
+                    changed = await second.bind_for_dispatch()(query_A="old")
+                    self.assertEqual(
+                        (
+                            raced.state,
+                            changed.state,
+                            self.called_tenants,
+                        ),
+                        ("error", "error", ["A"]),
+                    )
+                    await proxy.list_raw_tools()
+                    latest = await proxy.get_tool("shared")
+                    result = await latest.bind_for_dispatch()(query_A="new")
+                    self.assertEqual(
+                        (self.called_tenants, result.content[0].text),
+                        (["A", "A"], "new"),
+                    )
+                finally:
+                    await proxy.close()
 
     async def test_cached_lookup_refreshes_after_rotation_and_clear(
         self,

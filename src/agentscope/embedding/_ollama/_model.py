@@ -4,6 +4,8 @@
 from datetime import datetime
 from typing import Any
 
+import httpx
+
 from .._embedding_response import EmbeddingResponse
 from .._embedding_usage import EmbeddingUsage
 from .._cache_base import EmbeddingCacheBase
@@ -85,6 +87,17 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         self._cache_endpoint: str = str(
             # Ollama resolves OLLAMA_HOST and its default URL here.
             self.client._client.base_url,  # pylint: disable=protected-access
+        )
+
+    @classmethod
+    def _get_retryable_exceptions(cls) -> tuple[type[Exception], ...]:
+        """Return Ollama exceptions that warrant a retry."""
+        # The Ollama SDK translates httpx.ConnectError to ConnectionError.
+        return (
+            ConnectionError,
+            httpx.ConnectError,
+            httpx.ReadTimeout,
+            httpx.RemoteProtocolError,
         )
 
     async def _call_api(

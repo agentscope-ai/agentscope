@@ -3,18 +3,24 @@
 """Unit tests for OpenAIEmbeddingModel."""
 import binascii
 from dataclasses import asdict
+from functools import partial
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest import IsolatedAsyncioTestCase, skipUnless
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
+import openai
 from utils import AnyValue
 
 from agentscope.credential import OpenAICredential
 from agentscope.embedding import FileEmbeddingCache, OpenAIEmbeddingModel
+from agentscope.embedding._openai._model import _retry_after
 
 A = AnyValue()
 
@@ -63,6 +69,203 @@ class OpenAIListModelsTest(IsolatedAsyncioTestCase):
                 "parameter_overrides": {},
             },
         )
+
+
+class OpenAIEmbeddingRetryTest(IsolatedAsyncioTestCase):
+    """Check retry decisions against the real SDK with offline responses."""
+
+    def _make_model(
+        self,
+        respond: Mock,
+        budget: int = 1,
+    ) -> OpenAIEmbeddingModel:
+        """Inject the transport without overriding the SDK retry settings."""
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        self.addAsyncCleanup(client.aclose)
+        factory = partial(openai.AsyncClient, http_client=client)
+        with patch("openai.AsyncClient", factory):
+            return OpenAIEmbeddingModel(
+                credential=OpenAICredential(
+                    api_key="test-key",
+                    base_url="https://embedding.invalid/v1",
+                ),
+                model="text-embedding-3-small",
+                dimensions=2,
+                max_retries=budget,
+            )
+
+    @patch("openai.AsyncClient")
+    async def test_retry_on_transient_error(
+        self,
+        mock_client_cls: Any,
+    ) -> None:
+        """Retryable OpenAI errors are retried."""
+        mock_client = MagicMock()
+        mock_client.embeddings.create = AsyncMock(
+            side_effect=[
+                openai.RateLimitError(
+                    message="rate limit",
+                    response=MagicMock(status_code=429, headers={}),
+                    body=None,
+                ),
+                _make_response([[0.1]], 1),
+            ],
+        )
+        mock_client_cls.return_value = mock_client
+
+        model = OpenAIEmbeddingModel(
+            credential=OpenAICredential(api_key="k"),
+            model="text-embedding-3-small",
+            dimensions=1,
+            retry_delay=0.0,
+        )
+        result = await model(["hello"])
+
+        self.assertEqual(result["embeddings"], [[0.1]])
+        self.assertEqual(mock_client.embeddings.create.await_count, 2)
+
+    @patch("openai.AsyncClient")
+    async def test_subclass_retryable_error(self, client_cls: Any) -> None:
+        """OpenAI-compatible providers can add their own retryable errors."""
+
+        class BusyError(Exception):
+            """The provider is temporarily busy."""
+
+        class CustomModel(OpenAIEmbeddingModel):
+            """Declare an extra provider error."""
+
+            @classmethod
+            def _get_retryable_exceptions(cls) -> tuple[type[Exception], ...]:
+                return (*super()._get_retryable_exceptions(), BusyError)
+
+        create = AsyncMock(side_effect=[BusyError(), _make_response([[0.1]])])
+        client_cls.return_value.embeddings.create = create
+        model = CustomModel(
+            credential=OpenAICredential(api_key="test-key"),
+            model="text-embedding-3-small",
+            dimensions=1,
+            max_retries=1,
+            retry_delay=0,
+        )
+        result = await model(["sample"])
+        self.assertEqual((result.embeddings, create.await_count), ([[0.1]], 2))
+
+    async def test_sdk_retries_do_not_multiply_batch_retries(self) -> None:
+        """Each batch sends at most one request per attempt."""
+        for budget in (0, 1, 3):
+            with self.subTest(max_retries=budget):
+                respond = Mock(
+                    return_value=httpx.Response(
+                        429,
+                        headers={"retry-after-ms": "1"},
+                        json={"error": {"message": "fixture"}},
+                    ),
+                )
+                model = self._make_model(respond, budget)
+                with self.assertRaises(openai.RateLimitError):
+                    await model(["sample"])
+                self.assertEqual(respond.call_count, budget + 1)
+
+    @skipUnless(hasattr(time, "tzset"), "Requires process timezone support")
+    def test_retry_after_asctime_uses_utc(self) -> None:
+        """A timezone-less HTTP date is UTC even on a UTC+8 host."""
+        self.addCleanup(time.tzset)
+        with (
+            patch.dict(os.environ, TZ="UTC-8"),
+            patch(
+                "agentscope.embedding._openai._model.unix_time",
+                return_value=1704067200,
+            ),
+        ):
+            time.tzset()
+            headers = {"retry-after": "Mon Jan  1 00:00:05 2024"}
+            self.assertEqual(_retry_after(headers), 5)
+
+    async def _check_retry(
+        self,
+        status: int,
+        headers: dict[str, str],
+        delay: float | None,
+    ) -> None:
+        """Check the request count, delay and outcome after an error."""
+        error = httpx.Response(
+            status,
+            headers=headers,
+            json={"error": {"message": "fixture"}},
+        )
+        success = httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "text-embedding-3-small",
+                "data": [
+                    {
+                        "object": "embedding",
+                        "index": 0,
+                        "embedding": [0.1, 0.2],
+                    },
+                ],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+        respond = Mock(side_effect=[error, success])
+        model = self._make_model(respond)
+        with patch("asyncio.sleep") as sleep:
+            if delay is None:
+                with self.assertRaises(openai.APIStatusError) as caught:
+                    await model(["sample"])
+                self.assertEqual(caught.exception.status_code, status)
+                sleep.assert_not_awaited()
+                self.assertEqual(respond.call_count, 1)
+            else:
+                result = await model(["sample"])
+                sleep.assert_awaited_once_with(delay)
+                self.assertEqual(result.embeddings, [[0.1, 0.2]])
+                self.assertEqual(respond.call_count, 2)
+
+    async def test_sdk_retryable_statuses_recover_within_budget(self) -> None:
+        """Check status codes and explicit retry decisions."""
+        cases: list[tuple[int, dict[str, str], float | None]] = [
+            (408, {}, 1),
+            (409, {}, 1),
+            (400, {"x-should-retry": "true"}, 1),
+            (429, {"x-should-retry": "false", "Retry-After": "5"}, None),
+            (400, {}, None),
+        ]
+        for status, headers, delay in cases:
+            with self.subTest(status=status, headers=headers):
+                await self._check_retry(status, headers, delay)
+
+    async def test_retry_after_delays(self) -> None:
+        """Check server delays, fallback values and the two-minute limit."""
+        cases: list[tuple[int, dict[str, str], float | None]] = [
+            (429, {"Retry-After": "5"}, 5),
+            (503, {"retry-after-ms": "250", "Retry-After": "5"}, 0.25),
+            (429, {"retry-after-ms": "bad", "Retry-After": "2"}, 2),
+            (429, {"Retry-After": "Thu, 01 Jan 1970 00:00:05 GMT"}, 5),
+            (408, {"Retry-After": "Thu Jan  1 00:00:05 1970"}, 5),
+            (408, {"Retry-After": "Thu, 01 Jan 1970 00:03:00 GMT"}, None),
+            (408, {"Retry-After": "Wed, 31 Dec 1969 23:59:59 GMT"}, 1),
+            (429, {"Retry-After": "invalid"}, 1),
+            (429, {"Retry-After": "Infinity"}, 1),
+            (429, {"Retry-After": "9" * 400}, None),
+            (429, {"Retry-After": "0"}, 1),
+            (429, {"Retry-After": "60"}, 60),
+            (429, {"Retry-After": "61"}, 61),
+            (408, {"Retry-After": "90"}, 90),
+            (408, {"Retry-After": "120"}, 120),
+            (408, {"Retry-After": "121"}, None),
+            (408, {"Retry-After": "180"}, None),
+            (408, {"retry-after-ms": "180000", "Retry-After": "5"}, None),
+            (408, {"x-should-retry": "true", "Retry-After": "180"}, None),
+        ]
+        with patch(
+            "agentscope.embedding._openai._model.unix_time",
+            return_value=0,
+        ):
+            for status, headers, delay in cases:
+                with self.subTest(status=status, headers=headers):
+                    await self._check_retry(status, headers, delay)
 
 
 class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
@@ -167,9 +370,6 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         tokens: int | None,
     ) -> None:
         """Exercise SDK parsing with an offline compatible endpoint."""
-        import httpx
-        import openai
-
         payload: dict[str, Any] = {
             "object": "list",
             "model": "compatible-embedding",
@@ -392,43 +592,8 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         )
         mock_client.embeddings.create.assert_not_called()
 
-    @patch("openai.AsyncClient")
-    async def test_retry_on_transient_error(
-        self,
-        mock_client_cls: Any,
-    ) -> None:
-        """Retryable OpenAI errors are retried."""
-        import openai
-
-        mock_client = MagicMock()
-        mock_client.embeddings.create = AsyncMock(
-            side_effect=[
-                openai.RateLimitError(
-                    message="rate limit",
-                    response=MagicMock(status_code=429),
-                    body=None,
-                ),
-                _make_response([[0.1]], 1),
-            ],
-        )
-        mock_client_cls.return_value = mock_client
-
-        model = OpenAIEmbeddingModel(
-            credential=OpenAICredential(api_key="k"),
-            model="text-embedding-3-small",
-            dimensions=1,
-            retry_delay=0.0,
-        )
-        result = await model(["hello"])
-
-        self.assertEqual(result["embeddings"], [[0.1]])
-        self.assertEqual(mock_client.embeddings.create.await_count, 2)
-
     async def test_cache_isolated_by_base_url(self) -> None:
         """Different endpoints do not share cached embedding vectors."""
-        import httpx
-        import openai
-
         requests = []
 
         def handle_request(request: httpx.Request) -> httpx.Response:
@@ -502,9 +667,6 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         """``encoding_format="base64"`` decodes to numeric vectors."""
         import base64
         import struct
-
-        import httpx
-        import openai
 
         vector = [0.5, -0.25, 1.75]
         encoded = base64.b64encode(
@@ -595,9 +757,6 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         """A cached base64 response is returned as float vectors too."""
         import base64
         import struct
-
-        import httpx
-        import openai
 
         vector = [0.5, 0.25]
         encoded = base64.b64encode(

@@ -28,6 +28,7 @@ from .._embedding_response import EmbeddingResponse
 from .._embedding_usage import EmbeddingUsage
 from .._embedding_base import EmbeddingModelBase
 from ..._logging import logger
+from ..._utils._common import _normalize_media_type
 from ...credential import CredentialBase
 from ...credential._dashscope import DashScopeCredential
 from ...credential._dashscope_endpoints import _dashscope_url
@@ -300,7 +301,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             is_image = False
             is_video = False
             if isinstance(item, DataBlock):
-                media_type = item.source.media_type
+                media_type = _normalize_media_type(item.source.media_type)
                 is_image = media_type.startswith("image/")
                 is_video = media_type.startswith("video/")
 
@@ -593,7 +594,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         """
 
         source = block.source
-        media_type = source.media_type
+        media_type = _normalize_media_type(source.media_type)
 
         if media_type.startswith("video/"):
             if not isinstance(source, URLSource):

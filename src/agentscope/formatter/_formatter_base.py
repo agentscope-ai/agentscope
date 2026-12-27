@@ -16,7 +16,7 @@ from urllib.request import url2pathname
 import requests
 from pydantic import BaseModel, Field
 
-from .._utils._common import _json_loads_with_repair
+from .._utils._common import _json_loads_with_repair, _normalize_media_type
 from ..exception import ToolJSONDecodeError
 from ..message import (
     Msg,
@@ -57,12 +57,6 @@ _MEDIA_TYPE_EXTENSIONS = {
 
 # Used when neither the table above nor the host can name an extension.
 _DEFAULT_MEDIA_EXTENSION = ".bin"
-
-
-def _normalize_media_type(media_type: str) -> str:
-    """Lowercase the MIME type and subtype, preserving parameter values."""
-    mime, separator, parameters = media_type.partition(";")
-    return mime.lower() + separator + parameters
 
 
 def _parse_tool_call_dict(raw_input: str | None) -> dict[str, Any]:

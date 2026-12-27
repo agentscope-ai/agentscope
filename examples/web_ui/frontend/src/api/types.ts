@@ -231,7 +231,7 @@ export interface InterruptSessionResponse {
 	session_id: string;
 }
 
-export interface UpdateSessionRequest {
+export interface UpdateSessionRequest extends PermissionConstraints {
 	name?: string;
 	chat_model_config?: ChatModelConfig;
 	/**
@@ -276,14 +276,9 @@ export interface SessionListResponse {
 	total: number;
 }
 
-/**
- * Response body for `GET /schedule/{id}/sessions`. Returns plain
- * `SessionRecord[]` (no team / is_running enrichment) because
- * scheduled-execution sessions are listed for audit purposes only,
- * not for opening in the chat UI.
- */
+/** Session links shown in the schedule's execution history. */
 export interface ScheduleSessionsResponse {
-	sessions: SessionRecord[];
+	sessions: Pick<SessionRecord, 'id' | 'created_at'>[];
 	total: number;
 }
 
@@ -404,11 +399,8 @@ export type SessionStatus = 'running' | 'idle' | 'awaiting_permission' | 'awaiti
  */
 export interface SessionView {
 	/**
-	 * The record with the bulk of `state` stripped: `context`, `summary`
-	 * and `tool_context` arrive cleared, since they hold the model's
-	 * conversation and every file it has read. `permission_context` and
-	 * `tasks_context` survive — the panels seed from them. Messages come
-	 * from `GET /sessions/{id}/messages`.
+	 * List state contains only effective permissions and tasks. Fetch the
+	 * conversation from `GET /sessions/{id}/messages`.
 	 */
 	session: SessionRecord;
 	/**
@@ -455,6 +447,8 @@ export interface ListBackgroundTasksResponse {
  * hint we add via `json_schema_extra` for multi-line strings.
  */
 export interface JSONSchemaProperty {
+	/** Pydantic lookup order for a field that accepts nested input. */
+	'x-input-paths'?: (string | number)[][];
 	type?: string;
 	items?: JSONSchemaProperty;
 	format?: string;
@@ -477,6 +471,7 @@ export interface JSONSchema {
 	title?: string;
 	type?: string;
 	properties: Record<string, JSONSchemaProperty>;
+	additionalProperties?: boolean | Record<string, unknown>;
 	required?: string[];
 }
 
@@ -817,17 +812,17 @@ export interface SkillRecord extends SkillView {
 
 // ─── Schedule ─────────────────────────────────────────────────────────────────
 
-export type PermissionMode =
-	| 'default'
-	| 'accept_edits'
-	| 'explore'
-	| 'bypass'
-	| 'dont_ask'
-	| (string & {});
+export type PermissionMode = 'ask' | 'auto' | 'bypass';
+
+export interface PermissionConstraints {
+	read_only?: boolean;
+	allow_workspace_edits?: boolean;
+	interactive?: boolean;
+}
 
 export type ScheduleSource = 'USER' | 'AGENT';
 
-export interface ScheduleData {
+export interface ScheduleData extends Omit<PermissionConstraints, 'interactive'> {
 	name: string;
 	description: string;
 	enabled: boolean;
@@ -848,7 +843,7 @@ export interface ScheduleRecord extends RecordBase {
 	data: ScheduleData;
 }
 
-export interface CreateScheduleRequest {
+export interface CreateScheduleRequest extends Omit<PermissionConstraints, 'interactive'> {
 	name: string;
 	description?: string;
 	cron_expression: string;
@@ -866,7 +861,7 @@ export interface CreateScheduleResponse {
 	schedule_id: string;
 }
 
-export interface UpdateScheduleRequest {
+export interface UpdateScheduleRequest extends Omit<PermissionConstraints, 'interactive'> {
 	name?: string;
 	description?: string;
 	cron_expression?: string;
@@ -1011,6 +1006,7 @@ export interface ChunkerInfo {
 }
 
 export interface ListChunkersResponse {
+	chunker_updates_enabled?: boolean;
 	chunkers: ChunkerInfo[];
 }
 
@@ -1026,6 +1022,9 @@ export interface KnowledgeBaseView {
 	description: string;
 	embedding_model_config: EmbeddingModelConfig;
 	chunker_config?: ChunkerConfig;
+	editable_chunker_parameters?: Record<string, unknown> | null;
+	reindex_id?: string | null;
+	reindex_pending?: boolean;
 	created_at: string;
 	updated_at: string;
 	/**
@@ -1092,13 +1091,14 @@ export interface CreateKnowledgeBaseResponse {
 }
 
 /**
- * Body for `PATCH /knowledge_bases/{id}`. Only mutable fields can be
- * sent; the embedding model is pinned at creation time and cannot
- * change because the underlying collection is sized to its dimension.
+ * Body for `PATCH /knowledge_bases/{id}`. Changing the chunker rebuilds
+ * every existing document. The embedding model remains pinned because
+ * the underlying collection is sized to its dimension.
  */
 export interface UpdateKnowledgeBaseRequest {
 	name?: string;
 	description?: string;
+	chunker_config?: ChunkerConfig;
 }
 
 /**
@@ -1303,7 +1303,7 @@ export interface RoutingConfig {
 	bindings: ChannelBinding[];
 }
 
-export interface SessionSettings {
+export interface SessionSettings extends PermissionConstraints {
 	chat_model_config: ChatModelConfig;
 	fallback_chat_model_config?: ChatModelConfig | null;
 	permission_mode: PermissionMode;

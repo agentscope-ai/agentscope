@@ -84,9 +84,8 @@ def _format_markdown_table_cell(cell: str) -> str:
 def _table_to_markdown(table_data: list[list[str]]) -> str:
     """Render a 2-D table as a Markdown pipe-table.
 
-    Pipe characters are escaped so they remain part of the cell, and
-    line endings within a cell are normalised and rendered as ``<br>``
-    tags so each table row stays on one physical Markdown line.
+    Pad all rows, including the header, to the widest row. Escape pipes
+    and replace line breaks within cells with ``<br>``.
 
     Args:
         table_data (`list[list[str]]`):
@@ -97,25 +96,16 @@ def _table_to_markdown(table_data: list[list[str]]) -> str:
             The Markdown rendering, or the empty string when
             ``table_data`` is empty / column-less.
     """
-    if not table_data:
-        return ""
-
-    num_cols = len(table_data[0])
+    num_cols = max(map(len, table_data), default=0)
     if num_cols == 0:
         return ""
 
-    header = [_format_markdown_table_cell(cell) for cell in table_data[0]]
-    lines = [
-        "| " + " | ".join(header) + " |",
-        "| " + " | ".join(["---"] * num_cols) + " |",
-    ]
-    for row in table_data[1:]:
-        # Pad short rows so column counts match the header.
-        padded = list(row) + [""] * max(0, num_cols - len(row))
-        cells = [
-            _format_markdown_table_cell(cell) for cell in padded[:num_cols]
-        ]
+    lines = []
+    for row in table_data:
+        cells = [_format_markdown_table_cell(cell) for cell in row]
+        cells.extend([""] * (num_cols - len(row)))
         lines.append("| " + " | ".join(cells) + " |")
+    lines.insert(1, "| " + " | ".join(["---"] * num_cols) + " |")
     return "\n".join(lines) + "\n"
 
 

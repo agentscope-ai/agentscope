@@ -8,7 +8,7 @@ from typing import Any, AsyncGenerator, Literal, TYPE_CHECKING
 from urllib.parse import urlsplit
 import wave
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._tts_base import TTSModelBase
 from .._tts_model_card import TTSModelCard
@@ -39,7 +39,7 @@ class DashScopeCosyVoiceTTSModel(TTSModelBase):
     separate HTTP and WebSocket routes, set both credential URLs explicitly.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(TTSModelBase.Parameters):
         """Frontend-exposed parameters for DashScope CosyVoice TTS models."""
 
         voice: str = Field(
