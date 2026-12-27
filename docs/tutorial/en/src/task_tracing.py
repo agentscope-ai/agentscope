@@ -18,6 +18,28 @@ Setting Up
 
 .. note:: Connecting to the :ref:`studio` or third-party tracing endpoint should be done at the beginning of your application by the ``agentscope.init`` function.
 
+By default, tracing applies to the current context and tasks that inherit it.
+If your server handles requests in fresh contexts, you can enable tracing
+for the whole process at startup.
+
+.. code-block:: python
+
+    import agentscope
+
+    agentscope.init(
+        tracing_url="http://localhost:4318/v1/traces",
+        global_trace_enabled=True,
+    )
+
+This also covers independent runs in the same process. Spans use the run ID
+from global initialization unless the request sets its own ``run_id``.
+The first successful global setup fixes the tracing endpoint and shared
+run ID. Repeating it reuses the exporter and Studio connection. Changing
+the endpoint, shared run ID or connected Studio raises ``ValueError``.
+
+OpenTelemetry processors share a provider even when tracing is context-local.
+Use separate processes if collectors must receive different data.
+
 AgentScope Studio
 ---------------------------------------
 
