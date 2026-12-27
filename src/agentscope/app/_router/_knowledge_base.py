@@ -18,6 +18,8 @@ from fastapi import (
     HTTPException,
     Path,
     Query,
+    Request,
+    Response,
     UploadFile,
     status,
 )
@@ -63,8 +65,10 @@ from .._service import (
     KnowledgeBaseView,
     ResourceAccessService,
 )
+from .._service._knowledge_base import chunker_parameter_schema
 from ...middleware import RAGMiddleware
-from ...rag import ChunkerBase, ParserBase
+from ...rag import ChunkerBase, ExcelParser, ParserBase
+from ...rag._parser._excel import EXCEL_MEDIA_TYPES
 
 
 knowledge_base_router = APIRouter(
@@ -149,6 +153,7 @@ async def list_kb_embedding_models(
     summary="List available chunker types and their parameter schemas",
 )
 async def list_chunkers(
+    request: Request,
     _: str = Depends(get_current_user_id),
     chunker_classes: list[type[ChunkerBase]] = Depends(
         get_knowledge_chunkers,
@@ -161,6 +166,8 @@ async def list_chunkers(
     base.
 
     Args:
+        request (`Request`):
+            The app providing the chunker update setting.
         _ (`str`):
             Injected authenticated user ID; only used to gate the
             endpoint behind authentication.
@@ -173,10 +180,11 @@ async def list_chunkers(
             All available chunker types with their JSON Schemas.
     """
     return ListChunkersResponse(
+        chunker_updates_enabled=request.app.state.enable_chunker_updates,
         chunkers=[
             ChunkerInfo(
                 type=cls.chunker_type,
-                parameter_schema=cls.Parameters.model_json_schema(),
+                parameter_schema=chunker_parameter_schema(cls.Parameters),
             )
             for cls in chunker_classes
         ],
@@ -227,8 +235,7 @@ async def list_supported_content_types(
         get_knowledge_parsers,
     ),
 ) -> ListSupportedContentTypesResponse:
-    """Advertise the union of media types and filename extensions every
-    registered parser accepts.
+    """Advertise upload types enabled by the parser registry.
 
     Used by the front-end to populate the document picker's ``accept``
     attribute and to reject drag-dropped files whose extension lies
@@ -249,12 +256,27 @@ async def list_supported_content_types(
             Deduplicated, sorted unions of ``media_types`` and
             ``extensions``.
     """
-    parser_iter = parsers.values() if isinstance(parsers, dict) else parsers
     media_types: set[str] = set()
     extensions: set[str] = set()
-    for parser in parser_iter:
-        media_types.update(parser.supported_media_types)
-        extensions.update(parser.supported_extensions())
+    if isinstance(parsers, dict):
+        for media_type, parser in parsers.items():
+            is_excel = isinstance(parser, ExcelParser)
+            # The worker lowercases upload types but uses dict keys as-is.
+            if is_excel and media_type != media_type.lower():
+                continue
+            media_types.add(media_type)
+            if is_excel and media_type in EXCEL_MEDIA_TYPES.values():
+                extensions.update(
+                    ext
+                    for ext in parser.supported_extensions()
+                    if EXCEL_MEDIA_TYPES.get(ext) == media_type
+                )
+            else:
+                extensions.update(parser.supported_extensions())
+    else:
+        for parser in parsers:
+            media_types.update(parser.supported_media_types)
+            extensions.update(parser.supported_extensions())
     return ListSupportedContentTypesResponse(
         media_types=sorted(media_types),
         extensions=sorted(extensions),
@@ -386,23 +408,35 @@ async def list_knowledge_bases(
 @knowledge_base_router.patch(
     "/{knowledge_base_id}",
     response_model=KnowledgeBaseView,
+    responses={
+        202: {
+            "model": KnowledgeBaseView,
+            "description": "Reindex batch accepted for background dispatch",
+        },
+    },
     summary="Update mutable fields on a knowledge base",
 )
 async def update_knowledge_base(
     body: UpdateKnowledgeBaseRequest,
+    request: Request,
+    response: Response,
     knowledge_base_id: str = Path(description="The knowledge base id."),
     user_id: str = Depends(get_current_user_id),
     service: "KnowledgeBaseService" = Depends(get_knowledge_base_service),
 ) -> KnowledgeBaseView:
     """Update mutable fields on a knowledge base.
 
-    Only ``name`` and ``description`` can be updated.  The embedding
-    model configuration is pinned at creation time and cannot be
-    changed.
+    ``name``, ``description``, and ``chunker_config`` can be updated.
+    Changing the chunker configuration reindexes every existing
+    document. The embedding model configuration remains pinned.
 
     Args:
         body (`UpdateKnowledgeBaseRequest`):
             The fields to update; omitted fields stay unchanged.
+        request (`Request`):
+            Provides the application sweeper for background dispatch.
+        response (`Response`):
+            Carries the acceptance status for a newly saved batch.
         knowledge_base_id (`str`):
             The knowledge base to update.
         user_id (`str`):
@@ -414,16 +448,29 @@ async def update_knowledge_base(
         `KnowledgeBaseView`:
             The knowledge base record after the update.
     """
+
+    def on_reindex_accepted() -> None:
+        response.status_code = status.HTTP_202_ACCEPTED
+        request.app.state.index_sweeper.wake_reindex_dispatch()
+
     record = await service.update_knowledge_base(
         user_id=user_id,
         knowledge_base_id=knowledge_base_id,
         name=body.name,
         description=body.description,
+        chunker_config=body.chunker_config,
+        on_reindex_accepted=on_reindex_accepted,
     )
     # Only reachable via ``_require_edit`` inside the service, so the
     # caller definitionally has edit permission.
     return KnowledgeBaseView.model_validate(
-        {**record.model_dump(), "editable": True},
+        {
+            **record.model_dump(),
+            "editable": True,
+            "editable_chunker_parameters": service.editable_chunker_parameters(
+                record.data.chunker_config,
+            ),
+        },
     )
 
 
@@ -439,13 +486,14 @@ async def retry_knowledge_document(
     user_id: str = Depends(get_current_user_id),
     service: "KnowledgeBaseService" = Depends(get_knowledge_base_service),
 ) -> KnowledgeDocumentView:
-    """Request manual retry; non-error documents are returned unchanged.
+    """Request a manual retry. Non-error documents are returned unchanged.
 
-    Requires EDIT permission on the knowledge base. Returns 404 for hidden or
-    missing resources, 409 for a missing source or any remaining lease
-    (including expired or incomplete leases on failed documents), and 503 when
-    a custom storage backend does not implement atomic retry. A 202 response
-    describes current state, not indexing completion.
+    Requires EDIT permission on the knowledge base. A failed document can be
+    retried if it has no lease or if its lease has a holder and an expired
+    deadline. A missing source, an active lease, or a lease with only a
+    holder or only a deadline returns 409. Hidden or missing resources
+    return 404. A custom storage backend without atomic retry returns 503.
+    A 202 response reports the current document state.
     """
     return KnowledgeDocumentView.from_record(
         await service.retry_document(
@@ -645,9 +693,9 @@ async def upload_knowledge_document(
     """Register an uploaded document and dispatch it for indexing.
 
     The HTTP connection covers only the upload phase: the request body
-    is streamed into the blob store, a ``pending`` document record is
-    persisted, the indexing task is dispatched, and the response is
-    returned.  Parsing / chunking / embedding happen asynchronously in
+    is streamed into the blob store and a ``pending`` document record is
+    persisted. If the initial dispatch fails, the index sweeper re-enqueues
+    pending documents. Parsing / chunking / embedding happen asynchronously in
     a worker; the client tracks progress via
     :func:`list_knowledge_document_status`.
 

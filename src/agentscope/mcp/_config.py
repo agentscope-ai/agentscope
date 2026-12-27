@@ -8,6 +8,14 @@ from pydantic import BaseModel, Field
 DEFAULT_HTTP_TIMEOUT = 30.0
 
 
+class MCPToolSummary(BaseModel):
+    """Display metadata for a tool as reported in one session."""
+
+    name: str
+    raw_name: str
+    description: str | None = None
+
+
 class StdioMCPConfig(BaseModel):
     """The STDIO MCP server configuration."""
 
@@ -62,9 +70,10 @@ class HttpMCPConfig(BaseModel):
     timeout: float | None = Field(
         title="Timeout",
         description=(
-            "The HTTP request timeout in seconds. For stateful Streamable "
-            "HTTP, this also bounds session termination from start to finish. "
-            "Termination defaults to 30 seconds without a finite timeout."
+            "The HTTP request timeout in seconds. This also bounds stateful "
+            "Streamable HTTP session termination and cancelled stateless "
+            "discovery cleanup. Cleanup defaults to 30 seconds without a "
+            "finite timeout."
         ),
         default=DEFAULT_HTTP_TIMEOUT,
         gt=0,

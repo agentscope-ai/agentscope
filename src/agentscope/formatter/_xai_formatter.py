@@ -16,11 +16,11 @@ from pydantic import Field
 
 from ._formatter_base import (
     FormatterBase,
-    _normalize_media_type,
     _read_local_file_as_base64,
     file_url_to_path,
 )
 from .._logging import logger
+from .._utils._common import _normalize_media_type
 from ..message import (
     Msg,
     TextBlock,

@@ -169,6 +169,7 @@ class ShellMtimeFilesystemTest(unittest.IsolatedAsyncioTestCase):
                 {
                     "file_path": path,
                     "lines": ["agent=old\n", "human=old\n"],
+                    "line_ending": "\n",
                     "updated_at": self.initial_ns / 1_000_000_000,
                     "bytes": len(b"agent=old\nhuman=old\n") / 1024,
                 },

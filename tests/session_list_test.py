@@ -72,6 +72,7 @@ class SessionListTest(IsolatedAsyncioTestCase):
         self.records = [
             SessionRecord(
                 id=f"session-{index}",
+                generation=f"generation-{index}",
                 user_id="user",
                 agent_id="agent",
                 created_at=now,
@@ -205,6 +206,7 @@ class SessionListTest(IsolatedAsyncioTestCase):
             dict(row),
             {
                 "payload": {
+                    "generation": self.records[3].generation,
                     "origin": {"type": "user"},
                     "config": self.records[3].config.model_dump(mode="json"),
                     "state": expected,
@@ -282,6 +284,7 @@ class SessionListTest(IsolatedAsyncioTestCase):
         """Read old records without migrations or a full payload fallback."""
         row = _from_record(SessionRow, self.records[0])
         row.id = "legacy"
+        row.payload.pop("generation")
         row.payload.pop("origin")
         row.payload.pop("state")
         row.payload.update(
@@ -295,6 +298,7 @@ class SessionListTest(IsolatedAsyncioTestCase):
             await sess.commit()
         items, total = await self.storage.list_sessions_page("user", "agent")
         legacy = next(item for item in items if item.session.id == "legacy")
+        self.assertEqual(legacy.session.generation, "legacy")
         self.assertEqual(
             (total, legacy.session.origin, legacy.tool_call_states),
             (
@@ -341,7 +345,13 @@ class SessionListTest(IsolatedAsyncioTestCase):
             self.assertEqual(full.status_code, 200, full.text)
             expected_views = [
                 {
-                    "session": self._expected_record(record),
+                    "session": {
+                        **record.model_dump(mode="json", exclude={"state"}),
+                        "state": record.state.model_dump(
+                            mode="json",
+                            include={"permission_context", "tasks_context"},
+                        ),
+                    },
                     "is_running": False,
                     "status": status,
                     "team": None,

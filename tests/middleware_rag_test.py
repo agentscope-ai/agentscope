@@ -1610,3 +1610,84 @@ class RAGHintTemplateValidationTest(IsolatedAsyncioTestCase):
         """A template without a context field fails validation."""
         with self.assertRaises(ValueError):
             RAGMiddleware.Parameters(hint_template="no placeholder here")
+
+
+class RAGRerankPromptValidationTest(IsolatedAsyncioTestCase):
+    """Validate and render rerank prompt templates."""
+
+    def test_escaped_query_placeholder_is_rejected(self) -> None:
+        """Require a real query field even if an escaped one is present."""
+        for template in ("Rank {{query}}", "Rank {{query}} top {top_k}"):
+            with self.subTest(template=template):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"must contain a '\{query\}' placeholder",
+                ):
+                    RAGMiddleware.Parameters(rerank_prompt=template)
+
+    def test_unknown_and_compound_placeholders_are_rejected(self) -> None:
+        """Accept only the named query and top_k fields."""
+        for template in (
+            "{query} {unknown}",
+            "{query} {0}",
+            "{query} {}",
+            "{query} {query.missing}",
+            "{query} {top_k.__class__}",
+            "{query} {query[0]}",
+        ):
+            with self.subTest(template=template):
+                with self.assertRaisesRegex(ValueError, "unknown placeholder"):
+                    RAGMiddleware.Parameters(rerank_prompt=template)
+
+    def test_format_spec_and_conversion_are_rejected(self) -> None:
+        """Reject format specifications and conversions on either field."""
+        for template in (
+            "{query!r}",
+            "{query:s}",
+            "{query:{query}}",
+            "{query} {top_k:d}",
+            "{query} {top_k!s}",
+        ):
+            with self.subTest(template=template):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "without a format specification or conversion",
+                ):
+                    RAGMiddleware.Parameters(rerank_prompt=template)
+
+    def test_malformed_braces_are_rejected(self) -> None:
+        """Reject unmatched braces and incomplete conversions."""
+        for template in ("Rank {query} {", "Rank {query} }", "Rank {query!}"):
+            with self.subTest(template=template):
+                with self.assertRaises(ValueError):
+                    RAGMiddleware.Parameters(rerank_prompt=template)
+
+    async def test_escaped_braces_with_real_placeholder_render_query(
+        self,
+    ) -> None:
+        """Render literal braces and every query field in the model prompt."""
+        for template, expected in (
+            ("Rank {{{query}}} top {top_k}", "Rank {Where is Paris?} top 1"),
+            ("Literal {{query}}: {query}", "Literal {query}: Where is Paris?"),
+            (
+                "Q1: {query}; Q2: {query}",
+                "Q1: Where is Paris?; Q2: Where is Paris?",
+            ),
+        ):
+            with self.subTest(template=template):
+                params = RAGMiddleware.Parameters(rerank_prompt=template)
+                reranker = _RecordingRerankModel(["c1"])
+                result = _make_result("Paris is in France.", "doc-1", 1.0)
+                await _search_across(
+                    [_StubKnowledgeBase([result])],
+                    ["Where is Paris?"],
+                    top_k=1,
+                    score_threshold=None,
+                    rerank_model=reranker,
+                    rerank_candidate_k=1,
+                    rerank_prompt=params.rerank_prompt,
+                )
+                self.assertEqual(
+                    reranker.structured_calls[0][0].content[0].text,
+                    expected,
+                )

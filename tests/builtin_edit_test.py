@@ -316,6 +316,36 @@ class EditToolTest(IsolatedAsyncioTestCase):
             b"@echo off\r\necho renamed\r\necho second\r\n",
         )
 
+    async def test_edit_uses_dominant_line_ending(self) -> None:
+        """One stray CRLF must not change the line ending of a shebang."""
+        for common, stray in (
+            (b"\n", b"\r\n"),
+            (b"\r\n", b"\n"),
+            (b"\r", b"\r\n"),
+        ):
+            with self.subTest(common=common):
+                with open(self.temp_file.name, "wb") as f:
+                    f.write(
+                        b"#!/bin/sh"
+                        + common
+                        + b"echo a"
+                        + stray
+                        + b"echo b"
+                        + common,
+                    )
+
+                chunk = await self.edit_tool(
+                    file_path=self.temp_file.name,
+                    old_string="echo a",
+                    new_string="echo c",
+                )
+                self.assertEqual(chunk.state, "running")
+                with open(self.temp_file.name, "rb") as f:
+                    self.assertEqual(
+                        f.read(),
+                        common.join([b"#!/bin/sh", b"echo c", b"echo b", b""]),
+                    )
+
     async def test_permission_suggestions_escape_parent(self) -> None:
         """Test approved suggestions cover only the literal parent."""
         for parent, escaped, sibling in (
@@ -347,7 +377,10 @@ class EditToolTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
-                engine.add_rule(first.suggested_rules[0])
+                engine.add_confirmed_rules(
+                    self.edit_tool,
+                    first.suggested_rules or [],
+                )
                 approved = await engine.check_permission(
                     self.edit_tool,
                     tool_input,

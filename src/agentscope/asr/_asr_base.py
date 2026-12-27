@@ -6,7 +6,7 @@ import inspect
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .._logging import logger
 from ..credential import CredentialBase
@@ -14,6 +14,15 @@ from ._asr_response import ASRResponse
 
 if TYPE_CHECKING:
     from ._asr_model_card import ASRModelCard
+
+
+class ASRProviderError(RuntimeError):
+    """A transcription provider failed or returned an invalid response."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        """Keep the HTTP status when the provider returns one."""
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class ASRModelBase(ABC):
@@ -36,6 +45,8 @@ class ASRModelBase(ABC):
         parameters supported by their provider.
         """
 
+        model_config = ConfigDict(extra="forbid")
+
     credential: CredentialBase
     """The credential used to authenticate against the ASR provider."""
 
@@ -47,6 +58,11 @@ class ASRModelBase(ABC):
 
     realtime: bool = False
     """Whether the model supports realtime streaming input."""
+
+    @staticmethod
+    def get_provider_exceptions() -> tuple[type[Exception], ...]:
+        """Return provider failures that callers can handle separately."""
+        return (ASRProviderError,)
 
     def __init__(
         self,

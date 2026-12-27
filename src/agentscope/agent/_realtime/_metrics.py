@@ -16,7 +16,7 @@ class TurnMetrics(BaseModel):
     """Endpointing settled and the turn was handed to the backend."""
 
     backend_first_audio_at: float | None = None
-    """The backend produced its first audio byte."""
+    """The agent received the first audio chunk from the backend."""
 
     first_audio_played_at: float | None = None
     """That audio actually reached the speaker. Reported by the transport,
@@ -40,7 +40,7 @@ class TurnMetrics(BaseModel):
 
     @property
     def transport_delay(self) -> float | None:
-        """Time between audio leaving the server and reaching the ear."""
+        """Time from receiving backend audio to the start of playback."""
         return self._delta(
             self.backend_first_audio_at,
             self.first_audio_played_at,

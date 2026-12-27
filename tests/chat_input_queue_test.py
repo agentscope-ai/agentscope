@@ -37,6 +37,7 @@ from agentscope.app._manager import (
 )
 from agentscope.app._manager._chat_input_queue import ChatInputQueue
 from agentscope.app._manager._chat_run_registry import CHAT_RUN_SHUTDOWN
+from agentscope.app._manager._wakeup_dispatcher import _RESUME_INPUT_ADAPTER
 from agentscope.app._router._chat import chat_router
 from agentscope.app._service import ChatService, SessionService
 from agentscope.app._service._access import ResourceAccessService
@@ -1065,6 +1066,7 @@ class TestQueueFailureScope(IsolatedAsyncioTestCase):
                         agent_id="a",
                         input_msg=message,
                         queue_item_id=item["id"],
+                        channel_requester_id="",
                         input_persisted=True,
                         client_external_tools=None,
                         client_builtin_tools=None,
@@ -1079,11 +1081,12 @@ class TestQueueFailureScope(IsolatedAsyncioTestCase):
             _FakeStorage(),
             _FakeChatService(),
         )
-        for name, state, with_result, expected in (
-            ("agent", "asking", False, True),
-            ("other", "asking", False, False),
-            ("agent", "submitted", False, True),
-            ("agent", "submitted", True, False),
+        for name, state, result_state, expected in (
+            ("agent", "asking", None, True),
+            ("other", "asking", None, False),
+            ("agent", "submitted", None, True),
+            ("agent", "submitted", "running", True),
+            ("agent", "submitted", "success", False),
         ):
             blocks = [
                 ToolCallBlock(
@@ -1093,9 +1096,14 @@ class TestQueueFailureScope(IsolatedAsyncioTestCase):
                     state=state,
                 ),
             ]
-            if with_result:
+            if result_state is not None:
                 blocks.append(
-                    ToolResultBlock(id="tool", name="external", output="done"),
+                    ToolResultBlock(
+                        id="tool",
+                        name="external",
+                        output="done",
+                        state=result_state,
+                    ),
                 )
             session = SimpleNamespace(
                 state=AgentState(
@@ -1526,6 +1534,77 @@ class TestTerminalChatClaims(IsolatedAsyncioTestCase):
 
 class TestChatInputPayloads(IsolatedAsyncioTestCase):
     """Preserve large input compatibility and read only referenced payloads."""
+
+    async def test_external_result_state_survives_http_queue(self) -> None:
+        """Distinguish missing and explicit running states after dispatch."""
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addAsyncCleanup(redis.aclose)
+        bus = await self.enterAsyncContext(_make_bus(redis))
+        call = ToolCallBlock(
+            id="c",
+            name="lookup",
+            input="{}",
+            state="submitted",
+        )
+        reply = AssistantMsg(id="r", name="agent", content=[call])
+        state = AgentState(context=[reply])
+        state.reply_id = reply.id
+        storage = _FakeStorage()
+        storage.get_session = AsyncMock(
+            return_value=SimpleNamespace(team_id=None, state=state),
+        )
+        app = FastAPI()
+        app.include_router(chat_router)
+        app.dependency_overrides = {
+            get_current_user_id: lambda: "u",
+            get_storage: lambda: storage,
+            get_message_bus: lambda: bus,
+            get_chat_service: _FakeChatService,
+            get_chat_run_registry: ChatRunRegistry,
+        }
+        client = await self.enterAsyncContext(
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ),
+        )
+        result = {"id": call.id, "name": call.name, "output": "done"}
+        body = {
+            "agent_id": "a",
+            "session_id": "s",
+            "input": {
+                "type": "EXTERNAL_EXECUTION_RESULT",
+                "id": "submission",
+                "reply_id": reply.id,
+                "execution_results": [result],
+            },
+        }
+        key = MessageBusKeys.wakeup_queue()
+        for submitted in (None, "success", "error", "running"):
+            with self.subTest(submitted=submitted):
+                if submitted is not None:
+                    result["state"] = submitted
+                response = await client.post("/chat/", json=body)
+                self.assertEqual(response.status_code, 200, response.text)
+                ((_, payload),) = await bus.queue_drain(key, max_count=1)
+                event = _RESUME_INPUT_ADAPTER.validate_python(payload["input"])
+                if submitted == "running":
+                    with self.assertRaisesRegex(ValueError, "terminal result"):
+                        state.pending_external_results("agent", event)
+                    continue
+                pending = state.pending_external_results("agent", event)
+                self.assertIsNotNone(pending)
+                self.assertEqual(
+                    (pending.id, pending.execution_results[0].state),
+                    ("submission", submitted or "success"),
+                )
+
+        # Missing AskUser metadata must fail before enqueueing.
+        result.pop("state")
+        result["name"] = "AskUser"
+        response = await client.post("/chat/", json=body)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(await bus.queue_read(key, max_count=1), [])
 
     async def test_deep_client_schema_returns_422_without_queuing(
         self,
