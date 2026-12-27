@@ -98,10 +98,10 @@ class TestCheckoutWheelBuild(unittest.TestCase):
             f"{major}.{minor}.{patch_version + 10}",
         )
         with (
-            patch.dict(
-                support.os.environ,
+            patch.object(
+                support.os,
+                "environ",
                 {"BUILD_SENTINEL": "retained", "SOURCE_DATE_EPOCH": "123"},
-                clear=True,
             ),
             patch.object(support.subprocess, "run", side_effect=build) as run,
             patch.object(

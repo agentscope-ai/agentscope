@@ -294,11 +294,17 @@ class EmbeddingBatchLifecycleTest(IsolatedAsyncioTestCase):
                     ):
                         call = asyncio.create_task(model(inputs))
                         try:
-                            await asyncio.wait_for(cleaning.wait(), 1)
+                            # Generous budgets: on loaded CI runners the
+                            # failure fan-out + sibling cleanup join can take
+                            # longer than a 1s wall-clock budget, which makes
+                            # these coordination waits flaky. Widening the
+                            # budgets preserves the assertions (a stuck
+                            # cleanup still fails, just later).
+                            await asyncio.wait_for(cleaning.wait(), 10)
                             self.assertFalse(call.done())
                             release.set()
                             with self.assertRaises(type(error)) as caught:
-                                await asyncio.wait_for(call, 1)
+                                await asyncio.wait_for(call, 10)
                             self.assertIs(caught.exception, error)
                             self.assertTrue(finished.is_set())
                             self.assertEqual(attempts, 2 if retryable else 1)

@@ -54,6 +54,7 @@ class XAIRealtimeModel(RealtimeModelBase):
 
     type = "xai_realtime"
     supports_text_input = True
+    requires_explicit_tool_followup = True
 
     @property
     def input_transcription_enabled(self) -> bool:
@@ -248,7 +249,12 @@ class XAIRealtimeModel(RealtimeModelBase):
             },
         }
         if tools and self.card.supports_tools:
-            session["tools"] = tools
+            # The toolkit's chat-style wrapper, flattened to the realtime
+            # shape: ``type`` beside ``name``/``description``/``parameters``.
+            session["tools"] = [
+                {"type": "function", **t["function"]} if "function" in t else t
+                for t in tools
+            ]
         return {"type": "session.update", "session": session}
 
     async def _send(self, payload: dict) -> None:

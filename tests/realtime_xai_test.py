@@ -101,7 +101,19 @@ class XAISessionUpdateTest(unittest.TestCase):
             parameters=XAIRealtimeModel.Parameters(language_hint="es-MX"),
         )
         self.assertDictEqual(
-            model._session_update("be nice", [{"type": "function"}]),
+            model._session_update(
+                "be nice",
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Look up the weather.",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    },
+                ],
+            ),
             {
                 "type": "session.update",
                 "session": {
@@ -122,9 +134,29 @@ class XAISessionUpdateTest(unittest.TestCase):
                             "format": {"type": "audio/pcm", "rate": 24000},
                         },
                     },
-                    "tools": [{"type": "function"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "get_weather",
+                            "description": "Look up the weather.",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    ],
                 },
             },
+        )
+
+    def test_an_already_flat_tool_is_forwarded_unchanged(self) -> None:
+        """Only the chat-style wrapper is rewritten."""
+        model = XAIRealtimeModel("grok-voice-latest", CRED)
+        session = model._session_update(
+            "be nice",
+            [{"type": "function", "name": "get_weather"}],
+        )["session"]
+
+        self.assertListEqual(
+            session["tools"],
+            [{"type": "function", "name": "get_weather"}],
         )
 
     def test_turn_detection_none_hands_endpointing_to_caller(self) -> None:

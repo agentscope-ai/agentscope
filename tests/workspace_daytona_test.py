@@ -63,7 +63,10 @@ from agentscope.workspace._daytona._constants import (
     DEFAULT_GATEWAY_PORT,
     METADATA_WORKSPACE_ID_KEY,
 )
-from agentscope.workspace._utils import _GATEWAY_BASE_REQUIREMENTS
+from agentscope.workspace._utils import (
+    _GATEWAY_BASE_REQUIREMENTS,
+    _read_glob_helper_bytes,
+)
 
 
 class _NullBus:
@@ -106,6 +109,19 @@ class _FakeProcess:
         elif self.fs is not None and args[:2] == ["test", "-d"]:
             path = args[2]
             exit_code = 0 if path in self.fs.dirs else 1
+        elif (
+            self.fs is not None
+            and args[:2] == ["python3", "-c"]
+            and "os.replace(src, dst)" in args[2]
+        ):
+            source, target = args[3:5]
+            if source in self.fs.files:
+                self.fs.files[target] = self.fs.files.pop(source)
+            else:
+                exit_code = 1
+        elif self.fs is not None and args[:2] == ["rm", "-rf"]:
+            self.fs.files.pop(args[2], None)
+            self.fs.dirs.discard(args[2])
         return SimpleNamespace(
             exit_code=exit_code,
             result="",
@@ -464,8 +480,9 @@ class _FakeGateway:
         self.closed = False
         _FakeGateway.instances.append(self)
 
-    async def health(self) -> bool:
+    async def health(self, *, require_compatible: bool = False) -> bool:
         """Always healthy."""
+        del require_compatible
         return True
 
     async def list_mcps(
@@ -503,10 +520,13 @@ class _FakeGateway:
 class _FakeGatewayMCPClient:
     """Small gateway MCP client fake for add/remove tests."""
 
+    registration_pending = False
+
     def __init__(self, spec: dict[str, object]) -> None:
         self._spec = spec
         self.name = str(spec["name"])
         self.is_stateful = bool(spec.get("is_stateful"))
+        self.enabled = bool(spec.get("enabled", True))
         self.connected = False
         self.closed = False
 
@@ -1210,6 +1230,39 @@ class TestDaytonaWorkspaceMock(_DaytonaWorkspaceMockBase):
             ["default"],
         )
 
+    async def test_named_lookup_registers_only_the_target_proxy(self) -> None:
+        """A cold lookup registers one proxy and reuses it on later lists."""
+        specs = [
+            MCPClient(
+                name=name,
+                mcp_config=StdioMCPConfig(command="python", args=["app.py"]),
+                is_stateful=True,
+            )
+            for name in ("first", "target")
+        ]
+        workspace = DaytonaWorkspace(default_mcps=specs)
+        await workspace.initialize()
+        self.addAsyncCleanup(workspace.close)
+        gateway = _FakeGateway.instances[-1]
+        scope = {"agent_id": "agent", "session_id": "session"}
+        with patch.object(
+            gateway,
+            "make_client",
+            wraps=gateway.make_client,
+        ) as factory:
+            target = await workspace.get_mcp_client("target", **scope)
+            factory.assert_called_once_with(
+                specs[1].model_dump(mode="json"),
+                **scope,
+            )
+            self.assertTrue(target.is_connected)
+            clients = await workspace.list_mcps(**scope)
+            self.assertEqual(
+                [client.name for client in clients],
+                ["first", "target"],
+            )
+            self.assertIs(clients[1], target)
+
     async def test_invalid_mcp_file_falls_back_to_default_mcps(self) -> None:
         """Invalid persisted MCP JSON falls back to configured defaults."""
         candidate = _FakeSandbox("sandbox-invalid-mcp")
@@ -1342,18 +1395,23 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
         sandbox.labels = {METADATA_WORKSPACE_ID_KEY: "wid-tools"}
         _FakeDaytona.list_result[:] = [sandbox]
 
+        async def attach_gateway(workspace: DaytonaWorkspace) -> None:
+            await workspace.get_backend().write_file(
+                workspace._glob_helper_path,
+                _read_glob_helper_bytes(),
+            )
+            workspace._gateway = _FakeGateway(
+                backend=workspace.get_backend(),
+                gateway_port=workspace.gateway_port,
+            )
+
         self.gateway_patch = patch.object(
-            sandboxed_mod,
-            "GatewayClient",
-            _FakeGateway,
+            DaytonaWorkspace,
+            "_setup_mcp_gateway",
+            attach_gateway,
         )
         self.gateway_patch.start()
-        self.bootstrap_patch = patch.object(
-            DaytonaWorkspace,
-            "_bootstrap_commands",
-            return_value=[],
-        )
-        self.bootstrap_patch.start()
+        self.addCleanup(self.gateway_patch.stop)
 
         self.workspace = DaytonaWorkspace(workspace_id="wid-tools")
         await self.workspace.initialize()
@@ -1364,8 +1422,6 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Close workspace and cleanup patches/temp files."""
         await self.workspace.close()
-        self.bootstrap_patch.stop()
-        self.gateway_patch.stop()
         sys.modules.pop("daytona", None)
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
@@ -1481,6 +1537,7 @@ class TestDaytonaWorkspaceBuiltinToolsMock(IsolatedAsyncioTestCase):
                                     "timeout": 30.0,
                                 },
                                 "is_stateful": False,
+                                "enabled": True,
                                 "enable_tools": None,
                                 "disable_tools": None,
                                 "execution_timeout": None,

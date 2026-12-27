@@ -49,7 +49,9 @@ class TestGatewaySpoolCleanup(IsolatedAsyncioTestCase):
                     new=AsyncMock(side_effect=error),
                 ),
                 patch.object(
-                    gateway, "health", new=AsyncMock(return_value=True)
+                    gateway,
+                    "health",
+                    new=AsyncMock(return_value=True),
                 ),
             ):
                 with self.assertRaises(type(error)) as caught:
@@ -80,10 +82,14 @@ class TestGatewaySpoolCleanup(IsolatedAsyncioTestCase):
             with (
                 patch.object(backend, "write_file", side_effect=partial_write),
                 patch.object(
-                    backend, "exec_shell", new=AsyncMock()
+                    backend,
+                    "exec_shell",
+                    new=AsyncMock(),
                 ) as execute,
                 patch.object(
-                    gateway, "health", new=AsyncMock(return_value=True)
+                    gateway,
+                    "health",
+                    new=AsyncMock(return_value=True),
                 ),
             ):
                 with self.assertRaises(type(error)) as caught:

@@ -40,7 +40,7 @@ from typing_extensions import deprecated
 
 from ..._logging import logger
 from ...mcp import MCPClient
-from ...workspace import E2BWorkspace
+from ...workspace import E2BWorkspace, WorkspaceBase
 from ...workspace._lease import validate_renew_interval
 from ...workspace._e2b._constants import (
     DEFAULT_GATEWAY_PORT,
@@ -209,13 +209,39 @@ class E2BWorkspaceManager(
         try:
             await ws.initialize()
         except BaseException:
-            # The remote sandbox may already exist — initialize also
-            # bootstraps the gateway, and that half can fail on its
-            # own. Nothing else holds this workspace, so it would bill
-            # forever.
-            await self._dispose_prewarmed(ws)
+            # Delete newly created sandboxes, but preserve restored data.
+            await self._dispose_uninitialized(ws)
             raise
         return ws
+
+    async def _dispose_uninitialized(
+        self,
+        workspace: WorkspaceBase,
+    ) -> None:
+        """Kill a new sandbox, or pause an existing one for a later retry.
+
+        A failed reattachment must preserve the sandbox's persistent data.
+        Only sandboxes created by this initialization attempt are killed;
+        ``close`` then releases the local resources.
+        """
+        ws = cast(E2BWorkspace, workspace)
+        sandbox = ws._sandbox  # pylint: disable=protected-access
+        if (
+            sandbox is not None
+            and ws._sandbox_created  # pylint: disable=protected-access
+        ):
+            try:
+                await sandbox.kill()
+                # pylint: disable-next=protected-access
+                ws._sandbox = None
+            except Exception as e:
+                logger.warning(
+                    "E2BWorkspaceManager: failed to kill unclaimed "
+                    "sandbox %s: %s",
+                    ws.workspace_id,
+                    e,
+                )
+        await super()._dispose_uninitialized(ws)
 
     # ── pre-warming hooks ─────────────────────────────────────────
 

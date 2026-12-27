@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Tests for tool-cache invalidation on tools/list_changed notifications."""
+"""Tests for MCP tool discovery, pagination and cache invalidation."""
 # pylint: disable=protected-access
 import asyncio
 from types import TracebackType
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import call, patch
 
+import anyio
 import mcp.types
 
 from agentscope.mcp import HttpMCPConfig, MCPClient, StdioMCPConfig
@@ -74,7 +75,10 @@ class MCPClientListChangedTest(IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         _FakeClient.instances = []
 
-    async def _connect(self) -> tuple[MCPClient, _FakeClient]:
+    async def _connect(
+        self,
+        client_type: type[MCPClient] = MCPClient,
+    ) -> tuple[MCPClient, _FakeClient]:
         """Connect a stateful client against the fake SDK client."""
         with patch(
             "agentscope.mcp._mcp_client.stdio_client",
@@ -83,7 +87,7 @@ class MCPClientListChangedTest(IsolatedAsyncioTestCase):
             "agentscope.mcp._mcp_client.SDKClient",
             _FakeClient,
         ):
-            client = MCPClient(
+            client = client_type(
                 name="list_changed",
                 is_stateful=True,
                 mcp_config=StdioMCPConfig(command="unused"),
@@ -94,6 +98,37 @@ class MCPClientListChangedTest(IsolatedAsyncioTestCase):
         fake = _FakeClient.instances[0]
         self.assertIsNotNone(fake.message_handler)
         return client, fake
+
+    async def test_custom_listing_rechecks_names_after_change(self) -> None:
+        """Honor removal while a custom listing is awaiting postprocessing."""
+        captured, release = asyncio.Event(), asyncio.Event()
+
+        class DelayedListing(MCPClient):
+            """Pause after taking a snapshot of the current catalog."""
+
+            async def list_raw_tools(self) -> list[mcp.types.Tool]:
+                tools = await super().list_raw_tools()
+                captured.set()
+                await asyncio.wait_for(release.wait(), 5)
+                return tools
+
+        client, fake = await self._connect(DelayedListing)
+        pending = asyncio.create_task(client.list_tools())
+        await asyncio.wait_for(captured.wait(), 5)
+        fake.tool_names = ["echo_v2"]
+        await fake.message_handler(
+            mcp.types.ToolListChangedNotification(
+                method="notifications/tools/list_changed",
+            ),
+        )
+        release.set()
+        with self.assertRaisesRegex(ValueError, "Tool 'echo' not found"):
+            await pending
+        tool = await client.get_tool("echo_v2")
+        self.assertEqual(
+            (tool.name, fake.list_calls),
+            ("mcp__list_changed__echo_v2", 2),
+        )
 
     async def test_get_tool_rediscovers_after_notification(self) -> None:
         """A tool added after the notification must be discoverable."""
@@ -145,6 +180,129 @@ class MCPClientListChangedTest(IsolatedAsyncioTestCase):
             ("mcp__list_changed__echo", 1),
         )
         self.assertIs(client._cached_tools, cached)
+
+
+class MCPClientPaginationTest(IsolatedAsyncioTestCase):
+    """Discover all pages before filtering or updating the tool cache."""
+
+    def setUp(self) -> None:
+        self.enterContext(
+            patch("agentscope.mcp._mcp_client.SDKClient", _FakeClient),
+        )
+        self.list_tools = self.enterContext(
+            patch.object(_FakeClient, "list_tools"),
+        )
+        self.tools = [
+            mcp.types.Tool(name=name, input_schema={"type": "object"})
+            for name in ("first", "last")
+        ]
+        self.pages = [
+            mcp.types.ListToolsResult(tools=self.tools[:1], next_cursor="a/2"),
+            mcp.types.ListToolsResult(tools=[], next_cursor="b/3"),
+            mcp.types.ListToolsResult(tools=self.tools[1:]),
+        ]
+        self.calls = [
+            call(cache_mode="refresh"),
+            call(cursor="a/2", cache_mode="refresh"),
+            call(cursor="b/3", cache_mode="refresh"),
+        ]
+
+    async def _client(self, stateful: bool) -> MCPClient:
+        _FakeClient.instances.clear()
+        self.list_tools.reset_mock()
+        client = MCPClient(
+            name="paged",
+            is_stateful=stateful,
+            mcp_config=HttpMCPConfig(url="http://mcp.invalid/mcp"),
+        )
+        if stateful:
+            await client.connect()
+            self.addAsyncCleanup(client.close)
+        return client
+
+    async def test_discovery_across_empty_page(self) -> None:
+        """Listing and uncached lookup must both reach the last page."""
+        for stateful in (False, True):
+            for entry in ("list", "get"):
+                with self.subTest(stateful=stateful, entry=entry):
+                    client = await self._client(stateful)
+                    self.list_tools.side_effect = self.pages
+                    client.enable_tools = ["last"]
+                    if entry == "list":
+                        (tool,) = await client.list_tools()
+                    else:
+                        tool = await client.get_tool("last")
+                    self.assertEqual(tool._tool, self.tools[1])
+                    self.assertEqual(client._cached_tools, self.tools)
+                    self.assertEqual(self.pages[0].tools, self.tools[:1])
+                    self.assertEqual(
+                        self.list_tools.await_args_list,
+                        self.calls,
+                    )
+                    self.assertEqual(len(_FakeClient.instances), 1)
+
+    async def test_invalidated_page_restarts_without_its_cursor(self) -> None:
+        """Discard stale tools and cursors before fetching the next page."""
+        for stateful in (False, True):
+            for change in ("headers", "notification"):
+                with self.subTest(stateful=stateful, change=change):
+                    await self._check_invalidation(stateful, change)
+
+    async def _check_invalidation(self, stateful: bool, change: str) -> None:
+        client = await self._client(stateful)
+
+        async def page(**kwargs: Any) -> mcp.types.ListToolsResult:
+            self.assertNotEqual(kwargs.get("cursor"), "a/2")
+            if self.list_tools.await_count == 1:
+                if change == "headers":
+                    await client.set_runtime_headers({"X-Tenant": "B"})
+                else:
+                    await client._handle_server_message(
+                        mcp.types.ToolListChangedNotification(
+                            method="notifications/tools/list_changed",
+                        ),
+                    )
+                return self.pages[0]
+            return self.pages[1] if "cursor" not in kwargs else self.pages[2]
+
+        self.list_tools.side_effect = page
+        self.assertEqual(await client.list_raw_tools(), self.tools[1:])
+        self.assertEqual(client._cached_tools, self.tools[1:])
+        self.assertEqual(
+            self.list_tools.await_args_list,
+            [self.calls[0], self.calls[0], self.calls[2]],
+        )
+
+    async def test_failed_pagination_preserves_cache_and_allows_retry(
+        self,
+    ) -> None:
+        """A failed page or cursor cycle must not publish partial tools."""
+        first, middle, _ = self.pages
+        for stateful in (False, True):
+            for error, pages in (
+                ("failed", [first, RuntimeError("page failed")]),
+                ("repeated", [first, middle, first]),
+            ):
+                with self.subTest(stateful=stateful, error=error):
+                    client = await self._client(stateful)
+                    client._cached_tools = self.tools
+                    expected = [
+                        tool.model_copy(deep=True) for tool in self.tools
+                    ]
+                    self.list_tools.side_effect = pages
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        await client.list_raw_tools()
+                    self.assertIs(client._cached_tools, self.tools)
+                    self.assertEqual(client._cached_tools, expected)
+                    self.list_tools.side_effect = [
+                        mcp.types.ListToolsResult(tools=[]),
+                    ]
+                    self.assertEqual(await client.list_raw_tools(), [])
+                    self.assertEqual(client._cached_tools, [])
+                    self.assertEqual(
+                        self.list_tools.await_args_list,
+                        self.calls[: len(pages)] + self.calls[:1],
+                    )
 
 
 class MCPClientConcurrentDiscoveryTest(IsolatedAsyncioTestCase):
@@ -360,6 +518,59 @@ class MCPClientConcurrentDiscoveryTest(IsolatedAsyncioTestCase):
         self.release.set()
         self.assertEqual(await self.client.list_raw_tools(), self.catalog)
         self.assertEqual(len(self.connections), 2)
+
+    async def test_anyio_cancellation_finishes_discovery_cleanup(self) -> None:
+        """Cancelling the last waiter must let the SDK finish closing."""
+        self.close_gate = asyncio.Event()
+        scope = anyio.CancelScope()
+
+        async def discover() -> None:
+            """Run discovery inside the caller's cancellation scope."""
+            with scope:
+                await self.client.list_raw_tools()
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(discover())
+            await self.started.wait()
+            scope.cancel()
+            await self.closing.wait()
+            self.close_gate.set()
+
+        self.assertTrue(scope.cancelled_caught)
+        self.assertEqual(self.closed, self.connections)
+
+    async def test_stalled_cleanup_allows_cancel_and_retry(self) -> None:
+        """A slow transport can still be unwinding when discovery retries."""
+        self.client.mcp_config.timeout = 0.1
+        release = asyncio.Event()
+
+        async def stalled() -> list[mcp.types.Tool]:
+            self.started.set()
+            # Model a transport that defers cancellation until it closes.
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+            return []
+
+        with patch.object(MCPClient, "_fetch_tools", side_effect=stalled):
+            caller = await self._start()
+            await self.started.wait()
+            discovery = self.client._discovery_task
+            assert discovery is not None
+            caller.cancel()
+
+        try:
+            _, pending = await asyncio.wait((caller,), timeout=1)
+            self.assertEqual(pending, set())
+            self.assertTrue(caller.cancelled())
+            self.assertFalse(discovery.done())
+            self.release.set()
+            self.assertEqual(await self.client.list_raw_tools(), self.catalog)
+        finally:
+            release.set()
+            await asyncio.gather(discovery, return_exceptions=True)
 
     async def test_failed_discovery_reaches_all_callers_and_can_retry(
         self,

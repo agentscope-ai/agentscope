@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Credential endpoint resolution shared by enrollment and synthesis."""
+"""Resolve native DashScope endpoints from credential URLs."""
 from urllib.parse import urlsplit
 
-from ...credential import DashScopeCredential
+from ._dashscope import DashScopeCredential
 
 
 def _qwen_http_url(credential: DashScopeCredential, path: str) -> str:

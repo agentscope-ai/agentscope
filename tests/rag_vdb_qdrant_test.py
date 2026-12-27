@@ -233,6 +233,21 @@ class QdrantStoreTest(IsolatedAsyncioTestCase):
         """Close the store after each test."""
         await self._exit_stack.aclose()
 
+    async def test_recount_across_scroll_pages(self) -> None:
+        """Read a complete prefix and reject any holes in the next page."""
+        await self.store.create_collection("docs", dimensions=2)
+        records = [
+            _make_record(str(i), [1.0, 0.0], "doc", i, 259) for i in range(259)
+        ]
+        await self.store.insert("docs", records[:257])
+        self.assertEqual(
+            await self.store.count_document_chunks("docs", "doc", None),
+            257,
+        )
+        await self.store.insert("docs", records[258:])
+        with self.assertRaises(ValueError):
+            await self.store.count_document_chunks("docs", "doc", None)
+
     async def test_collection_lifecycle(self) -> None:
         """Collections can be created, checked, and deleted."""
         self.assertEqual(await self.store.has_collection("kb-1"), False)

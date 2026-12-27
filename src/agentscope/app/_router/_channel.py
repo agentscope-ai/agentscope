@@ -253,6 +253,8 @@ async def update_channel(
     """Update routing / session / config / enabled."""
     await _owned(channel_id, user_id, storage)
     updates = body.model_dump(exclude_unset=True)
+    if body.session is not None:
+        updates["session"] = body.session
     if not updates:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,

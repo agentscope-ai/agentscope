@@ -1,0 +1,22 @@
+# https://aistudio.google.com/docs/changelog#12-02-2026
+type: realtime_model
+name: gemini-4-live
+label: Gemini 4 Live
+status: active
+release_date: 2026-12-02
+
+input_types:
+  - audio/pcm
+  - text/plain
+output_types:
+  - audio/pcm
+  - text/plain
+
+input_sample_rate: 16000
+output_sample_rate: 24000
+supports_tools: true
+supports_extended_thinking: true
+uses_unified_live: true
+max_context_tokens: 131072
+# https://aistudio.google.com/docs/live-api/session-management
+max_session_duration_s: 900
