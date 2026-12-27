@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit tests for AgenticMemoryMiddleware with real Agent execution."""
 import asyncio
+import gc
 import os
 import shutil
 import tempfile
@@ -457,6 +458,38 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                     retrieve.await_args_list,
                     [call(agent, text) for text in expected],
                 )
+
+    async def test_reply_observes_failed_retrieval(self) -> None:
+        """A lookup can fail after the last reasoning step has started."""
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(_RecordingMockModel(), middleware)
+        failed = asyncio.Event()
+
+        async def retrieve(_agent: Agent, _query: str) -> str:
+            failed.set()
+            raise RuntimeError("memory lookup failed")
+
+        async def reply(**_kwargs: Any) -> AsyncGenerator:
+            await asyncio.wait_for(failed.wait(), timeout=2)
+            yield "done"
+
+        loop = asyncio.get_running_loop()
+        with patch.object(
+            middleware,
+            "_retrieve_relevant_files",
+            retrieve,
+        ), patch.object(loop, "call_exception_handler") as handler:
+            events = [
+                event
+                async for event in middleware.on_reply(
+                    agent,
+                    {"inputs": UserMsg("user", "hello")},
+                    reply,
+                )
+            ]
+            self.assertEqual(events, ["done"])
+            gc.collect()
+            handler.assert_not_called()
 
     async def test_shared_retrieval_is_isolated_per_agent(self) -> None:
         """A shared middleware must not give one agent another's retrieval."""
