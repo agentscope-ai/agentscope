@@ -9,6 +9,7 @@ from typing import Any, Literal, Type
 from pydantic import Field
 
 from ...credential import DashScopeCredential
+from ...credential._dashscope_endpoints import _dashscope_url
 from ...message import TextBlock
 from ...types import JSONSerializableObject
 from .._asr_base import ASRModelBase, ASRProviderError
@@ -92,7 +93,26 @@ class DashScopeASRModel(ASRModelBase):
         """
         super().__init__(credential, model, parameters)
         self.api_key = credential.api_key.get_secret_value()
-        self.base_address = self._resolve_base_address(credential.base_url)
+        # Snapshot an explicit endpoint together with its API key.
+        self._base_address = (
+            _dashscope_url(credential.base_url, "/api/v1")
+            if "base_url" in credential.model_fields_set
+            else None
+        )
+
+    @property
+    def base_address(self) -> str:
+        """Use the current SDK endpoint unless an address was configured."""
+        if self._base_address is not None:
+            return self._base_address
+
+        import dashscope
+
+        return dashscope.base_http_api_url.rstrip("/")
+
+    @base_address.setter
+    def base_address(self, address: str) -> None:
+        self._base_address = address
 
     @staticmethod
     def get_provider_exceptions() -> tuple[Type[Exception], ...]:
@@ -117,8 +137,9 @@ class DashScopeASRModel(ASRModelBase):
                 The filename used to determine the audio format and MIME
                 type.
             **kwargs (`Any`):
-                Additional options passed to the DashScope API. A ``model``
-                override applies only to this call.
+                Additional options passed to the DashScope API. Overrides
+                for ``model`` and ``base_address`` apply only to this call.
+                A ``None`` address falls back to the model's endpoint.
 
         Returns:
             `ASRResponse`:
@@ -143,6 +164,9 @@ class DashScopeASRModel(ASRModelBase):
         options = self.parameters.model_dump(exclude_none=True)
         options.update(kwargs)
         model = options.pop("model", self.model)
+        base_address = options.pop("base_address", None)
+        if base_address is None:
+            base_address = self.base_address
         for parameter in _UNSUPPORTED_PARAMETERS.get(model, set()):
             options.pop(parameter, None)
         options["format"] = options.get("format", audio_format)
@@ -152,7 +176,7 @@ class DashScopeASRModel(ASRModelBase):
         response = await asyncio.to_thread(
             dashscope.MultiModalConversation.call,
             api_key=self.api_key,
-            base_address=self.base_address,
+            base_address=base_address,
             model=model,
             messages=[
                 {
@@ -213,12 +237,3 @@ class DashScopeASRModel(ASRModelBase):
                 f"Unsupported audio file format: {suffix or filename}",
             )
         return result
-
-    @staticmethod
-    def _resolve_base_address(base_url: str) -> str:
-        """Convert a compatible endpoint into its native API counterpart."""
-        normalized = base_url.rstrip("/")
-        compatible_suffix = "/compatible-mode/v1"
-        if normalized.endswith(compatible_suffix):
-            return f"{normalized[:-len(compatible_suffix)]}/api/v1"
-        return normalized

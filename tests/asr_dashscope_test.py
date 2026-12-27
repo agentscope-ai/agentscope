@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, call as expected_call, patch
 
+from pydantic import SecretStr
 from requests.exceptions import ReadTimeout
 from websockets.asyncio.server import ServerConnection, serve
 
@@ -17,7 +18,7 @@ from agentscope.asr import (
     DashScopeASRModel,
     DashScopeRealtimeASRModel,
 )
-from agentscope.credential import DashScopeCredential
+from agentscope.credential import CredentialFactory, DashScopeCredential
 from agentscope.message import TextBlock
 from agentscope.types import JSONSerializableObject
 
@@ -78,6 +79,101 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
             sample_rate=48000,
             format="webm",
         )
+
+    async def test_batch_request_endpoints(self) -> None:
+        """Check the final URL built by the SDK before any network I/O."""
+        root = "https://asr.example"
+        sdk = "https://sdk.example/api/v1"
+        path = "/services/aigc/multimodal-generation/generation"
+        default = DashScopeCredential(api_key="test-key")
+        restored = CredentialFactory.from_dict(default.model_dump())
+        assert isinstance(restored, DashScopeCredential)
+        implicit = DashScopeASRModel(restored)
+        with (
+            patch("dashscope.base_http_api_url", sdk),
+            patch(
+                "requests.Session.send",
+                side_effect=OSError("offline"),
+            ) as send,
+        ):
+            for suffix, expected in (
+                (None, sdk),
+                ("", root + "/api/v1"),
+                ("/gw/", root + "/gw/api/v1"),
+                ("/gw/api/v1/", root + "/gw/api/v1"),
+                ("/gw/compatible-mode/v1", root + "/gw/api/v1"),
+            ):
+                with self.subTest(suffix=suffix):
+                    model = implicit
+                    if suffix is not None:
+                        model = DashScopeASRModel(
+                            DashScopeCredential(
+                                api_key="test-key",
+                                base_url=root + suffix,
+                            ),
+                        )
+                    with self.assertRaisesRegex(OSError, "offline"):
+                        await model.transcribe(b"audio")
+                    self.assertEqual(
+                        send.call_args.args[0].url,
+                        expected + path,
+                    )
+
+    async def test_base_address_override_is_local_to_one_call(self) -> None:
+        """An explicit call wins and None falls back to the credential."""
+        model = DashScopeASRModel(
+            DashScopeCredential(api_key="k", base_url="https://asr.example"),
+        )
+        override = "https://once.example/api/v1"
+        default = "https://asr.example/api/v1"
+        response = SimpleNamespace(status_code=200, output={"text": "ok"})
+        with patch(
+            "dashscope.MultiModalConversation.call",
+            return_value=response,
+        ) as call:
+            await model.transcribe(b"audio", base_address=override)
+            await model.transcribe(b"audio", base_address=None)
+            await model.transcribe(b"audio")
+            model.base_address = override
+            await model.transcribe(b"audio")
+        self.assertEqual(
+            [item.kwargs["base_address"] for item in call.call_args_list],
+            [override, default, default, override],
+        )
+
+    async def test_batch_credential_snapshot(self) -> None:
+        """Changing a shared credential must not redirect an existing key."""
+        credential = DashScopeCredential(api_key="old-key")
+        implicit = DashScopeASRModel(credential)
+        credential.base_url = "https://old.example"
+        explicit = DashScopeASRModel(credential)
+        credential.base_url = "https://new.example"
+        credential.api_key = SecretStr("new-key")
+        sdk = "https://sdk.example/api/v1"
+        with (
+            patch("dashscope.base_http_api_url", sdk),
+            patch("dashscope.MultiModalConversation.call") as call,
+        ):
+            call.return_value = SimpleNamespace(
+                status_code=200,
+                output={"text": "ok"},
+            )
+            await implicit.transcribe(b"audio")
+            await explicit.transcribe(b"audio")
+        self.assertEqual(
+            [
+                (item.kwargs["api_key"], item.kwargs["base_address"])
+                for item in call.call_args_list
+            ],
+            [("old-key", sdk), ("old-key", "https://old.example/api/v1")],
+        )
+
+    def test_rejects_relative_base_url(self) -> None:
+        """Reject a relative endpoint before sending audio."""
+        with self.assertRaisesRegex(ValueError, "absolute HTTP"):
+            DashScopeASRModel(
+                DashScopeCredential(api_key="k", base_url="/gateway"),
+            )
 
     async def test_preserves_provider_metadata(self) -> None:
         """Keep provider request IDs and usage independently when present."""
