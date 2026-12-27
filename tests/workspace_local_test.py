@@ -1287,6 +1287,31 @@ This skill is added through a tilde path.
             ],
         )
 
+    async def test_skill_frontmatter_requires_non_blank_strings(self) -> None:
+        """Match the skill loader: non-string or blank fields are invalid."""
+        workspace = LocalWorkspace(workdir=self.temp_dir.name)
+        await workspace.initialize()
+        manifests = {
+            "list_name": "name: [a, b]\ndescription: A valid skill",
+            "dict_description": "name: dict_skill\ndescription: {x: 1}",
+            "blank_name": 'name: "   "\ndescription: A valid skill',
+            "blank_description": 'name: blank_skill\ndescription: "   "',
+            "number_name": "name: 123\ndescription: A valid skill",
+        }
+        for name, frontmatter in manifests.items():
+            with self.subTest(frontmatter=name):
+                skill_dir = os.path.join(self.test_skills_dir.name, name)
+                os.makedirs(skill_dir)
+                with open(
+                    os.path.join(skill_dir, "SKILL.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write(f"---\n{frontmatter}\n---\n\nBody\n")
+                with self.assertRaisesRegex(ValueError, "Invalid skill"):
+                    await workspace.add_skill(skill_dir)
+        self.assertEqual(await workspace.list_skills(), [])
+
 
 class _UnindexedWorkspace(WorkspaceBase):  # pylint: disable=abstract-method
     """Use a local backend to test the base skill listing implementation."""
