@@ -55,7 +55,7 @@ class TestMoonshotFormatter(IsolatedAsyncioTestCase):
         mock_response.content = self.image_bytes
         mock_response.raise_for_status = MagicMock()
         self._requests_get_patcher = patch(
-            "agentscope.formatter._moonshot_formatter.requests.get",
+            "agentscope.formatter._formatter_base.requests.get",
             return_value=mock_response,
         )
         self._requests_get_patcher.start()
@@ -610,6 +610,32 @@ class TestMoonshotFormatter(IsolatedAsyncioTestCase):
                         "video_url": {
                             "url": "data:video/mp4;base64,ZmFrZSB2aWRlbw==",
                             "fps": 2,
+                        },
+                    },
+                )
+
+    async def test_uppercase_video_media_type(self) -> None:
+        """Both Moonshot formatters match uppercase video MIME types."""
+        block = DataBlock(
+            source=Base64Source(
+                data="ZmFrZSB2aWRlbw==",
+                media_type="VIDEO/MP4",
+            ),
+        )
+        for formatter_type in (
+            MoonshotChatFormatter,
+            MoonshotMultiAgentFormatter,
+        ):
+            with self.subTest(formatter=formatter_type.__name__):
+                result = await formatter_type().format(
+                    [UserMsg(name="user", content=[block])],
+                )
+                self.assertEqual(
+                    result[0]["content"][-1],
+                    {
+                        "type": "video_url",
+                        "video_url": {
+                            "url": "data:video/mp4;base64,ZmFrZSB2aWRlbw==",
                         },
                     },
                 )

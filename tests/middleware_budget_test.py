@@ -2,6 +2,7 @@
 """Unit tests for BudgetControlMiddleware."""
 from typing import Any, AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import MagicMock
 
 from pydantic import BaseModel
 
@@ -23,6 +24,7 @@ from agentscope.permission import (
 )
 from agentscope.event import (
     ConfirmResult,
+    ModelCallEndEvent,
     ReplyEndEvent,
     UserConfirmResultEvent,
 )
@@ -460,6 +462,27 @@ class TestBudgetControlMiddleware(IsolatedAsyncioTestCase):
         ]
         self.assertGreater(len(hint_msgs), 0)
 
+    async def test_model_call_end_for_unknown_reply(self) -> None:
+        """An untracked reply starts at zero and replaces stale counters."""
+        middleware = ReplyBudgetControlMiddleware(token_budget=1000)
+        key = await middleware.get_middleware_key()
+        agent = MagicMock()
+        event = ModelCallEndEvent(
+            reply_id="resumed-reply",
+            input_tokens=10,
+            output_tokens=5,
+        )
+
+        async def handler() -> AsyncGenerator:
+            yield event
+
+        for state in ({}, {key: {"old-reply": 28}}):
+            with self.subTest(state=state):
+                agent.state.middle_context = state
+                stream = middleware.on_reply(agent, {}, handler)
+                self.assertEqual([item async for item in stream], [event])
+                self.assertEqual(state, {key: {"resumed-reply": 15}})
+
     async def test_state_reset_on_next_reply(self) -> None:
         """middle_context only keeps the counter of the latest reply."""
         model = MockModel()
@@ -680,12 +703,14 @@ class TestBudgetControlMiddleware(IsolatedAsyncioTestCase):
             reply_id=reply_id,
             confirm_results=[
                 ConfirmResult(
-                    confirmed=True,
-                    tool_call=ToolCallBlock(
-                        id=tool_call_id,
-                        name="confirm_required",
-                        input=tool_input,
+                    request_id=agent.state.confirmation_request(
+                        agent.name,
+                        tool_call_id,
                     ),
+                    confirmed=True,
+                    tool_call=agent.state.get_awaiting_tool_calls(
+                        agent.name,
+                    )[0],
                 ),
             ],
         )

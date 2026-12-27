@@ -613,9 +613,12 @@ class TestGeminiTTSSDKTransport(IsolatedAsyncioTestCase):
                         api_version=api_version,
                         env_version=env_version,
                         request_version=request_version,
-                    ), patch.dict(
-                        os.environ,
-                        {"GOOGLE_GENAI_API_VERSION": env_version},
+                    ), patch(
+                        "os.environ",
+                        {
+                            **os.environ,
+                            "GOOGLE_GENAI_API_VERSION": env_version,
+                        },
                     ):
                         await self._check_sdk_roundtrip(
                             name,

@@ -4,7 +4,6 @@ import json
 from time import perf_counter
 from typing import Any, Mapping
 
-import openai
 from pydantic import ConfigDict
 
 from .._base import ClassifierModelBase
@@ -161,6 +160,8 @@ class OpenAIClassifierModel(ClassifierModelBase):
             max_retries (`int`, defaults to `2`):
                 Maximum retries after the initial request, handled by the SDK.
         """
+        import openai
+
         super().__init__(credential, model, parameters)
         self.client = openai.AsyncOpenAI(
             api_key=credential.api_key.get_secret_value(),

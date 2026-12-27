@@ -100,6 +100,10 @@ class SOPStepRunState(BaseModel):
     """Every settled verdict, oldest first. Its length is the attempt
     count, and its last entry is why the executor is being asked again."""
 
+    def attempts_exhausted(self, max_attempts: int) -> bool:
+        """Return whether the settled verdicts have spent the budget."""
+        return len(self.verifications) >= max_attempts
+
 
 class SOPRunState(BaseModel):
     """One execution of a SOP, and the whole of what is worth saving.

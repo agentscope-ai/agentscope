@@ -316,6 +316,13 @@
 		"copyMarkdown": "复制 Markdown 原文"
 	},
 	"chat": {
+		"history": {
+			"label": "对话历史",
+			"turn": "第 {{number}} 轮对话",
+			"noText": "暂无文字内容",
+			"noReplyText": "暂无文字回复",
+			"jump": "跳转到这一轮"
+		},
 		"ttsFailed": "语音生成失败，文字回复继续。",
 		"inputPlaceholder": "输入消息...",
 		"sendFailedInSession": "消息未能发送到「{{session}}」，可在该会话的草稿中重新发送。",
@@ -332,7 +339,9 @@
 		"externalExecution": {
 			"title": "{{name}} 正在等待外部执行器",
 			"rejected": "提交的结果未被接受，请检查回答后重新提交。",
-			"unconfirmed": "连接中断时，工具结果尚未确认。如果工具仍在等待，你可以重新提交。",
+			"unconfirmed": "本次提交尚未确认，你可以重试。",
+			"notAccepted": "工具调用已结束，本次答案未被采纳。",
+			"restoreTool": "请重新启用 {{name}}，或使用配置了原工具的客户端重新提交。",
 			"endedWithoutResult": "工具调用已结束，本次提交的结果未被采用。",
 			"unknownAnswer": "工具调用已完成，服务端未指明采用了哪次提交的答案。",
 			"reconnecting": "请等待聊天重新连接后，再提交工具结果。",
@@ -357,6 +366,18 @@
 			"emptyTitle": "暂无会话",
 			"emptyNoAgent": "请先选择一个智能体。",
 			"emptyHasAgent": "创建会话开始对话。",
+			"search": "搜索会话或消息",
+			"clearSearch": "清空搜索",
+			"noMatches": "没有匹配的会话",
+			"searchError": "搜索会话失败。",
+			"openError": "无法打开此会话。",
+			"loadingMatch": "正在加载匹配的消息…",
+			"jumpError": "无法打开匹配的消息。",
+			"messageMissing": "这条消息已不存在。",
+			"pageUnavailable": "聊天记录已变更，无法继续向这一侧翻页。请回到最新消息，再重新打开搜索结果。",
+			"backToLatest": "回到最新",
+			"loadOlder": "加载更早的消息",
+			"loadNewer": "加载更晚的消息",
 			"today": "今天",
 			"earlier": "更早"
 		}
@@ -501,7 +522,7 @@
 	},
 	"dialog-knowledge-base-edit": {
 		"title": "编辑知识库",
-		"description": "修改知识库的名称与描述。",
+		"description": "修改知识库信息与分块配置。",
 		"name": {
 			"label": "名称",
 			"placeholder": "我的知识库"
@@ -516,8 +537,15 @@
 		"chunker": {
 			"label": "分块策略"
 		},
+		"reindex": {
+			"title": "将重建知识库索引",
+			"description": "保存后会重建全部已有文档，可能产生新的 Embedding 调用费用。替换分块期间，搜索结果可能不完整。如果中途失败，搜索结果可能持续缺少该文档的部分或全部内容。可在文档列表中点击「重试」重新索引。",
+			"submit": "保存并重建索引"
+		},
 		"errors": {
-			"nameRequired": "请填写知识库名称。"
+			"nameRequired": "请填写知识库名称。",
+			"chunkerRequired": "请选择分块策略。",
+			"chunkerNotSaved": "服务器未保存本次分块设置。你编辑的内容仍保留在表单中。"
 		}
 	},
 	"dialog-knowledge-base-delete": {
@@ -567,6 +595,7 @@
 			"deleteConfirmTitle": "删除文档",
 			"deleteConfirmDescription": "确认删除 \"{{name}}\"？该操作将一并移除文档及其全部已索引分块，且不可撤销。",
 			"deleteError": "删除文档失败。",
+			"indexFailureHint": "搜索结果可能缺少该文档的部分或全部内容。有编辑权限的用户可点击「重试」重新索引。",
 			"dropHintIdle": "或拖拽文件到此处",
 			"unsupportedExtension": "\"{{name}}\" 已跳过——不支持该文件类型。",
 			"status": {
@@ -584,6 +613,7 @@
 				"cancel": "取消",
 				"dismiss": "关闭",
 				"remove": "删除",
+				"retry": "重试",
 				"clearFinished": "清除已完成"
 			},
 			"title": "文档"
@@ -610,6 +640,7 @@
 			"counts": "内容",
 			"countsValue": "{{documents}} 个文档 · {{chunks}} 个分块",
 			"status": "索引状态",
+			"preparingReindex": "正在准备重建文档索引",
 			"statusValue": "{{ready}} 就绪 · {{indexing}} 处理中 · {{failed}} 失败",
 			"createdAt": "创建时间"
 		},
@@ -679,8 +710,8 @@
 		"disable": "停用语音模型",
 		"selectFirst": "实时语音未开启。请在顶部的「语音模型」（声波图标）中选择模型。",
 		"backendFollows": "任务后端跟随 Chat 模型 · {{model}}",
-		"backendMissing": "请先选择 Chat 模型，再启动 GPT Live",
-		"pendingChatInteraction": "请先完成 Chat 中待处理的工具确认或外部执行，再启动 GPT Live。",
+		"backendMissing": "请先选择 Chat 模型，再启动语音会话",
+		"pendingChatInteraction": "请先完成 Chat 中待处理的工具确认或外部执行，再启动语音会话。",
 		"start": "开始语音对话",
 		"stop": "结束语音对话"
 	},
@@ -711,6 +742,72 @@
 					"description": "相邻分块之间共享的近似 Token 数量。"
 				}
 			}
+		},
+		"markdown_header": {
+			"label": "Markdown 标题分块",
+			"params": {
+				"chunk_size": {
+					"label": "块大小",
+					"description": "每个分块的最大近似 Token 数量，包含标题路径。"
+				},
+				"overlap": {
+					"label": "重叠大小",
+					"description": "同一章节内相邻分块的正文重叠量，最多为块大小的 50%。"
+				},
+				"max_header_level": {
+					"label": "最大标题层级",
+					"description": "从一级标题切分到指定层级（1–6）。更深的标题保留在正文中。"
+				},
+				"include_headers": {
+					"label": "保留标题路径",
+					"description": "在每个分块的正文前添加标题路径。关闭后，标题路径仍保存在元数据中。"
+				}
+			}
+		},
+		"recursive_token": {
+			"label": "递归 Token 分块",
+			"params": {
+				"chunk_size": {
+					"label": "块大小",
+					"description": "每个分块的最大近似 Token 数量。"
+				},
+				"overlap": {
+					"label": "重叠大小",
+					"description": "相邻分块之间共享的近似 Token 数量，最多为块大小的 50%。"
+				},
+				"separators": {
+					"label": "分隔符优先级",
+					"description": "按从粗到细的顺序切分；换行符使用 \\n，字面量反斜杠使用 \\\\ 表示。"
+				}
+			}
+		}
+	},
+	"chunker-summary": {
+		"automaticFallback": "超长文本自动按字符切分。",
+		"enterSeparator": "输入分隔符",
+		"separators": "分隔符",
+		"count": "{{count}} 项",
+		"expand": "展开",
+		"collapse": "收起",
+		"priority": "按优先级从高到低排列",
+		"labels": {
+			"paragraph": "段落",
+			"newline": "换行",
+			"carriageReturn": "回车",
+			"tab": "制表符",
+			"periodSpace": "句点＋空格",
+			"exclamationSpace": "叹号＋空格",
+			"questionSpace": "问号＋空格",
+			"semicolonSpace": "分号＋空格",
+			"commaSpace": "逗号＋空格",
+			"space": "空格"
+		}
+	},
+	"schema-form": {
+		"array": {
+			"emptyString": "空字符串",
+			"add": "添加一项",
+			"remove": "删除第 {{index}} 项"
 		}
 	},
 	"dimension-select": {
@@ -718,14 +815,27 @@
 		"pickModelFirst": "请先选择 Embedding 模型"
 	},
 	"permission-mode": {
-		"placeholder": "选择权限模式",
-		"trigger-tooltip": "权限模式",
-		"label": "权限模式",
-		"default-tooltip": "默认模式：所有操作需要明确授权（最安全）",
-		"accept_edits-tooltip": "自动允许工作目录内的文件读写及文件系统命令（mkdir、rm、mv 等），其他操作按正常规则处理",
-		"explore-tooltip": "只读模式：允许读取/Grep/Glob 工具，禁止写入/编辑/Bash 等修改操作",
-		"bypass-tooltip": "所有操作自动允许，无需权限检查（适用于可信/沙箱环境）",
-		"dont_ask-tooltip": "将所有 ASK 决策转为 DENY，适合定时任务或用户不在场时的后台执行"
+		"constraints": "访问与审批设置",
+		"interactive": "需要人工审批时询问我",
+		"interactive-tooltip": "开启后，需要你确认的操作会暂停并等待答复。关闭后，这些操作会被拒绝，已获批准的操作仍可执行。",
+		"placeholder": "选择审批模式",
+		"trigger-tooltip": "审批模式",
+		"label": "审批模式",
+		"ask": "询问确认",
+		"auto": "自动审批",
+		"bypass": "跳过审批",
+		"ask-tooltip": "按规则判断权限，需要审批时询问你。显式拒绝和环境限制始终生效。",
+		"ask-unattended": "仅执行已授权操作",
+		"ask-unattended-tooltip": "仅执行权限规则已允许的操作。需要人工审批的操作会被自动拒绝，不会询问你。",
+		"auto-tooltip": "按规则判断权限，需要审批时由模型评估风险和授权。审核失败转人工；无人值守时拒绝。",
+		"bypass-tooltip": "跳过工具自身的审批提示，仍遵守拒绝规则和环境限制。明确要求人工确认的操作会询问你，无法询问时拒绝执行。",
+		"read-only": "仅允许只读操作",
+		"read-only-tooltip": "开启后，即使跳过审批，也会拒绝所有未被工具判定为只读的操作。关闭后，修改操作按权限规则和审批模式处理。",
+		"workspace-edits": "工作目录内文件操作免审批",
+		"workspace-edits-paused": "已开启（只读时不生效）",
+		"workspace-edits-tooltip": "开启后，工作目录内符合规则的文件操作（包括新建、修改、移动和删除）可免审批。关闭后，这些操作按常规审批流程处理。",
+		"workspace-edits-disabled-tooltip": "只读限制会阻止文件修改。关闭「仅允许只读操作」后会恢复原设置。",
+		"unattended": "无人值守：无法确认时拒绝"
 	},
 	"dialog-mcp-create": {
 		"configLabel": "MCP 配置",
@@ -897,9 +1007,43 @@
 			"add": "添加 MCP",
 			"addDescription": "复用已安装的 MCP，或粘贴一份配置。",
 			"fromConfig": "从 configuration 导入",
-			"tools": "{{count}} 个工具",
+			"parameters": {
+				"title": "输入参数",
+				"required": "必填",
+				"optional": "选填",
+				"prohibited": "不可传入",
+				"choices": "可选值：{{values}}",
+				"default": "默认值：{{value}}",
+				"raw": "查看原始定义",
+				"none": "无需输入参数",
+				"seeDefinition": "请展开原始定义查看输入要求。",
+				"types": {
+					"string": "文本",
+					"integer": "整数",
+					"number": "数字",
+					"boolean": "是或否",
+					"array": "列表",
+					"object": "对象",
+					"null": "空值"
+				}
+			},
+			"toolsCount": "已启用 {{enabled}} / {{total}} 个工具",
+			"enableTool": "启用工具 {{name}}",
+			"paused": "已停用",
+			"checking": "检查中",
+			"healthUnknown": "连接状态未知",
+			"pausedTools": "服务已停用，重新启用后将恢复所选工具。",
+			"noCatalogYet": "暂无工具列表，启用后可加载。",
+			"serverSwitch": "启用 MCP 服务器 {{name}}",
+			"disableTool": "关闭工具 {{name}}",
+			"allowlistMode": "白名单模式",
+			"allowlistModeDescription": "新工具默认关闭",
+			"allToolsDisabled": "所有工具已关闭，Agent 当前无法使用此 MCP。",
+			"readOnlyCatalog": "当前仅显示已启用的工具。如需更改工具开关，请检查沙箱网关版本。",
+			"refreshing": "正在刷新",
 			"unhealthy": "该 MCP 无法连接",
 			"healthy": "连接正常",
+			"loadFailed": "加载 MCP 服务器失败",
 			"emptyTitle": "暂无 MCP 服务器",
 			"emptyDescription": "添加 MCP 服务器为工作区配备工具。",
 			"fromInstalled": "导入已安装的 MCP",

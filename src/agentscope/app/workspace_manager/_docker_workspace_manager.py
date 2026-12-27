@@ -328,7 +328,7 @@ class DockerWorkspaceManager(
         # Cache miss: build under the lock to prevent two concurrent
         # get_workspace(workspace_id=X) calls from creating two
         # workspaces for the same id.
-        async with self._lock:
+        async with self._workspace_lock(resolved_id), self._lock:
             cached = self._cache.get(resolved_id)
             if cached is not None:
                 ws, _ = cached
@@ -475,20 +475,12 @@ class DockerWorkspaceManager(
                 logger.exception("Docker workspace sweeper tick failed")
 
     async def _sweep_once(self) -> None:
-        """One sweeper tick: evict expired entries and close them."""
-        now = time.monotonic()
-        async with self._lock:
-            expired_ids = [
-                wid
-                for wid, (_, ts) in self._cache.items()
-                if now - ts > self._ttl
-            ]
-            evicted = [self._cache.pop(wid)[0] for wid in expired_ids]
-        if not evicted:
-            return
-        await asyncio.gather(
-            *(self._safe_close(ws) for ws in evicted),
-            return_exceptions=True,
+        """Evict idle workspaces that no run holds."""
+        await self._sweep_expired(
+            self._cache,
+            self._lock,
+            time.monotonic() - self._ttl,
+            self._safe_close,
         )
 
     @staticmethod
