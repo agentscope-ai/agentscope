@@ -498,6 +498,39 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                 self.assertEqual(list(Path(cache_dir).iterdir()), [])
 
     @patch("openai.AsyncClient")
+    async def test_extra_response_rows(self, mock_client_cls: Any) -> None:
+        """Reject extra rows before caching, then accept a valid retry."""
+        first = SimpleNamespace(index=0, embedding=[0.1])
+        second = SimpleNamespace(index=1, embedding=[0.2])
+        usage = SimpleNamespace(total_tokens=2)
+        for index in (0, 2):
+            with self.subTest(index=index), TemporaryDirectory() as cache_dir:
+                extra = SimpleNamespace(index=index, embedding=[0.3])
+                create = AsyncMock(
+                    side_effect=[
+                        SimpleNamespace(
+                            data=[first, second, extra],
+                            usage=usage,
+                        ),
+                        SimpleNamespace(data=[second, first], usage=usage),
+                    ],
+                )
+                mock_client_cls.return_value.embeddings.create = create
+                model = self._cached_model(cache_dir)
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "returned 3 embeddings for 2 inputs",
+                ):
+                    await model(["a", "b"])
+                self.assertEqual(list(Path(cache_dir).iterdir()), [])
+
+                for source in ("api", "cache"):
+                    result = await model(["a", "b"])
+                    self.assertEqual(result.source, source)
+                    self.assertEqual(result.embeddings, [[0.1], [0.2]])
+                self.assertEqual(create.await_count, 2)
+
+    @patch("openai.AsyncClient")
     async def test_complete_response(self, mock_client_cls: Any) -> None:
         """A valid batch retains input order on both API and cache hits."""
         create = AsyncMock(
