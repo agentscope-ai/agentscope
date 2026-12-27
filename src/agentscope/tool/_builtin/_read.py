@@ -2,6 +2,7 @@
 """The read tool in agentscope."""
 import base64
 import fnmatch
+import glob
 import os
 import re
 from typing import Any, List
@@ -178,12 +179,7 @@ Usage:
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permissions for file reading.
-
-        Read is a read-only tool. In EXPLORE mode the engine already handles
-        the ALLOW via _check_explore_mode, so here we just return PASSTHROUGH
-        to let the engine continue with rule matching.
-        """
+        """Let the engine apply permission rules to this read-only tool."""
         return PermissionDecision(
             behavior=PermissionBehavior.PASSTHROUGH,
             message="File reading is read-only.",
@@ -245,7 +241,13 @@ Usage:
         parent = self._backend.dirname(file_path)
         # Glob patterns are POSIX-style strings (matched by fnmatch),
         # not real filesystem paths — do NOT use backend.join_path here.
-        pattern = (parent.rstrip("/\\") + "/**") if parent else "**"
+        # ``parent`` is a literal path, so its fnmatch metacharacters must be
+        # escaped, otherwise the suggested rule matches sibling directories.
+        stem = glob.escape(parent).rstrip("/\\")
+        # A file at the filesystem root (or given by a bare relative name)
+        # has no directory component left. ``**`` would match every path in
+        # the repository, so suggest the file itself instead.
+        pattern = f"{stem}/**" if stem else glob.escape(file_path)
 
         return [
             PermissionRule(
@@ -507,6 +509,30 @@ Usage:
     ) -> ToolChunk:
         """Read a text file and return with line numbers."""
         try:
+            if offset < 1:
+                return ToolChunk(
+                    content=[
+                        TextBlock(
+                            text=f"Error: offset must be at least 1, "
+                            f"got: {offset}.",
+                        ),
+                    ],
+                    state=ToolResultState.ERROR,
+                    is_last=True,
+                )
+
+            if limit < 1 or limit > 2000:
+                return ToolChunk(
+                    content=[
+                        TextBlock(
+                            text=f"Error: limit must be between 1 and 2000, "
+                            f"got: {limit}.",
+                        ),
+                    ],
+                    state=ToolResultState.ERROR,
+                    is_last=True,
+                )
+
             # Read file content via backend
             lines = None
             if _agent_state is not None:
@@ -520,17 +546,24 @@ Usage:
                 if cache is not None:
                     lines = cache.lines
 
+            lossy = False
             if lines is None:
                 raw = await self._backend.read_file(file_path)
-                content_str = raw.decode("utf-8", errors="replace")
+                try:
+                    content_str = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    content_str = raw.decode("utf-8", errors="replace")
+                    lossy = True
                 # Normalize CRLF/CR so cached lines end in "\n" regardless
                 # of the platform the file was written on (Windows text
                 # files use "\r\n").
                 content_str = _normalize_newlines(content_str)
                 lines = content_str.splitlines(keepends=True)
 
-                # Cache file if state is provided
-                if _agent_state is not None:
+                # Edit rebuilds the whole file from the cache and Write takes
+                # it as proof the file was seen, so a lossy decode must not
+                # populate it.
+                if _agent_state is not None and not lossy:
                     await _agent_state.tool_context.cache_file(
                         file_path=file_path,
                         lines=lines,
@@ -561,6 +594,12 @@ Usage:
 
             # Join all lines
             result = "\n".join(formatted_lines)
+            if lossy:
+                result += (
+                    "\n\nNote: This file is not valid UTF-8. Invalid bytes "
+                    "are shown as U+FFFD, and the file cannot be modified "
+                    "with the Edit tool."
+                )
 
             return ToolChunk(
                 content=[TextBlock(text=result)],

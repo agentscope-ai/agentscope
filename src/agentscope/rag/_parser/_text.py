@@ -24,10 +24,13 @@ class TextParser(ParserBase):
         "text/plain",
         "text/markdown",
         "text/csv",
+        "text/tab-separated-values",
         "text/html",
         "text/x-rst",
         "application/json",
         "application/xml",
+        "text/xml",
+        "application/yaml",
         "application/x-yaml",
     ]
     """Standard IANA media types this parser handles."""
@@ -51,6 +54,7 @@ class TextParser(ParserBase):
             ".markdown",
             ".md",
             ".rst",
+            ".tsv",
             ".txt",
             ".xml",
             ".yaml",
@@ -66,6 +70,34 @@ class TextParser(ParserBase):
         """
         self.encoding = encoding
 
+    def _decode(self, raw: bytes, filename: str) -> str:
+        """Decode file bytes, dropping a leading byte order mark.
+
+        The mark is an encoding signature rather than content; files
+        such as Excel's "CSV UTF-8" exports always start with one.
+
+        Args:
+            raw (`bytes`):
+                The file bytes.
+            filename (`str`):
+                The source filename, used in the error message.
+
+        Returns:
+            `str`:
+                The decoded text without a leading ``U+FEFF``.
+
+        Raises:
+            `ValueError`: If the bytes cannot be decoded with the
+                configured encoding.
+        """
+        try:
+            text = raw.decode(self.encoding)
+        except UnicodeDecodeError as e:
+            raise ValueError(
+                f"Failed to decode {filename!r} as {self.encoding!r}: {e}",
+            ) from e
+        return text.removeprefix("\ufeff")
+
     async def parse(
         self,
         file: bytes | str,
@@ -79,8 +111,9 @@ class TextParser(ParserBase):
                 configured encoding.  ``str`` is disambiguated at
                 runtime: if it names an existing file on disk the
                 file is read and decoded; otherwise it is used
-                verbatim as pre-decoded text — letting local-mode
-                callers skip the encode → decode round trip.
+                as pre-decoded text, dropping a leading byte order
+                mark — letting local-mode callers skip the
+                encode → decode round trip.
             filename (`str`):
                 The source filename, copied verbatim into
                 :attr:`Section.source`.
@@ -97,24 +130,11 @@ class TextParser(ParserBase):
         if isinstance(file, str):
             if os.path.isfile(file):
                 with open(file, "rb") as fp:
-                    raw = fp.read()
-                try:
-                    text = raw.decode(self.encoding)
-                except UnicodeDecodeError as e:
-                    raise ValueError(
-                        f"Failed to decode {filename!r} as "
-                        f"{self.encoding!r}: {e}",
-                    ) from e
+                    text = self._decode(fp.read(), filename)
             else:
-                text = file
+                text = file.removeprefix("\ufeff")
         else:
-            try:
-                text = file.decode(self.encoding)
-            except UnicodeDecodeError as e:
-                raise ValueError(
-                    f"Failed to decode {filename!r} as "
-                    f"{self.encoding!r}: {e}",
-                ) from e
+            text = self._decode(file, filename)
 
         return [
             Section(

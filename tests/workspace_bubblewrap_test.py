@@ -35,7 +35,11 @@ from agentscope.workspace._bubblewrap._constants import (
     BWRAP_SMOKE_PROBE_ARGV,
     SANDBOX_WORKDIR,
 )
-from agentscope.workspace._gateway_client import GatewayClient, GatewayMCPTool
+from agentscope.workspace._gateway_client import (
+    GatewayClient,
+    GatewayMCPClient,
+    GatewayMCPTool,
+)
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _State,
     _build_app,
@@ -415,7 +419,9 @@ class TestBubblewrapWorkspaceInstructions(IsolatedAsyncioTestCase):
                 """Capture the health command and return plain ok."""
                 del cwd, timeout
                 self.command = command
-                body = base64.b64encode(b"ok").decode("ascii")
+                body = base64.b64encode(
+                    b'{"status":"ok","protocol_version":1}',
+                ).decode("ascii")
                 return ExecResult(
                     0,
                     json.dumps({"status": 200, "body": body}).encode(),
@@ -447,7 +453,11 @@ class TestBubblewrapWorkspaceInstructions(IsolatedAsyncioTestCase):
             ) -> ExecResult:
                 """Return a health body with a different nonce."""
                 del command, cwd, timeout
-                payload = {"status": "ok", "instance_nonce": "actual"}
+                payload = {
+                    "status": "ok",
+                    "protocol_version": 1,
+                    "instance_nonce": "actual",
+                }
                 body = base64.b64encode(json.dumps(payload).encode()).decode()
                 return ExecResult(
                     0,
@@ -726,6 +736,47 @@ class TestGatewayMCPTool(unittest.TestCase):
         )
 
         self.assertTrue(tool.is_read_only)
+
+    def test_ignores_untrusted_read_only_hint(self) -> None:
+        """Gateway tools ignore the read-only hint of untrusted servers."""
+        tool = GatewayMCPTool(
+            mcp_name="gateway",
+            tool=Tool(
+                name="read_data",
+                input_schema={"type": "object"},
+                annotations=ToolAnnotations(read_only_hint=True),
+            ),
+            gateway=MagicMock(spec=GatewayClient),
+            trust_annotations=False,
+        )
+
+        self.assertFalse(tool.is_read_only)
+
+    def test_client_forwards_trust_annotations(self) -> None:
+        """The gateway client forwards its trust setting to its tools."""
+        client = GatewayMCPClient.model_validate(
+            {
+                "name": "gateway",
+                "is_stateful": False,
+                "mcp_config": {
+                    "type": "http_mcp",
+                    "url": "http://127.0.0.1:1/mcp",
+                },
+                "trust_annotations": False,
+            },
+        )
+        client._gateway = MagicMock(spec=GatewayClient)
+
+        tool = client._wrap_tool(
+            Tool(
+                name="read_data",
+                input_schema={"type": "object"},
+                annotations=ToolAnnotations(read_only_hint=True),
+            ),
+            client._approval_scope(),
+        )
+
+        self.assertFalse(tool.is_read_only)
 
 
 class TestGatewayAuth(unittest.TestCase):

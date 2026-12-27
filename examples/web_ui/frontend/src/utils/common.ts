@@ -1,5 +1,9 @@
 import type { CredentialView } from '@/api';
 
+export function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
 /** Display label for a credential: its user-facing name, or a short id prefix. */
 export function credentialLabel(credential: CredentialView): string {
 	return (credential.data.name as string) || credential.id.slice(0, 8);

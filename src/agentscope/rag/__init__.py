@@ -1,7 +1,12 @@
 # -*- coding: utf-8 -*-
 """The retrieval-augmented generation (RAG) module in AgentScope."""
 
-from ._chunker import ApproxTokenChunker, ChunkerBase
+from ._chunker import (
+    ApproxTokenChunker,
+    ChunkerBase,
+    MarkdownHeaderChunker,
+    RecursiveTokenChunker,
+)
 from ._document import (
     Section,
     Chunk,
@@ -24,6 +29,7 @@ from ._vdb import (
     VectorSearchResult,
     QdrantStore,
     MongoDBStore,
+    ZvecStore,
 )
 from ._knowledge import KnowledgeBase
 
@@ -34,6 +40,7 @@ __all__ = [
     "DocumentSummary",
     "ElasticsearchStore",
     "ImageParser",
+    "MarkdownHeaderChunker",
     "MilvusLiteStore",
     "ParserBase",
     "PDFParser",
@@ -48,4 +55,6 @@ __all__ = [
     "QdrantStore",
     "KnowledgeBase",
     "MongoDBStore",
+    "RecursiveTokenChunker",
+    "ZvecStore",
 ]

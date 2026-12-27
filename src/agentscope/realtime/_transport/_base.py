@@ -16,8 +16,18 @@ class AudioFrame(BaseModel):
     """PCM16 mono at the transport's :attr:`input_sample_rate`."""
 
 
+class ImageFrame(BaseModel):
+    """A replaceable snapshot accompanying live audio."""
+
+    data: bytes
+    """Image file bytes, without Base64 encoding or a data URL prefix."""
+
+    media_type: str = "image/jpeg"
+    """MIME type of the image. Supported formats depend on the adapter."""
+
+
 class ControlFrameType(StrEnum):
-    """The non-audio things a remote client can say.
+    """The control messages a remote client can send.
 
     Each one is the wire form of a public :class:`RealtimeAgent` method,
     so that a browser can do what a Python caller does directly. Traffic
@@ -31,6 +41,9 @@ class ControlFrameType(StrEnum):
     USER_CONFIRM = "user_confirm"
     """The outcome of a tool permission prompt."""
 
+    EXTERNAL_EXECUTION_RESULT = "external_execution_result"
+    """The result returned by an external tool executor."""
+
     INTERRUPT = "interrupt"
     """The user pressed stop, as opposed to speaking over the reply."""
 
@@ -42,7 +55,7 @@ class ControlFrame(BaseModel):
     data: dict = {}
 
 
-TransportFrame = AudioFrame | ControlFrame
+TransportFrame = AudioFrame | ImageFrame | ControlFrame
 
 
 class TransportBase(ABC):

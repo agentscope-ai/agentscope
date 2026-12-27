@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Tests for the model router middleware."""
+from contextlib import aclosing
 from typing import Any, Mapping
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -16,7 +17,10 @@ from agentscope.classifier import (
     RefusalAnswer,
 )
 from agentscope.credential import CredentialBase
-from agentscope.event import ModelCallStartEvent, ReplyStartEvent
+from agentscope.event import (
+    ModelCallStartEvent,
+    UserConfirmResultEvent,
+)
 from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import (
     Base64Source,
@@ -25,8 +29,13 @@ from agentscope.message import (
     TextBlock,
     UserMsg,
 )
-from agentscope.middleware import ChatModelCandidate, ModelRouterMiddleware
-from agentscope.model import ChatResponse, StructuredResponse
+from agentscope.middleware import (
+    ChatModelCandidate,
+    MiddlewareBase,
+    ModelRouterMiddleware,
+    TracingMiddleware,
+)
+from agentscope.model import ChatModelBase, ChatResponse, StructuredResponse
 
 
 class _MockClassifier(ClassifierModelBase):
@@ -91,6 +100,27 @@ class _MockRoutingChatModel(MockModel):
         return StructuredResponse(content={"choice": self.outcome})
 
 
+class _ModelSpy(MiddlewareBase):
+    """A middleware nested inside the router that records which model the
+    agent exposes each time a reply is entered."""
+
+    def __init__(self) -> None:
+        """Start with an empty log."""
+        self.seen: list[ChatModelBase] = []
+
+    async def on_reply(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Any,
+    ) -> Any:
+        """Record ``agent.model`` before anything else runs, then pass
+        through."""
+        self.seen.append(agent.model)
+        async for event in next_handler(**input_kwargs):
+            yield event
+
+
 class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
     """Test routing through a full agent reply."""
 
@@ -139,6 +169,26 @@ class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
                 if isinstance(event, ModelCallStartEvent):
                     called.append(event.model_name)
         return agent, called
+
+    async def test_close_restores_routed_model_under_tracing(self) -> None:
+        """Restore the original model before the caller resumes."""
+        router = ModelRouterMiddleware(
+            _MockRoutingChatModel("fast"),
+            self.candidates,
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="Help the user.",
+            model=self.primary,
+            middlewares=[TracingMiddleware(), router],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        async with aclosing(
+            agent.reply_stream(UserMsg("user", "hi")),
+        ) as stream:
+            await anext(stream)
+            self.assertIs(agent.model, self.fast)
+        self.assertIs(agent.model, self.primary)
 
     async def test_classifier_routes_each_reply(self) -> None:
         """Each reply is routed by the classifier and the agent's own model
@@ -197,7 +247,7 @@ class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
         )
 
     async def test_resumed_reply_keeps_its_route(self) -> None:
-        """A reply resumed without a ReplyStartEvent reuses its route."""
+        """A reply resumed with a HITL event reuses its parked route."""
         middleware = ModelRouterMiddleware(
             _MockClassifier(["reasoning"]),
             self.candidates,
@@ -210,18 +260,58 @@ class ModelRouterMiddlewareTest(IsolatedAsyncioTestCase):
 
         async def resume(**_: Any) -> Any:
             active.append(agent.model)
-            yield ReplyStartEvent(
-                session_id=agent.state.session_id,
-                reply_id="another-reply",
-                name=agent.name,
+            # A resumption never emits ReplyStartEvent: the reply it belongs
+            # to has already started, so only the model call is streamed.
+            yield ModelCallStartEvent(
+                reply_id=agent.state.reply_id,
+                model_name=agent.model.model,
             )
             active.append(agent.model)
 
-        async for _ in middleware.on_reply(agent, {"inputs": None}, resume):
+        async for _ in middleware.on_reply(
+            agent,
+            {
+                "inputs": UserConfirmResultEvent(
+                    reply_id=agent.state.reply_id,
+                    confirm_results=[],
+                ),
+            },
+            resume,
+        ):
             pass
 
-        # The resumed reply keeps the route, a new one is routed again
-        self.assertListEqual(active, [self.reasoning, self.primary])
+        # The resumption keeps the route the parked reply was given
+        self.assertListEqual(active, [self.reasoning, self.reasoning])
+        self.assertIs(agent.model, self.primary)
+
+    async def test_no_input_reply_does_not_inherit_the_route(
+        self,
+    ) -> None:
+        """A reply started without input is a new reply, so a middleware
+        nested inside the router must not see the previous reply's model."""
+        middleware = ModelRouterMiddleware(
+            _MockClassifier(["reasoning"]),
+            self.candidates,
+        )
+        spy = _ModelSpy()
+        agent = Agent(
+            name="Friday",
+            system_prompt="Help the user.",
+            model=self.primary,
+            middlewares=[middleware, spy],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+        async for _ in agent.reply_stream(
+            UserMsg(name="user", content=[TextBlock(text="Prove this.")]),
+        ):
+            pass
+        async for _ in agent.reply_stream():
+            pass
+
+        # Both replies are entered on the agent's own model; the routed model
+        # only becomes visible once ReplyStartEvent has been handled.
+        self.assertListEqual(spy.seen, [self.primary, self.primary])
         self.assertIs(agent.model, self.primary)
 
     async def test_new_reply_is_gated_by_its_own_routing(self) -> None:

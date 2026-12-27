@@ -1,6 +1,10 @@
 name: gemini-2.5-flash
 label: Gemini 2.5 Flash
-status: active
+# https://aistudio.google.com/docs/deprecations
+status: deprecated
+deprecated_at: "2026-12-01T00:00:00"
+# Release date source: https://aistudio.google.com/docs/changelog
+release_date: 2025-06-17
 
 input_types:
   - text/plain
@@ -22,5 +26,7 @@ context_size: 1048576
 output_size: 65536
 
 parameter_overrides:
+  thinking_level:
+    hidden: true
   max_tokens:
     maximum: 65536

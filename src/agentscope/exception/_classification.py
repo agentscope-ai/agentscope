@@ -8,8 +8,8 @@ matching is by class name so httpx / openai / anthropic / aiohttp are all
 covered whether or not they are installed."""
 from typing import Iterator
 
-from ...exception import DeveloperOrientedException
-from ...types import ErrorType, ErrorInfo
+from ._base import DeveloperOrientedException
+from ..types import ErrorType, ErrorInfo
 
 
 _STATUS_MAP: dict[int, ErrorType] = {
@@ -95,7 +95,8 @@ def _extract_status(e: BaseException) -> int | None:
             getattr(exc, "status", None),
             getattr(getattr(exc, "response", None), "status_code", None),
         ):
-            if isinstance(src, int):
+            # Ignore boolean flags: bool is an int subclass.
+            if isinstance(src, int) and not isinstance(src, bool):
                 return src
     return None
 

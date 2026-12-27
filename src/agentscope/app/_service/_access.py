@@ -115,6 +115,18 @@ class KnowledgeBaseView(BaseModel):
             "legacy records created before per-KB chunker support."
         ),
     )
+    editable_chunker_parameters: dict | None = Field(
+        default=None,
+        description="Saved inputs keyed for the chunker's parameter form.",
+    )
+    reindex_id: str | None = Field(
+        default=None,
+        description="Latest chunker-change batch for this knowledge base.",
+    )
+    reindex_pending: bool = Field(
+        default=False,
+        description="Whether dispatch of this rebuild batch is unfinished.",
+    )
     created_at: datetime = Field(description="Creation timestamp.")
     updated_at: datetime = Field(description="Last-update timestamp.")
     editable: bool = Field(
@@ -384,9 +396,11 @@ class ResourceAccessService:
             # "team"`` agents, and we want a single call site.
             return self._build_view(own, viewer_id, True)
 
-        for ref in await self._list_refs(viewer_id, resource_kind):
-            if ref.resource_id != resource_id:
-                continue
+        for ref in await self._resolve_refs(
+            viewer_id,
+            resource_kind,
+            resource_id,
+        ):
             record = await self._get_owned(
                 resource_kind,
                 ref.owner_id,
@@ -423,9 +437,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(viewer_id, ResourceKind.CREDENTIAL):
-            if ref.resource_id != credential_id:
-                continue
+        for ref in await self._resolve_refs(
+            viewer_id,
+            ResourceKind.CREDENTIAL,
+            credential_id,
+        ):
             record = await self._storage.get_credential(
                 ref.owner_id,
                 ref.resource_id,
@@ -466,9 +482,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(viewer_id, ResourceKind.AGENT):
-            if ref.resource_id != agent_id:
-                continue
+        for ref in await self._resolve_refs(
+            viewer_id,
+            ResourceKind.AGENT,
+            agent_id,
+        ):
             record = await self._storage.get_agent(
                 ref.owner_id,
                 ref.resource_id,
@@ -492,12 +510,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(
+        for ref in await self._resolve_refs(
             viewer_id,
             ResourceKind.KNOWLEDGE_BASE,
+            knowledge_base_id,
         ):
-            if ref.resource_id != knowledge_base_id:
-                continue
             record = await self._storage.get_knowledge_base(
                 ref.owner_id,
                 ref.resource_id,
@@ -539,9 +556,7 @@ class ResourceAccessService:
         if own is not None:
             return viewer_id, own
 
-        for ref in await self._list_refs(viewer_id, kind):
-            if ref.resource_id != resource_id:
-                continue
+        for ref in await self._resolve_refs(viewer_id, kind, resource_id):
             record = await self._get_owned(
                 kind,
                 ref.owner_id,
@@ -608,6 +623,33 @@ class ResourceAccessService:
         return KnowledgeBaseView.model_validate(
             {**record.model_dump(), "editable": editable},
         )
+
+    async def _resolve_refs(
+        self,
+        viewer_id: str,
+        kind: ResourceKind,
+        resource_id: str,
+    ) -> list[ResourceRef]:
+        """Use list priority when a direct lookup has multiple matches."""
+        resolver = getattr(self._policy, "resolve_accessible", None)
+        if resolver is not None:
+            refs = await resolver(viewer_id, kind, resource_id, self._storage)
+            matches = [
+                ref
+                for ref in refs
+                if ref.kind == kind and ref.resource_id == resource_id
+            ]
+            # The inherited resolver already enumerated in list order.
+            if len(matches) <= 1 or (
+                getattr(resolver, "__func__", None)
+                is ResourceAccessPolicyBase.resolve_accessible
+            ):
+                return matches
+
+        # Legacy policies and ambiguous index results use the same ordered
+        # grants as the list endpoint, including each grant's permission.
+        refs = await self._list_refs(viewer_id, kind)
+        return [ref for ref in refs if ref.resource_id == resource_id]
 
     async def _list_refs(
         self,

@@ -47,8 +47,9 @@ class EmbeddingModelBase(Generic[InputT]):
       results.  Each batch call is wrapped with retry logic.
     - Subclasses only implement :meth:`_call_api` for a **single
       batch** — no batching or retry code needed.
-    - Each subclass may override :meth:`_get_retryable_exceptions` to
-      declare provider-specific retriable errors.
+    - Subclasses can declare retryable exception types via
+      :meth:`_get_retryable_exceptions` or override
+      :meth:`_is_retryable_error` to inspect individual errors.
     """
 
     class Parameters(BaseModel):
@@ -87,7 +88,7 @@ class EmbeddingModelBase(Generic[InputT]):
     """Maximum input length (in tokens) per single input item."""
 
     batch_size: int
-    """Maximum number of input items per API call."""
+    """Positive maximum number of input items per API call."""
 
     max_retries: int
     """The maximum number of retries for the underlying API."""
@@ -134,14 +135,13 @@ class EmbeddingModelBase(Generic[InputT]):
             context_size (`int`):
                 Maximum input length (in tokens) per single input item.
             batch_size (`int`):
-                Maximum number of input items per API call.  When
+                Positive maximum number of input items per API call.  When
                 ``__call__`` receives more items, it splits them into
                 batches and calls :meth:`_call_api` concurrently.
             max_retries (`int`):
                 The maximum number of retries for each batch API call.
-                Only exceptions listed in
-                :meth:`_get_retryable_exceptions` count against this
-                budget.
+                Only errors accepted by :meth:`_is_retryable_error`
+                count against this budget.
             retry_delay (`float`):
                 Seconds to sleep between retry attempts.
         """
@@ -171,6 +171,10 @@ class EmbeddingModelBase(Generic[InputT]):
             raise ValueError(
                 f"dimensions must be a positive integer, got {dimensions}.",
             )
+        if batch_size <= 0:
+            raise ValueError(
+                f"batch_size must be a positive integer, got {batch_size}.",
+            )
 
         self.credential = credential
         self.model = model
@@ -189,6 +193,16 @@ class EmbeddingModelBase(Generic[InputT]):
         override to declare provider-specific retryable exceptions.
         """
         return ()
+
+    def _is_retryable_error(self, error: Exception) -> bool:
+        """Check whether a batch should be retried after this error."""
+        return isinstance(error, tuple(self._get_retryable_exceptions()))
+
+    def _get_retry_delay(self, error: Exception) -> float | None:
+        """Return seconds to wait, or ``None`` for a non-retryable error."""
+        if self._is_retryable_error(error):
+            return self.retry_delay
+        return None
 
     # ------------------------------------------------------------------
     # Public API — batching + concurrent retry
@@ -252,10 +266,51 @@ class EmbeddingModelBase(Generic[InputT]):
                 self.model,
             )
 
-        # Dispatch all batches concurrently, each with retry.
-        results: list[EmbeddingResponse] = await asyncio.gather(
-            *(self._call_with_retry(batch, **kwargs) for batch in batches),
-        )
+        return await self._call_batches(batches, **kwargs)
+
+    async def _call_batches(
+        self,
+        batches: list[list[Any]],
+        /,
+        **kwargs: Any,
+    ) -> EmbeddingResponse:
+        """Run batches concurrently and finish their cleanup before returning.
+
+        Subclasses with content-aware batching can share the same retry,
+        cancellation, and response-merging behavior as the base class.
+        """
+        tasks = [
+            asyncio.create_task(self._call_with_retry(batch, **kwargs))
+            for batch in batches
+        ]
+        batches_result = asyncio.gather(*tasks)
+        try:
+            results: list[EmbeddingResponse] = await asyncio.shield(
+                batches_result,
+            )
+        except BaseException as error:
+            # gather propagates a batch error without stopping its siblings.
+            # Finish owned coroutine cleanup before returning to the caller.
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            # Retrieve the original gather's exception on caller cancellation.
+            cleanup = asyncio.gather(
+                batches_result,
+                *tasks,
+                return_exceptions=True,
+            )
+            cancellation: asyncio.CancelledError | None = None
+            while True:
+                try:
+                    await asyncio.shield(cleanup)
+                    break
+                except asyncio.CancelledError as exc:
+                    # Finish cleanup before propagating caller cancellation.
+                    cancellation = exc
+            if cancellation is not None:
+                raise cancellation from error
+            raise
 
         return self._merge_responses(results)
 
@@ -329,14 +384,14 @@ class EmbeddingModelBase(Generic[InputT]):
             **kwargs:
                 Forwarded to :meth:`_call_api`.
         """
-        retryable = tuple(self._get_retryable_exceptions())
         last_error: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
             try:
                 return await self._call_api(inputs, **kwargs)
             except Exception as e:
-                if not isinstance(e, retryable):
+                delay = self._get_retry_delay(e)
+                if delay is None:
                     raise
                 last_error = e
                 if attempt < self.max_retries:
@@ -346,9 +401,9 @@ class EmbeddingModelBase(Generic[InputT]):
                         attempt + 1,
                         self.model,
                         str(e),
-                        self.retry_delay,
+                        delay,
                     )
-                    await asyncio.sleep(self.retry_delay)
+                    await asyncio.sleep(delay)
                 else:
                     logger.warning(
                         "All %d attempt(s) failed for a batch of "
