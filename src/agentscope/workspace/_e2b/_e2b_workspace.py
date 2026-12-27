@@ -327,7 +327,13 @@ class E2BWorkspace(SandboxedWorkspaceBase):
         "not yet routable" errors — typical on a paused sandbox that
         has just been auto-resumed via ``connect``.
         """
-        from e2b import AsyncSandbox
+        try:
+            from e2b import AsyncSandbox
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "E2BWorkspace requires e2b. "
+                'Install it with: pip install "agentscope[workspace-e2b]"',
+            ) from error
 
         # Only resources created by this attempt may be deleted on failure.
         self._sandbox_created = False

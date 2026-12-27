@@ -31,6 +31,7 @@ service, to the knowledge-base manager) that constructs the
 """
 import asyncio
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from string import Formatter
 from typing import (
@@ -62,6 +63,7 @@ from ..message import (
     ToolResultState,
 )
 from ..permission import PermissionBehavior, PermissionDecision
+from ..rag._knowledge import _read_existing
 from ..tool import ParamsBase, ToolBase, ToolChunk
 
 if TYPE_CHECKING:
@@ -153,6 +155,7 @@ class _SearchKnowledgeTool(ToolBase):
         rerank_model: "ChatModelBase | None" = None,
         rerank_candidate_k: int | None = None,
         rerank_prompt: str = _DEFAULT_RERANK_PROMPT,
+        existing_collections_only: bool = False,
     ) -> None:
         """Initialize the search tool.
 
@@ -173,11 +176,14 @@ class _SearchKnowledgeTool(ToolBase):
             rerank_prompt (`str`, defaults to \
             ``_DEFAULT_RERANK_PROMPT``):
                 The instruction part of the reranker prompt.
+            existing_collections_only (`bool`):
+                Query hosted collections without creating them on read.
         """
         # ``ToolBase`` expects a list of *tool* middlewares; this tool
         # has none of its own (the owning ``RAGMiddleware`` is an
         # *agent* middleware, not a tool one).
         super().__init__()
+        self._existing_only = existing_collections_only
         self._knowledge_bases = knowledge_bases
         self._top_k = top_k
         self._score_threshold = score_threshold
@@ -319,6 +325,7 @@ class _SearchKnowledgeTool(ToolBase):
                 rerank_model=self._rerank_model,
                 rerank_candidate_k=self._rerank_candidate_k,
                 rerank_prompt=self._rerank_prompt,
+                existing_collections_only=self._existing_only,
             )
         except Exception as e:  # pylint: disable=broad-except
             logger.exception("search_knowledge failed.")
@@ -356,6 +363,7 @@ async def _search_across(
     rerank_model: "ChatModelBase | None" = None,
     rerank_candidate_k: int | None = None,
     rerank_prompt: str = _DEFAULT_RERANK_PROMPT,
+    existing_collections_only: bool = False,
 ) -> list["VectorSearchResult"]:
     """Search every knowledge base concurrently and merge the results.
 
@@ -423,11 +431,17 @@ async def _search_across(
     ) -> list["VectorSearchResult"] | Exception:
         """Turn a per-KB failure into a value so the others still merge."""
         try:
-            return await kb.search(
-                queries=queries_list,
-                top_k=rerank_candidate_k,
-                score_threshold=score_threshold,
+            scope = (
+                _read_existing(kb)
+                if existing_collections_only
+                else nullcontext()
             )
+            with scope:
+                return await kb.search(
+                    queries=queries_list,
+                    top_k=rerank_candidate_k,
+                    score_threshold=score_threshold,
+                )
         except Exception as error:
             return error
 
@@ -849,16 +863,28 @@ class RAGMiddleware(MiddlewareBase):
             ``{query}`` leaves the model with nothing to rank against,
             and an unknown placeholder breaks the prompt at search
             time."""
-            if "{query}" not in value:
+            has_query = False
+            for _, field_name, format_spec, conversion in Formatter().parse(
+                value,
+            ):
+                if field_name is None:
+                    continue
+                if field_name not in ("query", "top_k"):
+                    raise ValueError(
+                        "rerank_prompt has an unknown placeholder: "
+                        f"{field_name!r}.",
+                    )
+                if format_spec or conversion is not None:
+                    raise ValueError(
+                        "rerank_prompt must use '{query}' and '{top_k}' "
+                        "without a format specification or conversion.",
+                    )
+                if field_name == "query":
+                    has_query = True
+            if not has_query:
                 raise ValueError(
                     "rerank_prompt must contain a '{query}' placeholder.",
                 )
-            try:
-                value.format(query="", top_k=1)
-            except (IndexError, KeyError) as e:
-                raise ValueError(
-                    f"rerank_prompt has an unknown placeholder: {e}.",
-                ) from e
             return value
 
         @model_validator(mode="after")
@@ -887,6 +913,7 @@ class RAGMiddleware(MiddlewareBase):
         knowledge_bases: list["KnowledgeBase"],
         parameters: "RAGMiddleware.Parameters | None" = None,
         rerank_model: "ChatModelBase | None" = None,
+        existing_collections_only: bool = False,
     ) -> None:
         """Initialize the RAG middleware.
 
@@ -901,7 +928,10 @@ class RAGMiddleware(MiddlewareBase):
                 Optional chat model that picks the final ``top_k``
                 chunks out of the ``rerank_candidate_k`` retrieved ones.
                 Best-effort: when it fails, the vector order is kept.
+            existing_collections_only (`bool`):
+                Query hosted collections without creating them on read.
         """
+        self._existing_only = existing_collections_only
         self._knowledge_bases = knowledge_bases
         self._parameters = parameters or RAGMiddleware.Parameters()
         self._rerank_model = rerank_model
@@ -933,6 +963,7 @@ class RAGMiddleware(MiddlewareBase):
                     rerank_model=self._rerank_model,
                     rerank_candidate_k=self._parameters.rerank_candidate_k,
                     rerank_prompt=self._parameters.rerank_prompt,
+                    existing_collections_only=self._existing_only,
                 ),
             ]
         return []
@@ -1064,6 +1095,7 @@ class RAGMiddleware(MiddlewareBase):
                             self._parameters.rerank_candidate_k
                         ),
                         rerank_prompt=self._parameters.rerank_prompt,
+                        existing_collections_only=self._existing_only,
                     )
                 except Exception:  # pylint: disable=broad-except
                     logger.exception(

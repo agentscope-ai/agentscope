@@ -172,8 +172,6 @@ class ChannelRoutingTest(TestCase):
         ``resolve`` on ``bindings[-1]``.
         """
         with self.assertRaises(ValidationError):
-            RoutingConfig()
-        with self.assertRaises(ValidationError):
             RoutingConfig.model_validate({})
 
     def test_request_rejects_empty_routing(self) -> None:

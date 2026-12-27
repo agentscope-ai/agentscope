@@ -22,3 +22,10 @@ output_types:
 # Use the same decimal k convention as the existing Ark cards.
 context_size: 1024000
 output_size: 256000
+
+parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [minimal, low, medium, high]
+        type: string
+      - type: "null"

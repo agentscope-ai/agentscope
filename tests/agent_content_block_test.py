@@ -43,6 +43,7 @@ def _response(text: str, *, is_last: bool = True) -> ChatResponse:
     return ChatResponse(
         content=[TextBlock(id="text-1", text=text)],
         is_last=is_last,
+        model_name="mock-model",
     )
 
 

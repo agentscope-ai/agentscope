@@ -1,6 +1,8 @@
 name: gpt-4o-mini-tts
 label: GPT-4o Mini TTS
-status: active
+# https://developers.openai.com/api/docs/deprecations
+status: deprecated
+deprecated_at: "2027-01-06T00:00:00"
 # Release date source: https://openai.com/index/introducing-our-next-generation-audio-models/
 release_date: 2025-03-20
 voice_cloning: true
