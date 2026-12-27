@@ -600,6 +600,14 @@ class BashCommandParser:
                 return False
             return self._has_read_only_search_options(iter(shlex.split(cmd)))
 
+        if re.match(
+            r"(?:pip[ \t]+(?:list|show)|npm[ \t]+(?:list|ls))(?:[ \t]|$)",
+            cmd,
+        ):
+            if not _LITERAL_SHELL_TEXT.fullmatch(cmd):
+                return False
+            return self._has_read_only_package_options(iter(shlex.split(cmd)))
+
         # Check if it starts with a read-only prefix
         for readonly_cmd in READ_ONLY_COMMANDS:
             if cmd == readonly_cmd or cmd.startswith(readonly_cmd + " "):
@@ -654,6 +662,104 @@ class BashCommandParser:
                 break
             if arg in options_with_value:
                 if next(args, None) is None:
+                    return False
+            elif arg.startswith("-") and arg not in flags:
+                return False
+        return True
+
+    @staticmethod
+    def _has_read_only_package_options(args: Iterator[str]) -> bool:
+        """Allow known read-only options for pip/npm inspection commands."""
+        command = next(args)
+        subcommand = next(args, None)
+        if command == "pip" and subcommand == "list":
+            flags = {
+                "-o",
+                "--outdated",
+                "-u",
+                "--uptodate",
+                "-e",
+                "--editable",
+                "-l",
+                "--local",
+                "--user",
+                "--pre",
+                "--not-required",
+                "--include-editable",
+                "--exclude-editable",
+                "-v",
+                "--verbose",
+                "-q",
+                "--quiet",
+                "--no-color",
+                "--no-input",
+                "--disable-pip-version-check",
+                "-h",
+                "--help",
+                "-V",
+                "--version",
+            }
+            options_with_value = {"--format", "--path", "--exclude"}
+        elif command == "pip" and subcommand == "show":
+            flags = {
+                "-f",
+                "--files",
+                "-v",
+                "--verbose",
+                "-q",
+                "--quiet",
+                "--no-color",
+                "--no-input",
+                "--disable-pip-version-check",
+                "-h",
+                "--help",
+                "-V",
+                "--version",
+            }
+            options_with_value = set()
+        elif command == "npm" and subcommand in {"list", "ls"}:
+            flags = {
+                "-a",
+                "--all",
+                "--json",
+                "-l",
+                "--long",
+                "-p",
+                "--parseable",
+                "-g",
+                "--global",
+                "--link",
+                "--unicode",
+                "--no-unicode",
+                "--dev",
+                "--prod",
+                "--production",
+                "--workspaces",
+                "-h",
+                "--help",
+                "-v",
+                "--version",
+            }
+            options_with_value = {
+                "--depth",
+                "--omit",
+                "--include",
+                "--only",
+                "-w",
+                "--workspace",
+            }
+        else:
+            return False
+
+        for arg in args:
+            if arg == "--":
+                break
+            if arg in options_with_value:
+                if next(args, None) is None:
+                    return False
+            elif arg.startswith("--") and "=" in arg:
+                opt, _ = arg.split("=", 1)
+                if opt not in options_with_value:
                     return False
             elif arg.startswith("-") and arg not in flags:
                 return False

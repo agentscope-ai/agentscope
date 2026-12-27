@@ -512,6 +512,41 @@ class BashParserReadOnlyTest(IsolatedAsyncioTestCase):
                     read_only,
                 )
 
+    async def test_pip_and_npm_writing_options_are_not_read_only(self) -> None:
+        """pip/npm commands with file-writing options require review."""
+        expected = {
+            "pip list": True,
+            "pip list --outdated": True,
+            "pip list --format json": True,
+            "pip list --format=json": True,
+            "pip list --log /tmp/out.log": False,
+            "pip list --log=/tmp/out.log": False,
+            "pip list --log-file /tmp/out.log": False,
+            "pip list --local-log /tmp/out.log": False,
+            "pip list --lo /tmp/out.log": False,
+            "pip show requests": True,
+            "pip show -f requests": True,
+            "pip show requests --log /tmp/out.log": False,
+            "pip show requests --lo /tmp/out.log": False,
+            "npm ls": True,
+            "npm list": True,
+            "npm ls --depth 0": True,
+            "npm ls --depth=0": True,
+            "npm list --json": True,
+            "npm ls --logs-dir /tmp/logs": False,
+            "npm ls --logs-dir=/tmp/logs": False,
+            "npm ls --cache /tmp/cache": False,
+            "npm ls --cache=/tmp/cache": False,
+            "npm list --logs-dir /tmp/logs": False,
+            "pip list $FLAG": False,
+        }
+        for cmd, read_only in expected.items():
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    self.parser.is_read_only_command(cmd),
+                    read_only,
+                )
+
     async def test_single_read_only_docker_commands(self) -> None:
         """Test single read-only docker commands."""
         read_only_commands = [
