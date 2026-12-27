@@ -10,11 +10,10 @@ from pydantic import Field
 from .. import _events as me
 from .._base import ModelDisconnectedError, RealtimeModelBase
 from .._model_card import RealtimeModelCard
+from .._openai_url import _openai_ws_url
 from ..._logging import logger
 from ...credential import OpenAICredential
 from ...message import TextBlock, ToolCallBlock, ToolResultBlock
-
-_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
 class OpenAIRealtimeModel(RealtimeModelBase):
@@ -82,7 +81,9 @@ class OpenAIRealtimeModel(RealtimeModelBase):
             model (`str`):
                 The model name, e.g. ``"gpt-realtime-2.1"``.
             credential (`OpenAICredential`):
-                The OpenAI credential.
+                OpenAI credential with an optional HTTP(S) or WS(S) base
+                URL. Gateway query parameters are preserved except for
+                ``model``, which is set from the model name above.
             parameters (`OpenAIRealtimeModel.Parameters | None`, optional):
                 Provider parameters; defaults are used if omitted.
             model_card (`RealtimeModelCard | None`, optional):
@@ -124,7 +125,6 @@ class OpenAIRealtimeModel(RealtimeModelBase):
             )
 
         credential: OpenAICredential = self.credential  # type: ignore
-        base_url = (credential.base_url or _OPENAI_BASE_URL).rstrip("/")
         headers = {
             "Authorization": f"Bearer "
             f"{credential.api_key.get_secret_value()}",
@@ -132,10 +132,8 @@ class OpenAIRealtimeModel(RealtimeModelBase):
         if credential.organization:
             headers["OpenAI-Organization"] = credential.organization
 
-        # ``https`` -> ``wss``, ``http`` -> ``ws``.
-        url = base_url.replace("http", "ws", 1)
         self._ws = await websockets.connect(
-            f"{url}/realtime?model={self.model}",
+            _openai_ws_url(credential.base_url, "/realtime", model=self.model),
             additional_headers=headers,
         )
         self._reader = asyncio.create_task(self._read(), name="openai-rt")

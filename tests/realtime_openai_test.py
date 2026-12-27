@@ -552,6 +552,66 @@ class _OpenSocket:
         self.closed = True
 
 
+class OpenAIEndpointTest(IsolatedAsyncioTestCase):
+    """The connector receives the full URL, including gateway parameters."""
+
+    async def test_realtime_url(self) -> None:
+        """Append the endpoint to the path and convert only the scheme."""
+        for base, expected in (
+            (None, "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1"),
+            (
+                "HTTPS://gw.example:8443/proxy/v1/?tenant=a%20b&tag=&tag=/",
+                "wss://gw.example:8443/proxy/v1/realtime"
+                "?tenant=a%20b&tag=&tag=/&model=gpt-realtime-2.1",
+            ),
+            (
+                "ws://gw.example/http/v1/",
+                "ws://gw.example/http/v1/realtime?model=gpt-realtime-2.1",
+            ),
+            (
+                "https://gw.example/v1?tenant=a%23b#note",
+                "wss://gw.example/v1/realtime?tenant=a%23b"
+                "&model=gpt-realtime-2.1",
+            ),
+            (
+                "https://gw.example/v1?&a=1&&b=2&",
+                "wss://gw.example/v1/realtime?&a=1&&b=2&"
+                "&model=gpt-realtime-2.1",
+            ),
+        ):
+            with self.subTest(base=base):
+                cred = OpenAICredential(api_key="sk-x", base_url=base)
+                model = OpenAIRealtimeModel("gpt-realtime-2.1", cred)
+                dial = AsyncMock(return_value=_OpenSocket())
+                with patch("websockets.connect", dial):
+                    await model.connect("test")
+                    await model.close()
+                dial.assert_awaited_once_with(
+                    expected,
+                    additional_headers={"Authorization": "Bearer sk-x"},
+                )
+
+    async def test_explicit_model_replaces_query_values(self) -> None:
+        """Encode a custom model once without changing other fields."""
+        cred = OpenAICredential(
+            api_key="sk-x",
+            base_url="http://gw.example/v1?a=1&%6Dodel=old&&r=%2F&model=x",
+        )
+        model = OpenAIRealtimeModel(
+            "voice+v&x=1",
+            cred,
+            model_card=OpenAIRealtimeModel.list_models()[0],
+        )
+        dial = AsyncMock(return_value=_OpenSocket())
+        with patch("websockets.connect", dial):
+            await model.connect("test")
+            await model.close()
+        dial.assert_awaited_once_with(
+            "ws://gw.example/v1/realtime?a=1&model=voice%2Bv%26x%3D1&&r=%2F",
+            additional_headers={"Authorization": "Bearer sk-x"},
+        )
+
+
 class OpenAIDisconnectTest(IsolatedAsyncioTestCase):
     """A closed WebSocket surfaces as ModelDisconnectedError."""
 
