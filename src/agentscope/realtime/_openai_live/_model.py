@@ -15,11 +15,11 @@ from .._base import (
     RealtimeModelBase,
 )
 from .._model_card import RealtimeModelCard
+from .._url import build_openai_websocket_url
 from ..._logging import logger
 from ...credential import OpenAICredential
 from ...message import ToolResultBlock
 
-_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _MAX_COMMENTARY_CHARS = 400
 
 
@@ -160,6 +160,12 @@ class OpenAILiveModel(RealtimeModelBase):
         """
         import websockets
 
+        credential: OpenAICredential = self.credential  # type: ignore
+        ws_url = build_openai_websocket_url(
+            credential.base_url,
+            "/live/sessions",
+        )
+
         await self.close()
         self._drain_queue()
         self._closed = asyncio.Event()
@@ -171,9 +177,6 @@ class OpenAILiveModel(RealtimeModelBase):
         started = asyncio.get_running_loop().create_future()
         self._started = started
 
-        credential: OpenAICredential = self.credential  # type: ignore
-        base_url = (credential.base_url or _OPENAI_BASE_URL).rstrip("/")
-        url = base_url.replace("http", "ws", 1)
         headers = {
             "Authorization": (
                 f"Bearer {credential.api_key.get_secret_value()}"
@@ -188,7 +191,7 @@ class OpenAILiveModel(RealtimeModelBase):
         try:
             opening = asyncio.ensure_future(
                 websockets.connect(
-                    f"{url}/live/sessions",
+                    ws_url,
                     additional_headers=headers,
                 ),
             )

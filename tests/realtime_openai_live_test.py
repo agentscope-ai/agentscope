@@ -634,6 +634,69 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
                     await model.close()
                     self.assertTrue(replacement.closed)
 
+    async def test_connect_builds_websocket_url_from_custom_base_url(
+        self,
+    ) -> None:
+        """Custom base_url query, scheme, host, and fragment are normalized."""
+        cases = (
+            (
+                None,
+                "wss://api.openai.com/v1/live/sessions",
+            ),
+            (
+                "https://gateway.example/v1?tenant=blue",
+                "wss://gateway.example/v1/live/sessions?tenant=blue",
+            ),
+            (
+                "HTTPS://gateway.example/v1/",
+                "wss://gateway.example/v1/live/sessions",
+            ),
+            (
+                "HTTP://localhost:8080/v1",
+                "ws://localhost:8080/v1/live/sessions",
+            ),
+            (
+                "wss://http-proxy.example/v1",
+                "wss://http-proxy.example/v1/live/sessions",
+            ),
+            (
+                "ws://http-proxy.example:9000/v1",
+                "ws://http-proxy.example:9000/v1/live/sessions",
+            ),
+            (
+                "https://gateway.example/v1?tenant=a%23b#note",
+                "wss://gateway.example/v1/live/sessions?tenant=a%23b",
+            ),
+            (
+                "https://gateway.example",
+                "wss://gateway.example/live/sessions",
+            ),
+        )
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                cred = OpenAICredential(api_key="sk-x", base_url=base_url)
+                model = OpenAILiveModel("gpt-live-1", cred)
+                dial = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+                with patch("websockets.connect", dial):
+                    with self.assertRaises(ConnectionRefusedError):
+                        await model.connect("Brief.")
+                    await model.close()
+                dial.assert_awaited_once()
+                self.assertEqual(dial.await_args.args[0], expected)
+
+    async def test_connect_rejects_invalid_base_url(self) -> None:
+        """Unsupported schemes or hostless base URLs fail before dialing."""
+        for bad_url in ("ftp://gateway.example/v1", "gateway.example/v1"):
+            with self.subTest(base_url=bad_url):
+                cred = OpenAICredential(api_key="sk-x", base_url=bad_url)
+                model = OpenAILiveModel("gpt-live-1", cred)
+                dial = AsyncMock()
+                with patch("websockets.connect", dial):
+                    with self.assertRaises(ValueError):
+                        await model.connect("Brief.")
+                    await model.close()
+                dial.assert_not_awaited()
+
     async def test_startup_timeout_settles_the_shielded_future(self) -> None:
         """Both startup phases time out and release their resources."""
         for block_send in (False, True):
