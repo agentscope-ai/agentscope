@@ -8,11 +8,30 @@ from unittest.mock import patch
 from rag_parser_test_support.fixtures import _dump_pdf_text, _make_pdf
 from utils import AnyString
 
-from agentscope.rag import PDFParser
+from agentscope.rag import (
+    ApproxTokenChunker,
+    PDFParser,
+    RecursiveTokenChunker,
+)
 
 
 class PDFParserTest(IsolatedAsyncioTestCase):
     """Behavioural coverage for :class:`PDFParser`."""
+
+    async def test_invalid_unicode_is_safe_for_chunkers(self) -> None:
+        """A malformed PDF glyph must not prevent the page being chunked."""
+        from pypdf import PageObject
+
+        extracted = "Before \ud835 middle \udc00 after 中文 😀"
+        with patch.object(PageObject, "extract_text", return_value=extracted):
+            sections = await PDFParser().parse(_make_pdf(["text"]), "bad.pdf")
+
+        expected = "Before \ufffd middle \ufffd after 中文 😀"
+        self.assertEqual(sections[0].content.text, expected)
+        self.assertEqual(sections[0].metadata, {"page": 1})
+        for chunker in (ApproxTokenChunker(), RecursiveTokenChunker()):
+            chunks = await chunker.chunk(sections)
+            self.assertEqual(chunks[0].content.text, expected)
 
     async def test_one_section_per_page(self) -> None:
         """Each page in the PDF round-trips to its own Section."""
