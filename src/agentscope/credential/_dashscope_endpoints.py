@@ -1,8 +1,39 @@
 # -*- coding: utf-8 -*-
 """Resolve native DashScope endpoints from credential URLs."""
-from urllib.parse import urlsplit
+import re
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from ._dashscope import DashScopeCredential
+
+
+def _split_dashscope_query(options: dict[str, Any]) -> None:
+    """Move query pairs out of the SDK base address before path assembly."""
+    address = options.get("base_address")
+    if not address or ("?" not in address and "#" not in address):
+        return
+
+    # The SDK appends the service path to base_address verbatim.
+    endpoint = urlsplit(address)
+    options["base_address"] = endpoint._replace(
+        query="",
+        fragment="",
+    ).geturl()
+    if not endpoint.query:
+        return
+
+    from dashscope.version import __version__
+
+    # Older SDKs put extra_url_parameters in the request body.
+    release = re.match(r"1\.20\.(\d+)", __version__)
+    if release and int(release[1]) < 13:
+        raise ValueError(
+            "Endpoint query parameters require dashscope>=1.20.13",
+        )
+    query = parse_qsl(endpoint.query, keep_blank_values=True)
+    extra = options.get("extra_url_parameters") or {}
+    query.extend(extra.items() if isinstance(extra, dict) else extra)
+    options["extra_url_parameters"] = query
 
 
 def _qwen_http_url(credential: DashScopeCredential, path: str) -> str:

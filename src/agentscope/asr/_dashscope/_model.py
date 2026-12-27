@@ -9,7 +9,10 @@ from typing import Any, Literal, Type
 from pydantic import Field
 
 from ...credential import DashScopeCredential
-from ...credential._dashscope_endpoints import _dashscope_url
+from ...credential._dashscope_endpoints import (
+    _dashscope_url,
+    _split_dashscope_query,
+)
 from ...message import TextBlock
 from ...types import JSONSerializableObject
 from .._asr_base import ASRModelBase, ASRProviderError
@@ -82,7 +85,9 @@ class DashScopeASRModel(ASRModelBase):
 
         Args:
             credential (`DashScopeCredential`):
-                The credential used to authenticate with DashScope.
+                The API key and any explicit HTTP(S) ``base_url`` are captured
+                together. If omitted, the endpoint follows the DashScope SDK
+                at transcription time.
             model (`str`, defaults to
             ``"qwen-audio-3.1-asr-flash"``):
                 The DashScope batch ASR model name.
@@ -108,7 +113,7 @@ class DashScopeASRModel(ASRModelBase):
 
         import dashscope
 
-        return dashscope.base_http_api_url.rstrip("/")
+        return dashscope.base_http_api_url
 
     @base_address.setter
     def base_address(self, address: str) -> None:
@@ -139,7 +144,9 @@ class DashScopeASRModel(ASRModelBase):
             **kwargs (`Any`):
                 Additional options passed to the DashScope API. Overrides
                 for ``model`` and ``base_address`` apply only to this call.
-                A ``None`` address falls back to the model's endpoint.
+                Pass a native API root as ``base_address`` or ``None`` to use
+                the model's endpoint. Endpoint query parameters require
+                DashScope 1.20.13 or later.
 
         Returns:
             `ASRResponse`:
@@ -148,8 +155,8 @@ class DashScopeASRModel(ASRModelBase):
 
         Raises:
             `ValueError`:
-                If the audio is empty or its filename has an unsupported
-                extension.
+                If the audio is empty, the filename is unsupported, or the
+                SDK cannot handle endpoint query parameters.
             `ASRProviderError`:
                 If DashScope rejects the request or omits the transcript.
         """
@@ -164,9 +171,9 @@ class DashScopeASRModel(ASRModelBase):
         options = self.parameters.model_dump(exclude_none=True)
         options.update(kwargs)
         model = options.pop("model", self.model)
-        base_address = options.pop("base_address", None)
-        if base_address is None:
-            base_address = self.base_address
+        if options.get("base_address") is None:
+            options["base_address"] = self.base_address
+        _split_dashscope_query(options)
         for parameter in _UNSUPPORTED_PARAMETERS.get(model, set()):
             options.pop(parameter, None)
         options["format"] = options.get("format", audio_format)
@@ -176,7 +183,6 @@ class DashScopeASRModel(ASRModelBase):
         response = await asyncio.to_thread(
             dashscope.MultiModalConversation.call,
             api_key=self.api_key,
-            base_address=base_address,
             model=model,
             messages=[
                 {

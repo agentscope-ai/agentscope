@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, call as expected_call, patch
 
+from dashscope.version import __version__ as sdk_version
+from packaging.version import Version
 from pydantic import SecretStr
 from requests.exceptions import ReadTimeout
 from websockets.asyncio.server import ServerConnection, serve
@@ -25,6 +27,12 @@ from agentscope.types import JSONSerializableObject
 
 class DashScopeASRModelTest(IsolatedAsyncioTestCase):
     """Verify DashScope request mapping and response parsing."""
+
+    sdk_root = "https://sdk.example/api/v1"
+
+    def setUp(self) -> None:
+        """Isolate batch requests from local DashScope settings."""
+        self.enterContext(patch("dashscope.base_http_api_url", self.sdk_root))
 
     async def test_transcribes_browser_audio(self) -> None:
         """Encode the recording and call the non-streaming native API."""
@@ -54,7 +62,7 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
         self.assertIsNone(result.metadata)
         call.assert_called_once_with(
             api_key="test-key",
-            base_address="https://dashscope.aliyuncs.com/api/v1",
+            base_address=self.sdk_root,
             model="qwen-audio-3.1-asr-flash",
             messages=[
                 {
@@ -83,41 +91,71 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
     async def test_batch_request_endpoints(self) -> None:
         """Check the final URL built by the SDK before any network I/O."""
         root = "https://asr.example"
-        sdk = "https://sdk.example/api/v1"
         path = "/services/aigc/multimodal-generation/generation"
         default = DashScopeCredential(api_key="test-key")
         restored = CredentialFactory.from_dict(default.model_dump())
         assert isinstance(restored, DashScopeCredential)
-        implicit = DashScopeASRModel(restored)
-        with (
-            patch("dashscope.base_http_api_url", sdk),
-            patch(
-                "requests.Session.send",
-                side_effect=OSError("offline"),
-            ) as send,
+        for url, expected in (
+            (None, self.sdk_root),
+            (default.base_url, "https://dashscope.aliyuncs.com/api/v1"),
+            (root, root + "/api/v1"),
+            (root + "/gw/", root + "/gw/api/v1"),
+            (root + "/gw/api/v1/", root + "/gw/api/v1"),
+            (root + "/gw/compatible-mode/v1", root + "/gw/api/v1"),
         ):
-            for suffix, expected in (
-                (None, sdk),
-                ("", root + "/api/v1"),
-                ("/gw/", root + "/gw/api/v1"),
-                ("/gw/api/v1/", root + "/gw/api/v1"),
-                ("/gw/compatible-mode/v1", root + "/gw/api/v1"),
+            with (
+                self.subTest(url=url),
+                patch("requests.Session.send", side_effect=OSError) as send,
             ):
-                with self.subTest(suffix=suffix):
-                    model = implicit
-                    if suffix is not None:
-                        model = DashScopeASRModel(
-                            DashScopeCredential(
-                                api_key="test-key",
-                                base_url=root + suffix,
-                            ),
-                        )
-                    with self.assertRaisesRegex(OSError, "offline"):
-                        await model.transcribe(b"audio")
-                    self.assertEqual(
-                        send.call_args.args[0].url,
-                        expected + path,
-                    )
+                credential = (
+                    restored
+                    if url is None
+                    else DashScopeCredential(api_key="test-key", base_url=url)
+                )
+                with self.assertRaises(OSError):
+                    await DashScopeASRModel(credential).transcribe(b"audio")
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0].url, expected + path)
+
+    async def test_batch_endpoint_query(self) -> None:
+        """Append the service path before the selected endpoint's query."""
+        sdk = self.sdk_root + "?tenant=sdk/"
+        gateway = "https://asr.example/gw"
+        override = "https://once.example/api/v1"
+        implicit = DashScopeASRModel(DashScopeCredential(api_key="k"))
+        explicit = DashScopeASRModel(
+            DashScopeCredential(
+                api_key="k",
+                base_url=gateway + "?tag=a&tag=b&empty=#ignored",
+            ),
+        )
+        for model, address, root, query in (
+            (implicit, None, self.sdk_root, "tenant=sdk%2F"),
+            (explicit, None, gateway + "/api/v1", "tag=a&tag=b&empty="),
+            (explicit, override + "?once=1#ignored", override, "once=1"),
+        ):
+            with (
+                self.subTest(root=root),
+                patch("dashscope.base_http_api_url", sdk),
+                patch("requests.Session.send", side_effect=OSError) as send,
+            ):
+                options = {
+                    "base_address": address,
+                    "extra_url_parameters": {"lang": "en"},
+                }
+                if Version(sdk_version) < Version("1.20.13"):
+                    with self.assertRaisesRegex(ValueError, "1.20.13"):
+                        await model.transcribe(b"audio", **options)
+                    send.assert_not_called()
+                    continue
+                with self.assertRaises(OSError):
+                    await model.transcribe(b"audio", **options)
+                send.assert_called_once()
+                self.assertEqual(
+                    send.call_args.args[0].url,
+                    f"{root}/services/aigc/multimodal-generation/generation"
+                    f"?{query}&lang=en",
+                )
 
     async def test_base_address_override_is_local_to_one_call(self) -> None:
         """An explicit call wins and None falls back to the credential."""
@@ -149,7 +187,7 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
         explicit = DashScopeASRModel(credential)
         credential.base_url = "https://new.example"
         credential.api_key = SecretStr("new-key")
-        sdk = "https://sdk.example/api/v1"
+        sdk = "https://changed.example/api/v1"
         with (
             patch("dashscope.base_http_api_url", sdk),
             patch("dashscope.MultiModalConversation.call") as call,
@@ -270,7 +308,7 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
 
         call.assert_called_once_with(
             api_key="test-key",
-            base_address="https://dashscope.aliyuncs.com/api/v1",
+            base_address=self.sdk_root,
             model="qwen-audio-3.0-asr-flash",
             messages=[
                 {
@@ -297,7 +335,7 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
         )
         common_request = {
             "api_key": "test-key",
-            "base_address": "https://dashscope.aliyuncs.com/api/v1",
+            "base_address": self.sdk_root,
             "messages": [
                 {
                     "role": "user",
