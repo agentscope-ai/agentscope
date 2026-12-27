@@ -1015,6 +1015,16 @@ class AsyncSQLAlchemyStorage(StorageBase):
                         ),
                     )
                     if holder is not None and holder != mcp_id:
+                        # The name may have been claimed only after this
+                        # record was deleted, which is not a collision.
+                        source = await sess.scalar(
+                            sa.select(MCPRow.id).where(
+                                MCPRow.id == mcp_id,
+                                MCPRow.user_id == user_id,
+                            ),
+                        )
+                        if source is None:
+                            return None
                         raise ValueError(
                             f"An MCP named {new_row.name!r} already exists "
                             f"for this user.",

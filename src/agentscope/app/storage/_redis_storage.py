@@ -584,10 +584,10 @@ class RedisStorage(StorageBase):
     ) -> MCPRecord | None:
         """Atomically update an existing MCP record using Redis WATCH.
 
-        Watches both the record key and the per-user name index so
-        concurrent updates merge cleanly on retry, a concurrent delete
-        aborts the write and returns ``None``, and concurrent renames
-        cannot claim the same name.
+        Watches the record key so concurrent updates merge cleanly on
+        retry and a concurrent delete aborts the write and returns
+        ``None``. A rename also watches the per-user name index so
+        concurrent renames cannot claim the same name.
 
         Args:
             user_id (`str`): The owner user id.
@@ -614,7 +614,7 @@ class RedisStorage(StorageBase):
         async with self._client.pipeline(transaction=True) as pipe:
             for attempt in range(16):
                 try:
-                    await pipe.watch(key, name_key)
+                    await pipe.watch(key)
                     raw = await pipe.get(key)
                     if not raw:
                         await pipe.unwatch()
@@ -628,12 +628,18 @@ class RedisStorage(StorageBase):
                         raise
                     new_name = updated.client.name
                     if new_name != old_name:
+                        await pipe.watch(name_key)
                         holder = await pipe.hget(name_key, new_name)
                         if (
                             holder is not None
                             and _index_member(holder) != mcp_id
                         ):
+                            # The name may have been claimed only after this
+                            # record was deleted, which is not a collision.
+                            still_exists = await pipe.exists(key)
                             await pipe.unwatch()
+                            if not still_exists:
+                                return None
                             raise ValueError(
                                 f"An MCP named {new_name!r} already exists "
                                 f"for this user.",
@@ -658,8 +664,9 @@ class RedisStorage(StorageBase):
     async def delete_mcp(self, user_id: str, mcp_id: str) -> bool:
         """Delete an installed-MCP record and drop it from both indexes.
 
-        Uses ``WATCH`` on the record key and name index so a concurrent
-        rename cannot leave a stale entry behind in the name index.
+        Uses ``WATCH`` on the record key so a concurrent rename, which
+        also writes the record, cannot leave a stale entry behind in the
+        name index.
 
         Args:
             user_id (`str`): The owner user id.
@@ -678,11 +685,12 @@ class RedisStorage(StorageBase):
         async with self._client.pipeline(transaction=True) as pipe:
             for attempt in range(16):
                 try:
-                    await pipe.watch(key, name_key)
+                    await pipe.watch(key)
                     raw = await pipe.get(key)
                     if not raw:
+                        # Runs at once, on the connection the pipeline holds
+                        await pipe.srem(index_key, mcp_id)
                         await pipe.unwatch()
-                        await self._client.srem(index_key, mcp_id)
                         return False
                     record = MCPRecord.model_validate_json(raw)
                     pipe.multi()
