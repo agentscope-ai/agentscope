@@ -6,6 +6,9 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
+import httpx
+import openai
+from openai.types.audio import Transcription
 from pydantic import BaseModel, ConfigDict
 
 from agentscope.asr import (
@@ -368,6 +371,20 @@ class TestOpenAIASRModel(IsolatedAsyncioTestCase):
         )
         return model
 
+    async def test_preserves_sdk_errors(self) -> None:
+        """Direct callers can still handle the original SDK exception."""
+        model = self.make_model()
+        request = httpx.Request("POST", "https://example.invalid")
+        error = openai.RateLimitError(
+            "rate limited",
+            response=httpx.Response(429, request=request),
+            body=None,
+        )
+        model.client.audio.transcriptions.create.side_effect = error
+        with self.assertRaises(openai.RateLimitError) as raised:
+            await model.transcribe(b"audio")
+        self.assertIs(raised.exception, error)
+
     async def test_transcribes_audio(self) -> None:
         """Transcribe audio and send the default model and format."""
         model = self.make_model()
@@ -412,6 +429,70 @@ class TestOpenAIASRModel(IsolatedAsyncioTestCase):
             model="gpt-4o-mini-transcribe",
             response_format="json",
         )
+
+    async def test_preserves_provider_metadata(self) -> None:
+        """Keep the SDK request ID and token or duration usage separately."""
+        model = self.make_model()
+        tokens = {
+            "type": "tokens",
+            "input_tokens": 12,
+            "input_token_details": {"audio_tokens": 12, "text_tokens": 0},
+            "output_tokens": 3,
+            "total_tokens": 15,
+        }
+        cases = (
+            {"request_id": "req-123", "usage": tokens},
+            {"request_id": "req-123"},
+            {"usage": {"type": "duration", "seconds": 7.5}},
+        )
+        for metadata in cases:
+            with self.subTest(metadata=metadata):
+                result = Transcription.model_validate(
+                    {"text": "hello", "usage": metadata.get("usage")},
+                )
+                model.client.audio.transcriptions.create.return_value = result
+                with patch.object(
+                    result,
+                    "_request_id",
+                    metadata.get("request_id"),
+                    create=True,
+                ):
+                    response = await model.transcribe(b"audio")
+
+                assert response.content is not None
+                self.assertEqual(
+                    response,
+                    ASRResponse(
+                        content=TextBlock(
+                            text="hello",
+                            id=response.content.id,
+                            created_at=response.content.created_at,
+                        ),
+                        id=response.id,
+                        created_at=response.created_at,
+                        metadata=metadata,
+                    ),
+                )
+                self.assertNotEqual(response.id, metadata.get("request_id"))
+
+    async def test_plain_text_has_no_metadata(self) -> None:
+        """Keep explicitly requested text and subtitle formats intact."""
+        model = self.make_model()
+        for response_format, text in (
+            ("text", "hello"),
+            ("srt", "1\n00:00:00,000 --> 00:00:01,000\nhello\n"),
+            ("vtt", "WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n"),
+        ):
+            with self.subTest(response_format=response_format):
+                model.client.audio.transcriptions.create.return_value = text
+                response = await model.transcribe(
+                    b"audio",
+                    response_format=response_format,
+                )
+                self.assertEqual(
+                    (response.content.text, response.metadata),
+                    (text, None),
+                )
 
     async def test_forwards_parameters(self) -> None:
         """Forward the optional language and prompt parameters."""

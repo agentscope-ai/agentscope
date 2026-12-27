@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for model cards and their parameter schemas."""
 
+import inspect
 import os
 import tempfile
 from datetime import date
@@ -11,6 +12,7 @@ from unittest.mock import mock_open, patch
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
+from agentscope import asr, model, realtime, tts
 from agentscope.app._router._schema._tts_model import ListTTSModelsResponse
 from agentscope.asr import ASRModelCard, DashScopeASRModel
 from agentscope.credential import OpenAICredential
@@ -19,14 +21,16 @@ from agentscope.model import (
     AnthropicChatModel,
     DashScopeChatModel,
     DeepSeekChatModel,
+    GeminiChatModel,
     ModelCard,
     OpenAIChatModel,
     OpenAIResponseModel,
+    VolcengineChatModel,
     XAIChatModel,
     ZhipuChatModel,
 )
 from agentscope.realtime import RealtimeModelCard
-from agentscope.tts import TTSModelCard
+from agentscope.tts import OpenAITTSModel, TTSModelCard
 
 
 class _Parameters(BaseModel):
@@ -61,6 +65,38 @@ def _write_yaml(content: str) -> str:
 
 class ModelCardTest(TestCase):
     """Verify model card loading, serialization, and parameter filtering."""
+
+    def test_builtin_parameter_schemas_and_defaults(self) -> None:
+        """Check every built-in adapter, including newly exported models."""
+        for module, base in (
+            (model, model.ChatModelBase),
+            (realtime, realtime.RealtimeModelBase),
+            (asr, asr.ASRModelBase),
+            (tts, tts.TTSModelBase),
+        ):
+            for _, cls in inspect.getmembers(module, inspect.isclass):
+                if cls is base or not issubclass(cls, base):
+                    continue
+                for card in cls.list_models():
+                    with self.subTest(model=cls.__name__, card=card.name):
+                        self.assertIs(
+                            card.parameter_schema.get("additionalProperties"),
+                            False,
+                        )
+                        overrides = (
+                            card.parameter_overrides
+                            if isinstance(card, RealtimeModelCard)
+                            else card.parameters_overrides
+                        )
+                        defaults = {
+                            key: value["default"]
+                            for key, value in overrides.items()
+                            if isinstance(value, dict) and "default" in value
+                        }
+                        if isinstance(card, ModelCard):
+                            # The chat service passes this to the constructor.
+                            defaults.pop("max_continuations", None)
+                        cls.Parameters(**defaults)
 
     def test_continuation_setting_on_model_cards(self) -> None:
         """Native and conversational continuations share model card rules."""
@@ -323,6 +359,132 @@ class ModelCardTest(TestCase):
                     },
                     expected,
                 )
+
+    def test_december_lifecycle_updates(self) -> None:
+        """Keep retired cards discoverable with their effective dates."""
+        gpt = dict.fromkeys(
+            ("gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini"),
+            ("deprecated", "2027-01-14"),
+        )
+        for adapter, expected in (
+            (OpenAIChatModel, gpt),
+            (OpenAIResponseModel, gpt),
+            (
+                OpenAITTSModel,
+                dict.fromkeys(
+                    ("tts-1", "tts-1-hd", "gpt-4o-mini-tts"),
+                    ("deprecated", "2027-01-06"),
+                ),
+            ),
+            (
+                GeminiChatModel,
+                {
+                    "gemini-2.5-pro": ("deprecated", "2026-12-01"),
+                    "gemini-2.5-flash": ("deprecated", "2026-12-01"),
+                    "gemini-4-argon": ("deprecated", "2026-12-15"),
+                },
+            ),
+            (
+                AnthropicChatModel,
+                {
+                    "claude-opus-4-5": ("deprecated", "2027-01-22"),
+                    "claude-sonnet-4-5": ("sunset", "2026-11-30"),
+                },
+            ),
+        ):
+            with self.subTest(adapter=adapter):
+                self.assertEqual(
+                    {
+                        c.name: (c.status, c.deprecated_at.date().isoformat())
+                        for c in adapter.list_models()
+                        if c.name in expected and c.deprecated_at
+                    },
+                    expected,
+                )
+
+    def test_dashscope_flash_snapshot(self) -> None:
+        """The December Flash snapshot is separate from the stable alias."""
+        cards = {c.name: c for c in DashScopeChatModel.list_models()}
+        card = cards["deepseek-v4.1-flash-1214"]
+        self.assertEqual(
+            (
+                card.release_date,
+                card.context_size,
+                card.output_size,
+                card.input_types,
+            ),
+            (
+                date(2026, 12, 15),
+                1000000,
+                393216,
+                cards["deepseek-v4.1-flash"].input_types,
+            ),
+        )
+
+    def test_reasoning_effort_card_overrides(self) -> None:
+        """Adapters accept max while older cards retain their own levels."""
+        for adapter, name, levels in (
+            (
+                OpenAIChatModel,
+                "gpt-6.1-sol",
+                ["none", "minimal", "low", "medium", "high", "xhigh"],
+            ),
+            (
+                VolcengineChatModel,
+                "doubao-seed-2-1-lite-260915",
+                ["minimal", "low", "medium", "high"],
+            ),
+        ):
+            with self.subTest(model=name):
+                schema = adapter.Parameters.model_json_schema()
+                card = next(c for c in adapter.list_models() if c.name == name)
+                self.assertEqual(
+                    [
+                        s["properties"]["reasoning_effort"]["anyOf"][0]["enum"]
+                        for s in (schema, card.parameter_schema)
+                    ],
+                    [[*levels, "max"], levels],
+                )
+
+    def test_gpt_6_3_capabilities(self) -> None:
+        """Both APIs accept max effort, but only Responses takes audio."""
+        cards = {
+            card.model_class: card
+            for card in OpenAICredential.list_models()
+            if card.name == "gpt-6.3-astra"
+        }
+        inputs = [
+            "text/plain",
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp",
+            "application/pdf",
+        ]
+        with_audio = inputs + ["audio/wav", "audio/mpeg", "audio/mp3"]
+        levels = ["low", "medium", "high", "xhigh", "max"]
+        for api, label, media in (
+            ("openai_chat", "GPT-6.3 Astra", inputs),
+            ("openai_response", "GPT-6.3 Astra (Responses API)", with_audio),
+        ):
+            with self.subTest(api=api):
+                card = cards[api]
+                fields = card.parameter_schema["properties"]
+                self.assertEqual(card.label, label)
+                self.assertEqual(card.status, "active")
+                self.assertEqual(card.release_date, date(2026, 12, 11))
+                self.assertEqual(card.context_size, 1_050_000)
+                self.assertEqual(card.output_size, 128_000)
+                self.assertEqual(card.input_types, media)
+                self.assertEqual(card.output_types, ["text/plain"])
+                self.assertNotIn("temperature", fields)
+                self.assertEqual(fields["max_tokens"]["maximum"], 128_000)
+                self.assertEqual(
+                    fields["reasoning_effort"]["anyOf"],
+                    [{"enum": levels, "type": "string"}, {"type": "null"}],
+                )
+        params = OpenAIChatModel.Parameters(reasoning_effort="max")
+        self.assertEqual(params.reasoning_effort, "max")
 
     def test_gpt_6_2_responses_controls(self) -> None:
         """Advertise supported effort levels on the Responses endpoint."""

@@ -21,6 +21,11 @@ context_size: 200000
 output_size: 100000
 
 parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [none, minimal, low, medium, high, xhigh]
+        type: string
+      - type: "null"
   max_tokens:
     maximum: 100000
   # Voice only applies to omni-style models; hide the field for this

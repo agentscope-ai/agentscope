@@ -275,6 +275,21 @@ class QdrantStore(VectorStoreBase):
         client = self.get_client()
         from qdrant_client import models
 
+        await client.delete(
+            collection_name=collection,
+            points_selector=models.FilterSelector(
+                filter=self._document_filter(document_id, metadata_filter),
+            ),
+        )
+
+    def _document_filter(
+        self,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> Any:
+        """Select this document's points within the knowledge base scope."""
+        from qdrant_client import models
+
         conditions = [
             models.FieldCondition(
                 key="document_id",
@@ -284,12 +299,37 @@ class QdrantStore(VectorStoreBase):
         base_filter = self._build_metadata_filter(metadata_filter)
         if base_filter is not None:
             conditions.extend(base_filter.must)
-        await client.delete(
-            collection_name=collection,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(must=conditions),
-            ),
-        )
+        return models.Filter(must=conditions)
+
+    async def _document_positions(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> list[tuple[int, int]]:
+        """Read scoped chunk positions without fetching vectors."""
+        client = self.get_client()
+
+        scope = self._document_filter(document_id, metadata_filter)
+        positions = []
+        offset = None
+        while True:
+            points, offset = await client.scroll(
+                collection,
+                scroll_filter=scope,
+                limit=256,
+                offset=offset,
+                with_payload=["chunk.chunk_index", "chunk.total_chunks"],
+                with_vectors=False,
+            )
+            for point in points:
+                chunk = point.payload["chunk"]
+                positions.append(
+                    (chunk["chunk_index"], chunk["total_chunks"]),
+                )
+            if offset is None:
+                break
+        return positions
 
     # ------------------------------------------------------------------
     # Search

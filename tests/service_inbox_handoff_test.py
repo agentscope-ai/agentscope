@@ -151,9 +151,22 @@ class TestInboxHandoff(IsolatedAsyncioTestCase):
             user_id="u",
             session_id=self.sid,
             agent_id="a",
+            session_generation="original",
         )
 
-        self.assertEqual(len(await self._wakeups()), 1)
+        self.assertEqual(
+            await self._wakeups(),
+            [
+                {
+                    "user_id": "u",
+                    "session_id": self.sid,
+                    "agent_id": "a",
+                    "kind": "wake",
+                    "input": None,
+                    "session_generation": "original",
+                },
+            ],
+        )
         self.assertIsNone(
             await self.bus.registry_get(
                 MessageBusKeys.inbox_consumer(self.sid),

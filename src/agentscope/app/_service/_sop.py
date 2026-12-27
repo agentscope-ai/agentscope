@@ -29,7 +29,7 @@ from ...event import (
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
-from ...message import Msg, TextBlock, UserMsg
+from ...message import Msg, TextBlock, ToolResultState, UserMsg
 from ..._utils._common import _generate_id
 from ...sop import (
     SOP,
@@ -39,7 +39,6 @@ from ...sop import (
     SOPStepBase,
     SOPStepRunState,
 )
-from ...permission import PermissionContext, PermissionMode
 from ...state import AgentState
 
 _PARKED = (
@@ -170,15 +169,9 @@ class SessionSOPStep(SOPStepBase):
                 return
             filed = stored.state.steps[self._index]
             state.submission = filed.submission
-            verdicts = list(filed.verifications)
-
-            if len(verdicts) > len(state.verifications):
-                state.verifications = verdicts
-                if verdicts[-1].passed:
-                    state.phase = SOPPhase.COMPLETED
-                else:
-                    state.submission = None
-                    state.phase = SOPPhase.PENDING
+            if len(filed.verifications) > len(state.verifications):
+                state.verifications = list(filed.verifications)
+                state.phase = filed.phase
                 return
 
             if not reviewing and state.submission is not None:
@@ -226,14 +219,25 @@ class SessionSOPStep(SOPStepBase):
         text = (
             f"<system-reminder>You are running one step of the SOP.\n\n"
             f"## {self.subject}\n\n{self.description}\n"
+            "</system-reminder>"
         )
+        messages = [UserMsg(name="sop", content=text)]
         if state.verifications:
-            text += (
-                f"\nYour last attempt was not accepted:\n"
-                f"{state.verifications[-1].message}\n"
+            last = state.verifications[-1]
+            messages.append(
+                UserMsg(
+                    name="sop",
+                    content=(
+                        "Your last attempt was not accepted:\n"
+                        f"{last.message}\n"
+                    ),
+                    metadata={}
+                    if isinstance(self._data.verifier, HumanVerifier)
+                    and last.verifier == self._user_id
+                    else {"authorization_source": "generated"},
+                ),
             )
-        text += "</system-reminder>"
-        return [UserMsg(name="sop", content=text), *state.given]
+        return [*messages, *state.given]
 
     def _question(
         self,
@@ -257,6 +261,7 @@ class SessionSOPStep(SOPStepBase):
                     *(state.submission or []),
                     TextBlock(type="text", text="</submission>"),
                 ],
+                metadata={"authorization_source": "generated"},
             ),
         ]
 
@@ -378,9 +383,7 @@ class SOPService:
                         ),
                     ),
                     state=AgentState(
-                        permission_context=PermissionContext(
-                            mode=PermissionMode(settings.permission_mode),
-                        ),
+                        permission_context=settings.to_permission_context(),
                     ),
                     origin=SOPOrigin(sop_run_id=run.id, session_key=key),
                 )
@@ -548,7 +551,8 @@ class SOPService:
             `KeyError`:
                 If the user has no such run, or it has no such step.
             `ValueError`:
-                If that step is not judged by a person, or not waiting.
+                If the step is not waiting for a person or cannot accept
+                another verdict.
         """
         async with self._message_bus.acquire_lock(
             MessageBusKeys.sop_run_lock(sop_run_id),
@@ -572,7 +576,7 @@ class SOPService:
                 )
 
             # The same tool an agent reviewer calls.
-            await SubmitVerdict(
+            result = await SubmitVerdict(
                 storage=self._storage,
                 user_id=user_id,
                 sop_run_id=sop_run_id,
@@ -584,6 +588,8 @@ class SOPService:
 
         if updated is None:
             raise KeyError(f"SOP run {sop_run_id!r} not found.")
+        if result.state == ToolResultState.ERROR:
+            raise ValueError(f"Step {step_index} cannot accept a verdict.")
         return updated
 
     async def run(self, user_id: str, sop_run_id: str) -> SOPRunState:

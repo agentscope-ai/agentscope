@@ -140,6 +140,32 @@ class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
                 formatter = cls(conversation_history_prompt="Custom\n")
                 self.assertEqual(await formatter.format(messages), expected)
 
+    async def test_media_only_segments_share_one_history_prompt(self) -> None:
+        """Hints do not cause the media-only prompt to be repeated."""
+        image = DataBlock(
+            source=Base64Source(media_type="image/png", data="YQ=="),
+        )
+        messages = [
+            UserMsg("user", [image]),
+            AssistantMsg("Alice", [HintBlock(hint="note")]),
+            UserMsg("user", [image]),
+        ]
+        for cls in (OpenAIMultiAgentFormatter, DashScopeMultiAgentFormatter):
+            with self.subTest(formatter=cls.__name__):
+                formatter = cls(conversation_history_prompt="Custom\n")
+                first, hint, last = await formatter.format(messages)
+                self.assertTrue(
+                    first["content"][0]["text"].startswith(
+                        "Custom\n<history>",
+                    ),
+                )
+                self.assertEqual(first["content"][1]["type"], "image_url")
+                self.assertEqual(
+                    hint["content"],
+                    [{"type": "text", "text": "note"}],
+                )
+                self.assertEqual(last["content"], first["content"][1:])
+
     async def test_hint_inside_message_preserves_history_order(self) -> None:
         """A standalone hint separates two tagged history messages."""
         mixed_msg = AssistantMsg(

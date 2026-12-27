@@ -522,6 +522,7 @@ class DashScopeMultiAgentFormatter(_DashScopeFormatterBase):
             )
             start_index = 1
 
+        has_text = self._has_history_text(msgs[start_index:])
         is_first_agent_message = True
         async for typ, group in self._group_messages(msgs[start_index:]):
             match typ:
@@ -537,7 +538,7 @@ class DashScopeMultiAgentFormatter(_DashScopeFormatterBase):
                         group,
                         is_first_agent_message,
                         self._format_agent_message,
-                        prompt_requires_text=True,
+                        prompt_requires_text=has_text,
                     )
                     formatted_msgs.extend(formatted_group)
                     if has_history:
@@ -604,13 +605,6 @@ class DashScopeMultiAgentFormatter(_DashScopeFormatterBase):
             conversation_blocks.append(
                 {"text": "\n".join(accumulated_text)},
             )
-        elif media_blocks and conversation_history_prompt:
-            # A first turn that carries only media still needs the
-            # multi-agent history framing. Seed an empty text block so the
-            # wrapping below emits the prompt and the <history> markers;
-            # without it the caller's ``is_first`` bookkeeping would keep
-            # the prompt from ever being emitted.
-            conversation_blocks.append({"text": ""})
 
         if conversation_blocks:
             if conversation_blocks[0].get("text"):
@@ -633,6 +627,15 @@ class DashScopeMultiAgentFormatter(_DashScopeFormatterBase):
         conversation_blocks_text = "\n".join(
             b.get("text", "") for b in conversation_blocks
         )
+
+        if (
+            not conversation_blocks_text
+            and media_blocks
+            and conversation_history_prompt
+        ):
+            conversation_blocks_text = (
+                f"{conversation_history_prompt}<history>\n</history>"
+            )
 
         content_list: list[dict[str, Any]] = []
         if conversation_blocks_text:
