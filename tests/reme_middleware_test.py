@@ -16,11 +16,14 @@ import sys
 import types
 import asyncio
 import importlib.util
+import json
 import socket
 from tempfile import TemporaryDirectory
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
 from typing import Any
+
+from pydantic import BaseModel
 
 from utils import MockModel
 
@@ -868,6 +871,53 @@ class TestStaticControlMode(IsolatedAsyncioTestCase):
         texts = [_msg_text(m) for m in written]
         self.assertIn("use the echo tool then answer", texts)
         self.assertIn("final answer", texts)
+
+    async def test_write_back_includes_structured_answer_without_text(
+        self,
+    ) -> None:
+        """Write the validated answer even if the model only called a tool."""
+
+        class Forecast(BaseModel):
+            """Temperature with a default unit supplied by validation."""
+
+            temperature: int
+            unit: str = "celsius"
+
+        fake = _FakeReMeApp()
+        agent = self._agent(_mw(app=fake))
+        self.model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="forecast",
+                            name="GenerateStructuredOutput",
+                            input='{"temperature": 21}',
+                        ),
+                    ],
+                    is_last=True,
+                ),
+            ],
+        )
+
+        reply = await agent.reply(
+            UserMsg("user", "What is the temperature?"),
+            structured_schema=Forecast,
+        )
+
+        expected = {"temperature": 21, "unit": "celsius"}
+        self.assertEqual(reply.structured_output, expected)
+        self.assertEqual(len(fake.auto_memory_calls), 1)
+        user, assistant = fake.auto_memory_calls[0]["messages"]
+        self.assertEqual(_msg_text(user), "What is the temperature?")
+        written = Msg.model_validate(assistant)
+        self.assertEqual(written.id, reply.id)
+        self.assertEqual(json.loads(written.get_text_content()), expected)
+        self.assertTrue(written.has_content_blocks("tool_call"))
+        self.assertTrue(written.has_content_blocks("tool_result"))
+        original = agent.state.get_reply_message(agent.name)
+        self.assertIsNotNone(original)
+        self.assertFalse(original.has_content_blocks("text"))
 
     async def test_write_back_is_per_turn_increment(self) -> None:
         """Each write-back carries ONLY that turn's new messages.

@@ -33,6 +33,7 @@ over the whole workspace.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import (
     Any,
     AsyncGenerator,
@@ -46,8 +47,9 @@ from pydantic import BaseModel, Field
 from ..._base import MiddlewareBase
 from ...._logging import logger
 from ....embedding import EmbeddingModelBase
-from ....message import AssistantMsg, HintBlock, Msg
+from ....message import AssistantMsg, HintBlock, Msg, TextBlock
 from ....model import ChatModelBase
+from ....types import ReplyFinishedReason
 from ._config import _build_reme_app_config
 from ._tools import _build_memory_tools
 from ._utils import _extract_memory_texts, _extract_query_text
@@ -83,6 +85,31 @@ _TOOL_INSTRUCTIONS = (
     "session (a preference, a name, a prior decision). Recording memory "
     "is handled automatically; there is no add tool."
 )
+
+
+def _message_for_write_back(message: Msg, reply: Msg | None) -> Msg:
+    """Include the validated answer in ReMe's copy of the reply."""
+    if (
+        reply is None
+        or message.id != reply.id
+        or message.role != "assistant"
+        or reply.finished_reason != ReplyFinishedReason.COMPLETED
+        or reply.structured_output is None
+    ):
+        return message
+
+    # ReMe reads text blocks. The tool call in context can omit defaults
+    # that are present in the final, validated answer.
+    try:
+        payload = reply.model_dump(mode="json", include={"structured_output"})
+        text = json.dumps(payload["structured_output"], ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        logger.warning("Cannot encode structured reply for ReMe: %s", exc)
+        return message
+
+    return message.model_copy(
+        update={"content": [*message.content, TextBlock(text=text)]},
+    )
 
 
 class ReMeMiddleware(MiddlewareBase):
@@ -356,8 +383,11 @@ class ReMeMiddleware(MiddlewareBase):
         # on the stream (only the final answer is yielded).
         pre_ids = {m.id for m in agent.state.context if isinstance(m, Msg)}
 
+        final_reply: Msg | None = None
         try:
             async for item in next_handler(**input_kwargs):
+                if isinstance(item, Msg) and item.role == "assistant":
+                    final_reply = item
                 yield item
         finally:
             # Retrieval may still be running (or its hint may never have been
@@ -375,7 +405,7 @@ class ReMeMiddleware(MiddlewareBase):
             # was not before, minus any memory hint we injected (matched by
             # its reserved name, since injection happens in ``on_reasoning``).
             increment = [
-                m
+                _message_for_write_back(m, final_reply)
                 for m in agent.state.context
                 if isinstance(m, Msg)
                 and m.id not in pre_ids
