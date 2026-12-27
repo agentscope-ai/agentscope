@@ -157,6 +157,21 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
                     f"?{query}&lang=en",
                 )
 
+    async def test_batch_query_sdk_version(self) -> None:
+        """Require the final 1.20.13 release for endpoint queries."""
+        model = DashScopeASRModel(
+            DashScopeCredential(api_key="k", base_url="https://gw.test?a=1"),
+        )
+        with patch("dashscope.MultiModalConversation.call") as call:
+            for version in ("1.19.9", "1.20.12", "1.20.13rc1", "1.20.13.dev1"):
+                with (
+                    self.subTest(version=version),
+                    patch("dashscope.version.__version__", version),
+                    self.assertRaisesRegex(ValueError, "1.20.13"),
+                ):
+                    await model.transcribe(b"audio")
+            call.assert_not_called()
+
     async def test_base_address_override_is_local_to_one_call(self) -> None:
         """An explicit call wins and None falls back to the credential."""
         model = DashScopeASRModel(
@@ -164,6 +179,7 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
         )
         override = "https://once.example/api/v1"
         default = "https://asr.example/api/v1"
+        assigned = "https://gw.example/custom-root"
         response = SimpleNamespace(status_code=200, output={"text": "ok"})
         with patch(
             "dashscope.MultiModalConversation.call",
@@ -172,11 +188,13 @@ class DashScopeASRModelTest(IsolatedAsyncioTestCase):
             await model.transcribe(b"audio", base_address=override)
             await model.transcribe(b"audio", base_address=None)
             await model.transcribe(b"audio")
-            model.base_address = override
+            model.base_address = assigned
+            await model.transcribe(b"audio", base_address="")
+            await model.transcribe(b"audio", base_address=None)
             await model.transcribe(b"audio")
         self.assertEqual(
             [item.kwargs["base_address"] for item in call.call_args_list],
-            [override, default, default, override],
+            [override, default, default, "", assigned, assigned],
         )
 
     async def test_batch_credential_snapshot(self) -> None:

@@ -107,7 +107,12 @@ class DashScopeASRModel(ASRModelBase):
 
     @property
     def base_address(self) -> str:
-        """Use the current SDK endpoint unless an address was configured."""
+        """Return the configured native API root or the current SDK root.
+
+        Assign a complete native API root to override the endpoint for this
+        instance. Only credential URLs undergo validation and API suffix
+        conversion. Direct assignments keep the supplied path unchanged.
+        """
         if self._base_address is not None:
             return self._base_address
 
@@ -144,9 +149,10 @@ class DashScopeASRModel(ASRModelBase):
             **kwargs (`Any`):
                 Additional options passed to the DashScope API. Overrides
                 for ``model`` and ``base_address`` apply only to this call.
-                Pass a native API root as ``base_address`` or ``None`` to use
-                the model's endpoint. Endpoint query parameters require
-                DashScope 1.20.13 or later.
+                Supply a complete native API root as ``base_address``.
+                Only omission or ``None`` selects the model's endpoint.
+                An empty string is forwarded to the SDK. Endpoint queries
+                require DashScope 1.20.13 or later.
 
         Returns:
             `ASRResponse`:

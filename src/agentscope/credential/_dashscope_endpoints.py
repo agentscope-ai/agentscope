@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Resolve native DashScope endpoints from credential URLs."""
-import re
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
+
+from packaging.version import Version
 
 from ._dashscope import DashScopeCredential
 
@@ -25,8 +26,7 @@ def _split_dashscope_query(options: dict[str, Any]) -> None:
     from dashscope.version import __version__
 
     # Older SDKs put extra_url_parameters in the request body.
-    release = re.match(r"1\.20\.(\d+)", __version__)
-    if release and int(release[1]) < 13:
+    if Version(__version__) < Version("1.20.13"):
         raise ValueError(
             "Endpoint query parameters require dashscope>=1.20.13",
         )
