@@ -1169,7 +1169,10 @@ class RealtimeAgent:
                 self._live_playout_id = f"live:{uuid.uuid4().hex}"
                 self._audio_pending = False
             if self._connected:
-                await self.model.interrupt_speech()
+                try:
+                    await self.model.interrupt_speech()
+                except ModelDisconnectedError:
+                    self._mark_disconnected()
             self._finish_live_role(
                 "assistant",
                 ReplyFinishedReason.INTERRUPTED,
@@ -1192,7 +1195,10 @@ class RealtimeAgent:
                 or self._reply_id in self._background_tools
             )
         ):
-            await self.model.cancel_response()
+            try:
+                await self.model.cancel_response()
+            except ModelDisconnectedError:
+                self._mark_disconnected()
 
         if self._reply_id:
             self._finish_reply(ReplyFinishedReason.INTERRUPTED)
