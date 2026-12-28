@@ -32,7 +32,11 @@ import jsonschema
 from pydantic import BaseModel, ValidationError
 
 from ._compression import (
+    _append_offload_reminder,
     _append_truncation_notice,
+    _messages_to_offload,
+    _pending_request,
+    _reserve_latest_request,
     _should_stop_compression,
 )
 from ._tool_dispatch import (
@@ -778,35 +782,20 @@ class Agent:
                 )
 
             # Offload the compressed context if offloader is provided
+            archived = set(self.state.offloaded_user_blocks)
             if self.offloader:
                 path = await self.offloader.offload_context(
                     self.state.session_id,
-                    msgs=msgs_to_compress,
+                    msgs=_messages_to_offload(msgs_to_compress, archived),
                 )
-                offload_reminder = (
-                    f"<system-reminder>The compressed context"
-                    f" is offloaded to '{path}', you can refer"
-                    f" to it when needed.</system-reminder>"
-                )
-                # Avoid duplicating the reminder when the previous summary
-                # is reused after a failed compression
-                if isinstance(new_summary, list):
-                    if not any(
-                        isinstance(block, TextBlock)
-                        and block.text == offload_reminder
-                        for block in new_summary
-                    ):
-                        new_summary = [
-                            *new_summary,
-                            TextBlock(text=offload_reminder),
-                        ]
-                elif offload_reminder not in new_summary:
-                    new_summary += f"\n{offload_reminder}"
+                new_summary = _append_offload_reminder(new_summary, path)
 
-            reserved = await self._reserve_latest_request(
+            reserved = await _reserve_latest_request(
+                self,
                 msgs_to_reserve,
+                msgs_system[0],
                 new_summary,
-                cfg,
+                cfg.trigger_ratio,
                 tools,
             )
 
@@ -820,6 +809,14 @@ class Agent:
             self.state.retain_authorization(msgs_to_compress)
             self.state.summary = new_summary
             self.state.context = reserved
+            if archived:
+                self.state.offloaded_user_blocks = [
+                    (msg.id, block.id)
+                    for msg in reserved
+                    if msg.role == "user"
+                    for block in msg.content
+                    if (msg.id, block.id) in archived
+                ]
 
             if (
                 current_reply_usage is not None
@@ -1143,6 +1140,7 @@ class Agent:
                 # Set before yielding so the suspended loop can observe it.
                 if isinstance(item, ReplyEndEvent):
                     self._receive_reply_end = True
+                    self.state.reply_context.request_ids.clear()
                 yield item
 
     async def _close_failed_tool_calls(
@@ -1299,6 +1297,9 @@ class Agent:
                 # Update the context with the incoming message and state
                 self.state.reply_context = ReplyContext(
                     reply_id=_generate_id(),
+                    request_ids=[
+                        msg.id for msg in _pending_request(self.state.context)
+                    ],
                     cur_iter=0,
                     structured_schema=structured_schema,
                     structured_output=None,
@@ -3634,75 +3635,6 @@ class Agent:
     # =======================================================================
     # Context management related methods
     # =======================================================================
-
-    async def _reserve_latest_request(
-        self,
-        msgs_to_reserve: list[Msg],
-        summary: str | list[TextBlock],
-        cfg: ContextConfig,
-        tools: list[dict],
-    ) -> list[Msg]:
-        """Keep the latest user messages next to the new summary.
-
-        The reserved tokens may be used up by the fixed input (system prompt,
-        summary and tool schemas) or by the tool results of the current reply,
-        which would leave the request being answered only to the summary.
-
-        Args:
-            msgs_to_reserve (`list[Msg]`):
-                The messages reserved by the split.
-            summary (`str | list[TextBlock]`):
-                The new summary.
-            cfg (`ContextConfig`):
-                The context config of this compression.
-            tools (`list[dict]`):
-                The tools JSON schemas used for token counting.
-
-        Returns:
-            `list[Msg]`:
-                The messages to be reserved. The request is added only if the
-                compressed context stays below the ratio where compression is
-                recommended, otherwise the next compression would be due right
-                away.
-        """
-        context = self.state.context
-        end = len(context)
-        while end > 0 and context[end - 1].role != "user":
-            end -= 1
-        start = end
-        while start > 0 and context[start - 1].role == "user":
-            start -= 1
-
-        request = context[start:end]
-        n_blocks = {msg.id: len(msg.content) for msg in request}
-        kept = [msg for msg in msgs_to_reserve if msg.id in n_blocks]
-        if sum(len(msg.content) for msg in kept) == sum(n_blocks.values()):
-            return msgs_to_reserve
-
-        reserved = request + [
-            msg for msg in msgs_to_reserve if msg.id not in n_blocks
-        ]
-        # The agent's own ratios, so that the compression tool, which lowers
-        # the trigger ratio, keeps the same limit
-        max_ratio = min(
-            self.context_config.trigger_ratio
-            - self.context_config.context_buffer_ratio,
-            cfg.trigger_ratio,
-        )
-        n_tokens = await self.model.count_tokens(
-            [
-                SystemMsg(
-                    name="system",
-                    content=await self._get_system_prompt(),
-                ),
-                UserMsg(name="user", content=summary),
-                *reserved,
-            ],
-            tools,
-        )
-        if n_tokens >= max_ratio * self.model.context_size:
-            return msgs_to_reserve
-        return reserved
 
     async def _split_context_for_compression(
         self,

@@ -1,8 +1,91 @@
 # -*- coding: utf-8 -*-
 """Helpers for preserving context during compression."""
+from typing import TYPE_CHECKING
+
 from ..exception import ContentBlockedError, ModelGenerationError
 from ..exception._model import _IncompleteStructuredOutputError
-from ..message import TextBlock, ToolResultBlock
+from ..message import DataBlock, Msg, TextBlock, ToolResultBlock, UserMsg
+
+if TYPE_CHECKING:
+    from ._agent import Agent
+
+
+def _pending_request(context: list[Msg]) -> list[Msg]:
+    """Only trailing user messages can start a new request."""
+    start = len(context)
+    while start and context[start - 1].role == "user":
+        start -= 1
+    return context[start:]
+
+
+async def _reserve_latest_request(
+    agent: "Agent",
+    reserved: list[Msg],
+    system: Msg,
+    summary: str | list[TextBlock | DataBlock],
+    trigger_ratio: float,
+    tools: list[dict],
+) -> list[Msg]:
+    """Restore the active request if it fits alongside the new summary."""
+    state = agent.state
+    ids = set(state.reply_context.request_ids)
+    if ids:
+        request = [
+            m for m in state.context if m.role == "user" and m.id in ids
+        ]
+    else:
+        # Manual compression can precede the first reasoning step.
+        request = _pending_request(state.context)
+        ids = {m.id for m in request}
+
+    # The split may already keep the whole request or just its last blocks.
+    if not request or [m for m in reserved if m.id in ids] == request:
+        return reserved
+    candidate = request + [m for m in reserved if m.id not in ids]
+    # The compression tool already lowers the trigger by the buffer.
+    cfg = agent.context_config
+    limit = min(cfg.trigger_ratio - cfg.context_buffer_ratio, trigger_ratio)
+    tokens = await agent.model.count_tokens(
+        [system, UserMsg("user", summary), *candidate],
+        tools,
+    )
+    if tokens >= limit * agent.model.context_size:
+        return reserved
+    return candidate
+
+
+def _messages_to_offload(
+    messages: list[Msg],
+    archived: set[tuple[str, str]],
+) -> list[Msg]:
+    """Skip previously archived request blocks, recording new ones."""
+    result = []
+    for msg in messages:
+        if msg.role != "user":
+            result.append(msg)
+            continue
+        # A split message can have an archived prefix and a new suffix.
+        blocks = [b for b in msg.content if (msg.id, b.id) not in archived]
+        if blocks:
+            result.append(msg.model_copy(update={"content": blocks}))
+            archived.update((msg.id, b.id) for b in blocks)
+    return result
+
+
+def _append_offload_reminder(
+    summary: str | list[TextBlock | DataBlock],
+    path: str,
+) -> str | list[TextBlock | DataBlock]:
+    """Include the offload location once, even on summary fallback."""
+    reminder = (
+        f"<system-reminder>The compressed context is offloaded to '{path}', "
+        "you can refer to it when needed.</system-reminder>"
+    )
+    if isinstance(summary, str):
+        return summary if reminder in summary else f"{summary}\n{reminder}"
+    if any(isinstance(b, TextBlock) and b.text == reminder for b in summary):
+        return summary
+    return [*summary, TextBlock(text=reminder)]
 
 
 def _should_stop_compression(error: Exception) -> bool:

@@ -8,6 +8,7 @@ import os
 import tempfile
 from datetime import datetime
 from itertools import product
+from pathlib import Path
 from typing import Any, AsyncGenerator
 
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -3511,6 +3512,94 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
             [1] * (n_calls + 1),
         )
 
+    async def test_completed_request_is_not_replayed(self) -> None:
+        """A completed request must not become the next instruction."""
+        for action in ("peer", "continue", "manual"):
+            with self.subTest(action=action):
+                agent, model = self._make_agent([], system_tokens=120)
+                model.set_responses(
+                    [
+                        ChatResponse(
+                            content=[TextBlock(text=_text("a", 700))],
+                            is_last=True,
+                        ),
+                        ChatResponse(
+                            content=[TextBlock(text="ok")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                await agent.reply(UserMsg("User", "Draft it", id="draft"))
+                if action == "manual":
+                    await agent.compress_context()
+                    remaining = agent.state.context
+                else:
+                    peer = AssistantMsg("Bob", "Proofread it", id="peer")
+                    await agent.reply(peer if action == "peer" else None)
+                    remaining = model.recorded_messages[-1][2:]
+
+                self.assertEqual(len(model.recorded_structured_messages), 1)
+                self.assertEqual(self._ids(remaining), [])
+                self.assertEqual(agent.state.reply_context.request_ids, [])
+
+    async def test_restored_request_is_archived_once(self) -> None:
+        """Archive each block once across compression and state reload."""
+
+        def archived_blocks(path: Path) -> list[dict]:
+            """Read the original request's archived blocks."""
+            return [
+                block
+                for line in path.read_text("utf-8").splitlines()
+                if (msg := json.loads(line))["id"] == "request"
+                for block in msg["content"]
+            ]
+
+        for split in (False, True):
+            with self.subTest(split), tempfile.TemporaryDirectory() as wd:
+                request = UserMsg(
+                    "User",
+                    [
+                        TextBlock(text=_text("q", 30)),
+                        TextBlock(text=_text("d", 80)),
+                    ],
+                    id="request",
+                )
+                agent, _ = self._make_agent(
+                    [AssistantMsg("Friday", _text("a", 700)), request],
+                    system_tokens=10 if split else 120,
+                )
+                workspace = LocalWorkspace(workdir=wd)
+                agent.offloader = workspace
+                with patch.object(
+                    workspace,
+                    "get_instructions",
+                    return_value="",
+                ):
+                    await agent.compress_context()
+                    self.assertEqual(agent.state.context, [request])
+                    path = Path(wd) / "sessions" / "123" / "context.jsonl"
+
+                    blocks = request.model_dump(mode="json")["content"]
+                    self.assertEqual(
+                        archived_blocks(path),
+                        blocks[:1] if split else blocks,
+                    )
+                    state = agent.state.model_dump_json()
+                    agent.state = AgentState.model_validate_json(state)
+                    await agent.observe(
+                        [
+                            AssistantMsg("Friday", _text("a", 800)),
+                            UserMsg("User", "Proofread it", id="next"),
+                        ],
+                    )
+                    await agent.compress_context()
+                    self.assertEqual(self._ids(agent.state.context), ["next"])
+                    self.assertEqual(archived_blocks(path), blocks)
+                    self.assertEqual(
+                        agent.state.offloaded_user_blocks,
+                        [("next", agent.state.context[0].content[0].id)],
+                    )
+
     async def test_finished_work_is_summarized_with_the_request(
         self,
     ) -> None:
@@ -3524,6 +3613,7 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
                 AssistantMsg("Friday", _tool_pairs(9, 80), id="answer"),
             ],
         )
+        agent.state.reply_context.request_ids = ["request"]
 
         await agent.compress_context()
 
@@ -3749,6 +3839,7 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
                 AssistantMsg("Friday", _tool_pairs(8, 80), id="answer"),
             ],
         )
+        agent.state.reply_context.request_ids = ["request"]
 
         chunk = await agent._compress_context_tool()
 

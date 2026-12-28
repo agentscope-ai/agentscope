@@ -271,6 +271,12 @@ class ReplyContext(BaseModel):
     """The id of the current reply, which is also used as the id of the
     final message of the reply."""
 
+    request_ids: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+    )
+    """User inputs of this reply, including while waiting for a tool."""
+
     tool_approvals: dict[str, ToolApproval] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -366,6 +372,12 @@ class AgentState(BaseModel):
 
     context: list[Msg] = Field(default_factory=list)
     """The uncompressed conversation context, which will be fed into the LLM"""
+
+    offloaded_user_blocks: list[tuple[str, str]] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+    )
+    """Message and block IDs already archived but still in context."""
 
     authorization_evidence: list[AuthorizationEvidence] = Field(
         default_factory=list,
@@ -557,6 +569,7 @@ class AgentState(BaseModel):
         """Set the reply id of the current reply."""
         if value != self.reply_context.reply_id:
             self.reply_context.tool_approvals.clear()
+            self.reply_context.request_ids.clear()
         self.reply_context.reply_id = value
 
     @property
