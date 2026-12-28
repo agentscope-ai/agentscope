@@ -3,6 +3,7 @@
 import asyncio
 import os
 import runpy
+import sys
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,28 +25,41 @@ class ExampleOAuthTest(IsolatedAsyncioTestCase):
             if key.startswith("AGENTSCOPE_OPENAI_OAUTH_"):
                 del os.environ[key]
         root = Path(__file__).resolve().parents[1]
-        self.example = runpy.run_path(
-            str(root / "examples" / "agent_service" / "main.py"),
+        self.script = str(root / "examples" / "agent_service" / "main.py")
+
+    def _start(self, mode: str | None) -> OpenAIOAuthConfig | None:
+        """Check the example's real entry point without binding a socket."""
+        with patch.dict(os.environ), patch("uvicorn.run") as run:
+            if mode is not None:
+                os.environ["AGENTSCOPE_OPENAI_OAUTH_MODE"] = mode
+            script = runpy.run_path(self.script, run_name="__main__")
+
+        oauth = script["oauth"]
+        public = mode == "disabled"
+        run.assert_called_once_with(
+            "main:app" if oauth is None else script["app"],
+            host="0.0.0.0" if public else "127.0.0.1",
+            proxy_headers=public,
+            port=8000,
+            reload=oauth is None and sys.platform != "win32",
         )
+        return oauth
 
     def test_local_defaults(self) -> None:
         """Only the example opts into switchable desktop profiles."""
-        configure = self.example["oauth_config"]
         self.assertEqual(
-            self.example["oauth"],
+            self._start(None),
             OpenAIOAuthConfig("local_browser", None, "http://localhost:5173"),
         )
-        self.assertIsNone(configure("disabled"))
-        os.environ["AGENTSCOPE_OPENAI_OAUTH_OWNER"] = "old"
+        self.assertIsNone(self._start("disabled"))
         origin = "http://127.0.0.1:5174"
         os.environ["AGENTSCOPE_OPENAI_OAUTH_ORIGIN"] = origin
-        with self.assertWarnsRegex(UserWarning, "ignore"):
-            self.assertEqual(
-                configure("local_browser"),
-                OpenAIOAuthConfig("local_browser", None, origin),
-            )
+        self.assertEqual(
+            self._start("local_browser"),
+            OpenAIOAuthConfig("local_browser", None, origin),
+        )
         with self.assertRaises(ValueError):
-            configure("unknown")
+            self._start("unknown")
 
     def test_missing_dependencies(self) -> None:
         """Only automatic detection may fall back to normal API keys."""
@@ -56,22 +70,20 @@ class ExampleOAuthTest(IsolatedAsyncioTestCase):
             "agentscope.credential._openai_oauth._credential._runtime",
             side_effect=missing,
         ):
-            configure = self.example["oauth_config"]
             with self.assertWarnsRegex(UserWarning, "model-openai-oauth"):
-                self.assertIsNone(configure(None))
+                self.assertIsNone(self._start(None))
             with self.assertRaises(ImportError):
-                configure("local_browser")
+                self._start("local_browser")
 
     def test_gateway(self) -> None:
-        """Require the original single-owner gateway configuration."""
-        configure = self.example["oauth_config"]
+        """Require a single authenticated gateway owner."""
         with self.assertRaises(KeyError):
-            configure("manual_callback")
+            self._start("manual_callback")
         os.environ["AGENTSCOPE_OPENAI_OAUTH_OWNER"] = "owner"
         os.environ["AGENTSCOPE_OPENAI_OAUTH_ORIGIN"] = "https://app.example"
         os.environ["AGENTSCOPE_GATEWAY_SECRET"] = "g" * 40
         self.assertEqual(
-            configure("manual_callback"),
+            self._start("manual_callback"),
             OpenAIOAuthConfig(
                 "manual_callback",
                 "owner",
@@ -82,7 +94,7 @@ class ExampleOAuthTest(IsolatedAsyncioTestCase):
 
     async def test_retrieval_per_turn(self) -> None:
         """Normal models retain memory retrieval when OAuth is installed."""
-        factory = self.example["longterm_memory_factory"]
+        factory = runpy.run_path(self.script)["longterm_memory_factory"]
         directory = TemporaryDirectory()  # pylint: disable=consider-using-with
         workspace = Mock(workdir=self.enterContext(directory))
         workspace.get_backend.return_value = LocalBackend()

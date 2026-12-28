@@ -114,12 +114,6 @@ def oauth_config(mode: str | None) -> OpenAIOAuthConfig | None:
         )
     if mode not in (None, "local_browser"):
         raise ValueError("Invalid AGENTSCOPE_OPENAI_OAUTH_MODE.")
-    if os.getenv("AGENTSCOPE_OPENAI_OAUTH_OWNER"):
-        warnings.warn(
-            "Local profiles ignore AGENTSCOPE_OPENAI_OAUTH_OWNER. "
-            "Existing connections stay with their original usernames.",
-            stacklevel=2,
-        )
     config = OpenAIOAuthConfig(
         mode="local_browser",
         user_id=None,

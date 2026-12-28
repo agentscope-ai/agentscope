@@ -40,7 +40,9 @@ sudo systemctl start redis-server
 docker run --rm -p 6379:6379 redis:7
 ```
 
-Start the agent service:
+Start the agent service. It listens on `127.0.0.1:8000` by default, even
+when the optional ChatGPT dependencies are missing. For other deployment
+options, see [Optional ChatGPT sign-in](#optional-chatgpt-sign-in).
 
 ```bash
 cd examples/agent_service
@@ -85,10 +87,8 @@ connection in a personal chat. Available models depend on the account.
 
 Change the username in **Settings** to switch profiles across tabs without
 restarting the service. Each profile has its own sessions and connections.
-The local example ignores the old `AGENTSCOPE_OPENAI_OAUTH_OWNER` setting.
-Enter the original username (for example, `owner`) to reuse its connections.
-Sign in separately under another username. Switching leaves grants in place,
-and pending authorizations finish under the username that started them.
+Sign in separately for each profile. Switching preserves existing connections.
+Pending authorizations finish under the username that started them.
 
 **Only use local profiles on one trusted desktop.** Anyone who can access
 the service can enter the same username. Local processes can supply the
@@ -106,7 +106,7 @@ same headers as the UI. Use the authenticated gateway for remote access.
 - `AGENTSCOPE_OPENAI_OAUTH_MODE=disabled` restores the original example
   without sign-in, including its **all-interfaces** listener and unrestricted
   CORS. Keep the service isolated. The SDK's `create_app()` still defaults
-  to disabled. Existing callers supplying a fixed owner keep that restriction.
+  to disabled. SDK callers can restrict sign-in to a fixed owner.
 
 ### Experimental manual callback
 
