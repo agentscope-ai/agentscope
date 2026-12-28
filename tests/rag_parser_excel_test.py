@@ -11,6 +11,7 @@ from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from typing import Any
 
+from markdown_it import MarkdownIt
 from rag_parser_test_support.fixtures import (
     _PNG_PIXEL,
     _PNG_PIXEL_B64,
@@ -355,12 +356,16 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
         )
 
     async def test_markdown_table_escapes_special_cells(self) -> None:
-        """Pipes and line breaks do not corrupt Markdown table rows."""
+        """Escape table text while preserving inline code."""
         xlsx_bytes = _make_xlsx_simple(
             {
                 "S1": [
                     ["A|B", r"Path \| label"],
                     ["1|2", "Line 1\nLine 2"],
+                    ["Line 1<br>Line 2", "A &lt; B"],
+                    ["A<br>B & `A<br>B`", "`x < y && z` & `R&D`"],
+                    ["``a ` b & c`` < d", "`unpaired <br> &lt;"],
+                    ["`A\nB`\nC", r"`a\b | c`"],
                 ],
             },
         )
@@ -373,6 +378,11 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
                     r"| A\|B | Path \\\| label |",
                     "| --- | --- |",
                     r"| 1\|2 | Line 1<br>Line 2 |",
+                    "| Line 1&lt;br&gt;Line 2 | A &amp;lt; B |",
+                    "| A&lt;br&gt;B &amp; `A<br>B` | "
+                    "`x < y && z` &amp; `R&D` |",
+                    "| ``a ` b & c`` &lt; d | `unpaired &lt;br&gt; &amp;lt; |",
+                    r"| `A B`<br>C | `a\b \| c` |",
                 ],
             )
             + "\n"
@@ -392,6 +402,18 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
                     "metadata": {},
                 },
             ],
+        )
+
+        markdown = sections[0].content.text
+        tokens = MarkdownIt().enable("table").parse(markdown)
+        self.assertEqual(
+            [
+                child.content
+                for token in tokens
+                for child in token.children or []
+                if child.type == "code_inline"
+            ],
+            ["A<br>B", "x < y && z", "R&D", "a ` b & c", "A B", r"a\b | c"],
         )
 
     async def test_single_sheet_json(self) -> None:
