@@ -40,7 +40,9 @@ sudo systemctl start redis-server
 docker run --rm -p 6379:6379 redis:7
 ```
 
-Start the agent service:
+Start the agent service. It listens on `127.0.0.1:8000` by default, even
+when the optional ChatGPT dependencies are missing. For other deployment
+options, see [Optional ChatGPT sign-in](#optional-chatgpt-sign-in).
 
 ```bash
 cd examples/agent_service
@@ -60,14 +62,17 @@ pnpm install
 pnpm dev
 ```
 
-After that, you can set the API endpoint `http://localhost:8000` in the Web UI and start experiencing the agent service.
+Open `http://localhost:5173`, enter `http://127.0.0.1:8000` as the API
+endpoint and choose a username. Existing `http://localhost:8000` settings
+also work. For the local example, choose a username that can be sent in
+the HTTP header, such as `alice_1`.
 
 <img src="https://gw.alicdn.com/imgextra/i2/O1CN01Phmg1G1brIVC8WXyU_!!6000000003518-2-tps-2938-1736.png" alt="Web UI Screenshot" width="100%">
 
 ## Optional ChatGPT sign-in
 
-Leave `AGENTSCOPE_OPENAI_OAUTH_MODE` unset to keep the default service.
-Both sign-in modes require a trusted single owner, one App worker and
+The example enables local sign-in by default when the optional dependencies
+are installed. Both modes require one App worker and
 `agentscope[model-openai-oauth]`. Install the extras from this checkout.
 Keep Redis private. The SDK stores encrypted credentials under the service
 account's AgentScope configuration directory. Use an OS keyring and keep
@@ -75,23 +80,33 @@ the service account and installation ID stable across restarts.
 
 ### Desktop
 
-Start Redis and install the Web UI dependencies as above. From the repository
-root, start the App with these environment variables in a POSIX shell.
+Follow the quickstart above. No OAuth environment variables are needed.
+Open **Credentials → Add Credential → ChatGPT OAuth** and complete sign-in
+in the system browser within three minutes. Select a model under that
+connection in a personal chat. Available models depend on the account.
 
-```bash
-export AGENTSCOPE_OPENAI_OAUTH_MODE=local_browser
-export AGENTSCOPE_OPENAI_OAUTH_OWNER=owner
-export AGENTSCOPE_OPENAI_OAUTH_ORIGIN=http://127.0.0.1:5173
-python examples/agent_service/main.py
-```
+Change the username in **Settings** to switch profiles across tabs without
+restarting the service. Each profile has its own sessions and connections.
+Sign in separately for each profile. Switching preserves existing connections.
+Pending authorizations finish under the username that started them.
 
-In a second terminal, run `pnpm --dir examples/web_ui/frontend dev --host 127.0.0.1 --port 5173 --strictPort`.
-Open `http://127.0.0.1:5173`, enter `http://127.0.0.1:8000` and the configured
-username, then choose **Credentials → ChatGPT OAuth**. Complete sign-in in
-the system browser within three minutes. In a personal chat, explicitly
-select a model under that connection. The available models depend on the
-account. Only use this setup on a trusted desktop. A local process can
-supply the same headers as the UI.
+**Only use local profiles on one trusted desktop.** Anyone who can access
+the service can enter the same username. Local processes can supply the
+same headers as the UI. Use the authenticated gateway for remote access.
+
+- The allowed UI origin defaults to `http://localhost:5173`. Set
+  `AGENTSCOPE_OPENAI_OAUTH_ORIGIN` to the exact loopback origin when using
+  a different host or port, such as `http://127.0.0.1:5173`.
+- Local clients can read ordinary endpoints such as `/health` using
+  `X-User-ID` without an Origin header. OAuth endpoints and writes require
+  the configured Origin. Requests from other origins remain blocked.
+- With no mode set, missing optional dependencies leave API keys available
+  on loopback. Explicit `AGENTSCOPE_OPENAI_OAUTH_MODE=local_browser`
+  requires those dependencies.
+- `AGENTSCOPE_OPENAI_OAUTH_MODE=disabled` restores the original example
+  without sign-in, including its **all-interfaces** listener and unrestricted
+  CORS. Keep the service isolated. The SDK's `create_app()` still defaults
+  to disabled. SDK callers can restrict sign-in to a fixed owner.
 
 ### Experimental manual callback
 
@@ -100,9 +115,11 @@ on the browser retaining the full URL after a failed loopback navigation.
 Cross-device sign-in and container persistence still require validation.
 
 1. Put the entire site behind an authenticated HTTPS gateway. Keep the
-   backend on loopback, unreachable by browsers. Set the mode to
-   `manual_callback`, set the owner to the single allowed App user ID and
-   set the origin to the external HTTPS origin without a trailing slash.
+   backend on loopback, unreachable by browsers. Set
+   `AGENTSCOPE_OPENAI_OAUTH_MODE=manual_callback`,
+   `AGENTSCOPE_OPENAI_OAUTH_OWNER` to the single allowed App user ID and
+   `AGENTSCOPE_OPENAI_OAUTH_ORIGIN` to the external HTTPS origin without a
+   trailing slash.
    Inject `AGENTSCOPE_GATEWAY_SECRET` through a secret manager. Use at least
    32 random characters. Keep this value out of the UI bundle.
 2. Preserve Host and Origin. Strip inbound identity and gateway headers,
@@ -129,9 +146,11 @@ Cross-device sign-in and container persistence still require validation.
 
 OAuth supports interactive text replies through OpenAI Responses. Queued
 messages keep the connection selected when sent. No API-key fallback or
-model-generated title is used for these replies. Both modes restrict the
-whole App to one owner, reject WebSockets and disable the example's
-asynchronous memory retrieval. Manual mode also omits the default MCP
+model-generated title is used for these replies. Only turns using ChatGPT
+skip the example's asynchronous memory retrieval. API-key turns keep
+retrieval enabled, even when sign-in is available. Local profiles allow signed
+realtime ASR connections for ordinary credentials. Manual mode rejects
+WebSockets, restricts the App to one owner and omits the default MCP
 servers and the normal tool set for OAuth turns. Isolate any other tools,
 workspaces and child processes from credentials, environment secrets and
 the SDK data directory. This example does not provide process isolation.

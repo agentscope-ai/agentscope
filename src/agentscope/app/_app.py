@@ -276,7 +276,8 @@ def create_app(
             schedule tools stay available either way; those processes
             persist the record and notify the owner over the bus.
         openai_oauth (OpenAIOAuthConfig | None):
-            Explicit single-owner login mode. Disabled by default.
+            Opt-in ChatGPT login. Local profiles may share one trusted
+            desktop. Gateway mode requires a fixed authenticated owner.
         extra_credentials (`list[Type[CredentialBase]] | None`, optional):
             Additional :class:`~agentscope.credential.CredentialBase`
             subclasses to register before the app starts.  Equivalent to

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Exercise the App's OAuth boundary without real accounts or model calls."""
 import asyncio
+import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +13,7 @@ import httpx
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 from redis_test_support import fake_backends
 from model_openai_oauth_test import _completed, _events, _TEXT
 
@@ -19,6 +21,7 @@ from agentscope.app import OpenAIOAuthConfig, create_app
 from agentscope.app._bus_ops import enqueue_chat_input
 from agentscope.app._service._model import get_model, get_oauth_model
 from agentscope.app._service._oauth import OAUTH
+from agentscope.app._types import AgentMiddlewareFactory
 from agentscope.app.storage import (
     AgentData,
     AgentRecord,
@@ -42,7 +45,7 @@ _HEADERS = {
 }
 
 
-class AppOAuthTest(IsolatedAsyncioTestCase):
+class _OAuthTestCase(IsolatedAsyncioTestCase):
     """Use a real ASGI lifespan, isolated key and temporary storage."""
 
     app: FastAPI
@@ -51,8 +54,14 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
     url: str
     payload: dict
 
-    def setup_app(self, sql: bool = False, local: bool = False) -> None:
-        """Bind one authenticated owner to the test gateway."""
+    def setup_app(
+        self,
+        sql: bool = False,
+        local: bool = False,
+        owner: str | None = "owner",
+        factory: AgentMiddlewareFactory | None = None,
+    ) -> None:
+        """Build a gateway or a trusted desktop with isolated storage."""
         directory = TemporaryDirectory()  # pylint: disable=consider-using-with
         root = self.enterContext(directory)
         self.enterContext(
@@ -72,10 +81,11 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
             if sql
             else storage,
             message_bus=bus,
+            extra_agent_middlewares=factory,
             workspace_manager=LocalWorkspaceManager(root),
             openai_oauth=OpenAIOAuthConfig(
                 "local_browser" if local else "manual_callback",
-                "owner",
+                owner,
                 desktop if local else _ORIGIN,
                 "" if local else "g" * 40,
             ),
@@ -175,6 +185,273 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
                 },
             )
             exchange.assert_called_once()
+
+
+class LocalProfileTest(_OAuthTestCase):
+    """Check local profile switching and concurrent authorization."""
+
+    def test_switch_desktop_user(self) -> None:
+        """The setup probe must accept both local profiles."""
+        self.setup_app(local=True, owner=None)
+        for user_id in ("owner", "other", "owner"):
+            headers = {"x-user-id": user_id}
+            self.assertEqual(
+                self.client.get("/health", headers=headers).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.get(
+                    f"{_ROOT}/capabilities",
+                    headers=headers,
+                ).json(),
+                {"mode": "local_browser"},
+            )
+
+    def test_local_client_compatibility(self) -> None:
+        """Support old UI addresses and ordinary local API clients."""
+        self.setup_app(local=True, owner=None)
+        for host in ("localhost:8000", "127.0.0.1:8000"):
+            for path in ("/health", "/credential/", f"{_ROOT}/capabilities"):
+                res = self.client.get(path, headers={"host": host})
+                self.assertEqual(res.status_code, 200, (host, path))
+        del self.client.headers["origin"]
+        for path in ("/health", "/credential/"):
+            self.assertEqual(self.client.get(path).status_code, 200)
+        for path in (f"{_ROOT}/capabilities", "/chat/"):
+            self.assertEqual(self.client.post(path).status_code, 403)
+        self.assertEqual(
+            self.client.get(f"{_ROOT}/capabilities").status_code,
+            403,
+        )
+
+    def test_profile_boundary(self) -> None:
+        """Profiles retain strict loopback and signed ASR checks."""
+        with self.assertRaises(ValueError):
+            OpenAIOAuthConfig("manual_callback", None, _ORIGIN, "k" * 40)
+        with self.assertRaises(ValueError):
+            OpenAIOAuthConfig("local_browser", " ", "http://localhost")
+        self.setup_app(local=True, owner=None)
+        for headers in (
+            {"origin": "http://localhost:5173"},
+            {"host": "other:8000"},
+            {"x-user-id": " "},
+            [("x-user-id", "a"), ("x-user-id", "b")],
+        ):
+            self.assertEqual(
+                self.client.get("/health", headers=headers).status_code,
+                403,
+            )
+        self.assertEqual(
+            self.client.post(f"{_ROOT}/login", json={"name": "a"}).status_code,
+            400,
+        )
+        url = "ws://127.0.0.1:8000/asr/realtime"
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect(url, headers={"origin": "x"}):
+                self.fail("Unexpected origin accepted")
+        with self.client.websocket_connect(url) as ws:
+            ws.send_json(
+                {
+                    "type": "start",
+                    "credential_id": "test",
+                    "model": "asr",
+                    "sample_rate": 16000,
+                },
+            )
+            self.assertEqual(
+                ws.receive_json(),
+                {"type": "error", "detail": "Realtime ASR token is required."},
+            )
+
+    def test_independent_login_startup(self) -> None:
+        """One slow registration must not serialize unrelated profiles."""
+        self.setup_app(local=True, owner=None)
+        service = self.app.state.oauth
+        save = service.storage.upsert_credential
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed(user: str, cred: OpenAIOAuthCredential) -> str:
+            if user == "owner":
+                entered.set()
+                await release.wait()
+            return await save(user, cred)
+
+        async def run() -> None:
+            task = asyncio.create_task(
+                service.start("owner", "tab", "A", None),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                with self.assertRaises(HTTPException) as error:
+                    await asyncio.wait_for(
+                        service.start("owner", "tab", "duplicate", None),
+                        2,
+                    )
+                self.assertEqual(error.exception.detail["code"], "login_busy")
+                other = await asyncio.wait_for(
+                    service.start("other", "tab", "B", None),
+                    2,
+                )
+                self.assertEqual(other["phase"], "waiting")
+            finally:
+                release.set()
+                await task
+                await service.close()
+
+        with (
+            patch.object(service.storage, "upsert_credential", delayed),
+            patch.object(_session, "authorize", side_effect=PermissionError),
+        ):
+            self.client.portal.call(run)
+
+    def test_parallel_desktop_logins(self) -> None:
+        """A pending grant belongs to its initiating profile and tab."""
+        self.setup_app(local=True, owner=None)
+        self.client.headers["x-agentscope-oauth-tab"] = "a" * 32
+        other = {"x-user-id": "other"}
+        tab = {"x-agentscope-oauth-tab": "b" * 32}
+
+        async def wait(*_: object) -> None:
+            await asyncio.Event().wait()
+
+        def login(headers: dict) -> dict:
+            response = self.client.post(
+                f"{_ROOT}/login",
+                json={"name": "ChatGPT"},
+                headers=headers,
+            )
+            self.assertEqual(response.status_code, 202, response.text)
+            return response.json()
+
+        with patch.object(_session, "authorize", side_effect=wait):
+            first = login({})
+            second = login(other)
+            self.assertNotEqual(
+                first["credential_id"],
+                second["credential_id"],
+            )
+            path = f"{_ROOT}/{first['credential_id']}"
+            payload = {"attempt_id": first["attempt_id"]}
+            res = self.client.get(f"{path}/status", headers=tab)
+            self.assertIsNone(res.json()["attempt"])
+            for headers in (other, tab):
+                res = self.client.post(
+                    f"{path}/cancel",
+                    headers=headers,
+                    json=payload,
+                )
+                self.assertEqual(res.status_code, 404)
+            res = self.client.post(f"{path}/cancel", json=payload)
+            self.assertEqual(res.json()["phase"], "cancelled")
+            service = self.app.state.oauth
+            attempts = service._attempts  # pylint: disable=protected-access
+            third = {"x-user-id": "third"}
+            old = login(third)
+            cancelled = self.client.post(
+                f"{_ROOT}/{old['credential_id']}/cancel",
+                headers=third,
+                json={"attempt_id": old["attempt_id"]},
+            )
+            self.assertEqual(cancelled.json()["phase"], "cancelled")
+
+            with patch("agentscope.app._service._oauth.time") as clock:
+                clock.time.return_value = cancelled.json()["expires_at"] + 1
+                expired = self.client.get(f"{path}/status", params=payload)
+                self.assertEqual(expired.status_code, 404)
+                self.assertEqual(set(attempts), {"other", "third"})
+                login({})
+                self.assertEqual(set(attempts), {"other", "owner"})
+            res = self.client.get(
+                f"{_ROOT}/{second['credential_id']}/status",
+                headers=other,
+            )
+            self.assertEqual(res.json()["attempt"]["phase"], "waiting")
+            self.client.portal.call(service.close)
+            self.assertEqual(attempts, {})
+
+    def test_desktop_redis_ownership(self) -> None:
+        """Redis keys isolate profiles."""
+        self.setup_app(local=True, owner=None)
+        self.check_profile_ownership()
+
+    def test_desktop_sql_ownership(self) -> None:
+        """Global SQL IDs still require the correct owner."""
+        self.setup_app(sql=True, local=True, owner=None)
+        self.check_profile_ownership()
+
+    def check_profile_ownership(self) -> None:
+        """Exercise a pre-existing connection after switching profiles."""
+        self.client.headers["x-agentscope-oauth-tab"] = "a" * 32
+        call = self.client.portal.call
+        storage = self.app.state.storage
+        cid = call(
+            storage.upsert_credential,
+            "owner",
+            OpenAIOAuthCredential(name="Old", profile="app_existing"),
+        )
+        url = f"{_ROOT}/{cid}"
+        before = self.client.get("/credential/").json()
+        self.assertEqual(before["total"], 1)
+        self.client.headers["x-user-id"] = "other"
+        self.assertEqual(
+            self.client.get("/credential/").json(),
+            {"credentials": [], "total": 0},
+        )
+        for res in (
+            self.client.get(f"{url}/status"),
+            self.client.get(f"{url}/models"),
+            self.client.post(f"{_ROOT}/login", json={"credential_id": cid}),
+            self.client.post(f"{url}/logout"),
+            self.client.delete(url),
+        ):
+            self.assertEqual(res.status_code, 404, res.text)
+            self.assertEqual(
+                res.json()["detail"]["code"],
+                "credential_not_found",
+            )
+        config = ChatModelConfig(
+            type=OAUTH,
+            credential_id=cid,
+            model="example",
+            model_class="openai_response",
+            parameters={},
+        )
+        agent = call(
+            storage.upsert_agent,
+            "other",
+            AgentRecord(user_id="other", data=AgentData(name="chat")),
+        )
+        res = self.client.post(
+            "/sessions/",
+            json={"agent_id": agent, "chat_model_config": config.model_dump()},
+        )
+        self.assertEqual(res.status_code, 404, res.text)
+        state = self.app.state
+        with self.assertRaises(HTTPException) as error:
+            call(state.chat_service.check_oauth_connection, "other", cid)
+        self.assertEqual(error.exception.status_code, 404)
+
+        async def execute() -> None:
+            async with AsyncExitStack() as stack:
+                await get_oauth_model(
+                    "other",
+                    config,
+                    None,
+                    state.resource_access_service,
+                    stack,
+                )
+
+        with self.assertRaises(HTTPException) as error:
+            call(execute)
+        self.assertEqual(error.exception.status_code, 404)
+        self.client.headers["x-user-id"] = "owner"
+        self.assertEqual(self.client.get("/credential/").json(), before)
+        self.assertEqual(self.client.get(f"{url}/status").status_code, 200)
+
+
+class AppOAuthTest(_OAuthTestCase):
+    """Exercise fixed owners, gateways and chat execution."""
 
     def test_desktop(self) -> None:
         """Only a trusted desktop can start the SDK browser listener."""
@@ -531,6 +808,7 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
         await self.authorize()
         credential = self.client.portal.call(
             self.app.state.oauth.credential,
+            "owner",
             self.cid,
         )
         store = _storage.storage(credential.profile)
@@ -547,6 +825,10 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
         self.setup_app()
         self.begin()
         await self.authorize()
+        return self._agent_and_config()
+
+    def _agent_and_config(self) -> tuple[str, dict]:
+        """Select the test profile for an interactive reply."""
         storage = self.app.state.storage
         portal = self.client.portal
         agent = portal.call(
@@ -657,8 +939,6 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
     async def test_interactive_reply(self) -> None:
         """Drive a queued user message through SSE with no title request."""
         agent, config = await self._chat_setup()
-        storage = self.app.state.storage
-        portal = self.client.portal
         for bad in (
             {"fallback_chat_model_config": config},
             {
@@ -711,6 +991,62 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
             put.assert_not_awaited()
         self.begin(self.cid)
         await self.authorize()
+        await self._check_queued_reply(message, config)
+
+    async def test_switch_after_admission(self) -> None:
+        """An accepted local turn must keep the original account."""
+        turns = []
+
+        async def factory(*args: object, **kwargs: object) -> list:
+            turns.append((len(args), kwargs))
+            return []
+
+        self.setup_app(local=True, owner=None, factory=factory)
+        profile = "app_existing"
+        store = _storage.storage(profile, create=True)
+        assert store is not None
+        with store.locked() as record:
+            record["tokens"] = {
+                "scope": _session.DIRECT,
+                "access": "test",
+                "refresh": None,
+                "expires": time.time() + 3600,
+            }
+            store.save(record)
+        self.cid = self.client.portal.call(
+            self.app.state.storage.upsert_credential,
+            "owner",
+            OpenAIOAuthCredential(name="Old", profile=profile),
+        )
+        agent, config = self._agent_and_config()
+        response = self.client.post(
+            "/sessions/",
+            json={"agent_id": agent, "chat_model_config": config},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        message = {
+            "agent_id": agent,
+            "session_id": response.json()["session_id"],
+            "input": UserMsg("user", "hello").model_dump(mode="json"),
+        }
+        await self._check_queued_reply(message, config, switch=True)
+        self.assertEqual(turns, [(4, {})])
+        self.assertEqual(
+            self.client.get("/credential/").json(),
+            {"credentials": [], "total": 0},
+        )
+
+    async def _check_queued_reply(
+        self,
+        message: dict,
+        config: dict,
+        switch: bool = False,
+    ) -> None:
+        """Change the live selection while the original turn is queued."""
+        storage = self.app.state.storage
+        portal = self.client.portal
+        agent = message["agent_id"]
+        sid = message["session_id"]
         responses = []
 
         async def switch_before_dispatch(
@@ -732,7 +1068,10 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
                 session.config.model_copy(update={"chat_model_config": paid}),
                 session_id=sid,
             )
-            return await enqueue_chat_input(*args, **kwargs)
+            item = await enqueue_chat_input(*args, **kwargs)
+            if switch:
+                self.client.headers["x-user-id"] = "other"
+            return item
 
         async def send(request: httpx.Request, **_: object) -> httpx.Response:
             responses.append(str(request.url))

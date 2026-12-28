@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .._service._oauth import OAuthService, failure
+from ..deps import get_current_user_id
 
 
 async def _private(response: Response) -> None:
@@ -26,6 +27,20 @@ def _service(request: Request) -> OAuthService:
 
 
 Service = Annotated[OAuthService, Depends(_service)]
+User = Annotated[str, Depends(get_current_user_id)]
+
+
+def _session(request: Request, service: Service) -> str:
+    """Distinguish browser tabs without treating a tab as a user."""
+    if service.config.user_id is not None:
+        return request.state.oauth_session
+    tabs = request.headers.getlist("x-agentscope-oauth-tab")
+    if len(tabs) != 1 or not 16 <= len(tabs[0]) <= 128:
+        raise failure("invalid_oauth_tab", 400)
+    return tabs[0]
+
+
+Session = Annotated[str, Depends(_session)]
 
 
 class _Login(BaseModel):
@@ -51,12 +66,18 @@ async def capabilities(request: Request) -> dict:
 
 
 @router.post("/login", status_code=202)
-async def login(request: Request, body: _Login, service: Service) -> dict:
+async def login(
+    body: _Login,
+    service: Service,
+    user_id: User,
+    session: Session,
+) -> dict:
     """Start a new connection or reconnect an owned credential."""
     if bool(body.name) == bool(body.credential_id):
         raise failure("invalid_login", 400)
     return await service.start(
-        request.state.oauth_session,
+        user_id,
+        session,
         body.name,
         body.credential_id,
     )
@@ -68,6 +89,8 @@ async def complete(
     request: Request,
     response: Response,
     service: Service,
+    user_id: User,
+    session: Session,
 ) -> dict:
     """Bound input size and suppress FastAPI's raw validation input."""
     if (
@@ -85,8 +108,9 @@ async def complete(
     except ValueError:
         raise failure("invalid_callback", 400) from None
     result = service.complete(
+        user_id,
         cid,
-        request.state.oauth_session,
+        session,
         body.attempt_id,
         body.callback_url,
     )
@@ -97,13 +121,14 @@ async def complete(
 @router.get("/{cid}/status")
 async def status(
     cid: str,
-    request: Request,
     service: Service,
+    user_id: User,
+    session: Session,
     attempt_id: str | None = None,
 ) -> dict:
     """Return only permission and connection state, never the profile."""
-    credential = await service.credential(cid)
-    item = service.attempt(cid, request.state.oauth_session, attempt_id)
+    credential = await service.credential(user_id, cid)
+    item = service.attempt(user_id, cid, session, attempt_id)
     # Snapshot before awaiting storage so a successful commit cannot be
     # paired with a pre-commit read and end polling prematurely.
     summary = item.summary() if item else None
@@ -131,21 +156,22 @@ async def status(
 @router.post("/{cid}/cancel")
 async def cancel(
     cid: str,
-    request: Request,
     body: _Cancel,
     service: Service,
+    user_id: User,
+    session: Session,
 ) -> dict:
     """Stop waiting without revoking a previous session."""
-    item = service.attempt(cid, request.state.oauth_session, body.attempt_id)
+    item = service.attempt(user_id, cid, session, body.attempt_id)
     assert item is not None
     await service.cancel(item)
     return item.summary()
 
 
 @router.get("/{cid}/models")
-async def models(cid: str, service: Service) -> dict:
+async def models(cid: str, service: Service, user_id: User) -> dict:
     """Return only the account's visible models, in upstream order."""
-    async with service.use(cid) as credential:
+    async with service.use(user_id, cid) as credential:
         try:
             entries = await credential.fetch_models()
         except PermissionError:
@@ -166,9 +192,9 @@ async def models(cid: str, service: Service) -> dict:
 
 
 @router.post("/{cid}/logout")
-async def logout(cid: str, service: Service) -> dict:
+async def logout(cid: str, service: Service, user_id: User) -> dict:
     """Retain the registration even when remote revocation fails."""
-    async with service.use(cid, exclusive=True) as credential:
+    async with service.use(user_id, cid, exclusive=True) as credential:
         try:
             confirmed = await credential.logout()
         except Exception:
@@ -177,9 +203,9 @@ async def logout(cid: str, service: Service) -> dict:
 
 
 @router.delete("/{cid}")
-async def delete(cid: str, service: Service) -> dict[str, bool]:
+async def delete(cid: str, service: Service, user_id: User) -> dict[str, bool]:
     """Remove only disconnected records, after checking stored tokens."""
-    async with service.use(cid, exclusive=True) as credential:
+    async with service.use(user_id, cid, exclusive=True) as credential:
         try:
             info = await credential.status()
             if info["signed_in"]:
@@ -190,5 +216,5 @@ async def delete(cid: str, service: Service) -> dict[str, bool]:
             raise
         except Exception:
             raise failure("storage_unavailable", 503) from None
-        await service.storage.delete_credential(service.config.user_id, cid)
+        await service.storage.delete_credential(user_id, cid)
     return {"deleted": True, "revocation_confirmed": confirmed}

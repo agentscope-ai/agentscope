@@ -278,12 +278,15 @@ async def _validate_session_config(
             isinstance(body, CreateSessionRequest) and body.inherit_chat_model
         )
         try:
-            if not access.oauth or access.oauth.config.user_id != user_id:
+            if not access.oauth:
                 raise failure("oauth_disabled", 403)
             if inherited:
-                await access.oauth.require_connected(primary.credential_id)
+                await access.oauth.require_connected(
+                    user_id,
+                    primary.credential_id,
+                )
             else:
-                await access.oauth.credential(primary.credential_id)
+                await access.oauth.credential(user_id, primary.credential_id)
         except HTTPException:
             if not inherited:
                 raise

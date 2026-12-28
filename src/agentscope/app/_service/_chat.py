@@ -990,9 +990,9 @@ class ChatService:
     ) -> None:
         """Check local authorization before accepting a queued message."""
         service = self._access.oauth
-        if not service or service.config.user_id != user_id:
+        if not service:
             raise failure("oauth_disabled", 403)
-        await service.require_connected(credential_id)
+        await service.require_connected(user_id, credential_id)
 
     async def pipeline_snapshot(
         self,

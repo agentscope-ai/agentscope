@@ -190,10 +190,10 @@ async def get_oauth_model(
     """Keep the same private connection until the reply is finished."""
     check_oauth(config, fallback)
     service = access.oauth
-    if not service or service.config.user_id != user_id:
+    if not service:
         raise failure("oauth_disabled", 403)
     credential = await lease.enter_async_context(
-        service.use(config.credential_id),
+        service.use(user_id, config.credential_id),
     )
     try:
         catalog = await credential.fetch_models()
