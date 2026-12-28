@@ -935,12 +935,9 @@ class RAGMiddleware(MiddlewareBase):
         self._knowledge_bases = knowledge_bases
         self._parameters = parameters or RAGMiddleware.Parameters()
         self._rerank_model = rerank_model
-        # Static-mode reply scratchpad: populated by ``on_reply`` and
-        # consumed by ``on_reasoning`` so the auto-search can use the
-        # original reply inputs (which are no longer in
-        # ``agent.state.context`` by the time ``on_reasoning`` runs in
-        # a tool-call loop).  Cleared in ``on_reply``'s finally.
-        self._cached_inputs: list[TextBlock | DataBlock] | None = None
+        # Cache the original inputs per agent so concurrent replies on
+        # different agents cannot overwrite each other's queries.
+        self._cached_inputs: dict[int, list[TextBlock | DataBlock]] = {}
 
     # ------------------------------------------------------------------
     # Agentic mode — expose the search tool
@@ -983,13 +980,12 @@ class RAGMiddleware(MiddlewareBase):
         ``on_reasoning`` runs *after* the agent has potentially
         consumed the inputs and started its own reply, so it cannot
         recover them from ``agent.state.context`` reliably.  This
-        method captures them on entry and clears the cache when the
-        reply finishes.
+        method caches the inputs per agent and removes the agent's
+        entry when the reply finishes.
 
         Args:
             agent (`Agent`):
-                The executing agent.  Unused, but part of the
-                middleware contract.
+                The executing agent whose reply inputs are cached.
             input_kwargs (`dict`):
                 Reply input kwargs (``inputs``, plus any extras);
                 forwarded unchanged.
@@ -1001,6 +997,7 @@ class RAGMiddleware(MiddlewareBase):
                 Whatever ``next_handler`` yields.
         """
         inputs = input_kwargs.get("inputs")
+        agent_key = id(agent)
 
         msgs: list[Msg] | None = None
         if isinstance(inputs, Msg):
@@ -1033,13 +1030,13 @@ class RAGMiddleware(MiddlewareBase):
                     first_text.text = f"{msg.name}: {first_text.text}"
                 blocks.extend(content)
 
-            self._cached_inputs = blocks
+            self._cached_inputs[agent_key] = blocks
 
         try:
             async for evt in next_handler(**input_kwargs):
                 yield evt
         finally:
-            self._cached_inputs = None
+            self._cached_inputs.pop(agent_key, None)
 
     async def on_reasoning(
         self,
@@ -1077,17 +1074,18 @@ class RAGMiddleware(MiddlewareBase):
                 from downstream.
         """
         hint: HintBlock | None = None
+        cached_inputs = self._cached_inputs.get(id(agent))
 
         try:
             if (
                 self._parameters.mode == "static"
                 and agent.state.cur_iter == 0
-                and self._cached_inputs
+                and cached_inputs
             ):
                 try:
                     results = await _search_across(
                         self._knowledge_bases,
-                        self._cached_inputs,
+                        cached_inputs,
                         top_k=self._parameters.top_k,
                         score_threshold=self._parameters.score_threshold,
                         rerank_model=self._rerank_model,
