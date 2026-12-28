@@ -863,17 +863,8 @@ class RAGMiddleware(MiddlewareBase):
         self._knowledge_bases = knowledge_bases
         self._parameters = parameters or RAGMiddleware.Parameters()
         self._rerank_model = rerank_model
-        # Static-mode reply scratchpad: populated by ``on_reply`` and
-        # consumed by ``on_reasoning`` so the auto-search can use the
-        # original reply inputs (which are no longer in
-        # ``agent.state.context`` by the time ``on_reasoning`` runs in
-        # a tool-call loop).  Cleared in ``on_reply``'s finally.
-        #
-        # One slot per agent: a middleware instance may be shared across
-        # agents (see ``ReplyBudgetControlMiddleware``), and a single
-        # shared slot would let a concurrent reply of another agent query
-        # this one's knowledge base with its own message — then empty the
-        # slot under it when that other reply finishes first.
+        # Cache the original inputs per agent so concurrent replies on
+        # different agents cannot overwrite each other's queries.
         self._cached_inputs: dict[int, list[TextBlock | DataBlock]] = {}
 
     # ------------------------------------------------------------------
@@ -916,13 +907,12 @@ class RAGMiddleware(MiddlewareBase):
         ``on_reasoning`` runs *after* the agent has potentially
         consumed the inputs and started its own reply, so it cannot
         recover them from ``agent.state.context`` reliably.  This
-        method captures them on entry and clears the cache when the
-        reply finishes.
+        method caches the inputs per agent and removes the agent's
+        entry when the reply finishes.
 
         Args:
             agent (`Agent`):
-                The executing agent.  Unused, but part of the
-                middleware contract.
+                The executing agent whose reply inputs are cached.
             input_kwargs (`dict`):
                 Reply input kwargs (``inputs``, plus any extras);
                 forwarded unchanged.
