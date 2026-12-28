@@ -2591,6 +2591,7 @@ The tool instructions are a collection of suggestions, rules and notifications a
             ),
             mcp.types.Tool(name="echo", input_schema={"type": "object"}),
         ]
+        client._cached_tools = tools
         toolkit = Toolkit(tools=[Tool1()], mcps=[client])
         with patch.object(
             MCPClient,
