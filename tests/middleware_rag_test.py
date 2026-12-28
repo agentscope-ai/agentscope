@@ -6,6 +6,7 @@ from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString, MockModel
 
@@ -274,10 +275,12 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
             QdrantStore(location=":memory:"),
         )
         await self.store.create_collection("kb-1", dimensions=3)
+        paris = _make_record("Paris is in France.", [1.0, 0.0, 0.0], "doc-1")
+        paris.chunk.metadata["topic"] = "geography"
         await self.store.insert(
             "kb-1",
             [
-                _make_record("Paris is in France.", [1.0, 0.0, 0.0], "doc-1"),
+                paris,
                 _make_record("Cats are mammals.", [0.0, 1.0, 0.0], "doc-2"),
             ],
         )
@@ -1094,6 +1097,103 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
                 "id": AnyString(),
             },
         )
+
+    def _geography(self) -> KnowledgeBase:
+        """A filtered view of the same collection as self.knowledge."""
+        return KnowledgeBase(
+            name="geography",
+            description="Geography only.",
+            embedding_model=self.embedding_model,
+            vector_store=self.store,
+            collection="kb-1",
+            metadata_filter={"topic": "geography"},
+        )
+
+    async def test_overlapping_views_share_one_result_slot(self) -> None:
+        """A duplicate top hit must not crowd out the second citation."""
+        middleware = self._middleware(
+            knowledges=[self.knowledge, self._geography()],
+            mode="agentic",
+            top_k=2,
+        )
+        tool = (await middleware.list_tools())[0]
+        result = await tool(query="Paris and cats")
+        self.assertEqual(
+            result.content[0].text,
+            "[1] (source: doc-1.txt)\nParis is in France.\n\n"
+            "[2] (source: doc-2.txt)\nCats are mammals.",
+        )
+
+    async def test_overlap_removed_before_reranking(self) -> None:
+        """Static retrieval gives the reranker two distinct candidates."""
+        reranker = _RecordingRerankModel(["c2"])
+        middleware = self._middleware(
+            knowledges=[self._geography(), self.knowledge],
+            mode="static",
+            top_k=1,
+            rerank_candidate_k=2,
+            rerank_model=reranker,
+        )
+        context: list[dict] = []
+        await self._run_with_inputs(
+            middleware,
+            _make_agent(),
+            UserMsg(name="user", content="Paris and cats"),
+            context_during_reasoning=context,
+        )
+        prompt = reranker.structured_calls[0][0].get_text_content()
+        self.assertEqual(prompt.count("Paris is in France."), 1)
+        self.assertIn("Cats are mammals.", context[0]["content"][0]["hint"])
+
+    async def test_overlap_respects_store_collection_and_chunk(self) -> None:
+        """Keep the best copy, but preserve independent records and edits."""
+        first = _make_result("Paris", "doc-1", 0.8)
+        best = first.model_copy(update={"score": 0.9}, deep=True)
+
+        async def search(other: KnowledgeBase) -> list[VectorSearchResult]:
+            with (
+                patch.object(self.knowledge, "search", return_value=[first]),
+                patch.object(other, "search", return_value=[best]),
+            ):
+                return await _search_across(
+                    [self.knowledge, other],
+                    ["Paris"],
+                    top_k=2,
+                    score_threshold=None,
+                )
+
+        view = self._geography()
+        self.assertEqual(await search(view), [best])
+
+        for store, collection in [
+            (self.store, "kb-2"),
+            (QdrantStore(location=":memory:"), "kb-1"),
+        ]:
+            separate = KnowledgeBase(
+                "separate",
+                "",
+                self.embedding_model,
+                store,
+                collection,
+            )
+            self.assertEqual(await search(separate), [best, first])
+
+        first.chunk.metadata["version"] = 2
+        self.assertEqual(await search(view), [best, first])
+
+    async def test_search_only_adapters_keep_equal_hits(self) -> None:
+        """A shared document ID alone cannot identify a physical record."""
+        first = _make_result("Paris", "doc-1", 0.8)
+        second = first.model_copy(deep=True)
+        hits = await _search_across(
+            [_StubKnowledgeBase([first]), _StubKnowledgeBase([second])],
+            ["Paris"],
+            top_k=2,
+            score_threshold=None,
+        )
+        self.assertEqual(len(hits), 2)
+        self.assertIs(hits[0], first)
+        self.assertIs(hits[1], second)
 
     async def test_search_knowledge_tool_reranks_results(self) -> None:
         """The agentic tool shares the static rerank behavior."""

@@ -63,13 +63,13 @@ from ..message import (
     ToolResultState,
 )
 from ..permission import PermissionBehavior, PermissionDecision
-from ..rag._knowledge import _read_existing
+from ..rag._knowledge import KnowledgeBase, _read_existing
 from ..tool import ParamsBase, ToolBase, ToolChunk
 
 if TYPE_CHECKING:
     from ..agent import Agent
     from ..model import ChatModelBase
-    from ..rag import KnowledgeBase, VectorSearchResult
+    from ..rag import Chunk, VectorSearchResult
 
 
 _DEFAULT_HINT_TEMPLATE = (
@@ -355,6 +355,36 @@ class _SearchKnowledgeTool(ToolBase):
 # ---------------------------------------------------------------------
 
 
+def _merge_hits(
+    hits: list[tuple[KnowledgeBase, "VectorSearchResult"]],
+    limit: int,
+) -> list["VectorSearchResult"]:
+    """Take the highest-scoring distinct hits across overlapping views."""
+    hits.sort(key=lambda pair: pair[1].score, reverse=True)
+    seen: dict[tuple[int, str, str, int], list[Chunk]] = {}
+    results: list[VectorSearchResult] = []
+    for kb, hit in hits:
+        # Document IDs are local to a collection. Search-only adapters
+        # without a physical collection cannot establish shared identity.
+        if isinstance(kb, KnowledgeBase):
+            key = (
+                id(kb.vector_store),
+                kb.collection,
+                hit.document_id,
+                hit.chunk.chunk_index,
+            )
+            # A concurrent reindex can return different versions of the
+            # same chunk. Compare payloads only on an identity collision.
+            versions = seen.setdefault(key, [])
+            if hit.chunk in versions:
+                continue
+            versions.append(hit.chunk)
+        results.append(hit)
+        if len(results) == limit:
+            break
+    return results
+
+
 async def _search_across(
     knowledge_bases: Sequence["KnowledgeBase"],
     queries: Sequence[str | TextBlock | DataBlock],
@@ -376,8 +406,9 @@ async def _search_across(
     (unavailable embedding provider or vector store).  A failing
     knowledge base is logged by name and skipped, so the others still
     contribute; if none of them has a hit, the first error propagates
-    instead.  Per-KB hits are flattened, sorted by descending
-    score, and truncated to ``top_k``.  With a ``rerank_model``,
+    instead.  Hits are sorted by descending score. Overlapping views
+    of the same collection share one slot per identical chunk before
+    truncation to ``top_k``.  With a ``rerank_model``,
     retrieval widens to ``rerank_candidate_k`` hits and
     :func:`_rerank_results` picks the final ``top_k`` out of them.
     Rerank is best-effort — a failing model keeps the vector order.
@@ -460,14 +491,13 @@ async def _search_across(
         raise
 
     failures: list[tuple["KnowledgeBase", Exception]] = []
-    successful: list[list["VectorSearchResult"]] = []
+    merged: list[tuple[KnowledgeBase, "VectorSearchResult"]] = []
     for kb, hits in zip(knowledge_bases, per_kb):
         if isinstance(hits, Exception):
             failures.append((kb, hits))
         else:
-            successful.append(hits)
+            merged.extend((kb, hit) for hit in hits)
 
-    merged = [r for sub in successful for r in sub]
     if failures and not merged:
         # Nothing else to show, so report the failure instead of
         # "No relevant content found."  The caller logs it.
@@ -482,8 +512,7 @@ async def _search_across(
             exc_info=error,
         )
 
-    merged.sort(key=lambda r: r.score, reverse=True)
-    results = merged[:rerank_candidate_k]
+    results = _merge_hits(merged, rerank_candidate_k)
     if rerank_model is None or not results:
         return results
 
