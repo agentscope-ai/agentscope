@@ -168,20 +168,40 @@ class ReceiptTest(IsolatedAsyncioTestCase):
         edited = second.tool_calls[0].model_copy(
             update={"input": '{"value":"approved"}'},
         )
+        denied = ConfirmResult(
+            request_id=first.id,
+            confirmed=False,
+            tool_call=first.tool_calls[0],
+        )
+        approved = ConfirmResult(
+            request_id=second.id,
+            confirmed=True,
+            tool_call=edited,
+        )
+        old = approved.model_copy(update={"request_id": "old"})
+        conflict = approved.model_copy(update={"confirmed": False})
+        parked = self.agent.state.model_dump_json()
+        for case, receipts in (
+            ("single", [approved]),
+            ("stale last", [approved, old]),
+            ("stale first", [old, approved]),
+            ("duplicate", [approved, approved]),
+            ("conflicting duplicate", [approved, conflict]),
+        ):
+            with self.subTest(case=case):
+                self.agent.state = AgentState.model_validate_json(parked)
+                self.executed.clear()
+                await self._retry_after_denial([denied, *receipts], approved)
+
+    async def _retry_after_denial(
+        self,
+        receipts: list[ConfirmResult],
+        approved: ConfirmResult,
+    ) -> None:
+        """Close after the first denial and retry the same saved batch."""
         batch = UserConfirmResultEvent(
-            reply_id=first.reply_id,
-            confirm_results=[
-                ConfirmResult(
-                    request_id=first.id,
-                    confirmed=False,
-                    tool_call=first.tool_calls[0],
-                ),
-                ConfirmResult(
-                    request_id=second.id,
-                    confirmed=True,
-                    tool_call=edited,
-                ),
-            ],
+            reply_id=self.agent.state.reply_id,
+            confirm_results=receipts,
         )
         stream = self.agent.reply_stream(batch)
         async for event in stream:
@@ -199,13 +219,14 @@ class ReceiptTest(IsolatedAsyncioTestCase):
         )
         self.agent.state = state
         self.assertEqual((self.executed, state.cur_iter), ([], 0))
-        for request_id, tool in (
-            ("old", edited),
-            (second.id, second.tool_calls[0]),
+        self.assertEqual(state.confirmation_status("agent", batch), "ready")
+        changed = approved.tool_call.model_copy(update={"input": "{}"})
+        for invalid in (
+            approved.model_copy(update={"request_id": "old"}),
+            approved.model_copy(update={"confirmed": False}),
+            approved.model_copy(update={"tool_call": changed}),
         ):
-            stale = batch.model_copy(deep=True)
-            stale.confirm_results[1].request_id = request_id
-            stale.confirm_results[1].tool_call = tool
+            stale = batch.model_copy(update={"confirm_results": [invalid]})
             self.assertEqual(
                 [e async for e in self.agent.reply_stream(stale)],
                 [],
@@ -229,6 +250,34 @@ class ReceiptTest(IsolatedAsyncioTestCase):
             (starts, ends, self.executed, state.cur_iter, duplicate),
             (["b"], [("b", "success")], ["approved"], 2, []),
         )
+
+    async def test_retry_matches_approvals_per_call(self) -> None:
+        """One matching receipt cannot validate another call's stale one."""
+        answers = []
+        for call_id in ("a", "b", "c"):
+            prompt = await self.prompt(call_id)
+            answers.append(
+                ConfirmResult(
+                    request_id=prompt.id,
+                    confirmed=call_id != "a",
+                    tool_call=prompt.tool_calls[0],
+                ),
+            )
+        state = self.agent.state
+        batch = UserConfirmResultEvent(
+            reply_id=state.reply_id,
+            confirm_results=answers,
+        )
+        stream = self.agent.reply_stream(batch)
+        async for event in stream:
+            if isinstance(event, ToolResultEndEvent):
+                break
+        await stream.aclose()
+        retry = batch.model_copy(deep=True)
+        retry.confirm_results[-1].request_id = "old"
+        self.assertEqual(state.confirmation_status("agent", retry), "stale")
+        retry.confirm_results.append(answers[-1])
+        self.assertEqual(state.confirmation_status("agent", retry), "ready")
 
     async def test_invalid_edit_does_not_save_grant(self) -> None:
         """An edited call missing a required argument cannot save a rule."""
