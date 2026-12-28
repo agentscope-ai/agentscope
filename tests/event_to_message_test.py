@@ -24,6 +24,7 @@ Coverage
 """
 import base64
 import io
+import pickle
 import wave
 from typing import Any
 from unittest import TestCase
@@ -1132,6 +1133,68 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
         """No teardown needed."""
 
 
+class ThinkingBlockReplayTest(TestCase):
+    """Replay only the fields needed to restore Responses reasoning."""
+
+    def test_legacy_delta_pickle(self) -> None:
+        """Old deltas still replay without adding null metadata."""
+        delta = ThinkingBlockDeltaEvent(
+            reply_id=_REPLY_ID,
+            block_id=_B_THINK,
+            delta="Check order",
+        )
+        del delta.__dict__["reasoning_item_id"]
+        del delta.__dict__["reasoning_item_raw"]
+        msg = AssistantMsg("assistant", [], id=_REPLY_ID)
+        msg.append_event(
+            ThinkingBlockStartEvent(reply_id=_REPLY_ID, block_id=_B_THINK),
+        )
+        msg.append_event(pickle.loads(pickle.dumps(delta)))
+        self.assertEqual(
+            [block.model_dump() for block in msg.content],
+            [_thb(_B_THINK, "Check order")],
+        )
+
+    def test_reasoning_item_json_roundtrip(self) -> None:
+        """Late metadata must not replace text or block attributes."""
+        raw = {"id": "rs_1", "type": "reasoning", "summary": []}
+        start = ThinkingBlockStartEvent(reply_id=_REPLY_ID, block_id=_B_THINK)
+        delta = ThinkingBlockDeltaEvent(
+            reply_id=_REPLY_ID,
+            block_id=_B_THINK,
+            delta="",
+            thinking="unrelated",
+            finished_at="unrelated",
+            reasoning_item_id="rs_1",
+            reasoning_item_raw=raw,
+        )
+        msg = AssistantMsg("assistant", [], id=_REPLY_ID)
+        msg.append_event(start)
+        msg.append_event(
+            ThinkingBlockDeltaEvent(
+                reply_id=_REPLY_ID,
+                block_id=_B_THINK,
+                delta="Check order",
+            ),
+        )
+        msg.append_event(
+            ThinkingBlockDeltaEvent.model_validate_json(
+                delta.model_dump_json(),
+            ),
+        )
+        self.assertEqual(
+            [block.model_dump() for block in msg.content],
+            [
+                {
+                    **_thb(_B_THINK, "Check order"),
+                    "created_at": start.created_at,
+                    "reasoning_item_id": "rs_1",
+                    "reasoning_item_raw": raw,
+                },
+            ],
+        )
+
+
 class DataBlockReplayTest(TestCase):
     """Tests for reconstructing streamed audio from events."""
 
@@ -1730,84 +1793,3 @@ class BlockReplayTimestampTest(TestCase):
                             "finished_at": None,
                         },
                     )
-
-
-class ThinkingBlockReasoningMetadataReplayTest(TestCase):
-    """Keep OpenAI Responses reasoning extras across append_event replay."""
-
-    def test_append_event_keeps_reasoning_item_metadata(self) -> None:
-        """Start/delta/end events copy reasoning_item_id and raw payload."""
-        reasoning_item_raw = {
-            "id": "rs-order",
-            "type": "reasoning",
-            "summary": [
-                {
-                    "type": "summary_text",
-                    "text": "Check the order details.",
-                },
-            ],
-        }
-        msg = AssistantMsg("order_assistant", [], id=_REPLY_ID)
-        msg.append_event(
-            ThinkingBlockStartEvent(
-                reply_id=_REPLY_ID,
-                block_id=_B_THINK,
-                reasoning_item_id="rs-order",
-                reasoning_item_raw=reasoning_item_raw,
-            ),
-        )
-        msg.append_event(
-            ThinkingBlockDeltaEvent(
-                reply_id=_REPLY_ID,
-                block_id=_B_THINK,
-                delta="Check the order details.",
-                reasoning_item_id="rs-order",
-                reasoning_item_raw=reasoning_item_raw,
-            ),
-        )
-        msg.append_event(
-            ThinkingBlockEndEvent(
-                reply_id=_REPLY_ID,
-                block_id=_B_THINK,
-                reasoning_item_id="rs-order",
-                reasoning_item_raw=reasoning_item_raw,
-            ),
-        )
-
-        (block,) = list(msg.get_content_blocks("thinking"))
-        self.assertEqual(block.thinking, "Check the order details.")
-        self.assertEqual(block.reasoning_item_id, "rs-order")
-        self.assertEqual(block.reasoning_item_raw, reasoning_item_raw)
-
-    def test_json_roundtrip_keeps_reasoning_item_metadata(self) -> None:
-        """Public event JSON still carries reasoning extras after validate."""
-        reasoning_item_raw = {
-            "id": "rs-order",
-            "type": "reasoning",
-            "summary": [
-                {
-                    "type": "summary_text",
-                    "text": "Check the order details.",
-                },
-            ],
-        }
-        wire = ThinkingBlockDeltaEvent(
-            reply_id=_REPLY_ID,
-            block_id=_B_THINK,
-            delta="Check the order details.",
-            reasoning_item_id="rs-order",
-            reasoning_item_raw=reasoning_item_raw,
-        ).model_dump(mode="json")
-        event = ThinkingBlockDeltaEvent.model_validate(wire)
-        msg = AssistantMsg("order_assistant", [], id=_REPLY_ID)
-        msg.append_event(
-            ThinkingBlockStartEvent(
-                reply_id=_REPLY_ID,
-                block_id=_B_THINK,
-            ),
-        )
-        msg.append_event(event)
-
-        (block,) = list(msg.get_content_blocks("thinking"))
-        self.assertEqual(block.reasoning_item_id, "rs-order")
-        self.assertEqual(block.reasoning_item_raw, reasoning_item_raw)

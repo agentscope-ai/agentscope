@@ -35,8 +35,6 @@ from agentscope.message import (
     ToolResultState,
     ThinkingBlock,
 )
-from agentscope.middleware import MiddlewareBase
-from agentscope.state import AgentState
 from agentscope.model import (
     ChatResponse,
     ChatUsage,
@@ -2480,6 +2478,173 @@ class TestNonStreamingFailure(IsolatedAsyncioTestCase):
             await fallback.client.close()
 
 
+class TestReasoningReplay(IsolatedAsyncioTestCase):
+    """Check the next Responses request after public event replay."""
+
+    async def _replay(self, agent: Agent) -> AssistantMsg:
+        """Build the reply solely from serialized public events."""
+        reply = None
+        async for event in agent.reply_stream(UserMsg("user", "Order")):
+            if isinstance(event, ReplyStartEvent):
+                reply = AssistantMsg("assistant", [], id=event.reply_id)
+            elif reply is not None:
+                reply.append_event(
+                    type(event).model_validate_json(event.model_dump_json()),
+                )
+        assert reply is not None
+        return reply
+
+    async def test_stream_replay_keeps_all_reasoning_items(self) -> None:
+        """A completed response supplies metadata after the answer."""
+        items = [
+            {
+                "type": "reasoning",
+                "id": "rs_first",
+                "summary": [{"type": "summary_text", "text": "Check order"}],
+                "encrypted_content": "first",
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_second",
+                "summary": [],
+                "encrypted_content": "second",
+            },
+        ]
+        events = [
+            {
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_first",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "Check order",
+            },
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 2,
+                "content_index": 0,
+                "delta": "Done",
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "object": "response",
+                    "status": "completed",
+                    "model": "o4-mini",
+                    "output": [
+                        *items,
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "Done",
+                                    "annotations": [],
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        ]
+        requests = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            requests.append(json.loads(request.content)["input"])
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content="".join(f"data: {json.dumps(e)}\n\n" for e in events),
+            )
+
+        model = OpenAIResponseModel(
+            credential=OpenAICredential(api_key="offline"),
+            model="o4-mini",
+            stream=True,
+            client_kwargs={
+                "http_client": httpx.AsyncClient(
+                    transport=httpx.MockTransport(_handler),
+                ),
+            },
+        )
+        try:
+            agent = Agent(
+                "assistant",
+                "Confirm orders.",
+                model,
+                injection_config=InjectionConfig(inject_runtime_state=False),
+            )
+            replay = await self._replay(agent)
+            followup = await model([replay, UserMsg("user", "Next?")])
+            async for _ in followup:
+                pass
+            self.assertEqual(
+                requests[1],
+                [
+                    *items,
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done"}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Next?"}],
+                    },
+                ],
+            )
+        finally:
+            await model.client.close()
+
+    async def test_custom_fields_do_not_interfere_with_events(self) -> None:
+        """Keep distinct blocks even if provider fields name event fields."""
+        blocks = [
+            ThinkingBlock(
+                thinking=item_id,
+                reasoning_item_id=item_id,
+                reasoning_item_raw={
+                    "type": "reasoning",
+                    "id": item_id,
+                    "summary": [],
+                },
+                block_id="custom",
+                delta="custom",
+                metadata="custom",
+            )
+            for item_id in ("rs_one", "rs_two")
+        ]
+        model = MockModel()
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[*blocks, TextBlock(text="Done")],
+                    is_last=True,
+                ),
+            ],
+        )
+        agent = Agent("assistant", "Confirm orders.", model)
+        replay = await self._replay(agent)
+        self.assertEqual(
+            [
+                (b.thinking, b.model_extra)
+                for b in replay.get_content_blocks("thinking")
+            ],
+            [
+                (
+                    b.thinking,
+                    {
+                        "reasoning_item_id": b.reasoning_item_id,
+                        "reasoning_item_raw": b.reasoning_item_raw,
+                    },
+                )
+                for b in blocks
+            ],
+        )
+
+
 class _TrackedBody(httpx.AsyncByteStream):
     """HTTP body with observable cleanup."""
 
@@ -2539,225 +2704,3 @@ class TestPublicModelStreamClose(IsolatedAsyncioTestCase):
             await body.aclose()
             await client.close()
             await original_client.close()
-
-
-def _reasoning_replay_sse(answer: str) -> bytes:
-    """Build a Responses API SSE body with a reasoning item and text."""
-    payload = {
-        "id": "resp-order",
-        "object": "response",
-        "created_at": 1,
-        "model": "gpt-5.5",
-        "status": "completed",
-        "output": [
-            {
-                "id": "rs-order",
-                "type": "reasoning",
-                "summary": [
-                    {
-                        "type": "summary_text",
-                        "text": "Check the order details.",
-                    },
-                ],
-            },
-            {
-                "id": "msg-order",
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": answer,
-                        "annotations": [],
-                    },
-                ],
-            },
-        ],
-        "parallel_tool_calls": True,
-        "tools": [],
-        "tool_choice": "auto",
-        "usage": {
-            "input_tokens": 42,
-            "output_tokens": 12,
-            "total_tokens": 54,
-        },
-    }
-    events: list[tuple[str, dict[str, Any]]] = [
-        (
-            "response.created",
-            {
-                "response": {
-                    **payload,
-                    "status": "in_progress",
-                    "output": [],
-                },
-            },
-        ),
-        (
-            "response.reasoning_summary_text.delta",
-            {
-                "item_id": "rs-order",
-                "output_index": 0,
-                "summary_index": 0,
-                "delta": "Check the order details.",
-            },
-        ),
-        (
-            "response.output_text.delta",
-            {
-                "item_id": "msg-order",
-                "output_index": 1,
-                "content_index": 0,
-                "delta": answer,
-                "logprobs": [],
-            },
-        ),
-        ("response.completed", {"response": payload}),
-    ]
-    chunks = []
-    for index, (kind, fields) in enumerate(events):
-        body: dict[str, Any] = {
-            "type": kind,
-            "sequence_number": index,
-        }
-        body.update(fields)
-        chunks.append(f"event: {kind}\ndata: {json.dumps(body)}\n\n")
-    return "".join(chunks).encode()
-
-
-class _RequestReasoningSummary(MiddlewareBase):
-    """Ask the Responses API for a reasoning summary on every call."""
-
-    async def on_model_call(  # pylint: disable=unused-argument
-        self,
-        agent: Agent,
-        input_kwargs: dict,
-        next_handler: Any,
-    ) -> Any:
-        """Forward the call with a reasoning summary request."""
-        return await input_kwargs["current_model"](
-            messages=input_kwargs["messages"],
-            tools=input_kwargs["tools"],
-            tool_choice=input_kwargs["tool_choice"],
-            reasoning={"effort": "low", "summary": "auto"},
-        )
-
-
-class TestStreamReplayPreservesReasoningMetadata(IsolatedAsyncioTestCase):
-    """Rebuild AssistantMsg from public events and keep reasoning items.
-
-    Regression for agentscope-ai/agentscope#4964: OpenAI Responses
-    reasoning metadata is dropped when a reply is rebuilt from
-    streaming events.
-    """
-
-    async def test_replay_from_stream_events_keeps_reasoning_item(
-        self,
-    ) -> None:
-        """A message rebuilt from the public stream replays rs-order."""
-        requests: list[dict[str, Any]] = []
-        answer = "Prepared an order for two notebook boxes."
-
-        def _handler(request: httpx.Request) -> httpx.Response:
-            requests.append(json.loads(request.content))
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=_reasoning_replay_sse(answer),
-            )
-
-        model = OpenAIResponseModel(
-            credential=OpenAICredential(api_key="offline"),
-            model="gpt-5.5",
-            stream=True,
-            max_retries=0,
-            parameters=OpenAIResponseModel.Parameters(max_tokens=64),
-            client_kwargs={
-                "http_client": httpx.AsyncClient(
-                    transport=httpx.MockTransport(_handler),
-                ),
-                "max_retries": 0,
-            },
-        )
-        first_question = UserMsg(
-            "staff",
-            "Prepare an order for two notebook boxes.",
-        )
-        try:
-            agent = Agent(
-                "order_assistant",
-                "Confirm routine supply orders.",
-                model,
-                middlewares=[_RequestReasoningSummary()],
-                injection_config=InjectionConfig(
-                    inject_runtime_state=False,
-                ),
-            )
-            replay: Msg | None = None
-            async for event in agent.reply_stream(
-                first_question,
-                yield_final_msg=True,
-            ):
-                if isinstance(event, ReplyStartEvent):
-                    replay = AssistantMsg(
-                        id=event.reply_id,
-                        name="order_assistant",
-                        content=[],
-                    )
-                elif replay is not None and not isinstance(event, Msg):
-                    replay.append_event(event)
-
-            self.assertIsNotNone(replay)
-            assert replay is not None
-            thinking_blocks = list(replay.get_content_blocks("thinking"))
-            self.assertTrue(
-                any(
-                    getattr(block, "reasoning_item_id", None) == "rs-order"
-                    for block in thinking_blocks
-                ),
-                "rebuilt AssistantMsg dropped reasoning_item_id",
-            )
-            self.assertTrue(
-                any(
-                    isinstance(
-                        getattr(block, "reasoning_item_raw", None),
-                        dict,
-                    )
-                    and getattr(block, "reasoning_item_raw")["id"]
-                    == "rs-order"
-                    for block in thinking_blocks
-                ),
-                "rebuilt AssistantMsg dropped reasoning_item_raw",
-            )
-
-            followup = Agent(
-                "order_assistant",
-                "Confirm routine supply orders.",
-                model,
-                state=AgentState(
-                    session_id=agent.state.session_id,
-                    context=[first_question, replay],
-                ),
-                middlewares=[_RequestReasoningSummary()],
-                injection_config=InjectionConfig(
-                    inject_runtime_state=False,
-                ),
-            )
-            result = await followup.reply(
-                UserMsg("staff", "Which supplier should I use?"),
-            )
-            next_input = requests[-1]["input"]
-            has_reasoning = any(
-                item.get("type") == "reasoning"
-                and item.get("id") == "rs-order"
-                for item in next_input
-            )
-            self.assertEqual(result.get_text_content(), answer)
-            self.assertTrue(
-                has_reasoning,
-                "next Responses request dropped the original "
-                "reasoning item",
-            )
-        finally:
-            await model.client.close()

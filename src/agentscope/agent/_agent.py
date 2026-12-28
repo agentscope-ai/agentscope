@@ -167,16 +167,6 @@ else:
     MiddlewareBase = Any
 
 
-def _thinking_block_extras(blocks: list[ThinkingBlock]) -> dict[str, Any]:
-    """Collect provider extras from thinking blocks for public events."""
-    extras: dict[str, Any] = {}
-    for block in blocks:
-        for key, value in (block.model_extra or {}).items():
-            if value is not None:
-                extras[key] = value
-    return extras
-
-
 class Agent:
     """The agent class."""
 
@@ -1911,7 +1901,7 @@ class Agent:
 
         block_ids: dict = {
             "text": {},
-            "thinking": None,
+            "thinking": {},
             "tools": [],
             "data": [],
         }
@@ -2013,10 +2003,10 @@ class Agent:
                 reply_id=self.state.reply_id,
                 block_id=text_id,
             )
-        if block_ids["thinking"] is not None:
+        for thinking_id in block_ids["thinking"].values():
             yield ThinkingBlockEndEvent(
                 reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
+                block_id=thinking_id,
             )
         for tool_call_id in block_ids["tools"]:
             yield ToolCallEndEvent(
@@ -4844,32 +4834,33 @@ class Agent:
                     yield event
             return
 
-        # Handle the thinking stream: continue/open or close.
-        # A data-only chunk can arrive between deltas of the same thought.
-        if thinking_blocks:
-            extras = _thinking_block_extras(thinking_blocks)
-            # Generate a new thinking block id and start event
-            if not block_ids.get("thinking"):
-                block_ids["thinking"] = _generate_id()
+        # Responses can deliver several reasoning items in one final chunk.
+        # Keep each source block separate, including metadata-only deltas.
+        thinking_ids = block_ids["thinking"]
+        for block in thinking_blocks:
+            if block.id not in thinking_ids:
+                thinking_ids[block.id] = _generate_id()
                 yield ThinkingBlockStartEvent(
                     reply_id=self.state.reply_id,
-                    block_id=block_ids["thinking"],
-                    **extras,
+                    block_id=thinking_ids[block.id],
                 )
-            # Generate the thinking delta event with the existing id
+            extras = block.model_extra or {}
             yield ThinkingBlockDeltaEvent(
                 reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
-                delta="".join([_.thinking for _ in thinking_blocks]),
-                **extras,
+                block_id=thinking_ids[block.id],
+                delta=block.thinking,
+                reasoning_item_id=extras.get("reasoning_item_id"),
+                reasoning_item_raw=extras.get("reasoning_item_raw"),
             )
 
-        elif block_ids.get("thinking") and not data_blocks:
-            yield ThinkingBlockEndEvent(
-                reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
-            )
-            block_ids["thinking"] = None
+        # A data-only chunk can arrive between deltas of the same thought.
+        if not thinking_blocks and not data_blocks:
+            for thinking_id in thinking_ids.values():
+                yield ThinkingBlockEndEvent(
+                    reply_id=self.state.reply_id,
+                    block_id=thinking_id,
+                )
+            thinking_ids.clear()
 
         # Deltas for a source block can arrive in separate frames.
         # Scope event IDs to this call in case a provider reuses its IDs.

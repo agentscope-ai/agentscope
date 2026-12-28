@@ -297,17 +297,6 @@ class Msg(BaseModel):
                 return block
         return None
 
-    @staticmethod
-    def _apply_thinking_event_extras(
-        block: ContentBlock,
-        event: AgentEvent,
-    ) -> None:
-        """Copy provider extras from a thinking event onto the block."""
-        extras = getattr(event, "model_extra", None) or {}
-        for key, value in extras.items():
-            if value is not None:
-                setattr(block, key, value)
-
     def append_event(  # pylint: disable=too-many-branches,too-many-statements
         self,
         event: AgentEvent,
@@ -450,13 +439,13 @@ class Msg(BaseModel):
                     block.finished_at = event.created_at
 
             case EventType.THINKING_BLOCK_START:
-                thinking_block = ThinkingBlock(
-                    id=event.block_id,
-                    thinking="",
-                    created_at=event.created_at,
+                self.content.append(
+                    ThinkingBlock(
+                        id=event.block_id,
+                        thinking="",
+                        created_at=event.created_at,
+                    ),
                 )
-                self._apply_thinking_event_extras(thinking_block, event)
-                self.content.append(thinking_block)
 
             case EventType.THINKING_BLOCK_DELTA | EventType.THINKING_BLOCK_END:
                 block = self._find_block("thinking", event.block_id)
@@ -467,10 +456,12 @@ class Msg(BaseModel):
                     )
                 elif event.type == EventType.THINKING_BLOCK_DELTA:
                     block.thinking += event.delta
-                    self._apply_thinking_event_extras(block, event)
+                    if event.reasoning_item_id is not None:
+                        block.reasoning_item_id = event.reasoning_item_id
+                    if event.reasoning_item_raw is not None:
+                        block.reasoning_item_raw = event.reasoning_item_raw
                 else:
                     block.finished_at = event.created_at
-                    self._apply_thinking_event_extras(block, event)
 
             case EventType.HINT_BLOCK:
                 # One-shot event — the full HintBlock content arrives in

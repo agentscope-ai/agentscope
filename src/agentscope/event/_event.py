@@ -266,14 +266,7 @@ class DataBlockEndEvent(EventBase):
 
 
 class ThinkingBlockStartEvent(EventBase):
-    """Thinking block start event.
-
-    Provider extras on the matching ``ThinkingBlock`` (e.g. OpenAI
-    Responses ``reasoning_item_id`` / ``reasoning_item_raw``) are
-    allowed so a rebuilt message can replay them.
-    """
-
-    model_config = ConfigDict(use_enum_values=True, extra="allow")
+    """Thinking block start event."""
 
     type: Literal[
         EventType.THINKING_BLOCK_START
@@ -286,14 +279,7 @@ class ThinkingBlockStartEvent(EventBase):
 
 
 class ThinkingBlockDeltaEvent(EventBase):
-    """Thinking block delta event.
-
-    Provider extras on the matching ``ThinkingBlock`` (e.g. OpenAI
-    Responses ``reasoning_item_id`` / ``reasoning_item_raw``) are
-    allowed so a rebuilt message can replay them.
-    """
-
-    model_config = ConfigDict(use_enum_values=True, extra="allow")
+    """Thinking block delta event."""
 
     type: Literal[
         EventType.THINKING_BLOCK_DELTA
@@ -305,17 +291,26 @@ class ThinkingBlockDeltaEvent(EventBase):
     """Unique identifier of the thinking block."""
     delta: str
     """Incremental thinking text content."""
+    reasoning_item_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Responses reasoning item shared by its summary and content parts."""
+    reasoning_item_raw: dict[str, Any] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Original Responses item for replay, including encrypted content."""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore thinking deltas saved before reasoning item support."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("reasoning_item_id", None)
+        self.__dict__.setdefault("reasoning_item_raw", None)
 
 
 class ThinkingBlockEndEvent(EventBase):
-    """Thinking block end event.
-
-    Provider extras on the matching ``ThinkingBlock`` (e.g. OpenAI
-    Responses ``reasoning_item_id`` / ``reasoning_item_raw``) are
-    allowed so a rebuilt message can replay them.
-    """
-
-    model_config = ConfigDict(use_enum_values=True, extra="allow")
+    """Thinking block end event."""
 
     type: Literal[EventType.THINKING_BLOCK_END] = EventType.THINKING_BLOCK_END
     """Event type."""
