@@ -474,8 +474,7 @@ class Agent:
                 state=ToolResultState.ERROR,
             )
 
-        # Compression replaces the list even when splitting the first
-        # message preserves both the message count and the summary.
+        # A split can replace the context list without changing its length.
         if self.state.context is context:
             text = (
                 "The context is not long enough to compress, so it remains "
