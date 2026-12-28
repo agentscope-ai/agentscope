@@ -585,6 +585,30 @@ class TracingTest(IsolatedAsyncioTestCase):
     # Tests: Agent.reply
     # -----------------------------------------------------------------------
 
+    async def test_close_delegated_model_stream(self) -> None:
+        """Finish provider cleanup before closing a suspended model span."""
+        closed = asyncio.Event()
+
+        async def source() -> AsyncGenerator[ChatResponse, None]:
+            try:
+                yield ChatResponse([TextBlock(text="A")], is_last=False)
+            finally:
+                await asyncio.sleep(0)
+                closed.set()
+
+        stream = source()
+        self.addAsyncCleanup(stream.aclose)
+        with patch.object(self.model, "_call_api", return_value=stream):
+            # pylint: disable-next=protected-access
+            result = await self.agent._call_model([], [])
+            assert not isinstance(result, ChatResponse)
+            await anext(result)
+            await result.aclose()
+        self.assertEqual(
+            (closed.is_set(), len(self._spans_by_name("chat "))),
+            (True, 1),
+        )
+
     async def test_reply_spans_share_conversation_id(self) -> None:
         """All spans from a single reply must share the same
         conversation_id."""

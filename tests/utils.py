@@ -7,8 +7,9 @@ from pydantic import BaseModel
 
 from agentscope.app.workspace_manager import WorkspaceManagerBase
 from agentscope.credential import CredentialBase
+from agentscope.event import AgentEvent
 from agentscope.formatter import FormatterBase, OpenAIChatFormatter
-from agentscope.message import Msg, ToolCallBlock
+from agentscope.message import AssistantMsg, Msg, ToolCallBlock
 from agentscope.model import ChatModelBase, ChatResponse, StructuredResponse
 from agentscope.state import AgentState
 from agentscope.tool import ToolBase, Toolkit
@@ -39,6 +40,14 @@ class AnyValue:
     def __repr__(self) -> str:
         """Return a string representation for debugging purposes."""
         return "<AnyValue>"
+
+
+def replay_reply(name: str, reply_id: str, events: list[AgentEvent]) -> Msg:
+    """Rebuild one assistant message from its recorded events."""
+    reply = AssistantMsg(name, [], id=reply_id)
+    for event in events:
+        reply.append_event(event)
+    return reply
 
 
 async def tool_results(tool: ToolBase, /, **kwargs: Any) -> list[dict]:

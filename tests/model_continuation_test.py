@@ -4,15 +4,20 @@
 import asyncio
 from collections.abc import AsyncIterator
 import json
+from itertools import product
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from utils import MockModel
+from utils import MockModel, replay_reply
 
-from agentscope.agent import Agent
+from agentscope.agent import Agent, InjectionConfig
 from agentscope.app.middleware import AGUIProtocolMiddleware
-from agentscope.event import ModelCallEndEvent, ModelCallStartEvent
+from agentscope.event import (
+    ModelCallEndEvent,
+    ModelCallStartEvent,
+    TextBlockDeltaEvent,
+)
 from agentscope.exception import ContentBlockedError
 from agentscope.credential import (
     CredentialBase,
@@ -28,8 +33,10 @@ from agentscope.message import (
     Msg,
     TextBlock,
     ThinkingBlock,
+    Usage,
     UserMsg,
 )
+from agentscope.middleware import ReplyBudgetControlMiddleware
 from agentscope.model import (
     ChatResponse,
     ChatUsage,
@@ -356,9 +363,7 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                     )
                 ]
                 final = events.pop()
-                replay = AssistantMsg("writer", [], id=final.id)
-                for event in events:
-                    replay.append_event(event)
+                replay = replay_reply("writer", final.id, events)
                 for msg in (final, replay):
                     self.assertEqual(
                         [b.text for b in msg.get_content_blocks("text")],
@@ -701,9 +706,7 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                         UserMsg("user", "Go."),
                     ):
                         events.append(event)
-                replay = AssistantMsg("writer", [], id=agent.state.reply_id)
-                for event in events:
-                    replay.append_event(event)
+                replay = replay_reply("writer", agent.state.reply_id, events)
                 (call,) = list(replay.get_content_blocks("tool_call"))
                 (result,) = list(replay.get_content_blocks("tool_result"))
                 self.assertEqual(
@@ -769,9 +772,7 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                     ("RUN_FINISHED", None),
                 ],
             )
-            replay = AssistantMsg("writer", [], id=reply.id)
-            for event in events:
-                replay.append_event(event)
+            replay = replay_reply("writer", reply.id, events)
             self.assertEqual(replay.get_content_blocks("tool_result"), [])
             self.assertEqual(
                 (
@@ -1206,4 +1207,180 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (caught.exception, error.partial_output),
                     (error, stream),
+                )
+
+
+class ContinuationStreamTest(IsolatedAsyncioTestCase):
+    """Check how continuation results reach the agent and its consumers."""
+
+    def setUp(self) -> None:
+        self.model = MockModel()
+        self.model.max_continuations = 1
+        self.options = {
+            "name": "test",
+            "system_prompt": "",
+            "model": self.model,
+            "injection_config": InjectionConfig(inject_runtime_state=False),
+        }
+
+    async def test_continuation_stream_modes(self) -> None:
+        """The first request determines how the whole reply is delivered."""
+        for first, second in product((True, False), repeat=2):
+            with self.subTest(first=first, second=second):
+                prefix = ChatResponse(
+                    [TextBlock(text="A")],
+                    is_last=not first,
+                    finished_reason=FinishedReason.LENGTH,
+                    usage=ChatUsage(5, 2, 0.1),
+                )
+                suffix = ChatResponse(
+                    [TextBlock(text="B")],
+                    is_last=not second,
+                    usage=ChatUsage(11, 7, 0.1),
+                )
+                self.model.set_responses(
+                    [
+                        [prefix] if first else prefix,
+                        [suffix] if second else suffix,
+                    ],
+                )
+                agent = Agent(**self.options)
+                events = [
+                    e async for e in agent.reply_stream(UserMsg("u", "hi"))
+                ]
+                replay = replay_reply("test", events[0].reply_id, events)
+                expected = Usage(input_tokens=16, output_tokens=9)
+                self.assertEqual(
+                    (
+                        [
+                            e.delta
+                            for e in events
+                            if isinstance(e, TextBlockDeltaEvent)
+                        ],
+                        replay.get_text_content(),
+                        agent._get_last_msg().get_text_content(),
+                        replay.usage,
+                        agent._get_reply_usage(),
+                        events[-1].finished_reason,
+                    ),
+                    (
+                        ["A", "B"] if first else ["AB"],
+                        "AB",
+                        "AB",
+                        expected,
+                        expected,
+                        "completed",
+                    ),
+                )
+
+    async def test_continuation_error_after_final(self) -> None:
+        """A tail error cannot replace confirmed usage with a partial delta."""
+        for reason, expected in (
+            (FinishedReason.COMPLETED, "length"),
+            (FinishedReason.CONTENT_FILTER, "content_filter"),
+        ):
+            with self.subTest(reason=reason):
+                budget = ReplyBudgetControlMiddleware(token_budget=100)
+                agent = Agent(**self.options, middlewares=[budget])
+                first = ChatResponse(
+                    [TextBlock(text="A")],
+                    is_last=True,
+                    finished_reason=FinishedReason.LENGTH,
+                    model_name="routed",
+                    response_model="revision",
+                    usage=ChatUsage(5, 2, 0.1),
+                )
+                delta = ChatResponse(
+                    [TextBlock(text="B")],
+                    is_last=False,
+                    usage=ChatUsage(3, 1, 0.1),
+                )
+                final = ChatResponse(
+                    [TextBlock(text="B")],
+                    is_last=True,
+                    finished_reason=reason,
+                    model_name="routed",
+                    response_model="revision",
+                    usage=ChatUsage(11, 7, 0.1, 2, 3),
+                )
+                self.model.set_responses(
+                    [first, [delta, final, RuntimeError("tail")]],
+                )
+                events = [
+                    e async for e in agent.reply_stream(UserMsg("u", "hi"))
+                ]
+                ends = [e for e in events if isinstance(e, ModelCallEndEvent)]
+                self.assertEqual(
+                    [
+                        (
+                            e.model_name,
+                            e.finished_reason,
+                            e.input_tokens,
+                            e.output_tokens,
+                        )
+                        for e in ends
+                    ],
+                    [("routed", expected, 16, 9)],
+                )
+                self.assertEqual(
+                    agent._get_reply_usage(),
+                    Usage(
+                        input_tokens=16,
+                        output_tokens=9,
+                        cache_creation_input_tokens=2,
+                        cache_input_tokens=3,
+                    ),
+                )
+                self.assertEqual(
+                    agent.state.middle_context[
+                        await budget.get_middleware_key()
+                    ],
+                    {agent.state.reply_id: 25},
+                )
+                self.assertEqual(
+                    agent._get_last_msg().get_text_content(),
+                    "AB",
+                )
+
+    async def test_invalid_continuation(self) -> None:
+        """Do not emit or merge a buffered response missing its final flag."""
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                prefix = ChatResponse(
+                    [TextBlock(text="A")],
+                    is_last=not streaming,
+                    finished_reason=FinishedReason.LENGTH,
+                    usage=ChatUsage(5, 2, 0.1),
+                )
+                invalid = ChatResponse(
+                    [TextBlock(text="B")],
+                    is_last=False,
+                    usage=ChatUsage(11, 7, 0.1),
+                )
+                self.model.set_responses(
+                    [[prefix] if streaming else prefix, invalid],
+                )
+                agent = Agent(**self.options)
+                events = [
+                    e async for e in agent.reply_stream(UserMsg("u", "hi"))
+                ]
+                self.assertEqual(
+                    (
+                        [
+                            e.delta
+                            for e in events
+                            if isinstance(e, TextBlockDeltaEvent)
+                        ],
+                        agent._get_last_msg().get_text_content(),
+                        agent._get_reply_usage(),
+                        events[-2].finished_reason,
+                        events[-1].finished_reason,
+                    ),
+                    (
+                        ["A"],
+                        "A",
+                        Usage(input_tokens=5, output_tokens=2),
+                        "length",
+                        "length",
+                    ),
                 )

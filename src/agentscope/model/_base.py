@@ -22,11 +22,18 @@ from ._continuation import (
     _CONTINUATION_LIMIT,
     _CONTINUE_PROMPT,
     _append_continuation,
+    _continuation_aligner,
+    _interrupted_continuation,
     _requires_single_response,
 )
 from ._model_response import StructuredResponse, ChatResponse, FinishedReason
 from ._model_card import ModelCard
-from ._utils import _StreamAccumulator
+from ._utils import (
+    _closing_model_stream,
+    _next_model_chunk,
+    _response_delta,
+    _StreamAccumulator,
+)
 from .._logging import logger
 from .._utils._common import _json_loads_with_repair
 from ..credential import CredentialBase
@@ -414,44 +421,21 @@ class ChatModelBase:
         ):
             return response
 
+        # The first request determines the delivery mode for all segments.
+        streaming = not isinstance(response, ChatResponse)
+
         async def segments() -> AsyncGenerator[ChatResponse, None]:
             current = response
             history = messages
             options = kwargs
             combined: ChatResponse | None = None
-            last_text: TextBlock | None = None
             thinking = ""
             emitted = False
+            consumer_closed = False
             for attempt in range(limit + 1):
-                first_block_id: str | None = None
-                first_text_id: str | None = None
-
-                def align(chunk: ChatResponse) -> None:
-                    # Join only adjacent text blocks across the boundary.
-                    nonlocal first_block_id, first_text_id
-                    if combined is None:
-                        return
-                    chunk.id = combined.id
-                    if not chunk.content:
-                        return
-                    first_block_id = first_block_id or chunk.content[0].id
-                    original = chunk.content
-                    for index, block in enumerate(original):
-                        if not isinstance(block, TextBlock):
-                            continue
-                        first_text_id = first_text_id or block.id
-                        update: dict[str, str | bool]
-                        if last_text and block.id == first_block_id:
-                            update = {"id": last_text.id}
-                        elif block.id == first_text_id:
-                            update = {"continues_text": True}
-                        else:
-                            continue
-                        if chunk.content is original:
-                            chunk.content = original.copy()
-                        chunk.content[index] = block.model_copy(update=update)
-
+                align = _continuation_aligner(combined)
                 partial = None
+                part = None
                 try:
                     if combined is not None:
                         partial = _StreamAccumulator()
@@ -463,23 +447,39 @@ class ChatModelBase:
                             **options,
                         )
                     if isinstance(current, ChatResponse):
+                        if not current.is_last:
+                            raise RuntimeError("Missing final model response.")
                         part = current
                     else:
-                        part = None
                         async with aclosing(current):
                             async for chunk in current:
                                 if chunk.is_last:
                                     part = chunk
-                                else:
+                                elif streaming:
                                     align(chunk)
                                     emitted = True
-                                    yield chunk
+                                    try:
+                                        yield chunk
+                                    except GeneratorExit:
+                                        consumer_closed = True
+                                        raise
                         if part is None:
                             raise RuntimeError("Missing final model response.")
+                except asyncio.CancelledError:
+                    # Cleanup may be cancelled before the current segment
+                    # has a final response. Earlier usage is still confirmed.
+                    if not consumer_closed and (
+                        combined is not None or part is not None
+                    ):
+                        yield _interrupted_continuation(combined, part)
+                    raise
                 except ContentBlockedError as error:
                     error.partial_output |= emitted
                     raise
                 except Exception as error:
+                    # Closing the provider may have replaced GeneratorExit.
+                    if consumer_closed:
+                        raise
                     if isinstance(error, ModelGenerationError) and (
                         not error.fallback_allowed
                     ):
@@ -492,19 +492,25 @@ class ChatModelBase:
                         self.model,
                         error,
                     )
-                    part = partial.build()
-                    if part.finished_reason != FinishedReason.CONTENT_FILTER:
+                    # A tail failure must not replace a confirmed final
+                    # response with earlier deltas or partial usage.
+                    if part is None:
+                        part = partial.build()
+                    if part.finished_reason == FinishedReason.COMPLETED:
                         part.finished_reason = FinishedReason.LENGTH
-                    if part.content or part.usage:
-                        align(part)
-                        _append_continuation(combined, part)
-                    else:
-                        combined.finished_reason = part.finished_reason
-                    yield combined
+                    align(part)
+                    yield _append_continuation(combined, part)
                     return
 
                 assert part is not None
                 align(part)
+                if (
+                    streaming
+                    and isinstance(current, ChatResponse)
+                    and part.content
+                ):
+                    emitted = True
+                    yield _response_delta(part)
                 can_continue = (
                     part.finished_reason == FinishedReason.LENGTH
                     and attempt < limit
@@ -517,16 +523,10 @@ class ChatModelBase:
                         for b in part.content
                     )
                 )
-                if combined is None:
-                    combined = part
-                else:
-                    _append_continuation(combined, part)
+                combined = _append_continuation(combined, part)
                 if not can_continue:
                     yield combined
                     return
-
-                tail = combined.content[-1]
-                last_text = tail if isinstance(tail, TextBlock) else None
 
                 prefix = _join_text_blocks(combined.content)
                 # Adapters override the default with provider fields.
@@ -558,7 +558,7 @@ class ChatModelBase:
                     options = {**kwargs, "_continuation": message}
 
         stream = segments()
-        if not isinstance(response, ChatResponse):
+        if streaming:
             return stream
         async with aclosing(stream):
             return await anext(stream)
@@ -676,57 +676,61 @@ class ChatModelBase:
             acc_res.model_name = model_name
             acc_res.provider = provider
             emitted = False
+            read_cancel = None
             try:
-                async for chunk in res:
-                    is_last = chunk.is_last
-                    if not is_last:
-                        acc_res.append_chat_response(chunk)
-                        acc_res.id = chunk.id
-                        # Empty-content deltas are "carrier" chunks used
-                        # by subclasses to propagate usage / id metadata
-                        # (e.g. OpenAI-compatible APIs emit a trailing
-                        # usage-only chunk with no choices). We absorb
-                        # their metadata into ``acc_res`` above but do
-                        # not surface them to the consumer, which keeps
-                        # the visible stream free of spurious empty
-                        # deltas.
-                        if not chunk.content:
-                            continue
-                    chunk = copy(chunk)
-                    if is_last:
-                        yield_acc_res = False
-                        _repair_tool_call_arguments(chunk)
-                    chunk.model_name = (
-                        chunk.get("model_name") or acc_res.model_name
-                    )
-                    chunk.provider = chunk.get("provider") or acc_res.provider
-                    chunk.response_model = (
-                        chunk.get("response_model") or acc_res.response_model
-                    )
-                    emitted = True
-                    yield chunk
-            except asyncio.CancelledError:
+                async with _closing_model_stream(res):
+                    try:
+                        iterator = aiter(res)
+                        while True:
+                            try:
+                                chunk = await _next_model_chunk(iterator)
+                            except StopAsyncIteration:
+                                break
+                            is_last = chunk.is_last
+                            if not is_last:
+                                acc_res.append_chat_response(chunk)
+                                acc_res.id = chunk.id
+                                # Absorb metadata from empty carrier chunks
+                                # (e.g. OpenAI's trailing usage-only chunk)
+                                # without exposing empty deltas.
+                                if not chunk.content:
+                                    continue
+                            chunk = copy(chunk)
+                            if is_last:
+                                yield_acc_res = False
+                                _repair_tool_call_arguments(chunk)
+                            chunk.model_name = (
+                                chunk.get("model_name") or acc_res.model_name
+                            )
+                            chunk.provider = (
+                                chunk.get("provider") or acc_res.provider
+                            )
+                            chunk.response_model = (
+                                chunk.get("response_model")
+                                or acc_res.response_model
+                            )
+                            emitted = True
+                            yield chunk
+                    except asyncio.CancelledError as exc:
+                        read_cancel = exc
+                        raise
+                    except Exception as e:
+                        normalized_error = self._normalize_exception(e)
+                        if isinstance(
+                            normalized_error,
+                            (ContentBlockedError, ModelGenerationError),
+                        ):
+                            normalized_error.partial_output |= emitted
+                        if normalized_error is not e:
+                            raise normalized_error from e
+                        raise
+            except asyncio.CancelledError as exc:
+                # Only turn a cancelled read into a snapshot. A cancellation
+                # during cleanup or after a final must reach the caller.
+                if exc is not read_cancel or not yield_acc_res:
+                    raise
                 if acc_res.finished_reason != FinishedReason.CONTENT_FILTER:
                     acc_res.finished_reason = FinishedReason.INTERRUPTED
-                yield_acc_res = True
-            except Exception as e:
-                normalized_error = self._normalize_exception(e)
-                if isinstance(
-                    normalized_error,
-                    (ContentBlockedError, ModelGenerationError),
-                ):
-                    normalized_error.partial_output |= emitted
-                if normalized_error is not e:
-                    raise normalized_error from e
-                raise
-            finally:
-                # Closing this wrapper does not close the delegated iterator.
-                # Wait for provider cleanup before ``aclose`` returns.
-                aclose = getattr(res, "aclose", None)
-                if aclose is not None:
-                    maybe_awaitable = aclose()
-                    if inspect.isawaitable(maybe_awaitable):
-                        await maybe_awaitable
 
             if yield_acc_res:
                 yield _repair_tool_call_arguments(acc_res.build())

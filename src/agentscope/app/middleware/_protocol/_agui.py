@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The AGUI middleware class."""
-from typing import TYPE_CHECKING, Any
+from copy import copy
+from typing import TYPE_CHECKING, Any, AsyncGenerator
 
 from starlette.types import ASGIApp
 
@@ -13,6 +14,7 @@ from ....event import (
     ExceedMaxItersEvent,
     ExternalExecutionResultEvent,
     ModelCallEndEvent,
+    ModelCallFailedEvent,
     ModelCallStartEvent,
     ReplyEndEvent,
     ReplyStartEvent,
@@ -52,11 +54,24 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
             app: The ASGI application to wrap.
         """
         super().__init__(app)
-        # Per-instance state; safe under typical single-stream usage
-        # but not across concurrent requests.  Use contextvars if
-        # concurrency is needed.
-        self._last_model_name: str = "model_call"
+        self._steps: dict[str, str] = {}
         self._tool_result_buffers: dict[tuple[str, str], list[str]] = {}
+
+    # The base method returns an async generator directly, without await.
+    def _convert_stream(  # pylint: disable=invalid-overridden-method
+        self,
+        original_stream: AsyncGenerator,
+    ) -> AsyncGenerator[bytes, None]:
+        """Keep mutable conversion state local to each SSE response."""
+        # Preserve subclass configuration without sharing live buffers.
+        converter = copy(self)
+        # pylint: disable=protected-access
+        converter._steps = {}
+        converter._tool_result_buffers = {}
+        return ProtocolMiddlewareBase._convert_stream(
+            converter,
+            original_stream,
+        )
 
     def _convert_to_protocol(self, event: AgentEvent) -> dict:
         """Convert the AgentScope events into AGUI protocol."""
@@ -100,6 +115,7 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
             )
 
         if isinstance(event, ReplyEndEvent):
+            self._steps.pop(event.reply_id, None)
             if event.finished_reason == ReplyFinishedReason.ERROR:
                 return AGUIRunErrorEvent(
                     message=(
@@ -138,14 +154,14 @@ class AGUIProtocolMiddleware(ProtocolMiddlewareBase):
             )
 
         if isinstance(event, ModelCallStartEvent):
-            self._last_model_name = event.model_name
+            self._steps[event.reply_id] = event.model_name
             return AGUIStepStartedEvent(
                 step_name=event.model_name,
             )
 
-        if isinstance(event, ModelCallEndEvent):
+        if isinstance(event, (ModelCallEndEvent, ModelCallFailedEvent)):
             return AGUIStepFinishedEvent(
-                step_name=self._last_model_name,
+                step_name=self._steps.pop(event.reply_id, "model_call"),
             )
 
         if isinstance(event, TextBlockStartEvent):

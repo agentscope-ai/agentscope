@@ -149,6 +149,19 @@ def _classify_type(e: Exception) -> ErrorType:
     return ErrorType.UNKNOWN
 
 
+def _classify_model_error(e: Exception) -> ErrorInfo:
+    """Describe a failed call without assuming the reply also failed."""
+    error_type = _classify_type(e)
+    return ErrorInfo(
+        type=error_type,
+        message=(
+            "The model call failed with an unknown error."
+            if error_type == ErrorType.UNKNOWN
+            else _GENERIC_MESSAGE[error_type]
+        ),
+    )
+
+
 def _classify_setup_error(e: Exception) -> ErrorInfo:
     """Classify a failure that happened before the agent replied.
 
