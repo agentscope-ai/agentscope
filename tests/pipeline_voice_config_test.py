@@ -85,6 +85,7 @@ from agentscope.message import (
     AssistantMsg,
     Base64Source,
     DataBlock,
+    HintBlock,
     Msg,
     TextBlock,
     ToolCallBlock,
@@ -1110,6 +1111,57 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
                 if msg.role == "assistant"
             ],
             ["error"],
+        )
+
+    async def test_background_result_after_oauth_switch(self) -> None:
+        """Defer a late tool result until the next interactive turn."""
+        await self._run(UserMsg("user", "start"))
+        self.assertTrue(self.agents[-1].has_offload)
+        history = list(self.storage.messages)
+        self.create_model.reset_mock()
+        plan = _oauth_model()
+        self.session.config.chat_model_config = plan
+        inbox = MessageBusKeys.inbox(self.session.id)
+        result = HintBlock(source="tool_output", hint="finished")
+        payload = result.model_dump(mode="json")
+        entry = await self.bus.queue_push(inbox, payload)
+        model = MockModel(
+            mock_chat_responses=[
+                ChatResponse(content=[TextBlock(text="ok")], is_last=True),
+            ],
+        )
+        with patch(
+            "agentscope.app._service._chat.get_oauth_model",
+            return_value=model,
+        ) as oauth:
+            await self._run(None, wakeup=True)
+            self.assertEqual(self.storage.messages, history)
+            self.assertEqual(
+                await self.bus.queue_read(inbox),
+                [(entry, payload)],
+            )
+            self.create_model.assert_not_awaited()
+            oauth.assert_not_awaited()
+
+            self.service._agent_cls = Agent
+            self.service._access.oauth = SimpleNamespace(
+                config=SimpleNamespace(mode="manual_callback"),
+            )
+            await self._run(
+                UserMsg("user", "continue"),
+                queued_chat_config=ChatModelSnapshot(primary=plan),
+            )
+        self.assertEqual(model.cnt, 1)
+        self.assertEqual(await self.bus.queue_read(inbox), [])
+        reply = self.storage.messages[-1]
+        self.assertEqual(reply.finished_reason, "completed")
+        self.assertEqual(
+            [
+                block.hint
+                for block in reply.content
+                if block.type == "hint" and block.source == result.source
+            ],
+            [result.hint],
         )
 
     async def test_oauth_queue_edit_uses_original_model(self) -> None:
