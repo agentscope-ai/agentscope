@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from utils import MockModel
 
 from agentscope.agent import Agent
+from agentscope.app._app import _load_realtime_ice_servers
 from agentscope.app._service._realtime import RealtimeService
 from agentscope.app.channel import ChatKind
 from agentscope.app.message_bus import MessageBusKeys
@@ -702,6 +703,31 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
             "owner-1",
             "knowledge-1",
         )
+
+
+class RealtimeIceServersTest(unittest.TestCase):
+    """Check how app startup resolves the ICE server environment setting."""
+
+    def test_ice_servers_from_environment(self) -> None:
+        """Blank values disable ICE servers and valid JSON is preserved."""
+        for raw, expected in (
+            ("", []),
+            (" \t\n", []),
+            (
+                ' [{"urls": "stun:example.org:3478"}] ',
+                [{"urls": "stun:example.org:3478"}],
+            ),
+        ):
+            env = {"AGENTSCOPE_REALTIME_ICE_SERVERS": raw}
+            with self.subTest(raw=raw), patch("os.environ", env):
+                self.assertEqual(_load_realtime_ice_servers(None), expected)
+
+    def test_invalid_ice_servers_still_raise(self) -> None:
+        """Only blank values bypass JSON parsing."""
+        env = {"AGENTSCOPE_REALTIME_ICE_SERVERS": "invalid"}
+        with patch("os.environ", env):
+            with self.assertRaisesRegex(ValueError, "must be valid JSON"):
+                _load_realtime_ice_servers(None)
 
 
 if __name__ == "__main__":

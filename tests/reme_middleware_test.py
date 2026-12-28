@@ -559,6 +559,19 @@ class TestConstructorValidation(IsolatedAsyncioTestCase):
             "",
         )
 
+    def test_blank_llm_settings_use_defaults(self) -> None:
+        """Blank settings fall back independently of explicit overrides."""
+        for backend, model, expected in (
+            ("", " \t", ("openai", "qwen3.7-plus")),
+            (" \t", "custom-model", ("openai", "custom-model")),
+            ("custom-backend", "", ("custom-backend", "qwen3.7-plus")),
+        ):
+            env = {"LLM_BACKEND": backend, "LLM_MODEL_NAME": model}
+            with self.subTest(env=env), mock.patch("os.environ", env):
+                config = _build_reme_app_config(workspace_dir="memory")
+                llm = config["components"]["as_llm"]["default"]
+                self.assertEqual((llm["backend"], llm["model"]), expected)
+
     async def test_default_llm_omits_thinking_request_parameters(self) -> None:
         """The environment-backed OpenAI path leaves thinking unspecified."""
         with mock.patch(

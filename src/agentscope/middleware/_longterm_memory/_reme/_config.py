@@ -14,9 +14,8 @@ background work to an AgentScope process.
 """
 from __future__ import annotations
 
+import os
 from typing import Any
-
-from ...._utils._common import _get_env
 
 
 _MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -267,6 +266,8 @@ def _memory_components(
     embedding_dimensions: int | None,
 ) -> dict[str, Any]:
     """Return components required by the minimal memory jobs."""
+    backend = os.getenv("LLM_BACKEND", "")
+    model = os.getenv("LLM_MODEL_NAME", "")
     components: dict[str, Any] = {
         "tokenizer": {"default": {"backend": "regex"}},
         # The AgentScope model is injected before ReMe starts in the usual
@@ -274,14 +275,14 @@ def _memory_components(
         # no-injection escape hatch without loading ReMe's default config.
         "as_llm": {
             "default": {
-                "backend": _get_env("LLM_BACKEND", "openai"),
-                "model": _get_env("LLM_MODEL_NAME", "qwen3.7-plus"),
+                "backend": backend if backend.strip() else "openai",
+                "model": model if model.strip() else "qwen3.7-plus",
                 "stream": True,
                 "context_size": 200_000,
                 "max_retries": 3,
                 "credential": {
-                    "api_key": _get_env("LLM_API_KEY", ""),
-                    "base_url": _get_env("LLM_BASE_URL", ""),
+                    "api_key": os.getenv("LLM_API_KEY", ""),
+                    "base_url": os.getenv("LLM_BASE_URL", ""),
                 },
                 "parameters": {
                     "max_tokens": 65_536,

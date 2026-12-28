@@ -47,7 +47,6 @@ import os
 import sys
 from typing import Any, Callable
 
-from ...._utils._common import _get_env
 from . import run_worker
 
 
@@ -91,8 +90,8 @@ def main() -> None:
         level=os.environ.get("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    bootstrap_path = _get_env("AGENTSCOPE_WORKER_BOOTSTRAP")
-    if bootstrap_path is None:
+    bootstrap_path = os.environ.get("AGENTSCOPE_WORKER_BOOTSTRAP")
+    if not bootstrap_path:
         sys.stderr.write(
             "AGENTSCOPE_WORKER_BOOTSTRAP is required — set it to "
             "'package.module:callable' that returns a kwargs dict for "
