@@ -284,6 +284,7 @@ class Agent:
             self._compress_context_tool,
             name=_COMPRESSION_TOOL_NAME,
             is_concurrency_safe=False,
+            is_state_injected=True,
             permission=PermissionDecision(
                 behavior=PermissionBehavior.ALLOW,
                 message=f"{_COMPRESSION_TOOL_NAME} is always allowed.",
@@ -504,7 +505,10 @@ class Agent:
 
             await execute_chain()
 
-    async def _compress_context_tool(self) -> ToolChunk:
+    async def _compress_context_tool(
+        self,
+        _agent_state: AgentState | None = None,
+    ) -> ToolChunk:
         """Compress the older context into a continuation summary, while
         preserving the recent context needed for the upcoming work.
 
@@ -519,6 +523,7 @@ class Agent:
             `ToolChunk`:
                 Whether the context was compressed.
         """
+        del _agent_state
         # The agent decides when to compress, so lower the trigger to the
         # ratio where the compression is recommended. A context below that
         # ratio is left untouched.
@@ -528,11 +533,9 @@ class Agent:
                 - self.context_config.context_buffer_ratio,
             },
         )
-
         n_msgs = len(self.state.context)
         try:
             await self.compress_context(context_config=context_config)
-
         except Exception as e:  # pylint: disable=broad-exception-caught
             if _should_stop_compression(e):
                 raise
@@ -540,7 +543,6 @@ class Agent:
                 content=[TextBlock(text=f"Context compression failed: {e}")],
                 state=ToolResultState.ERROR,
             )
-
         if len(self.state.context) == n_msgs:
             text = (
                 "The context is not long enough to compress, so it remains "
@@ -548,7 +550,6 @@ class Agent:
             )
         else:
             text = "Context compressed successfully."
-
         return ToolChunk(
             content=[TextBlock(text=text)],
             state=ToolResultState.SUCCESS,
