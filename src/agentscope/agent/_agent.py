@@ -1902,6 +1902,8 @@ class Agent:
         block_ids: dict = {
             "text": {},
             "thinking": {},
+            "closed_thinking": {},
+            "end_metadata": {},
             "tools": [],
             "data": [],
         }
@@ -2054,6 +2056,7 @@ class Agent:
         usage = completed_response.usage
         yield ModelCallEndEvent(
             reply_id=self.state.reply_id,
+            metadata=block_ids["end_metadata"],
             model_name=(
                 None
                 if completed_response.has_mixed_model_usage
@@ -4837,8 +4840,22 @@ class Agent:
         # Responses can deliver several reasoning items in one final chunk.
         # Keep each source block separate, including metadata-only deltas.
         thinking_ids = block_ids["thinking"]
+        closed_ids = block_ids["closed_thinking"]
         for block in thinking_blocks:
+            # Responses finalizes reasoning after the answer. Attach late
+            # metadata at model end without reopening a finished block.
+            if not block.thinking and block.id in closed_ids:
+                update = block.model_dump(
+                    include={"reasoning_item_id", "reasoning_item_raw"},
+                    exclude_none=True,
+                )
+                if update:
+                    metadata = block_ids["end_metadata"]
+                    items = metadata.setdefault("reasoning_items", {})
+                    items.setdefault(closed_ids[block.id], {}).update(update)
+                    continue
             if block.id not in thinking_ids:
+                closed_ids.pop(block.id, None)
                 thinking_ids[block.id] = _generate_id()
                 yield ThinkingBlockStartEvent(
                     reply_id=self.state.reply_id,
@@ -4860,6 +4877,7 @@ class Agent:
                     reply_id=self.state.reply_id,
                     block_id=thinking_id,
                 )
+            closed_ids.update(thinking_ids)
             thinking_ids.clear()
 
         # Deltas for a source block can arrive in separate frames.

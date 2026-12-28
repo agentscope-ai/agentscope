@@ -20,7 +20,14 @@ from pydantic import BaseModel
 from utils import AnyString, AnyValue, MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ModelConfig
-from agentscope.event import ReplyEndEvent, ReplyStartEvent
+from agentscope.event import (
+    ReplyEndEvent,
+    ReplyStartEvent,
+    TextBlockStartEvent,
+    ThinkingBlockDeltaEvent,
+    ThinkingBlockEndEvent,
+    ThinkingBlockStartEvent,
+)
 from agentscope.exception import ModelGenerationError
 from agentscope.formatter import OpenAIResponseFormatter
 from agentscope.message import (
@@ -2579,6 +2586,14 @@ class TestReasoningReplay(IsolatedAsyncioTestCase):
                 injection_config=InjectionConfig(inject_runtime_state=False),
             )
             replay = await self._replay(agent)
+            ignored = {"id", "created_at", "finished_at"}
+            self.assertEqual(
+                [b.model_dump(exclude=ignored) for b in replay.content],
+                [
+                    b.model_dump(exclude=ignored)
+                    for b in agent.state.context[-1].content
+                ],
+            )
             followup = await model([replay, UserMsg("user", "Next?")])
             async for _ in followup:
                 pass
@@ -2598,6 +2613,66 @@ class TestReasoningReplay(IsolatedAsyncioTestCase):
             )
         finally:
             await model.client.close()
+
+    async def test_late_reasoning_between_text_blocks(self) -> None:
+        """Late metadata must not reopen a thought or reorder the answer."""
+        item = {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "Check"}],
+        }
+        blocks = [
+            TextBlock(text="before"),
+            ThinkingBlock(id="thought", thinking="Check"),
+            TextBlock(text="after"),
+            ThinkingBlock(
+                id="thought",
+                thinking="",
+                reasoning_item_id=item["id"],
+                reasoning_item_raw=item,
+            ),
+        ]
+        model = MockModel()
+        model.set_responses(
+            [[ChatResponse(content=[b], is_last=False) for b in blocks]],
+        )
+        agent = Agent(
+            "assistant",
+            "Confirm orders.",
+            model,
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        events = [e async for e in agent.reply_stream(UserMsg("user", "Go"))]
+        replay = AssistantMsg("assistant", [], id=events[0].reply_id)
+        for event in events:
+            replay.append_event(
+                type(event).model_validate_json(event.model_dump_json()),
+            )
+        formatter = OpenAIResponseFormatter()
+        self.assertEqual(
+            await formatter.format([replay]),
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "before"}],
+                },
+                item,
+                {
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "after"}],
+                },
+            ],
+        )
+        kinds = (
+            TextBlockStartEvent,
+            ThinkingBlockStartEvent,
+            ThinkingBlockDeltaEvent,
+            ThinkingBlockEndEvent,
+        )
+        self.assertEqual(
+            [type(e) for e in events if isinstance(e, kinds)],
+            [*kinds, TextBlockStartEvent],
+        )
 
     async def test_custom_fields_do_not_interfere_with_events(self) -> None:
         """Keep distinct blocks even if provider fields name event fields."""

@@ -344,6 +344,22 @@ class Msg(BaseModel):
                 self.error = event.error
 
             case EventType.MODEL_CALL_END:
+                # Responses metadata may arrive after the thinking block
+                # ended. Preserve its original position and timestamps.
+                items = event.metadata.get("reasoning_items")
+                if isinstance(items, dict):
+                    for block in self.content:
+                        if not isinstance(block, ThinkingBlock):
+                            continue
+                        item = items.get(block.id)
+                        if not isinstance(item, dict):
+                            continue
+                        item_id = item.get("reasoning_item_id")
+                        raw = item.get("reasoning_item_raw")
+                        if isinstance(item_id, str):
+                            block.reasoning_item_id = item_id
+                        if isinstance(raw, dict):
+                            block.reasoning_item_raw = raw
                 if event.finished_reason == "content_filter":
                     # A streamed call remains pending until tool dispatch.
                     self.content = [
