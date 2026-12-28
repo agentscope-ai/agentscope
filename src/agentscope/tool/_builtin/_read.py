@@ -2,6 +2,7 @@
 """The read tool in agentscope."""
 import asyncio
 import base64
+from dataclasses import dataclass, field
 import fnmatch
 import glob
 import os
@@ -51,6 +52,16 @@ _DEFAULT_MODEL_INPUT_TYPES = [
     "image/gif",
     "image/webp",
 ]
+
+
+@dataclass
+class _PendingRead:
+    """A file version and its outcome, held only by concurrent callers."""
+
+    mtime: float
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    result: tuple[list[str], bool] | None = None
+    error: str | None = None
 
 
 class _ReadParams(ParamsBase):
@@ -176,7 +187,7 @@ Usage:
         self._backend = backend or LocalBackend()
         self._pending_reads: dict[
             tuple[asyncio.AbstractEventLoop, int, str],
-            asyncio.Event,
+            _PendingRead,
         ] = {}
 
     async def check_permissions(
@@ -526,12 +537,13 @@ Usage:
         file_path: str,
         state: AgentState | None,
     ) -> tuple[list[str], bool]:
-        """Share a cold cache fill across concurrent ranges of one file."""
+        """Share a read even when its lines cannot enter the file cache."""
         if state is None:
             return await self._read_lines(file_path)
 
         cache = state.tool_context
         key = (asyncio.get_running_loop(), id(cache), file_path)
+        previous = None
         while True:
             mtime = await self._backend.stat_mtime(file_path)
             entry = await cache.get_cache(file_path, mtime=mtime)
@@ -540,23 +552,40 @@ Usage:
             if mtime is None:
                 return await self._read_lines(file_path)
 
+            # Only reuse a preview after validating the reader's version.
+            if previous is not None and previous.mtime == mtime:
+                if previous.result is not None:
+                    return previous.result
+                if previous.error is not None:
+                    raise RuntimeError(previous.error)
+            else:
+                previous = None
+
             pending = self._pending_reads.get(key)
             if pending is None:
                 break
-            # The file may have changed or the previous reader may have
-            # failed. Recheck the backend timestamp before reusing any lines.
-            await pending.wait()
+            await pending.done.wait()
+            previous = pending
 
-        self._pending_reads[key] = asyncio.Event()
+        # After failure or cancellation, one waiter retries for the group.
+        # Keep the same outcome for waiters still checking the timestamp.
+        pending = previous or _PendingRead(mtime)
+        pending.done.clear()
+        self._pending_reads[key] = pending
         try:
             lines, lossy = await self._read_lines(file_path)
             # Edit rebuilds the file from this cache and Write takes it as
             # proof the file was seen. Never cache a lossy decode.
             if not lossy:
                 await cache.cache_file(file_path, lines, mtime=mtime)
-            return lines, lossy
+            pending.result = (lines, lossy)
+            return pending.result
+        except Exception as exc:
+            if previous is not None:
+                pending.error = str(exc)
+            raise
         finally:
-            self._pending_reads.pop(key).set()
+            self._pending_reads.pop(key).done.set()
 
     async def _read_text_file(
         self,

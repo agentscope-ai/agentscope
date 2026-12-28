@@ -116,6 +116,64 @@ class BackendAwareCacheTest(IsolatedAsyncioTestCase):
     async def _read(self, state: AgentState) -> ToolChunk:
         return await self.read_tool(file_path=self.path, _agent_state=state)
 
+    async def test_uncacheable_reads_share_one_preview(self) -> None:
+        """Share previews without retaining oversized or lossy content."""
+        self.state.tool_context.max_cache_bytes = 1.0
+        original = self.backend.read_file
+
+        async def read_file(path: str) -> bytes:
+            await asyncio.sleep(0)
+            return await original(path)
+
+        for data in (b"x" * 1025, b"invalid\xff"):
+            with self.subTest(size=len(data)), patch.object(
+                self.backend,
+                "read_file",
+                side_effect=read_file,
+            ) as read:
+                await self.backend.write_file(self.path, data)
+                results = await asyncio.gather(
+                    *(self._read(self.state) for _ in range(4)),
+                )
+                read.assert_awaited_once_with(self.path)
+                standalone = await self._read(self.state)
+                self.assertEqual(read.await_count, 2)
+                self.assertEqual(
+                    [(r.state, r.content[0].text) for r in results],
+                    [(standalone.state, standalone.content[0].text)] * 4,
+                )
+                self.assertEqual(self.state.tool_context.read_file_cache, [])
+
+    async def test_waiters_share_one_retry_after_failure(self) -> None:
+        """A persistent failure must not serialize one retry per waiter."""
+        error = ("error", "Error reading file: unavailable")
+        success = ("running", "     1\talpha")
+        original = self.backend.read_file
+
+        async def read_file(path: str) -> bytes:
+            first = read.await_count == 1
+            if first:
+                await asyncio.sleep(0)
+            if first or persistent:
+                raise OSError("unavailable")
+            return await original(path)
+
+        for persistent in (True, False):
+            with self.subTest(persistent=persistent), patch.object(
+                self.backend,
+                "read_file",
+                side_effect=read_file,
+            ) as read:
+                state = AgentState()
+                results = await asyncio.gather(
+                    *(self._read(state) for _ in range(4)),
+                )
+                self.assertEqual(read.await_count, 2)
+                self.assertEqual(
+                    [(r.state, r.content[0].text) for r in results],
+                    [error] + [error if persistent else success] * 3,
+                )
+
     async def test_cancelled_reader_releases_waiters(self) -> None:
         """A waiting caller retries if the first read is cancelled."""
         started = asyncio.Event()
