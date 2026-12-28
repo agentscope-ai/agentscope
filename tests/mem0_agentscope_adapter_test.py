@@ -552,6 +552,4 @@ class TestAsyncBridge(unittest.TestCase):
         asyncio.run_coroutine_threadsafe(_close_self(), loop)
         thread.join(timeout=5.0)
         self.assertFalse(thread.is_alive())
-        if not loop.is_closed():
-            loop.close()
         self.assertTrue(loop.is_closed())
