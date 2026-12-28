@@ -145,6 +145,7 @@ interface ChatContentProps {
 	 * looking, rather than scrolled off the top.
 	 */
 	footerSlot?: React.ReactNode;
+	textOnly?: boolean;
 	/** @see TextInputProps.allowedInputTypes */
 	allowedInputTypes: string[];
 	/** @see TextInputProps.fileProcessor */
@@ -214,6 +215,7 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 	asrDisabled,
 	asrResetKey,
 	footerSlot,
+	textOnly,
 	allowedInputTypes,
 	fileProcessor,
 	agentId,
@@ -594,7 +596,8 @@ const ChatContentComponent: React.FC<ChatContentProps> = ({
 						onSend={handleSend}
 						disabled={disabled}
 						autoComplete={autoComplete}
-						allowedInputTypes={acceptsInput ? [] : allowedInputTypes}
+						textOnly={textOnly}
+						allowedInputTypes={acceptsInput || textOnly ? [] : allowedInputTypes}
 						fileProcessor={fileProcessor}
 						phase={phase}
 						acceptsInput={acceptsInput}

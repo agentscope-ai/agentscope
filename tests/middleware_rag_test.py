@@ -32,6 +32,7 @@ from agentscope.model import StructuredResponse
 from agentscope.rag import (
     ApproxTokenChunker,
     Chunk,
+    ExcelParser,
     KnowledgeBase,
     PPTParser,
     QdrantStore,
@@ -562,6 +563,72 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
         ]:
             with self.subTest(exit_mode=exit_mode, persist_hint=persist_hint):
                 await check_exit(exit_mode, persist_hint)
+
+    async def test_concurrent_agents_keep_their_own_inputs(self) -> None:
+        """One middleware instance shared by two agents must not mix
+        their replies.  ``ReplyBudgetControlMiddleware`` documents that
+        an instance may be shared; the static-mode scratchpad has to keep
+        the same promise, or a concurrent reply searches with the other
+        agent's message and loses its own search when that reply ends."""
+        middleware = self._middleware(mode="static", top_k=1)
+        alice = _make_agent()
+        bob = _make_agent()
+
+        async def reply_next(**_kwargs: Any) -> AsyncGenerator:
+            yield "reply-evt"
+
+        async def reasoning_next(**_kwargs: Any) -> AsyncGenerator:
+            yield "reasoning-evt"
+
+        alice_reply = middleware.on_reply(
+            agent=alice,
+            input_kwargs={
+                "inputs": UserMsg(name="alice", content="Where is Paris?"),
+            },
+            next_handler=reply_next,
+        )
+        bob_reply = middleware.on_reply(
+            agent=bob,
+            input_kwargs={
+                "inputs": UserMsg(name="bob", content="Are cats mammals?"),
+            },
+            next_handler=reply_next,
+        )
+
+        # Both replies stay in flight while each starts its reasoning.
+        await anext(alice_reply)
+        await anext(bob_reply)
+
+        self.embedding_model.calls.clear()
+        await _drain(
+            middleware.on_reasoning(
+                agent=alice,
+                input_kwargs={"tool_choice": None},
+                next_handler=reasoning_next,
+            ),
+        )
+        self.assertEqual(
+            [block.text for block in self.embedding_model.calls[-1]],
+            ["alice: Where is Paris?"],
+        )
+
+        # Alice's reply ends first; Bob's search must still happen.
+        with self.assertRaises(StopAsyncIteration):
+            await anext(alice_reply)
+
+        self.embedding_model.calls.clear()
+        await _drain(
+            middleware.on_reasoning(
+                agent=bob,
+                input_kwargs={"tool_choice": None},
+                next_handler=reasoning_next,
+            ),
+        )
+        self.assertEqual(
+            [block.text for block in self.embedding_model.calls[-1]],
+            ["bob: Are cats mammals?"],
+        )
+        await bob_reply.aclose()
 
     async def test_static_skips_event_inputs(self) -> None:
         """Non-message inputs (resumption events / ``None``) skip the
@@ -1156,6 +1223,66 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
 
 class CitationFormattingTest(IsolatedAsyncioTestCase):
     """Tests for source locations shown in RAG citations."""
+
+    async def test_excel_hits_include_worksheet_names(self) -> None:
+        """Distinguish worksheets even when names are omitted from text."""
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        workbook.active.title = "North"
+        workbook.active.append(["Sales", 120])
+        workbook.create_sheet("South").append(["Sales", 90])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+        parser = ExcelParser(separate_sheet=True, include_sheet_names=False)
+        sections = await parser.parse(buffer.getvalue(), "sales.xlsx")
+        chunks = await ApproxTokenChunker().chunk(sections)
+        hits = [
+            VectorSearchResult(score=1.0, document_id="sales", chunk=chunk)
+            for chunk in chunks
+        ]
+
+        self.assertEqual(
+            [chunk.metadata for chunk in chunks],
+            [{"sheet": "North"}, {"sheet": "South"}],
+        )
+        self.assertEqual(
+            _format_results(hits)[0].text,
+            f"[1] (source: sales.xlsx, sheet: North)\n{chunks[0].content.text}"
+            f"\n\n[2] (source: sales.xlsx, sheet: South)\n"
+            f"{chunks[1].content.text}",
+        )
+
+    def test_sheet_location_requires_nonblank_name_and_no_page_or_slide(
+        self,
+    ) -> None:
+        """Preserve filename-only citations and existing location priority."""
+        cases = (
+            ({}, ""),
+            ({"sheet": " \t"}, ""),
+            ({"sheet": 42}, ""),
+            ({"page": 2, "slide": 1, "sheet": "North"}, ", page: 2"),
+            ({"page": 0, "slide": 1, "sheet": "North"}, ", slide: 1"),
+            ({"page": 0, "slide": -1, "sheet": "North"}, ", sheet: North"),
+        )
+        for metadata, location in cases:
+            with self.subTest(metadata=metadata):
+                hit = VectorSearchResult(
+                    score=1.0,
+                    document_id="sales",
+                    chunk=Chunk(
+                        content=TextBlock(text="Sales"),
+                        source="sales.xlsx",
+                        chunk_index=0,
+                        total_chunks=1,
+                        metadata=metadata,
+                    ),
+                )
+                self.assertEqual(
+                    _format_results([hit])[0].text,
+                    f"[1] (source: sales.xlsx{location})\nSales",
+                )
 
     def test_pdf_hits_include_page_numbers(self) -> None:
         """Distinguish results from different pages of the same PDF."""

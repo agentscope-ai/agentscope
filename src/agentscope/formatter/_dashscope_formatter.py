@@ -234,7 +234,9 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
             `dict[str, Any]`:
                 A DashScope audio content item.
         """
-        fmt = source.media_type.split("/")[-1]
+        # Parameters are dropped first, so ``audio/l16;rate=24000`` yields
+        # ``l16`` and parameterized ``audio/mpeg`` still maps to ``mp3``.
+        fmt = source.media_type.partition(";")[0].strip().split("/")[-1]
         if fmt == "mpeg":
             fmt = "mp3"
 

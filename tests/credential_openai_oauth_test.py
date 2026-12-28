@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
@@ -151,6 +152,7 @@ class OAuthStorageTest(TestCase):
             _storage._key(Path(directory), "host")
 
 
+# pylint: disable-next=too-many-public-methods
 class OAuthCredentialTest(IsolatedAsyncioTestCase):
     """Keep all credentials outside real user configuration."""
 
@@ -372,6 +374,40 @@ class OAuthCredentialTest(IsolatedAsyncioTestCase):
             "next",
         )
 
+    async def test_status_during_refresh(self) -> None:
+        """A catalog refresh must not report a temporary sign-out."""
+        self.seed(expires_in=5)
+        started = Event()
+        release = Event()
+
+        def rotate(*_: object, **__: object) -> httpx.Response:
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return _token(refresh_token="rotated")
+
+        with (
+            patch.object(httpx, "post", side_effect=rotate) as exchange,
+            patch.object(
+                httpx.AsyncClient,
+                "get",
+                return_value=httpx.Response(200, json={"models": []}),
+            ),
+        ):
+            catalog = asyncio.create_task(self.credential.fetch_models())
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                status = asyncio.create_task(self.credential.status())
+                done, _ = await asyncio.wait([status], timeout=0.1)
+            finally:
+                release.set()
+            self.assertEqual(await catalog, [])
+            info = await status
+            self.assertFalse(done)
+            self.assertEqual(info, await self.credential.status())
+            self.assertTrue(info["plan_enabled"])
+            exchange.assert_called_once()
+
     def test_refresh_retries_only_replace(self) -> None:
         """Retry publication of both snapshots without rotating twice."""
         self.seed(expires_in=5)
@@ -557,6 +593,7 @@ class OAuthCredentialTest(IsolatedAsyncioTestCase):
         ) as post:
             with self.assertRaises(httpx.ReadTimeout):
                 await self.credential._access_token()
+            self.assertFalse((await self.credential.status())["signed_in"])
             with self.assertRaises(PermissionError):
                 await self.credential._access_token()
             post.assert_called_once()
