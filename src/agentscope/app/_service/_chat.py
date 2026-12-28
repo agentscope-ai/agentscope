@@ -1512,16 +1512,11 @@ class ChatService:
                         max_count=1,
                     ):
                         return
-
-                session_oauth = (
-                    session_record is not None
-                    and session_record.config.chat_model_config is not None
-                    and session_record.config.chat_model_config.type == OAUTH
-                )
-                if wakeup and session_oauth:
-                    # A tool started before the switch may finish later.
-                    # Leave its result for the next interactive turn.
-                    return
+                    if session_record is not None:
+                        wake_model = session_record.config.chat_model_config
+                        if wake_model is not None and wake_model.type == OAUTH:
+                            # Defer late results to the next interactive turn.
+                            return
 
                 # ``resolve_agent`` covers own agents (including team workers,
                 # which the owner runs directly) and cross-owner shared agents
@@ -1751,6 +1746,10 @@ class ChatService:
                 # 2. Bind models and speech, including parked resumes.
                 # -------------------------------------------------------------
                 config = session_record.config
+                session_oauth = (
+                    config.chat_model_config is not None
+                    and config.chat_model_config.type == OAUTH
+                )
                 default_tts = config.tts_model_config
                 initial_tts = pipeline_tts_config or default_tts
                 initial_is_snapshot = pipeline_tts_config is not None
