@@ -50,17 +50,21 @@ def _elapsed(created_at: str, finished_at: str | None) -> str:
         return ""
     seconds = max(0.0, ended - started)
     if seconds < 10:
-        return f"{seconds:.1f}s"
-    if seconds < 60:
-        return f"{seconds:.0f}s"
-    minutes, remainder = divmod(int(seconds), 60)
+        tenths = round(seconds, 1)
+        if tenths < 10:
+            return f"{tenths:.1f}s"
+        seconds = tenths
+    total = round(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes, remainder = divmod(total, 60)
     return f"{minutes}m {remainder:02d}s"
 
 
 def _human_size(n_bytes: int) -> str:
     size = float(n_bytes)
     for unit in ("B", "KB", "MB"):
-        if size < 1024:
+        if round(size) < 1024:
             return f"{size:.0f}{unit}"
         size /= 1024
     return f"{size:.1f}GB"

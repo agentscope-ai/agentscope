@@ -56,7 +56,7 @@ def _human_size(n_bytes: int) -> str:
     """Format a byte count as a human-readable size."""
     size = float(n_bytes)
     for unit in ("B", "KB", "MB"):
-        if size < 1024:
+        if round(size) < 1024:
             return f"{size:.0f}{unit}"
         size /= 1024
     return f"{size:.1f}GB"

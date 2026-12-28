@@ -62,6 +62,8 @@ from agentscope.tui._chat import ComposerUI, HitlUI, _ComposerTextArea
 from agentscope.tui._launcher import _AgentScopeTUI, _RealtimeTUI
 from agentscope.tui._messages import (
     _diff_stats,
+    _elapsed,
+    _human_size,
     MessageUI,
     TextBlockUI,
     ThinkingUI,
@@ -433,6 +435,23 @@ class MessagesUITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_diff_stats(diff), (2, 2))
         self.assertEqual(_diff_stats("-old\n+new\n"), (1, 1))
         self.assertEqual(_diff_stats(""), (0, 0))
+
+    def test_elapsed_rounds_before_picking_the_unit(self) -> None:
+        """A value that rounds to a boundary shows the larger unit."""
+        start = "2026-01-01T00:00:00"
+        self.assertEqual(_elapsed(start, "2026-01-01T00:00:09.97"), "10s")
+        self.assertEqual(_elapsed(start, "2026-01-01T00:00:59.6"), "1m 00s")
+        self.assertEqual(_elapsed(start, "2026-01-01T00:00:09.94"), "9.9s")
+        self.assertEqual(_elapsed(start, "2026-01-01T00:01:00"), "1m 00s")
+
+    def test_human_size_rounds_before_picking_the_unit(self) -> None:
+        """A size that rounds to 1024 is shown in the next unit."""
+        self.assertEqual(_human_size(1024 - 1), "1023B")
+        self.assertEqual(_human_size(1024), "1KB")
+        self.assertEqual(_human_size(1024 * 1024 - 1), "1MB")
+        self.assertEqual(_human_size(1024 * 1024), "1MB")
+        self.assertEqual(_human_size(1024**3 - 1), "1.0GB")
+        self.assertEqual(_human_size(1024**3), "1.0GB")
 
     def test_diff_stats_counts_changes_across_git_files(self) -> None:
         diff = (
