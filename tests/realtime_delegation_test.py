@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, call, patch
 
@@ -31,8 +32,11 @@ from agentscope.state import AgentState
 from agentscope.tool import (
     AskUser,
     FunctionTool,
+    Read,
+    ResetTools,
     TaskCreate,
     TaskUpdate,
+    ToolGroup,
     Toolkit,
 )
 
@@ -280,6 +284,74 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(live.state.tool_context.activated_groups, ["booking"])
 
+    async def test_live_read_preserves_delegated_reset_tools(self) -> None:
+        """A Live cache write must not hide a successful group reset."""
+        live, backend, _ = await self._start(True, ["one"])
+        await Read()(
+            file_path=str(Path(__file__).resolve()),
+            _agent_state=live.state,
+        )
+        expected = live.state.tool_context.model_copy(deep=True)
+        self.assertTrue(expected.read_file_cache)
+        expected.activated_groups = ["booking"]
+        reset = ResetTools([ToolGroup("booking", "Reservations")], "Ready")
+        result = await reset(booking=True, _agent_state=backend.state)
+        self.assertEqual(result.state, "success")
+
+        await live.send(self._input(backend, True, ["one"]))
+        await asyncio.gather(*list(live._tasks))
+        self.assertNotIn("task", live._delegations)
+        self.assertEqual(live.state.tool_context, expected)
+        backend.state.tool_context.activated_groups.clear()
+        self.assertEqual(live.state.tool_context, expected)
+
+    async def test_delegated_cache_sync_with_group_conflict(self) -> None:
+        """Keep Live groups while accepting successive backend cache edits."""
+        live, backend, _ = await self._start(True, ["one"])
+        delegation = live._delegations["task"]
+        live.state.tool_context.activated_groups.append("travel")
+        tools = backend.state.tool_context
+        tools.activated_groups.append("booking")
+        await tools.cache_file("report", ["first"], mtime=1.0)
+        live._sync_delegation_state(delegation)
+        expected = tools.model_copy(deep=True)
+        expected.activated_groups = ["travel"]
+        self.assertEqual(live.state.tool_context, expected)
+
+        tools.read_file_cache[0].lines[0] = "later"
+        self.assertEqual(live.state.tool_context, expected)
+        live._sync_delegation_state(delegation)
+        expected.read_file_cache[0].lines[0] = "later"
+        self.assertEqual(live.state.tool_context, expected)
+        self.assertEqual(delegation.last_tools.activated_groups, [])
+
+    async def test_delegated_cache_respects_live_limits(self) -> None:
+        """Use the merged limits and preserve LRU order across checkpoints."""
+        live, backend, _ = await self._start(True, ["one"])
+        delegation = live._delegations["task"]
+        live.state.tool_context.max_cache_files = 2
+        tools = backend.state.tool_context
+        tools.max_cache_bytes = 12000
+        for name in ("first", "second", "third", "fourth"):
+            await tools.cache_file(name, [name], mtime=1.0)
+            live._sync_delegation_state(delegation)
+            expected = tools.model_copy(deep=True)
+            expected.max_cache_files = 2
+            expected.read_file_cache = expected.read_file_cache[-2:]
+            self.assertEqual(live.state.tool_context, expected)
+
+    async def test_live_cache_respects_delegated_byte_limit(self) -> None:
+        """An oversized file must not displace a smaller cached file."""
+        live, backend, _ = await self._start(True, ["one"])
+        tools = live.state.tool_context
+        await tools.cache_file("small", ["keep"], mtime=1.0)
+        expected = tools.model_copy(deep=True)
+        expected.max_cache_bytes = 1.0
+        await tools.cache_file("large", ["x" * 2048], mtime=1.0)
+        backend.state.tool_context.max_cache_bytes = 1.0
+        live._sync_delegation_state(live._delegations["task"])
+        self.assertEqual(live.state.tool_context, expected)
+
     async def test_delegated_task_ids_match_history_and_updates(self) -> None:
         """Delegated creates account for tasks added after activation."""
         bus = InMemoryMessageBus()
@@ -327,7 +399,8 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             [
                 result.output[0].text
                 for msg in live.state.context
-                for result in msg.get_content_blocks("tool_result")
+                for result in msg.content
+                if isinstance(result, ToolResultBlock)
             ],
             ["Task (id=2) created successfully: Review"],
         )

@@ -172,20 +172,6 @@ class ToolContext(BaseModel):
         if new_entry_bytes > self.max_cache_bytes:
             return
 
-        # Evict the oldest entries if exceeding max_cache_files
-        while len(self.read_file_cache) >= self.max_cache_files:
-            self.read_file_cache.pop(0)
-
-        # Evict the oldest entries if exceeding max_cache_bytes
-        current_size = sum(entry.bytes for entry in self.read_file_cache)
-        while (
-            self.read_file_cache
-            and current_size + new_entry_bytes > self.max_cache_bytes
-        ):
-            removed = self.read_file_cache.pop(0)
-            current_size -= removed.bytes
-
-        # Add new entry to the end (most recent)
         self.read_file_cache.append(
             ReadCacheEntry(
                 lines=lines,
@@ -194,6 +180,21 @@ class ToolContext(BaseModel):
                 file_path=file_path,
             ),
         )
+        self.trim_cache()
+
+    def trim_cache(self) -> None:
+        """Evict least recently used files until both cache limits hold."""
+        cache = self.read_file_cache
+        size = sum(entry.bytes for entry in cache)
+        if size > self.max_cache_bytes:
+            # A lower limit can make a previously cached file too large
+            # to fit even on its own. Drop it before evicting older files.
+            cache[:] = [e for e in cache if e.bytes <= self.max_cache_bytes]
+            size = sum(entry.bytes for entry in cache)
+        while cache and (
+            len(cache) > self.max_cache_files or size > self.max_cache_bytes
+        ):
+            size -= cache.pop(0).bytes
 
     async def clean_file_cache(
         self,

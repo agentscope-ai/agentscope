@@ -2119,6 +2119,29 @@ class RealtimeAgent:
         )
         return state
 
+    def _sync_delegation_tools(
+        self,
+        backend: ToolContext,
+        checkpoint: ToolContext,
+    ) -> None:
+        """Sync independent fields and keep Live changes on conflicts."""
+        live = self.state.tool_context
+        synced = []
+        for name in ToolContext.model_fields:
+            current = getattr(live, name)
+            incoming = getattr(backend, name)
+            if current != incoming:
+                if current != getattr(checkpoint, name):
+                    continue
+                setattr(live, name, deepcopy(incoming))
+            synced.append(name)
+
+        # The cache and its limits can come from different sides. Remember
+        # only accepted values, including any eviction caused by the merge.
+        live.trim_cache()
+        for name in synced:
+            setattr(checkpoint, name, deepcopy(getattr(live, name)))
+
     def _sync_delegation_state(
         self,
         delegation: _ClientDelegation,
@@ -2130,15 +2153,11 @@ class RealtimeAgent:
         self.state.reply_context = backend_state.reply_context.model_copy(
             deep=True,
         )
-        # A Live tool can run while the backend awaits a result. Only
-        # replace a context still matching the last backend snapshot.
-        if self.state.tool_context == delegation.last_tools:
-            self.state.tool_context = backend_state.tool_context.model_copy(
-                deep=True,
+        if delegation.last_tools is not None:
+            self._sync_delegation_tools(
+                backend_state.tool_context,
+                delegation.last_tools,
             )
-        delegation.last_tools = backend_state.tool_context.model_copy(
-            deep=True,
-        )
         self.state.middle_context = deepcopy(backend_state.middle_context)
         self.state.summary = deepcopy(backend_state.summary)
         self.state.authorization_evidence = retain_authorization_evidence(
