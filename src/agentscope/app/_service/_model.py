@@ -211,6 +211,7 @@ async def validate_realtime_model_config(
             detail=f"Invalid realtime model parameters for {config.model!r}.",
         ) from exc
 
+
 def check_oauth_history(context: list[Msg]) -> None:
     """Apply the model's media restrictions to the active context."""
     try:
