@@ -48,14 +48,27 @@ class PermissionDecision:
 
 @dataclass(kw_only=True)
 class _WorkspaceEditGrant(PermissionDecision):
-    """Remember which configured roots covered the resolved target."""
+    """Remember which configured roots covered the resolved target(s)."""
 
-    roots: tuple[str | None, ...]
-    """Original directory keys, with None for the backend cwd."""
+    roots: tuple[str | None, ...] = ()
+    """Original directory keys covering one target (None = backend cwd)."""
+
+    target_roots: tuple[tuple[str | None, ...], ...] = ()
+    """Per-target covering root keys when multiple targets must all stay
+    authorized."""
+
+    passthrough_message: str = ""
+    """Fallback PASSTHROUGH message when this grant is no longer current."""
 
     def is_current(self, context: PermissionContext) -> bool:
-        """Require at least one matching root to remain authorized."""
-        return context.allow_workspace_edits and any(
-            key is None or key in context.working_directories
-            for key in self.roots
+        """Require every target to retain at least one authorized root."""
+        if not context.allow_workspace_edits:
+            return False
+        groups = self.target_roots or ((self.roots,) if self.roots else ())
+        return bool(groups) and all(
+            any(
+                key is None or key in context.working_directories
+                for key in group
+            )
+            for group in groups
         )
