@@ -179,6 +179,20 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_non_utf8_base_directory_is_replaced(self) -> None:
+        """A missing directory below a non-UTF-8 one stays serialisable."""
+        backend = LocalBackend()
+        backend.getcwd = AsyncMock(return_value="/data/caf\udce9")
+        backend.is_dir = AsyncMock(return_value=False)
+        chunk = await Glob(backend=backend)(pattern="*.txt", path="missing")
+        chunk.model_dump_json()
+        self.assertEqual(chunk.state, "error")
+        self.assertEqual(
+            chunk.content[0].text,
+            "Directory not found: "
+            + backend.join_path("/data/caf\ufffd", "missing"),
+        )
+
     async def test_simple_pattern(self) -> None:
         """Test simple glob pattern."""
         chunk = await self.glob_tool(

@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 # Default cap on glob results when head_limit is unspecified
 DEFAULT_HEAD_LIMIT = 250
 
+_SURROGATES = re.compile("[\\ud800-\\udfff]")
+
 
 def _default_glob_helper_path() -> str:
     """Resolve the on-disk path of the bundled ``_glob_helper.py`` script.
@@ -289,7 +291,12 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
         if not await self._backend.is_dir(base_dir):
             return ToolChunk(
                 content=[
-                    TextBlock(text=f"Directory not found: {base_dir}"),
+                    TextBlock(
+                        text=_SURROGATES.sub(
+                            "\ufffd",
+                            f"Directory not found: {base_dir}",
+                        ),
+                    ),
                 ],
                 state=ToolResultState.ERROR,
                 is_last=True,
@@ -380,7 +387,7 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
             if effective_limit
             else matches[offset:]
         )
-        output = re.sub("[\\ud800-\\udfff]", "\ufffd", "\n".join(limited))
+        output = _SURROGATES.sub("\ufffd", "\n".join(limited))
         if effective_limit and len(matches) - offset > effective_limit:
             output += (
                 f"\n\n[Showing results with pagination = "
