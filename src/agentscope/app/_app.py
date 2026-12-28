@@ -101,8 +101,8 @@ def _load_realtime_ice_servers(
     """Load and validate browser-compatible ICE server dictionaries."""
     servers: Any = configured
     if servers is None:
-        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS")
-        if not raw:
+        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS", "")
+        if not raw.strip():
             return []
         try:
             servers = json.loads(raw)
