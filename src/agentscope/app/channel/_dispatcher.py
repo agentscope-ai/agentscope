@@ -76,9 +76,7 @@ class ChannelLifecycleDispatcher:
         self._gateway = gateway
         self._instances: dict[str, ChannelInstance] = {}
         self._node_id = f"{socket.gethostname()}:{_generate_id()[:8]}"
-        # Serialises reconcile. The periodic loop and the lifecycle listener
-        # both call it, and a slow read must not apply its stale snapshot
-        # after a newer reconcile has already changed the instance set.
+        # Keep snapshot reads and instance updates in the same order.
         self._reconcile_lock = asyncio.Lock()
         self._tasks: list[asyncio.Task] = []
 
