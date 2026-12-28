@@ -32,8 +32,10 @@ AgentScope models:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import threading
+import weakref
 from collections.abc import AsyncGenerator
 from typing import Any, TYPE_CHECKING
 
@@ -74,12 +76,79 @@ class _AsyncBridge:
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
+        started = threading.Event()
+        self._loop.call_soon(started.set)
         self._thread = threading.Thread(
             target=self._loop.run_forever,
             name="mem0-agentscope-bridge",
             daemon=True,
         )
         self._thread.start()
+        started.wait()
+        self._finalizer = weakref.finalize(
+            self,
+            self._shutdown,
+            self._loop,
+            self._thread,
+        )
+
+    @staticmethod
+    async def _drain_and_stop(loop: asyncio.AbstractEventLoop) -> None:
+        """Cancel pending tasks, shut down async gens, and stop the loop."""
+        current = asyncio.current_task(loop)
+        pending = [
+            task
+            for task in asyncio.all_tasks(loop)
+            if task is not current and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await loop.shutdown_asyncgens()
+        loop.call_soon(loop.stop)
+
+    @classmethod
+    def _shutdown(
+        cls,
+        loop: asyncio.AbstractEventLoop,
+        thread: threading.Thread,
+    ) -> None:
+        """Stop the bridge event loop, join its thread, and close it."""
+        if loop.is_closed():
+            return
+
+        if threading.current_thread() is thread:
+            if loop.is_running():
+                loop.create_task(cls._drain_and_stop(loop))
+            return
+
+        if loop.is_running():
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    cls._drain_and_stop(loop),
+                    loop,
+                )
+                future.result(timeout=5.0)
+            except (
+                RuntimeError,
+                TimeoutError,
+                concurrent.futures.CancelledError,
+            ):
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except RuntimeError:
+                    pass
+
+        if thread.is_alive():
+            thread.join(timeout=5.0)
+
+        if not loop.is_running() and not loop.is_closed():
+            loop.close()
+
+    def close(self) -> None:
+        """Stop the background loop, join its thread, and close it."""
+        self._finalizer()
 
     def run(self, coro: Any) -> Any:
         """Submit ``coro`` to the bridge loop and block for its result."""
