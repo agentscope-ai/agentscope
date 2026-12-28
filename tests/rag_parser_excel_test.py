@@ -353,13 +353,16 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
         )
 
     async def test_markdown_table_escapes_special_cells(self) -> None:
-        """Pipes and line breaks do not corrupt Markdown table rows."""
+        """Escape table text while preserving inline code."""
         xlsx_bytes = _make_xlsx_simple(
             {
                 "S1": [
                     ["A|B", r"Path \| label"],
                     ["1|2", "Line 1\nLine 2"],
                     ["Line 1<br>Line 2", "A &lt; B"],
+                    ["A<br>B & `A<br>B`", "`x < y && z` & `R&D`"],
+                    ["``a ` b & c`` < d", "`unpaired <br> &lt;"],
+                    ["`A\nB`\nC", r"`a\b | c`"],
                 ],
             },
         )
@@ -373,6 +376,10 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
                     "| --- | --- |",
                     r"| 1\|2 | Line 1<br>Line 2 |",
                     "| Line 1&lt;br&gt;Line 2 | A &amp;lt; B |",
+                    "| A&lt;br&gt;B &amp; `A<br>B` | "
+                    "`x < y && z` &amp; `R&D` |",
+                    "| ``a ` b & c`` &lt; d | `unpaired &lt;br&gt; &amp;lt; |",
+                    r"| `A B`<br>C | `a\b \| c` |",
                 ],
             )
             + "\n"
@@ -394,29 +401,7 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_markdown_preserves_inline_code_in_cells(self) -> None:
-        """Only text outside matched code spans needs HTML escaping."""
-        workbook = _make_xlsx_simple(
-            {
-                "S1": [
-                    ["Example", "Notes"],
-                    ["A<br>B & `A<br>B`", "`x < y && z` & `R&D`"],
-                    ["``a ` b & c`` < d", "`unpaired <br> &lt;"],
-                    ["`A\nB`\nC", r"`a\b | c`"],
-                ],
-            },
-        )
-        parser = ExcelParser(include_sheet_names=False)
-        sections = await parser.parse(workbook, "code.xlsx")
         markdown = sections[0].content.text
-        self.assertEqual(
-            markdown,
-            "| Example | Notes |\n"
-            "| --- | --- |\n"
-            "| A&lt;br&gt;B &amp; `A<br>B` | `x < y && z` &amp; `R&D` |\n"
-            "| ``a ` b & c`` &lt; d | `unpaired &lt;br&gt; &amp;lt; |\n"
-            "| `A B`<br>C | `a\\b \\| c` |\n",
-        )
         tokens = MarkdownIt().enable("table").parse(markdown)
         self.assertEqual(
             [
