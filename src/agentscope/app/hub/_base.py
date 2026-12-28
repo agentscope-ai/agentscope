@@ -2,9 +2,17 @@
 """The shared hub identity and lifecycle."""
 import re
 from typing import Any, Self
+from urllib.parse import quote
 
 # A hub id is a path segment in the hub routes.
 HUB_ID_PATTERN = re.compile(r"[a-zA-Z0-9_-]+")
+
+
+def _encode_path_segment(segment: str, card_id: str) -> str:
+    """Percent-encode a path segment and reject empty or dot segments."""
+    if segment in ("", ".", ".."):
+        raise KeyError(card_id)
+    return quote(segment, safe="")
 
 
 class HubBase:

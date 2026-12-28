@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._base import MCPHubBase
 from ._card import MCPCard, MCPHubPage
+from .._base import _encode_path_segment
 from .._error import HubError
 
 if TYPE_CHECKING:
@@ -480,8 +481,9 @@ class GitHubMCPHub(MCPHubBase):
             `HubError`:
                 When the registry returns any other failure.
         """
+        encoded_id = _encode_path_segment(card_id, card_id)
         try:
-            response = await self._request(f"/v0/servers/{card_id}")
+            response = await self._request(f"/v0/servers/{encoded_id}")
         except HubError as e:
             if e.status_code == 404:
                 raise KeyError(card_id) from e
