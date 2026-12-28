@@ -2,6 +2,7 @@
 """Thread-offloaded OAuth operations serialized by local registration."""
 import asyncio
 import secrets
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 import time
@@ -181,11 +182,13 @@ async def login(profile: str) -> None:
 def status(profile: str) -> dict[str, Any]:
     """Only disclose local state, never the bearer credentials."""
     store = storage(profile)
-    record = store.read() if store else {}
-    tokens = record.get("tokens", {})
-    valid = not record.get("refreshing") and (
-        tokens.get("expires", 0) > time.time() or bool(tokens.get("refresh"))
-    )
+    # Wait for rotation. A marker left under the lock is an uncertain grant.
+    with store.locked() if store else nullcontext({}) as record:
+        tokens = record.get("tokens", {})
+        valid = not record.get("refreshing") and (
+            tokens.get("expires", 0) > time.time()
+            or bool(tokens.get("refresh"))
+        )
     return {
         "profile": profile,
         "signed_in": valid,

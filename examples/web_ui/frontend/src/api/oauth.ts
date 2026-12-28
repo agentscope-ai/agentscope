@@ -1,6 +1,6 @@
-import { useQuery } from '@tanstack/react-query';
+import { type QueryClient, useQuery } from '@tanstack/react-query';
 
-import { client, getUserId, getBaseUrl, gatewayMode } from './client';
+import { ApiError, client, getUserId, getBaseUrl, gatewayMode } from './client';
 
 export const oauthType = 'openai_oauth_credential';
 const root = '/credential/openai-oauth';
@@ -62,6 +62,16 @@ export function useOAuthMode() {
 	return mode === 'manual_callback' && !gatewayMode ? 'disabled' : mode;
 }
 
+export function invalidateOAuthStatusOnError(
+	cache: QueryClient,
+	id: string | undefined,
+	error: unknown,
+) {
+	if (id && error instanceof ApiError && error.code === 'login_required') {
+		void cache.invalidateQueries({ queryKey: ['oauth-status', ...scope(), id] });
+	}
+}
+
 export function useOAuthStatus(id?: string) {
 	return useQuery({
 		queryKey: ['oauth-status', ...scope(), id],
@@ -73,6 +83,7 @@ export function useOAuthStatus(id?: string) {
 		enabled: !!id,
 		retry: false,
 		refetchOnMount: 'always',
+		refetchOnWindowFocus: 'always',
 		refetchInterval: (query) =>
 			['waiting', 'committing'].includes(query.state.data?.attempt?.phase ?? '')
 				? 1000
@@ -83,12 +94,15 @@ export function useOAuthStatus(id?: string) {
 export function useOAuthModels(id: string, enabled: boolean) {
 	return useQuery({
 		queryKey: ['oauth-models', ...scope(), id],
-		queryFn: ({ signal }) =>
-			client.get<{ models: { name: string; label: string; model_class: string }[] }>(
-				root + '/' + id + '/models',
-				undefined,
-				{ signal, silent: true },
-			),
+		queryFn: ({ signal, client: cache }) =>
+			client
+				.get<{
+					models: { name: string; label: string; model_class: string }[];
+				}>(root + '/' + id + '/models', undefined, { signal, silent: true })
+				.catch((error: unknown) => {
+					invalidateOAuthStatusOnError(cache, id, error);
+					throw error;
+				}),
 		enabled,
 		retry: false,
 		staleTime: 30000,

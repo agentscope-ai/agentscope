@@ -229,7 +229,8 @@ export function ChatViewport({
 
 	const [selectedModel, setSelectedModel] = useState<ChatModelConfig | null>(null);
 	const usingOAuth = selectedModel?.type === oauthType;
-	const connection = useOAuthStatus(usingOAuth ? selectedModel.credential_id : undefined);
+	const oauthCredentialId = usingOAuth ? selectedModel.credential_id : undefined;
+	const connection = useOAuthStatus(oauthCredentialId);
 	const oauthBlocked =
 		usingOAuth && (connection.isError || connection.data?.connection !== 'connected');
 	const [selectedFallbackModel, setSelectedFallbackModel] = useState<ChatModelConfig | null>(
@@ -423,6 +424,7 @@ export function ChatViewport({
 		subagentHitl,
 		interrupt,
 	} = useMessages(agentId, sessionId, {
+		oauthCredentialId,
 		onSendAccepted: onBackToLatest,
 		sessionName: view?.session.config.name,
 		onTeamUpdated: handleTeamUpdated,
@@ -1473,7 +1475,7 @@ export function ChatViewport({
 										!sessionId ||
 										voiceBusy
 									}
-									asrResetKey={`${agentId ?? ''}:${sessionId ?? ''}:${selectedASRModel?.credential_id ?? ''}:${selectedASRModel?.model ?? ''}`}
+									asrResetKey={`${usingOAuth}:${agentId ?? ''}:${sessionId ?? ''}:${selectedASRModel?.credential_id ?? ''}:${selectedASRModel?.model ?? ''}`}
 									footerSlot={
 										subagentHitl.length > 0 ? (
 											<div className="max-h-[60vh] space-y-2 overflow-y-auto">

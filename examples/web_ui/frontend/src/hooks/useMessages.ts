@@ -20,6 +20,7 @@ import { toast } from 'sonner';
 import { chatApi, sessionApi, takeFreshlyCreated } from '@/api';
 import type { ChatQueueItem } from '@/api/chat';
 import { ApiError, type ApiRequestOptions } from '@/api/client';
+import { invalidateOAuthStatusOnError } from '@/api/oauth';
 import { useAudioManager, useReplayController } from '@/context/AudioContext';
 import {
 	getQueueMessages,
@@ -154,6 +155,7 @@ export function useMessages(
 	sessionId: string | null,
 	options?: {
 		sessionName?: string | null;
+		oauthCredentialId?: string;
 		onSendAccepted?: () => void;
 		/** Route playback, including deferred ownership or a pending block end. */
 		onVoiceEvent?: (event: AgentEvent) => VoicePlayback;
@@ -193,6 +195,7 @@ export function useMessages(
 	const queryClient = useQueryClient();
 	const sessionName = options?.sessionName || sessionId;
 	const onSendAccepted = options?.onSendAccepted;
+	const oauthCredentialId = options?.oauthCredentialId;
 	// A new identity for each visit also rejects late responses after A -> B -> A.
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
 	const [missingSession, setMissingSession] = useState<typeof session | null>(null);
@@ -1038,6 +1041,7 @@ export function useMessages(
 				observer?.accepted(queueId);
 				if (activeSessionRef.current === session) onSendAccepted?.();
 			} catch (e) {
+				invalidateOAuthStatusOnError(queryClient, oauthCredentialId, e);
 				if (activeSessionRef.current !== session) {
 					if (!observer) {
 						const key =
@@ -1082,6 +1086,8 @@ export function useMessages(
 			addOptimistic,
 			acceptOptimistic,
 			rollbackOptimistic,
+			queryClient,
+			oauthCredentialId,
 			onSendAccepted,
 			sessionName,
 			t,

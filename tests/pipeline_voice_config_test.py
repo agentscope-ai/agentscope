@@ -230,6 +230,7 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             custom_agent_cls=_ReplyAgent,
         )
         self.service._access.resolve_credential = AsyncMock()
+        self.service.check_oauth_connection = AsyncMock()
         self.agents = []
 
         def create_agent(**kwargs: Any) -> _ReplyAgent:

@@ -982,6 +982,23 @@ class ChatService:
             _classify_setup_error(error).message,
         )
 
+    async def check_oauth_connection(
+        self,
+        user_id: str,
+        credential_id: str,
+    ) -> None:
+        """Check local authorization before accepting a queued message."""
+        service = self._access.oauth
+        if not service or service.config.user_id != user_id:
+            raise failure("oauth_disabled", 403)
+        async with service.use(credential_id) as credential:
+            try:
+                info = await credential.status()
+            except Exception:
+                raise failure("storage_unavailable", 503) from None
+            if not info["signed_in"] or not info["plan_enabled"]:
+                raise failure("login_required", 401)
+
     async def pipeline_snapshot(
         self,
         session: SessionRecord,

@@ -592,6 +592,27 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(invalid.status_code, 422, invalid.text)
+        message = {
+            "agent_id": agent,
+            "session_id": sid,
+            "input": UserMsg("user", "hello").model_dump(mode="json"),
+        }
+        # Another tab may disconnect after the model was selected.
+        with patch.object(_session, "discover", side_effect=ValueError):
+            self.assertEqual(
+                self.client.post(f"{self.url}/logout").status_code,
+                200,
+            )
+        with patch(
+            "agentscope.app._router._chat.enqueue_chat_input",
+            wraps=enqueue_chat_input,
+        ) as put:
+            denied = self.client.post("/chat/", json=message)
+            self.assertEqual(denied.status_code, 401, denied.text)
+            self.assertEqual(denied.json()["detail"]["code"], "login_required")
+            put.assert_not_awaited()
+        self.begin(self.cid)
+        await self.authorize()
         responses = []
 
         async def switch_before_dispatch(
@@ -640,14 +661,7 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
                 return_value=[OAuthModel("selected", "Test", None)],
             ),
         ):
-            response = self.client.post(
-                "/chat/",
-                json={
-                    "agent_id": agent,
-                    "session_id": sid,
-                    "input": UserMsg("user", "hello").model_dump(mode="json"),
-                },
-            )
+            response = self.client.post("/chat/", json=message)
             self.assertEqual(response.status_code, 200, response.text)
             for _ in range(150):
                 messages, _ = portal.call(storage.list_messages, "owner", sid)

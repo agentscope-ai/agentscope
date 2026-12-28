@@ -664,6 +664,10 @@ async def chat(
                     check_oauth(primary, fallback)
                     if session.config.tts_model_config:
                         raise failure("oauth_text_only", 422)
+                    await chat_service.check_oauth_connection(
+                        user_id,
+                        primary.credential_id,
+                    )
                 queued_config = ChatModelSnapshot(
                     primary=primary,
                     fallback=fallback,
