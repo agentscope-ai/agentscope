@@ -7,6 +7,7 @@ that fills in its :class:`~._state.SOPStepRunState` on time will do —
 subclass :class:`SOPStepBase` for the rest.
 """
 from abc import ABC, abstractmethod
+from contextlib import aclosing
 from typing import AsyncGenerator, ClassVar, Protocol, Type
 
 from pydantic import BaseModel, Field
@@ -245,8 +246,9 @@ class SOPStep(SOPStepBase):
             parked = (
                 self.executor if state.submission is None else self.verifier
             )
-            async for event in parked.reply_stream(inputs=inputs):
-                yield event
+            async with aclosing(parked.reply_stream(inputs=inputs)) as stream:
+                async for event in stream:
+                    yield event
             state.submission = None
             state.phase = SOPPhase.PENDING
             return
@@ -255,20 +257,25 @@ class SOPStep(SOPStepBase):
 
         if state.submission is None:
             handover = None
-            async for event in self._participant_reply(
-                self.executor,
-                self._brief(inputs, state),
-                _Handover,
-                state,
-            ):
-                if isinstance(event, Msg) and (
-                    event.finished_reason == ReplyFinishedReason.COMPLETED
-                ):
-                    # The handover is state, not conversation: yielding it
-                    # would put a second copy of the reply on screen.
-                    handover = (event.structured_output or {}).get("handover")
-                    continue
-                yield event
+            async with aclosing(
+                self._participant_reply(
+                    self.executor,
+                    self._brief(inputs, state),
+                    _Handover,
+                    state,
+                ),
+            ) as stream:
+                async for event in stream:
+                    if isinstance(event, Msg) and (
+                        event.finished_reason == ReplyFinishedReason.COMPLETED
+                    ):
+                        # The handover is state, not conversation: yielding it
+                        # would put a second copy of the reply on screen.
+                        handover = (event.structured_output or {}).get(
+                            "handover",
+                        )
+                        continue
+                    yield event
 
             if state.phase is SOPPhase.AWAITING:
                 return
@@ -292,20 +299,23 @@ class SOPStep(SOPStepBase):
             return
 
         verdict = None
-        async for event in self._participant_reply(
-            self.verifier,
-            self._question(inputs, state),
-            _Verdict,
-            state,
-        ):
-            if isinstance(event, Msg) and (
-                event.finished_reason == ReplyFinishedReason.COMPLETED
-            ):
-                # Likewise the verdict: it belongs in the run state, and
-                # its message carries no content to show.
-                verdict = event.structured_output
-                continue
-            yield event
+        async with aclosing(
+            self._participant_reply(
+                self.verifier,
+                self._question(inputs, state),
+                _Verdict,
+                state,
+            ),
+        ) as stream:
+            async for event in stream:
+                if isinstance(event, Msg) and (
+                    event.finished_reason == ReplyFinishedReason.COMPLETED
+                ):
+                    # Likewise the verdict: it belongs in the run state, and
+                    # its message carries no content to show.
+                    verdict = event.structured_output
+                    continue
+                yield event
 
         if state.phase is SOPPhase.AWAITING:
             return
@@ -343,42 +353,46 @@ class SOPStep(SOPStepBase):
         ):
             reply_id = inputs.reply_id
         pending: list[AgentEvent | Msg] = []
-        async for event in agent.reply_stream(
-            inputs=inputs,
-            structured_schema=schema,
-            yield_final_msg=True,
-        ):
-            if isinstance(
-                event,
-                (RequireUserConfirmEvent, RequireExternalExecutionEvent),
-            ):
-                reply_id = event.reply_id
-                state.phase = SOPPhase.AWAITING
-            elif (
-                isinstance(event, ReplyEndEvent) and event.reply_id == reply_id
-            ):
-                # A participant may end its reply without a final Msg.
-                reply_id = None
-                state.phase = SOPPhase.RUNNING
-            elif pending and not isinstance(event, Msg):
-                # Middleware events alone cannot distinguish progress from
-                # a waiting message. Keep them in order until we know.
-                pending.append(event)
-                continue
-
-            if pending:
-                for item in pending:
-                    yield item
-                pending.clear()
-
-            if isinstance(event, Msg) and event.role == "assistant":
-                if event.finished_reason is not None:
+        async with aclosing(
+            agent.reply_stream(
+                inputs=inputs,
+                structured_schema=schema,
+                yield_final_msg=True,
+            ),
+        ) as stream:
+            async for event in stream:
+                if isinstance(
+                    event,
+                    (RequireUserConfirmEvent, RequireExternalExecutionEvent),
+                ):
+                    reply_id = event.reply_id
+                    state.phase = SOPPhase.AWAITING
+                elif (
+                    isinstance(event, ReplyEndEvent)
+                    and event.reply_id == reply_id
+                ):
+                    # A participant may end its reply without a final Msg.
                     reply_id = None
                     state.phase = SOPPhase.RUNNING
-                elif reply_id is not None:
+                elif pending and not isinstance(event, Msg):
+                    # Middleware events alone cannot distinguish progress from
+                    # a waiting message. Keep them in order until we know.
                     pending.append(event)
                     continue
-            yield event
+
+                if pending:
+                    for item in pending:
+                        yield item
+                    pending.clear()
+
+                if isinstance(event, Msg) and event.role == "assistant":
+                    if event.finished_reason is not None:
+                        reply_id = None
+                        state.phase = SOPPhase.RUNNING
+                    elif reply_id is not None:
+                        pending.append(event)
+                        continue
+                yield event
 
         if pending:
             # A partial answer leaves the reply open without reissuing

@@ -6,7 +6,7 @@ whichever one parked, and spends the attempt budget. It decides from
 each step's :class:`~._state.SOPStepRunState` alone, never from how the
 step reached it.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, aclosing
 from itertools import zip_longest
 from typing import AsyncGenerator
 
@@ -145,11 +145,14 @@ class SOPEngine:
                                         f"sop:{self.state.id}",
                                     ),
                                 )
-                    async for event in step.reply_stream(
-                        inputs if resuming else record.given,
-                        record,
-                    ):
-                        yield event
+                    async with aclosing(
+                        step.reply_stream(
+                            inputs if resuming else record.given,
+                            record,
+                        ),
+                    ) as stream:
+                        async for event in stream:
+                            yield event
                 if (
                     not interrupting
                     and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
