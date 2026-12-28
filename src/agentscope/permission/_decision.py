@@ -27,7 +27,7 @@ class PermissionDecision:
     """Optional explanation for why this decision was made."""
 
     updated_input: dict[str, Any] | None = None
-    """Optional modified input data (e.g., sanitized paths)."""
+    """Optional input replacement on ALLOW (e.g., sanitized paths)."""
 
     suggested_rules: list[PermissionRule] | None = None
     """Optional list of suggested permission rules for user to apply."""

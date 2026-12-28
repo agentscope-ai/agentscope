@@ -33,6 +33,7 @@ from ...realtime._transport._base import (
 from ...realtime._vad import SpeechTransition, VADBase
 from ..._logging import logger
 from ..._utils._common import _json_loads_with_repair
+from ...exception import AgentOrientedException
 from ...exception._tool import ExternalToolUnavailableError
 from ...event import (
     AgentEvent,
@@ -94,6 +95,7 @@ from ...tool import (
 from ...types import ReplyFinishedReason
 
 from .._agent import Agent
+from .._utils import _replace_updated_input
 
 # Audio buffered while the model is being reconnected: 10 s at 100 ms chunks.
 _BACKLOG_FRAMES = 100
@@ -3172,6 +3174,23 @@ class RealtimeAgent:
         started = False
         denial = None
 
+        try:
+            replaced = _replace_updated_input(tool, decision, tool_input)
+        except AgentOrientedException as exc:
+            await self._report_tool(
+                reply_id,
+                call,
+                exc.message,
+                state=ToolResultState.ERROR,
+            )
+            return False
+        if replaced:
+            call.input = json.dumps(tool_input, ensure_ascii=False)
+            source = call.model_copy(deep=True)
+            rewritten_input = call.input
+            rechecks.clear()
+            basis = self._engine.dispatch_basis(rechecks)
+
         def start() -> None:
             nonlocal started
             if not started:
@@ -3233,6 +3252,10 @@ class RealtimeAgent:
             for recheck in rechecks:
                 if current.behavior == PermissionBehavior.ALLOW:
                     current = await recheck(current)
+            if _replace_updated_input(target, current, arguments):
+                final_input = json.dumps(arguments, sort_keys=True)
+                rewritten_input = json.dumps(arguments, ensure_ascii=False)
+                call.input = rewritten_input
             current = await self._engine.check_dispatch(
                 self.state,
                 current,

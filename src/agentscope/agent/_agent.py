@@ -66,6 +66,8 @@ from ._utils import (
     _recover_model_stream,
     _resolve_timezone,
     _stream_through_middleware,
+    _initial_permission,
+    _replace_updated_input,
 )
 from .._logging import logger
 from .._utils._common import (
@@ -2994,26 +2996,23 @@ class Agent:
         ):
             approval.user_confirmed = False
             self._update_tool_call_state(tool_call.id, ToolCallState.PENDING)
-        invocation = tool_call.model_copy(
-            update={
-                "name": tool.name,
-                "input": json.dumps(parsed_input, ensure_ascii=False),
-            },
-        )
-        was_confirmed = self.state.reply_context.has_user_confirmation(
-            invocation,
-        )
-        identity = tool.approval_identity()
         rechecks: list[ApprovalRecheck] = []
-        decision = await self._check_permission(
+        (
+            invocation,
+            was_confirmed,
+            decision,
+            rewritten_input,
+        ) = await _initial_permission(
+            self._check_permission,
+            self.state.reply_context,
             tool_call,
             tool,
             parsed_input,
             rechecks,
         )
+        identity = tool.approval_identity()
 
         async with AsyncExitStack() as stack:
-            rewritten_input = None
             chunks = None
             external = None
             if decision.behavior == PermissionBehavior.ALLOW:
@@ -3108,6 +3107,12 @@ class Agent:
                         if current.behavior != PermissionBehavior.ALLOW:
                             break
                         current = await recheck(current)
+                    if _replace_updated_input(target, current, arguments):
+                        tool_call.input = json.dumps(
+                            arguments,
+                            ensure_ascii=False,
+                        )
+                        changed = True
                     bound = checks = None
                     async with AsyncExitStack() as guards:
                         if (
