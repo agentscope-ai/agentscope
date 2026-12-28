@@ -72,6 +72,23 @@ async def _instruction_fields(source: InstructionSource | None) -> dict:
     return fields
 
 
+def _check_delegation(
+    decision: PermissionDecision,
+    active: Callable[[], bool] | None,
+) -> PermissionDecision:
+    """Check the session after the last asynchronous policy lookup."""
+    if (
+        decision.behavior == PermissionBehavior.ALLOW
+        and active is not None
+        and not active()
+    ):
+        return PermissionDecision(
+            behavior=PermissionBehavior.DENY,
+            message="The delegation ended before tool execution.",
+        )
+    return decision
+
+
 class PermissionEngine:
     """Enforce current policy around independent approval review."""
 
@@ -93,6 +110,7 @@ class PermissionEngine:
         self.context_provider = context_provider
         self.authorization_provider = authorization_provider
         self.rule_context_provider = rule_context_provider
+        self.delegation_active: Callable[[], bool] | None = None
 
     def add_rule(self, rule: PermissionRule) -> None:
         """Add a rule to its corresponding policy layer."""
@@ -803,7 +821,7 @@ class PermissionEngine:
 
         self.context = live_context()
         if self.context == approved:
-            return decision
+            return _check_delegation(decision, self.delegation_active)
         policy = self.context.model_copy(deep=True)
         current, _ = await self._evaluate(tool, deepcopy(arguments))
         # A new rule for another tool does not revoke this review.
@@ -830,7 +848,7 @@ class PermissionEngine:
                 behavior=PermissionBehavior.DENY,
                 message="Authorization changed before tool dispatch.",
             )
-        return current
+        return _check_delegation(current, self.delegation_active)
 
     def _authorization_basis(self, context: dict[str, Any]) -> tuple:
         """Snapshot original instructions and any mutable scope or media."""

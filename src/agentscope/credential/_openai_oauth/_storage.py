@@ -6,8 +6,9 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
@@ -38,7 +39,17 @@ def _replace(path: Path, data: bytes) -> None:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(tmp, path)
+        # Windows can briefly deny replacement while a handle is open.
+        # Retry only the rename of the already flushed snapshot.
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as exc:
+                code = getattr(exc, "winerror", None)
+                if code not in (5, 32) or attempt == 4:
+                    raise
+                time.sleep(0.01 * 2**attempt)
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -78,6 +89,22 @@ def _key(root: Path, host: str, *, create: bool = False) -> bytes:
     )
 
 
+@lru_cache(maxsize=16)
+def _profile_lock(path: Path) -> FileLock:
+    """Share the reentrant profile lock across lookup and storage."""
+    return FileLock(path.with_suffix(".lock"), timeout=45)
+
+
+def _profile_exists(path: Path) -> bool:
+    """Protect even stat and lstat handles from Windows replacement races."""
+    if sys.platform == "win32" and not path.parent.exists():
+        # Acquiring a file lock would create the directory on a status query.
+        return False
+    with _profile_lock(path) if sys.platform == "win32" else nullcontext():
+        _private(path)
+        return path.exists()
+
+
 class Storage:
     """Use one installation ID and one file lock per local profile."""
 
@@ -85,15 +112,17 @@ class Storage:
         self.host = host
         self._cipher = cipher
         self._path = path
-        self._lock = FileLock(path.with_suffix(".lock"), timeout=45)
+        self._lock = _profile_lock(path)
 
     def read(self) -> dict[str, Any]:
-        """Read one atomically published snapshot without creating a lock."""
+        """Keep Windows read handles from blocking snapshot replacement."""
         _private(self._path.parent)
-        _private(self._path)
-        if not self._path.exists():
-            return {}
-        data = self._cipher.decrypt(self._path.read_bytes())
+        with self._lock if sys.platform == "win32" else nullcontext():
+            _private(self._path)
+            if not self._path.exists():
+                return {}
+            snapshot = self._path.read_bytes()
+        data = self._cipher.decrypt(snapshot)
         record = json.loads(data)
         if record["profile_id"] != self._path.name:
             raise ValueError("OAuth profile mismatch.")
@@ -123,18 +152,18 @@ def storage(profile: str, *, create: bool = False) -> Storage | None:
     root = user_config_path("agentscope", appauthor=False) / "oauth"
     path = root / hashlib.sha256(profile.encode()).hexdigest()
     _private(root)
-    _private(path)
-    if not create and not path.exists():
+    if not create and not _profile_exists(path):
         return None
     host = root / "host"
     _private(host)
     if create:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         with FileLock(root / "setup.lock", timeout=30):
+            exists = _profile_exists(path)
             if not host.exists():
                 _replace(host, uuid.uuid4().urn.encode())
             host_id = host.read_text(encoding="ascii")
-            if not path.exists():
+            if not exists:
                 _key(root, host_id, create=True)
     else:
         host_id = host.read_text(encoding="ascii")

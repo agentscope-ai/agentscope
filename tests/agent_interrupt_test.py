@@ -21,6 +21,7 @@ from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.event import (
+    ConfirmResult,
     EventBase,
     ExternalExecutionResultEvent,
     ModelCallEndEvent,
@@ -29,6 +30,7 @@ from agentscope.event import (
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     ToolResultStartEvent,
+    UserConfirmResultEvent,
     UserInterruptEvent,
 )
 from agentscope.exception import ContentBlockedError
@@ -40,6 +42,7 @@ from agentscope.message import (
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
+    ToolResultState,
     URLSource,
     UserMsg,
 )
@@ -468,16 +471,146 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
                 stream = agent.reply_stream(UserMsg(name="user", content="Hi"))
                 async for event in stream:
                     if isinstance(event, ModelCallEndEvent):
+                        reply_id = event.reply_id
                         await stream.aclose()
                         break
                 else:
                     self.fail("Expected a model call end event")
 
-                msg = agent.state.get_reply_message(agent.name)
-                self.assertIsNotNone(msg)
-                assert msg is not None
-                self.assertEqual(msg.get_text_content(), "Hello")
-                self.assertEqual(agent.state.context[-1].id, msg.id)
+                context_dicts = [
+                    msg.model_dump(mode="json") for msg in agent.state.context
+                ]
+                self.assertEqual(
+                    context_dicts,
+                    [
+                        _user_msg_dict("Hi"),
+                        {
+                            **_msg_base(),
+                            "id": reply_id,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "id": AnyString(),
+                                    "text": "Hello",
+                                    "created_at": AnyString(),
+                                    "finished_at": None,
+                                },
+                            ],
+                        },
+                    ],
+                )
+                self.assertEqual(
+                    agent.state.get_reply_message(agent.name),
+                    agent.state.context[-1],
+                )
+
+    async def test_closing_stream_at_denied_end_keeps_result(self) -> None:
+        """Closing at END commits a denied confirmation before the event."""
+        tool = _UserConfirmConcurrentTool()
+        agent, model = self._make_agent([tool])
+        call = ToolCallBlock(id="tc", name=tool.name, input="{}")
+        model.set_responses([ChatResponse(content=[call], is_last=True)])
+        async for _ in agent.reply_stream(UserMsg(name="user", content="Run")):
+            pass
+
+        stream = agent.reply_stream(
+            inputs=UserConfirmResultEvent(
+                reply_id=agent.state.reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        request_id=agent.state.confirmation_request(
+                            agent.name,
+                            call.id,
+                        ),
+                        confirmed=False,
+                        tool_call=call,
+                    ),
+                ],
+            ),
+        )
+        async for event in stream:
+            if isinstance(event, ToolResultEndEvent):
+                await stream.aclose()
+                break
+        else:
+            self.fail("Expected a tool result end event")
+
+        msg = agent.state.get_reply_message(agent.name)
+        self.assertIsNotNone(msg)
+        assert msg is not None
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_call")],
+            [("tc", "finished")],
+        )
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_result")],
+            [("tc", "denied")],
+        )
+        self.assertEqual(agent.state.get_awaiting_tool_calls(agent.name), [])
+        self.assertEqual(agent.state.get_unfinished_tool_calls(agent.name), [])
+
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="OK")], is_last=True)],
+        )
+        reply = await agent.reply(UserMsg(name="user", content="Continue"))
+        self.assertEqual(reply.get_text_content(), "OK")
+
+    async def test_closing_stream_at_external_end_keeps_result(self) -> None:
+        """Closing at END commits an external result before the event."""
+        tool = _ExternalConcurrentTool()
+        agent, model = self._make_agent([tool])
+        call = ToolCallBlock(id="tc-ext", name=tool.name, input="{}")
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="Need HITL."), call],
+                        is_last=True,
+                    ),
+                ],
+            ],
+        )
+        async for _ in agent.reply_stream(UserMsg(name="user", content="Hi")):
+            pass
+
+        result = ToolResultBlock(
+            id=call.id,
+            name=tool.name,
+            output=[TextBlock(text="external done")],
+            state=ToolResultState.SUCCESS,
+        )
+        stream = agent.reply_stream(
+            ExternalExecutionResultEvent(
+                reply_id=agent.state.reply_id,
+                execution_results=[result],
+            ),
+        )
+        async for event in stream:
+            if isinstance(event, ToolResultEndEvent):
+                await stream.aclose()
+                break
+        else:
+            self.fail("Expected a tool result end event")
+
+        msg = agent.state.get_reply_message(agent.name)
+        self.assertIsNotNone(msg)
+        assert msg is not None
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_call")],
+            [("tc-ext", "finished")],
+        )
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_result")],
+            [("tc-ext", "success")],
+        )
+        self.assertEqual(agent.state.get_awaiting_tool_calls(agent.name), [])
+        self.assertEqual(agent.state.get_unfinished_tool_calls(agent.name), [])
+
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="OK")], is_last=True)],
+        )
+        reply = await agent.reply(UserMsg(name="user", content="Continue"))
+        self.assertEqual(reply.get_text_content(), "OK")
 
     async def test_retry_after_partial_tool_batch_failure(self) -> None:
         """Keep the successful result and close only the failed call."""

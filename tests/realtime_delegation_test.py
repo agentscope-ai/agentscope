@@ -23,7 +23,7 @@ from agentscope.event import (
 )
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultBlock
 from agentscope.model import ChatResponse
-from agentscope.realtime import OpenAILiveModel
+from agentscope.realtime import ModelDisconnectedError, OpenAILiveModel
 from agentscope.state import AgentState
 from agentscope.tool import AskUser, FunctionTool, Toolkit
 
@@ -295,6 +295,28 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
                     },
                 )
 
+    async def test_disconnect_after_tool_execution(self) -> None:
+        """A disconnect preserves the write and releases its approval route."""
+        live, backend, executed = await self._start(False, ["one"])
+        sender = AsyncMock(side_effect=ModelDisconnectedError("Closed"))
+        live.model.send_delegation_result = sender
+        with self.assertLogs("as", level="WARNING"):
+            await live.send(self._input(backend, False, ["one"]))
+            await asyncio.gather(*list(live._tasks))
+        sender.assert_awaited_once_with("task", "Done.")
+        self.assertEqual(executed, ["one"])
+        self.assertEqual(
+            [
+                (result.id, result.state)
+                for msg in live.state.context
+                for result in msg.get_content_blocks("tool_result")
+            ],
+            [("one", "success")],
+        )
+        self.assertEqual(live._delegations, {})
+        self.assertEqual(live._delegated_tool_calls, {})
+        self.assertIsNone(live._active_delegation_id)
+
     async def test_duplicates_preserve_other_pending_tools(self) -> None:
         """Skip only completed inputs, retaining new decisions in a batch."""
         for external in (False, True):
@@ -469,7 +491,8 @@ class RealtimeDelegationErrorTest(IsolatedAsyncioTestCase):
                 )
                 live.model.send_delegation_result.assert_awaited_once_with(
                     "task",
-                    "The delegated task failed. Ask the user to try again.",
+                    "The task ended with an error. "
+                    "Verify completed actions before proceeding.",
                 )
                 await live.close()
                 self.assertEqual(
@@ -515,7 +538,8 @@ class RealtimeDelegationErrorTest(IsolatedAsyncioTestCase):
         self.assertEqual(live._delegations, {})
         live.model.send_delegation_result.assert_awaited_once_with(
             "task",
-            "The delegated task failed. Ask the user to try again.",
+            "The task ended with an error. "
+            "Verify completed actions before proceeding.",
         )
 
     async def _start_delegation(self, call_ids: list[str]) -> RealtimeAgent:

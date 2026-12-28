@@ -40,6 +40,26 @@ python examples/realtime/local_mic.py
 
 Speak, hear the reply, and speak over it to interrupt. `Ctrl-Q` quits.
 
+### Qwen Audio Live
+
+Use a Beijing workspace API key and its matching endpoint. Replace
+`<workspace-id>` with the workspace ID. The local example uses `qwen-plus`
+for delegated tasks unless you set `DASHSCOPE_LIVE_BACKEND_MODEL`.
+
+```bash
+export DASHSCOPE_BASE_URL="https://<workspace-id>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+REALTIME_MODEL=qwen-audio-3.1-live python examples/realtime/local_mic.py
+```
+
+The frontend streams audio and captions while the chat agent runs tools.
+Use the existing confirmation cards to approve tools. The Web UI uses the
+current session's Chat model. Stopping local playback leaves tasks running
+and further audio may arrive. See the [Live protocol](https://docs.bailian.console.aliyun.com/zh/model-studio/qwen-audio-live).
+
+Each delegation runs once. Provide the complete task in one request.
+If a task changes while it is pending, the agent interrupts it. Ask again
+as a new task. Actions already submitted to tools cannot be undone.
+
 ### GPT-Live prototype
 
 The GPT-Live integration uses a server-side WebSocket and client delegation.

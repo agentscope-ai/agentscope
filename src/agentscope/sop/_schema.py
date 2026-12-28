@@ -15,6 +15,7 @@ from ._state import SOPPhase, SOPStepRunState, VerificationResult
 from ..event import (
     AgentEvent,
     ExternalExecutionResultEvent,
+    ReplyEndEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
@@ -254,10 +255,11 @@ class SOPStep(SOPStepBase):
 
         if state.submission is None:
             handover = None
-            async for event in self.executor.reply_stream(
-                inputs=self._brief(inputs, state),
-                structured_schema=_Handover,
-                yield_final_msg=True,
+            async for event in self._participant_reply(
+                self.executor,
+                self._brief(inputs, state),
+                _Handover,
+                state,
             ):
                 if isinstance(event, Msg) and (
                     event.finished_reason == ReplyFinishedReason.COMPLETED
@@ -267,12 +269,9 @@ class SOPStep(SOPStepBase):
                     handover = (event.structured_output or {}).get("handover")
                     continue
                 yield event
-                if isinstance(
-                    event,
-                    (RequireUserConfirmEvent, RequireExternalExecutionEvent),
-                ):
-                    state.phase = SOPPhase.AWAITING
-                    return
+
+            if state.phase is SOPPhase.AWAITING:
+                return
 
             if handover is None:
                 # Structured output makes this unlikely, but a model can
@@ -293,10 +292,11 @@ class SOPStep(SOPStepBase):
             return
 
         verdict = None
-        async for event in self.verifier.reply_stream(
-            inputs=self._question(inputs, state),
-            structured_schema=_Verdict,
-            yield_final_msg=True,
+        async for event in self._participant_reply(
+            self.verifier,
+            self._question(inputs, state),
+            _Verdict,
+            state,
         ):
             if isinstance(event, Msg) and (
                 event.finished_reason == ReplyFinishedReason.COMPLETED
@@ -306,12 +306,9 @@ class SOPStep(SOPStepBase):
                 verdict = event.structured_output
                 continue
             yield event
-            if isinstance(
-                event,
-                (RequireUserConfirmEvent, RequireExternalExecutionEvent),
-            ):
-                state.phase = SOPPhase.AWAITING
-                return
+
+        if state.phase is SOPPhase.AWAITING:
+            return
 
         if verdict is None:
             self.record(
@@ -327,6 +324,68 @@ class SOPStep(SOPStepBase):
             verdict.get("message", ""),
             getattr(self.verifier, "name", "verifier"),
         )
+
+    @staticmethod
+    async def _participant_reply(
+        agent: AgentLike,
+        inputs: list[Msg]
+        | UserConfirmResultEvent
+        | ExternalExecutionResultEvent
+        | UserInterruptEvent,
+        schema: Type[BaseModel],
+        state: SOPStepRunState,
+    ) -> AsyncGenerator[AgentEvent | Msg, None]:
+        """Forward the entire batch of requests before parking the step."""
+        reply_id = None
+        if isinstance(
+            inputs,
+            (UserConfirmResultEvent, ExternalExecutionResultEvent),
+        ):
+            reply_id = inputs.reply_id
+        pending: list[AgentEvent | Msg] = []
+        async for event in agent.reply_stream(
+            inputs=inputs,
+            structured_schema=schema,
+            yield_final_msg=True,
+        ):
+            if isinstance(
+                event,
+                (RequireUserConfirmEvent, RequireExternalExecutionEvent),
+            ):
+                reply_id = event.reply_id
+                state.phase = SOPPhase.AWAITING
+            elif (
+                isinstance(event, ReplyEndEvent) and event.reply_id == reply_id
+            ):
+                # A participant may end its reply without a final Msg.
+                reply_id = None
+                state.phase = SOPPhase.RUNNING
+            elif pending and not isinstance(event, Msg):
+                # Middleware events alone cannot distinguish progress from
+                # a waiting message. Keep them in order until we know.
+                pending.append(event)
+                continue
+
+            if pending:
+                for item in pending:
+                    yield item
+                pending.clear()
+
+            if isinstance(event, Msg) and event.role == "assistant":
+                if event.finished_reason is not None:
+                    reply_id = None
+                    state.phase = SOPPhase.RUNNING
+                elif reply_id is not None:
+                    pending.append(event)
+                    continue
+            yield event
+
+        if pending:
+            # A partial answer leaves the reply open without reissuing
+            # requests. Omit only the waiting message.
+            state.phase = SOPPhase.AWAITING
+            for item in pending[1:]:
+                yield item
 
     def _brief(
         self,

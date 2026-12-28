@@ -3,6 +3,7 @@
 """Exercise ChatGPT plan inference through the actual SDK and mock HTTP."""
 import json
 import os
+from dataclasses import replace
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -712,10 +713,23 @@ class OAuthRecoveryTest(_OAuthTestCase):
                 middleware.mode = "key"
                 regular.reset_mock()
                 paid.reset_mock()
+                expected_paid = replace(
+                    success,
+                    model_name="paid",
+                    provider="openai",
+                )
                 result = await agent._call_model(messages=[], tools=[])
                 self.assertEqual(
                     (result, regular.await_count, paid.await_count),
-                    (success, 3, 1),
+                    (expected_paid, 3, 1),
+                )
+                self.assertEqual(
+                    (
+                        success.model_name,
+                        success.provider,
+                        success.response_model,
+                    ),
+                    (None, None, None),
                 )
 
     async def test_routed_billing_boundary(self) -> None:

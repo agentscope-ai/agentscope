@@ -167,7 +167,8 @@ export interface SessionConfig {
 	name: string;
 	/** Who owns `name` — see the backend's `SessionNaming`. */
 	naming: { auto: boolean };
-	chat_model_config: ChatModelConfig;
+	chat_model_config: ChatModelConfig | null;
+	auto_select_chat_model?: boolean;
 	/** Fallback model used when the primary model fails. */
 	fallback_chat_model_config: ChatModelConfig | null;
 	/** TTS model configuration. null means TTS is not enabled. */
@@ -208,6 +209,7 @@ export interface SessionRecord extends RecordBase {
 
 export interface CreateSessionRequest {
 	agent_id: string;
+	inherit_chat_model?: boolean;
 	workspace_id?: string;
 	chat_model_config?: ChatModelConfig | null;
 	/** Optional fallback model. Omit (or pass null) for no fallback. */

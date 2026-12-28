@@ -789,7 +789,7 @@ class RealtimeServiceTest(unittest.IsolatedAsyncioTestCase):
                     {
                         "error": (
                             "Complete the pending Chat confirmation or "
-                            "external execution before starting GPT Live."
+                            "external execution before starting Live."
                         ),
                         "state": original,
                         "workspace_calls": 0,
