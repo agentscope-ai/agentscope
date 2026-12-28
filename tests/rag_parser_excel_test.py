@@ -5,6 +5,7 @@ import json
 import os
 import warnings
 import zipfile
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -94,7 +95,7 @@ class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
                         [leading_values[2], "#VALUE!", "#DIV/0!"],
                         [leading_values[3], "#REF!", ""],
                         ["1.25", "#NAME?", ""],
-                        ["2025-03-04 00:00:00", "#NUM!", ""],
+                        ["2025-03-04", "#NUM!", ""],
                         ["", "#N/A", ""],
                     ],
                 )
@@ -1069,3 +1070,61 @@ class ExcelParserPandasCompatibilityTest(IsolatedAsyncioTestCase):
         )
         self.assertIn("| alpha | 0012 |", sections[0].content.text)
         self.assertIn("| NA | 0034 |", sections[1].content.text)
+
+
+class ExcelParserDateCellTest(IsolatedAsyncioTestCase):
+    """Dates typed into Excel carry no time of day."""
+
+    @staticmethod
+    def _make_xlsx_dates() -> bytes:
+        """Build a sheet with a date column and a timestamp column."""
+        return _make_xlsx_simple(
+            {
+                "Orders": [
+                    ["Due", "Shipped"],
+                    [datetime(2026, 1, 2), datetime(2026, 1, 3, 9, 30)],
+                    [date(2026, 2, 28), datetime(2026, 3, 1, 0, 0, 5)],
+                ],
+            },
+        )
+
+    async def test_markdown_dates_have_no_midnight_time(self) -> None:
+        """A date keeps its value and a real time of day is preserved."""
+        sections = await ExcelParser(include_sheet_names=False).parse(
+            self._make_xlsx_dates(),
+            "orders.xlsx",
+        )
+        self.assertEqual(
+            sections[0].content.text,
+            "| Due | Shipped |\n"
+            "| --- | --- |\n"
+            "| 2026-01-02 | 2026-01-03 09:30:00 |\n"
+            "| 2026-02-28 | 2026-03-01 00:00:05 |\n",
+        )
+
+    async def test_json_dates_have_no_midnight_time(self) -> None:
+        """The JSON rendering uses the same cell text."""
+        sections = await ExcelParser(
+            include_sheet_names=False,
+            table_format="json",
+        ).parse(self._make_xlsx_dates(), "orders.xlsx")
+        rows = [
+            json.loads(line)
+            for line in sections[0].content.text.splitlines()[1:]
+        ]
+        self.assertEqual(
+            rows,
+            [
+                ["Due", "Shipped"],
+                ["2026-01-02", "2026-01-03 09:30:00"],
+                ["2026-02-28", "2026-03-01 00:00:05"],
+            ],
+        )
+
+    async def test_text_that_looks_like_midnight_is_kept(self) -> None:
+        """Only real date cells change; typed text stays as it is."""
+        sections = await ExcelParser(include_sheet_names=False).parse(
+            _make_xlsx_simple({"S": [["When"], ["2026-01-02 00:00:00"]]}),
+            "text.xlsx",
+        )
+        self.assertIn("| 2026-01-02 00:00:00 |", sections[0].content.text)
