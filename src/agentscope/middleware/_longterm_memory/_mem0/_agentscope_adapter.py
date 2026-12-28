@@ -79,7 +79,8 @@ class _AsyncBridge:
         started = threading.Event()
         self._loop.call_soon(started.set)
         self._thread = threading.Thread(
-            target=self._loop.run_forever,
+            target=self._run_loop,
+            args=(self._loop,),
             name="mem0-agentscope-bridge",
             daemon=True,
         )
@@ -91,6 +92,15 @@ class _AsyncBridge:
             self._loop,
             self._thread,
         )
+
+    @staticmethod
+    def _run_loop(loop: asyncio.AbstractEventLoop) -> None:
+        """Run the bridge event loop and close it when it exits."""
+        try:
+            loop.run_forever()
+        finally:
+            if not loop.is_closed():
+                loop.close()
 
     @staticmethod
     async def _drain_and_stop(loop: asyncio.AbstractEventLoop) -> None:
