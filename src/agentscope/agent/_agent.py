@@ -56,7 +56,13 @@ from ..permission._engine import ApprovalRecheck
 from ..permission._review import ReviewInstructions
 from ..permission.reviewer import ChatPermissionReviewer
 from ._utils import _ToolCallBatch, Acting, Exit, Reasoning
-from ._utils import _resolve_timezone, _stream_through_middleware
+from ._utils import (
+    _ModelAttempts,
+    _model_retry_action,
+    _recover_model_stream,
+    _resolve_timezone,
+    _stream_through_middleware,
+)
 from .._logging import logger
 from .._utils._common import (
     _generate_id,
@@ -99,7 +105,6 @@ from ..exception._tool import ExternalToolUnavailableError
 from ..exception import (
     AgentOrientedException,
     ContentBlockedError,
-    ContentBlockedPhase,
     ModelGenerationError,
 )
 from ..exception._classification import _classify_error
@@ -162,7 +167,7 @@ else:
 def _should_stop_compression(error: Exception) -> bool:
     """Protect history when a summary request cannot be replayed."""
     if isinstance(error, ContentBlockedError):
-        return error.partial_output or error.requires_review
+        return not error.can_recover
     if isinstance(error, _IncompleteStructuredOutputError):
         return True
     return (
@@ -524,7 +529,7 @@ class Agent:
             },
         )
 
-        n_msgs = len(self.state.context)
+        context = self.state.context
         try:
             await self.compress_context(context_config=context_config)
 
@@ -536,7 +541,8 @@ class Agent:
                 state=ToolResultState.ERROR,
             )
 
-        if len(self.state.context) == n_msgs:
+        # A split can replace the context list without changing its length.
+        if self.state.context is context:
             text = (
                 "The context is not long enough to compress, so it remains "
                 "unchanged."
@@ -2003,6 +2009,11 @@ class Agent:
         usage = completed_response.usage
         yield ModelCallEndEvent(
             reply_id=self.state.reply_id,
+            model_name=(
+                None
+                if completed_response.has_mixed_model_usage
+                else completed_response.model_name
+            ),
             input_tokens=usage.input_tokens if usage else 0,
             output_tokens=usage.output_tokens if usage else 0,
             cache_input_tokens=(usage.cache_input_tokens or 0) if usage else 0,
@@ -2188,6 +2199,9 @@ class Agent:
             )
 
         if isinstance(event, UserConfirmResultEvent):
+            awaiting_confirmations.extend(
+                self.state.reply_context.pending_approval_requests,
+            )
             if not awaiting_confirmations:
                 raise ValueError(
                     f"Agent is not waiting for user confirmation, "
@@ -2339,12 +2353,14 @@ class Agent:
         if event is None or last_msg is None:
             return
 
+        # Commit the whole batch before a consumer can close at a denial.
+        deferred_events = []
+        reply = self.state.reply_context
         if isinstance(event, UserConfirmResultEvent):
+            approved = reply.pending_approval_requests.copy()
             for tool_call, confirmation in event.matching_results(last_msg):
                 if confirmation.confirmed:
-                    approval = self.state.reply_context.approval_for(
-                        tool_call.id,
-                    )
+                    approval = reply.approval_for(tool_call.id)
                     if confirmation.rules:
                         target = await self._confirmed_rule_target(
                             confirmation.tool_call,
@@ -2362,24 +2378,15 @@ class Agent:
                                 target,
                                 confirmation.rules,
                             )
-                    # Update state and wait for execution in the next step
                     approval.user_confirmed = True
                     self._update_tool_call_state(
                         tool_call.id,
                         ToolCallState.ALLOWED,
+                        target=confirmation.tool_call,
                     )
-
-                    # Update name and  input in case user modification is
-                    # allowed
-                    tool_call.name = confirmation.tool_call.name
-                    tool_call.input = confirmation.tool_call.input
-
+                    if confirmation.request_id is not None:
+                        approved[tool_call.id] = confirmation.request_id
                 else:
-                    self._update_tool_call_state(
-                        tool_call.id,
-                        ToolCallState.FINISHED,
-                    )
-                    # Record the denied result.
                     async for evt in self._handle_error_tool_call(
                         tool_call,
                         message=(
@@ -2389,7 +2396,9 @@ class Agent:
                         ),
                         state=ToolResultState.DENIED,
                     ):
-                        yield evt
+                        deferred_events.append(evt)
+            if deferred_events:
+                reply.pending_approval_requests = approved
 
         elif isinstance(event, ExternalExecutionResultEvent):
             receipt = self._prepared_receipt
@@ -2444,17 +2453,15 @@ class Agent:
 
         else:
             raise ValueError(f"Invalid event type: {event}")
-        # Close replayed local calls before counting the resumed round.
-        for evt in interrupt_running_results(
-            self.state,
-            self.name,
-            resuming=True,
-        ):
-            yield evt
-
-        # Count the round if this event completed its last tool call.
+        deferred_events.extend(
+            interrupt_running_results(self.state, self.name, resuming=True),
+        )
         if not self.state.get_unfinished_tool_calls(self.name):
             self.state.cur_iter += 1
+        for evt in deferred_events:
+            yield evt
+        # Once dispatch can start, a receipt must never restart the tool.
+        reply.pending_approval_requests.clear()
 
     async def _handle_incoming_messages(
         self,
@@ -3581,12 +3588,6 @@ class Agent:
                 tool_call_input=rewritten_input,
             )
 
-        result = ToolChunk(
-            content=[TextBlock(text=message)],
-            state=state,
-        )
-
-        # Return the result directly to the agent
         self._save_to_context(
             [
                 ToolResultBlock(
@@ -3598,11 +3599,11 @@ class Agent:
             ],
         )
 
-        async for evt in self._convert_tool_chunk_to_event(
-            tool_call.id,
-            result.content,
-        ):
-            yield evt
+        yield ToolResultTextDeltaEvent(
+            reply_id=self.state.reply_id,
+            tool_call_id=tool_call.id,
+            delta=message,
+        )
 
         self._update_tool_call_state(
             tool_call.id,
@@ -4196,6 +4197,9 @@ class Agent:
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Perform model inference with retry logic and middleware support.
 
+        Request setup and recoverable generation failures before the first
+        stream chunk share the same retry budget for each model.
+
         Args:
             messages (`list[Msg]`):
                 The input messages to the model.
@@ -4210,6 +4214,22 @@ class Agent:
                 non-streaming models, or an async generator yielding
                 `ChatResponse` chunks for streaming models.
         """
+        attempts = self._model_attempts(messages, tools, tool_choice)
+        result = await anext(attempts)
+        if inspect.isasyncgen(result) and (
+            self.model_config.max_retries or self.model_config.fallback_model
+        ):
+            return _recover_model_stream(result, attempts)
+        await attempts.aclose()
+        return result
+
+    async def _model_attempts(
+        self,
+        messages: list[Msg],
+        tools: list[dict],
+        tool_choice: ToolChoice | None,
+    ) -> _ModelAttempts:
+        """Keep the current attempt open for a first-chunk failure."""
 
         def continuation_options(model: ChatModelBase) -> dict[str, bool]:
             # Structured replies use the agent's tool-based retry budget.
@@ -4239,6 +4259,7 @@ class Agent:
                 )
 
             for attempt in range(self.model_config.max_retries + 1):
+                allow_recovery = getattr(model, "allow_agent_recovery", True)
                 try:
                     # Apply middleware to wrap the actual model() call
                     if not self._model_call_middlewares:
@@ -4257,7 +4278,14 @@ class Agent:
                             tools: list[dict] = tools,
                             tool_choice: ToolChoice = tool_choice,
                         ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-                            """Execute the model chain."""
+                            """A routed model can only restrict recovery."""
+                            nonlocal allow_recovery
+                            if not getattr(
+                                current_model,
+                                "allow_agent_recovery",
+                                True,
+                            ):
+                                allow_recovery = False
                             if index >= len(self._model_call_middlewares):
                                 return await current_model(
                                     messages=messages,
@@ -4295,56 +4323,24 @@ class Agent:
                         result = await execute_chain()
 
                     if inspect.isasyncgen(result):
-                        return self._observe_model_stream(result, model)
-                    return result
+                        result = self._observe_model_stream(result, model)
+                    yield result
+                    return
                 except Exception as e:
+                    if not allow_recovery:
+                        raise
                     last_exception = e
-                    if isinstance(e, ModelGenerationError):
-                        can_retry = (
-                            e.retryable
-                            and attempt < self.model_config.max_retries
-                        )
-                        if e.partial_output or (
-                            not can_retry and not e.fallback_allowed
-                        ):
-                            raise
-                        if not can_retry:
-                            break
-                    if isinstance(e, ContentBlockedError):
-                        # Custom models or middleware may consume a stream
-                        # before returning. Honor any reported output rather
-                        # than replaying a partially delivered response.
-                        if e.partial_output or e.requires_review:
-                            raise
-                        if e.phase != ContentBlockedPhase.OUTPUT:
-                            message = (
-                                f"Model {model.model} blocked content for "
-                                f"agent {self.name}; skipping retries with "
-                                f"the same payload."
-                            )
-                            logger.warning(message)
-                            break
-                    # Only log a "Retrying" message when there's actually a
-                    # next attempt left for this model. When ``max_retries=0``
-                    # or the last retry has been used, the outer loop either
-                    # falls over to the fallback or raises.
-                    if attempt < self.model_config.max_retries:
-                        logger.warning(
-                            "Model %s call failed for agent %s. "
-                            "Retrying (%d/%d)...",
-                            model.model,
-                            self.name,
-                            attempt + 1,
-                            self.model_config.max_retries,
-                        )
-                    else:
-                        logger.warning(
-                            "Model %s exhausted all %d attempt(s) "
-                            "for agent %s.",
-                            model.model,
-                            self.model_config.max_retries + 1,
-                            self.name,
-                        )
+                    action = _model_retry_action(
+                        e,
+                        attempt=attempt,
+                        max_retries=self.model_config.max_retries,
+                        model_name=model.model,
+                        agent_name=self.name,
+                    )
+                    if action == "raise":
+                        raise
+                    if action == "fallback":
+                        break
 
         if last_exception:
             if isinstance(
@@ -4366,9 +4362,8 @@ class Agent:
         """Observe a returned model stream without replaying model calls.
 
         Yield chunks unchanged. Log and re-raise content-block errors that
-        occur during consumption. At this point
-        the agent's model-selection loop has returned, so this wrapper does
-        not retry or switch fallback models, even before the first chunk.
+        occur during consumption, even before the first chunk. The outer
+        retry loop handles eligible first-chunk generation failures.
         Always close the delegated stream when iteration exits, including
         on error or explicit closure of this wrapper.
         """

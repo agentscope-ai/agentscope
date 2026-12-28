@@ -6,6 +6,7 @@ import { Toaster } from 'sonner';
 
 import { MCPHubPage } from './pages/mcp';
 import { SkillHubPage } from './pages/skill';
+import { gatewayMode } from '@/api/client';
 import { RouteError } from '@/components/error/RouteError';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { buildChatTour } from '@/components/tour/chatTourSteps';
@@ -65,12 +66,18 @@ const router = createBrowserRouter([
 			},
 		],
 	},
-	{ path: '/setup', element: <SetupPageRoute />, errorElement: <RouteError /> },
+	{
+		path: '/setup',
+		element: gatewayMode ? <Navigate to="/" replace /> : <SetupPageRoute />,
+		errorElement: <RouteError />,
+	},
 ]);
 
 function App() {
 	const { t } = useTranslation();
-	const [setupComplete, setSetupComplete] = useState(() => !!localStorage.getItem('server_url'));
+	const [setupComplete, setSetupComplete] = useState(
+		() => gatewayMode || !!localStorage.getItem('server_url'),
+	);
 	const tours = useMemo(() => [buildChatTour(t)], [t]);
 	useEffect(subscribeToVoiceProfileChanges, []);
 

@@ -121,9 +121,8 @@ class RealtimeModelCard(BaseModel):
         with open(yaml_path, "r", encoding="utf-8") as fh:
             config = yaml.safe_load(fh)
 
-        properties = copy.deepcopy(
-            parameter_class.model_json_schema().get("properties", {}),
-        )
+        base_schema = parameter_class.model_json_schema()
+        properties = copy.deepcopy(base_schema.get("properties", {}))
         overrides = config.pop("parameter_overrides", {}) or {}
         for param, override in overrides.items():
             if override is None or override.get("hidden"):
@@ -138,9 +137,13 @@ class RealtimeModelCard(BaseModel):
             if override is not None
         }
 
+        final_schema = {"type": "object", "properties": properties}
+        if base_schema.get("additionalProperties") is False:
+            final_schema["additionalProperties"] = False
+
         return cls(
             **config,
-            parameter_schema={"type": "object", "properties": properties},
+            parameter_schema=final_schema,
             parameter_overrides=overrides,
         )
 
