@@ -529,7 +529,7 @@ class Agent:
             },
         )
 
-        n_msgs = len(self.state.context)
+        context = self.state.context
         try:
             await self.compress_context(context_config=context_config)
 
@@ -541,7 +541,8 @@ class Agent:
                 state=ToolResultState.ERROR,
             )
 
-        if len(self.state.context) == n_msgs:
+        # A split can replace the context list without changing its length.
+        if self.state.context is context:
             text = (
                 "The context is not long enough to compress, so it remains "
                 "unchanged."
