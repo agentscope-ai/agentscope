@@ -3080,6 +3080,60 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                         (["blocked", "healthy"], "healthy"),
                     )
 
+    async def test_local_requires_connection_rules(self) -> None:
+        """Only a stateful local client needs a connection and a refresh."""
+        ws = await self._workspace(
+            default_mcps=[
+                self._make_mcp("stateless"),
+                self._make_stateful_mcp("stateful"),
+            ],
+        )
+        calls: list[str] = []
+
+        async def connect(client: MCPClient) -> None:
+            calls.append(client.name)
+            client._is_connected = True
+
+        async def close(client: MCPClient, **_kwargs: bool) -> None:
+            client._is_connected = False
+
+        with (
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "close", close),
+        ):
+            stateless, stateful = await ws.list_mcps(session_id="s1")
+            self.assertEqual(calls, ["stateful"])
+            cached = await ws.get_mcp_client(
+                "stateless",
+                session_id="s1",
+                connect_if_missing=False,
+            )
+            self.assertIs(cached, stateless)
+            self.assertEqual(
+                await ws.list_mcps(session_id="s1"),
+                [stateless, stateful],
+            )
+            self.assertEqual(calls, ["stateful"])
+
+            await stateful.close(ignore_errors=False)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Refresh the MCP list and retry.",
+            ):
+                await ws.get_mcp_client(
+                    "stateful",
+                    session_id="s1",
+                    connect_if_missing=False,
+                )
+            first, second = await ws.list_mcps(session_id="s1")
+            self.assertIs(first, stateless)
+            self.assertIs(second, stateful)
+            self.assertTrue(stateful.is_connected)
+            self.assertEqual(calls, ["stateful", "stateful"])
+            self.assertFalse(stateless.requires_connection)
+            self.assertTrue(stateful.requires_connection)
+            await ws.close()
+
 
 class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
     """Per-agent skill partitions under ``skills/``.
