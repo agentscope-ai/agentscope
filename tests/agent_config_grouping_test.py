@@ -8,15 +8,15 @@ request bodies clients already send, so both the old and the new shape
 have to land in the same place — that is what these cases pin down.
 """
 import json
+import tempfile
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import AgentData, AgentRecord, RedisStorage
+from agentscope.app.storage import AgentData, AgentRecord
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 
 HEADERS = {"X-User-ID": "alice"}
@@ -27,34 +27,18 @@ class AgentConfigGroupingTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Start an app backed by fakeredis."""
-        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-        self.redis = redis
-
-        class _Storage(RedisStorage):
-            async def __aenter__(self) -> Any:
-                self._client = redis
-                return self
-
-            async def aclose(self) -> None:
-                self._client = None
-
-        class _Bus(RedisMessageBus):
-            async def __aenter__(self) -> Any:
-                self._client = redis
-                return self
-
-            async def aclose(self) -> None:
-                self._client = None
-
+        # pylint: disable=consider-using-with
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
+        storage, bus = fake_backends(self)
         app = create_app(
-            storage=_Storage(),
-            message_bus=_Bus(),
-            workspace_manager=LocalWorkspaceManager("/tmp"),
+            storage=storage,
+            message_bus=bus,
+            workspace_manager=LocalWorkspaceManager(workdir),
             enable_index_worker=False,
         )
-        # pylint: disable=consider-using-with
         self.client = self.enterContext(TestClient(app))
         self.storage = app.state.storage
+        self.redis = storage.get_client()
 
     def test_legacy_record_folds_into_chat_config(self) -> None:
         """An agent written before the grouping reads back grouped."""

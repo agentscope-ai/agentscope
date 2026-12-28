@@ -26,6 +26,7 @@ from agentscope.event import (
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     TextBlockDeltaEvent,
+    TextBlockEndEvent,
     TextBlockStartEvent,
     ToolResultEndEvent,
     ToolResultStartEvent,
@@ -194,6 +195,84 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.renderer._active_msgs, {})
         self.assertEqual(self.renderer.last_msg.id, "next")
+
+    async def test_failed_stream_flushes_pending_text_once(self) -> None:
+        """Preserve received text even if a stream omits its end events."""
+        buffer = StringIO()
+        renderer = ConsoleRenderer(
+            verbosity="quiet",
+            console=Console(file=buffer),
+        )
+        failure = RuntimeError("stream failed")
+        for continues in (False, True):
+            agent = _EventAgent(
+                [
+                    TextBlockStartEvent(reply_id="r", block_id="a"),
+                    TextBlockDeltaEvent(
+                        reply_id="r",
+                        block_id="a",
+                        delta="New",
+                    ),
+                    TextBlockStartEvent(
+                        reply_id="r",
+                        block_id="b",
+                        continues_text=continues,
+                    ),
+                    TextBlockDeltaEvent(
+                        reply_id="r",
+                        block_id="b",
+                        delta="York",
+                    ),
+                    failure,
+                ],
+            )
+            with self.assertRaises(RuntimeError) as caught:
+                await _run_reply(
+                    cast(Agent, agent),
+                    renderer,
+                    UserMsg(name="user", content="hello"),
+                    self.pending_requests,
+                )
+            self.assertIs(caught.exception, failure)
+            self.assertIsNone(renderer.last_msg)
+            self.assertEqual(renderer._open_text_blocks, {})
+            renderer.reset()
+
+        renderer.render(TextBlockStartEvent(reply_id="r", block_id="a"))
+        renderer.render(
+            TextBlockDeltaEvent(reply_id="r", block_id="a", delta="Next"),
+        )
+        renderer.render(TextBlockEndEvent(reply_id="r", block_id="a"))
+        self.assertEqual(buffer.getvalue(), "New\nYork\nNewYork\nNext\n")
+
+    async def test_failed_flush_preserves_stream_error(self) -> None:
+        """A broken terminal must not replace the stream exception."""
+        failure = RuntimeError("stream failed")
+        agent = _EventAgent(
+            [
+                TextBlockStartEvent(reply_id="r", block_id="a"),
+                TextBlockDeltaEvent(reply_id="r", block_id="a", delta="Hi"),
+                failure,
+            ],
+        )
+        with (
+            patch.object(
+                self.renderer.console,
+                "print",
+                side_effect=[None, BrokenPipeError()],
+            ),
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            await _run_reply(
+                cast(Agent, agent),
+                self.renderer,
+                UserMsg(name="user", content="hello"),
+                self.pending_requests,
+            )
+        self.assertIs(caught.exception, failure)
+        self.assertIsNone(self.renderer.last_msg)
+        self.assertEqual(self.renderer._open_text_blocks, {})
+        self.assertIsNone(self.renderer._line_reply_id)
 
     async def test_external_execution_pause_preserves_reply(self) -> None:
         """External input pauses retain the reply and return the request."""

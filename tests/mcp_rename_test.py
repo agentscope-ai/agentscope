@@ -1,46 +1,17 @@
 # -*- coding: utf-8 -*-
 """MCP library rename test cases."""
 import tempfile
-from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import MCPRecord, RedisStorage
+from agentscope.app.storage import MCPRecord
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import HttpMCPConfig, MCPClient
 
 HEADERS = {"X-User-ID": "alice"}
-
-
-def _fake_storage() -> Any:
-    """Build a fakeredis-backed storage and message bus."""
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    class _Storage(RedisStorage):
-        """Storage sharing the in-memory client."""
-
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    class _Bus(RedisMessageBus):
-        """Message bus sharing the in-memory client."""
-
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    return _Storage(), _Bus()
 
 
 class MCPLibraryRenameTest(IsolatedAsyncioTestCase):
@@ -51,7 +22,7 @@ class MCPLibraryRenameTest(IsolatedAsyncioTestCase):
         """Start an app holding one installed MCP named ``echo``."""
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        self._storage, bus = _fake_storage()
+        self._storage, bus = fake_backends(self)
         app = create_app(
             storage=self._storage,
             message_bus=bus,

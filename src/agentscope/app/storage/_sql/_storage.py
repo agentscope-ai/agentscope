@@ -1615,6 +1615,25 @@ class AsyncSQLAlchemyStorage(StorageBase):
             return None
         return _to_record(row, ScheduleRecord)
 
+    async def get_schedules(
+        self,
+        user_id: str,
+        schedule_ids: list[str],
+    ) -> dict[str, ScheduleRecord]:
+        """Read only this user's requested schedules in bounded batches."""
+        records = {}
+        async with self._session() as sess:
+            for start in range(0, len(schedule_ids), 200):
+                rows = await sess.scalars(
+                    sa.select(ScheduleRow).where(
+                        ScheduleRow.user_id == user_id,
+                        ScheduleRow.id.in_(schedule_ids[start : start + 200]),
+                    ),
+                )
+                for row in rows:
+                    records[row.id] = _to_record(row, ScheduleRecord)
+        return records
+
     async def list_schedules(
         self,
         user_id: str,

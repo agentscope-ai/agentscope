@@ -1856,6 +1856,40 @@ class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
     #  persisted .mcp
     # -----------------------------------------------------------------
 
+    async def test_restore_legacy_mcp_tool_names(self) -> None:
+        """A paused catalog uses current aliases without rediscovery."""
+        names = ["read.file", "read/file", "readxfile"]
+        entry = self._make_http_mcp("files")
+        entry["enabled"] = False
+        entry["disable_tools"] = ["read/file"]
+        entry["last_tool_catalog"] = [
+            {
+                "name": "mcp__files__readxfile",
+                "raw_name": name,
+                "description": f"Run {name}",
+            }
+            for name in names
+        ]
+        await self._write_mcp_file([entry])
+        ws = LocalWorkspace(workdir=self.temp_dir.name)
+        await ws.initialize()
+        self.addAsyncCleanup(ws.close)
+        scope = {"agent_id": "", "session_id": ""}
+        (spec,) = ws.list_mcp_specs(**scope)
+        self.assertEqual(
+            ws.get_mcp_catalog("files", **scope),
+            spec.summarize_tools(
+                [
+                    Tool(name=n, description=f"Run {n}", inputSchema={})
+                    for n in names
+                ],
+            ),
+        )
+        self.assertEqual(
+            (spec.enabled, spec.disable_tools),
+            (False, ["read/file"]),
+        )
+
     async def test_initialize_skips_bad_entry_keeps_good(self) -> None:
         """A persisted .mcp with one bad entry should skip it and still
         load the valid entry."""
@@ -3045,6 +3079,60 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                         (calls, client.name),
                         (["blocked", "healthy"], "healthy"),
                     )
+
+    async def test_local_requires_connection_rules(self) -> None:
+        """Only a stateful local client needs a connection and a refresh."""
+        ws = await self._workspace(
+            default_mcps=[
+                self._make_mcp("stateless"),
+                self._make_stateful_mcp("stateful"),
+            ],
+        )
+        calls: list[str] = []
+
+        async def connect(client: MCPClient) -> None:
+            calls.append(client.name)
+            client._is_connected = True
+
+        async def close(client: MCPClient, **_kwargs: bool) -> None:
+            client._is_connected = False
+
+        with (
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "close", close),
+        ):
+            stateless, stateful = await ws.list_mcps(session_id="s1")
+            self.assertEqual(calls, ["stateful"])
+            cached = await ws.get_mcp_client(
+                "stateless",
+                session_id="s1",
+                connect_if_missing=False,
+            )
+            self.assertIs(cached, stateless)
+            self.assertEqual(
+                await ws.list_mcps(session_id="s1"),
+                [stateless, stateful],
+            )
+            self.assertEqual(calls, ["stateful"])
+
+            await stateful.close(ignore_errors=False)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Refresh the MCP list and retry.",
+            ):
+                await ws.get_mcp_client(
+                    "stateful",
+                    session_id="s1",
+                    connect_if_missing=False,
+                )
+            first, second = await ws.list_mcps(session_id="s1")
+            self.assertIs(first, stateless)
+            self.assertIs(second, stateful)
+            self.assertTrue(stateful.is_connected)
+            self.assertEqual(calls, ["stateful", "stateful"])
+            self.assertFalse(stateless.requires_connection)
+            self.assertTrue(stateful.requires_connection)
+            await ws.close()
 
 
 class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):

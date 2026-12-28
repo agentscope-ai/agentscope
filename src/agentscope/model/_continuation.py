@@ -5,7 +5,11 @@ from typing import Annotated
 
 from pydantic import Field, TypeAdapter
 
-from ._model_response import ChatResponse
+from ._model_response import (
+    ChatResponse,
+    _MIXED_MODEL_USAGE,
+    _MIXED_PROVIDER_USAGE,
+)
 
 _CONTINUE_PROMPT = (
     "Continue your previous answer exactly where it stopped. "
@@ -71,9 +75,35 @@ def _append_continuation(
     part: ChatResponse,
 ) -> None:
     """Merge new blocks and account for each request's usage once."""
-    previous = combined.usage
-    combined.append_chat_response(part)
     combined.finished_reason = part.finished_reason
+    if not part.content and part.usage is None:
+        # Only the finish reason changes when the request contributed nothing.
+        return
+
+    previous = combined.usage
+    # Once the total includes a different model, later segments cannot
+    # restore a single owner. Keep the final response identity separate.
+    if previous is not None and (
+        combined.model_name != part.model_name
+        or combined.provider != part.provider
+        or combined.response_model != part.response_model
+    ):
+        combined.metadata = {**combined.metadata, _MIXED_MODEL_USAGE: True}
+        if combined.provider != part.provider:
+            combined.metadata[_MIXED_PROVIDER_USAGE] = True
+
+    # The first segment can share a cached response's content. Appending
+    # mutates matching blocks and extends the list with new ones.
+    incoming = {block.id for block in part.content}
+    combined.content = [
+        block.model_copy() if block.id in incoming else block
+        for block in combined.content
+    ]
+    combined.append_chat_response(part)
+    # A continuation is a new request, even when the alias is unchanged.
+    combined.model_name = part.model_name
+    combined.provider = part.provider
+    combined.response_model = part.response_model
     usage = part.usage
     if previous and usage:
         combined.usage = replace(

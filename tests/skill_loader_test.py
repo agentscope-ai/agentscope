@@ -90,6 +90,43 @@ This is the subdir2 skill content.
         finally:
             shutil.rmtree(empty_dir)
 
+    async def test_non_string_or_blank_frontmatter_is_skipped(
+        self,
+    ) -> None:
+        """Non-string or blank name/description counts as missing.
+
+        YAML parses ``name: [a, b]`` as a list and
+        ``description: {x: 1}`` as a dict; stringifying them loaded a
+        skill literally named ``"['a', 'b']"``. A whitespace-only
+        value is truthy, so it passed the missing-field check too.
+        """
+        manifests = {
+            "valid": "name: valid_skill\ndescription: A valid skill",
+            "list_name": "name: [a, b]\ndescription: A valid skill",
+            "dict_description": "name: dict_skill\ndescription: {x: 1}",
+            "blank_name": 'name: "   "\ndescription: A valid skill',
+            "blank_description": 'name: blank_skill\ndescription: "   "',
+        }
+        with tempfile.TemporaryDirectory() as test_dir:
+            for dirname, frontmatter in manifests.items():
+                skill_dir = os.path.join(test_dir, dirname)
+                os.makedirs(skill_dir)
+                with open(
+                    os.path.join(skill_dir, "SKILL.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write(f"---\n{frontmatter}\n---\nbody")
+
+            skills = await LocalSkillLoader(
+                test_dir,
+                scan_subdir=True,
+            ).list_skills()
+            self.assertEqual(
+                [skill.name for skill in skills],
+                ["valid_skill"],
+            )
+
     async def test_subdir_skill_md_case_insensitive(self) -> None:
         """A ``skill.md`` in any casing is found in subdirectories.
 

@@ -101,7 +101,11 @@ class _FakeStorage:
         state = AgentState(context=context)
         if context:
             state.reply_id = context[0].id
-        return SimpleNamespace(state=state, generation="current")
+        return SimpleNamespace(
+            state=state,
+            generation="current",
+            config=SimpleNamespace(chat_model_config=None),
+        )
 
     async def get_agent(self, _user_id: str, _agent_id: str) -> object:
         """Return the agent name used by canonical HITL detection."""
@@ -338,6 +342,7 @@ class _FakeChatService:
         client_builtin_tools: list[str] | None = None,
         queue_item_id: str | None = None,
         input_persisted: bool = False,
+        channel_requester_id: str = "",
         submission_id: str | None = None,
         wakeup: bool = False,
         session_generation: str | None = None,
@@ -351,6 +356,8 @@ class _FakeChatService:
             "agent_id": agent_id,
             "input_msg": input_msg,
         }
+        if channel_requester_id:
+            call["channel_requester_id"] = channel_requester_id
         if client_external_tools is not None:
             call["client_external_tools"] = client_external_tools
         if client_builtin_tools is not None:
@@ -380,6 +387,7 @@ class _BlockingChatService(_FakeChatService):
         client_builtin_tools: list[str] | None = None,
         queue_item_id: str | None = None,
         input_persisted: bool = False,
+        channel_requester_id: str = "",
         submission_id: str | None = None,
         wakeup: bool = False,
         session_generation: str | None = None,
@@ -391,6 +399,7 @@ class _BlockingChatService(_FakeChatService):
             input_msg,
             queue_item_id=queue_item_id,
             input_persisted=input_persisted,
+            channel_requester_id=channel_requester_id,
             submission_id=submission_id,
             wakeup=wakeup,
             session_generation=session_generation,
@@ -2468,6 +2477,7 @@ class TestChatEndpointQueue(IsolatedAsyncioTestCase):
                     "created_at": items[0]["created_at"],
                     "input": message.model_dump(mode="json"),
                     "state": "queued",
+                    "steerable": True,
                     "error": None,
                 },
             ],
@@ -2519,6 +2529,7 @@ class TestChatEndpointQueue(IsolatedAsyncioTestCase):
                                 "created_at": items[0]["created_at"],
                                 "input": message.model_dump(mode="json"),
                                 "state": "queued",
+                                "steerable": True,
                                 "error": None,
                             },
                         ],

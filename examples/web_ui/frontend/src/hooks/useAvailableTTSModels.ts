@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 
 import { credentialApi, ttsModelApi } from '@/api';
 import type { CredentialView, TTSModelCard } from '@/api';
+import { oauthType } from '@/api/oauth';
 
 export interface CredentialWithTTSModels {
 	credential: CredentialView;
@@ -26,6 +27,7 @@ export function useAvailableTTSModels() {
 
 			await Promise.all(
 				credentials.map(async (credential) => {
+					if (credential.data.type === oauthType) return;
 					const type = credential.data.type as string | undefined;
 					if (!type) return;
 					if (!result[type]) result[type] = [];

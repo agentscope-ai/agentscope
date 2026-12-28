@@ -5,7 +5,7 @@ import base64
 import threading
 from typing import Any, AsyncGenerator, Literal, TYPE_CHECKING
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse
@@ -193,7 +193,7 @@ class DashScopeRealtimeTTSModel(TTSModelBase):
     .. note:: Only one streaming input request can be active at a time.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(TTSModelBase.Parameters):
         """Frontend-exposed parameters for DashScope Realtime TTS models."""
 
         voice: str = Field(

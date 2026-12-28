@@ -3,9 +3,10 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._anthropic import AnthropicChatModel
+from .._base import ChatModelBase
 from ...credential import MiniMaxCredential
 from ...formatter import FormatterBase, MiniMaxChatFormatter
 
@@ -13,12 +14,12 @@ from ...formatter import FormatterBase, MiniMaxChatFormatter
 class MiniMaxChatModel(AnthropicChatModel):
     """Chat model for MiniMax's Anthropic-compatible API."""
 
-    _content_block_provider = "minimax"
+    _provider = "minimax"
 
     type: Literal["minimax_chat"] = "minimax_chat"
     """The type of the chat model."""
 
-    class Parameters(BaseModel):
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the MiniMax chat model."""
 
         max_tokens: int | None = Field(
