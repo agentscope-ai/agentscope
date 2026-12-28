@@ -537,6 +537,7 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
             ["asset manual"] * 4,
         )
         pack = dst / "pack"
+        self.assertTrue((pack / "tools").samefile(pack / "assets" / "bin"))
         self.assertTrue(
             (pack / "copy.txt").samefile(pack / "assets" / "manual.txt"),
         )

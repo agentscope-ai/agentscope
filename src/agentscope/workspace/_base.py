@@ -239,6 +239,8 @@ _SAFE_TAR_EXTRACT_HELPER = (
     # Unlike hardlinks, symlinks can refer to later members.
     "    for s_key, m in syms.items():\n"
     "        preserve_target(m, s_key[:-1])\n"
+    # Older tarfile versions pass linkname verbatim to CreateSymbolicLinkW.
+    "        m.linkname = m.linkname.replace('/', os.sep)\n"
     "    if hasattr(tarfile, 'data_filter'):\n"
     "        ar.extractall(dst, members, filter='data')\n"
     "    else:\n"
