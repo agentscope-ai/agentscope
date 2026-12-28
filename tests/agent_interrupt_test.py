@@ -24,6 +24,7 @@ from agentscope.event import (
     ConfirmResult,
     EventBase,
     ExternalExecutionResultEvent,
+    ModelCallEndEvent,
     ReplyEndEvent,
     ToolResultEndEvent,
     RequireExternalExecutionEvent,
@@ -434,6 +435,74 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             agent.state.context[-1].model_dump()["content"],
             at_end,
         )
+
+    async def test_closing_stream_at_model_call_end_keeps_reply(self) -> None:
+        """Closing at MODEL_CALL_END keeps the reply in context."""
+        for label, responses in (
+            (
+                "non-stream",
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="Hello")],
+                        is_last=True,
+                    ),
+                ],
+            ),
+            (
+                "stream",
+                [
+                    [
+                        ChatResponse(
+                            content=[TextBlock(text="Hello")],
+                            is_last=False,
+                        ),
+                        ChatResponse(
+                            content=[TextBlock(text="Hello")],
+                            is_last=True,
+                        ),
+                    ],
+                ],
+            ),
+        ):
+            with self.subTest(response_kind=label):
+                agent, model = self._make_agent([])
+                model.set_responses(responses)
+
+                stream = agent.reply_stream(UserMsg(name="user", content="Hi"))
+                async for event in stream:
+                    if isinstance(event, ModelCallEndEvent):
+                        reply_id = event.reply_id
+                        await stream.aclose()
+                        break
+                else:
+                    self.fail("Expected a model call end event")
+
+                context_dicts = [
+                    msg.model_dump(mode="json") for msg in agent.state.context
+                ]
+                self.assertEqual(
+                    context_dicts,
+                    [
+                        _user_msg_dict("Hi"),
+                        {
+                            **_msg_base(),
+                            "id": reply_id,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "id": AnyString(),
+                                    "text": "Hello",
+                                    "created_at": AnyString(),
+                                    "finished_at": None,
+                                },
+                            ],
+                        },
+                    ],
+                )
+                self.assertEqual(
+                    agent.state.get_reply_message(agent.name),
+                    agent.state.context[-1],
+                )
 
     async def test_closing_stream_at_denied_end_keeps_result(self) -> None:
         """Closing at END commits a denied confirmation before the event."""
