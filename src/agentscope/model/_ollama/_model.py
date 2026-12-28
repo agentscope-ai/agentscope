@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase
@@ -46,7 +46,7 @@ class OllamaChatModel(ChatModelBase):
 
     _provider = "ollama"
 
-    class Parameters(BaseModel):
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the Ollama chat model."""
 
         max_tokens: int | None = Field(

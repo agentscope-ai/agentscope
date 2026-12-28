@@ -77,6 +77,8 @@ class ChannelLifecycleDispatcher:
         self._gateway = gateway
         self._instances: dict[str, ChannelInstance] = {}
         self._node_id = f"{socket.gethostname()}:{_generate_id()[:8]}"
+        # Keep snapshot reads and instance updates in the same order.
+        self._reconcile_lock = asyncio.Lock()
         self._tasks: list[asyncio.Task] = []
 
     @asynccontextmanager
@@ -100,7 +102,20 @@ class ChannelLifecycleDispatcher:
     # -- Reconcile --
 
     async def reconcile(self) -> None:
-        """Drive the local instance set to match enabled records."""
+        """Drive the local instance set to match enabled records.
+
+        Both the periodic loop and the lifecycle listener call this
+        method, so concurrent runs are serialised across the storage read
+        and the resulting instance updates. Without that ordering an older
+        read can finish last and restart a channel a newer reconcile had
+        just stopped, revert an edited channel to its previous config, or
+        orphan a listener task during an overlapping restart.
+        """
+        async with self._reconcile_lock:
+            await self._reconcile_locked()
+
+    async def _reconcile_locked(self) -> None:
+        """Apply one storage snapshot; caller must hold the reconcile lock."""
         try:
             records = await self._storage.list_all_channels()
         except Exception:  # pylint: disable=broad-except

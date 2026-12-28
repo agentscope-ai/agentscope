@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, AsyncGenerator, List, Literal, TYPE_CHECKING, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
@@ -51,7 +51,7 @@ class XAIChatModel(ChatModelBase):
 
     _provider = "xai"
 
-    class Parameters(BaseModel):
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the xAI chat model."""
 
         max_tokens: int | None = Field(

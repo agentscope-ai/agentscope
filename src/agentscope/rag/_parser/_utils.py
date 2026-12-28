@@ -14,7 +14,9 @@ and :class:`PPTParser`:
   caller picks ``table_format="json"`` to preserve the extracted cell
   strings instead of Markdown rendering.
 """
+import html
 import json
+import re
 
 
 def _guess_image_media_type(data: bytes) -> str:
@@ -65,6 +67,11 @@ def _guess_image_media_type(data: bytes) -> str:
     return "image/jpeg"
 
 
+def _escape_table_text(text: str) -> str:
+    """Escape HTML and backslashes outside inline code."""
+    return html.escape(text, quote=False).replace("\\", "\\\\")
+
+
 def _format_markdown_table_cell(cell: str) -> str:
     """Escape content for use in a Markdown table cell.
 
@@ -76,9 +83,25 @@ def _format_markdown_table_cell(cell: str) -> str:
         `str`:
             The escaped single-line Markdown cell content.
     """
-    normalised = cell.replace("\r\n", "\n").replace("\r", "\n")
-    escaped = normalised.replace("\\", "\\\\").replace("|", "\\|")
-    return escaped.replace("\n", "<br>")
+    text = cell.replace("\r\n", "\n").replace("\r", "\n")
+    parts = []
+    start = 0
+    if "`" in text:
+        # Only equal-length backtick runs can pair. Skip unmatched openers
+        # without repeatedly scanning the rest of the cell.
+        last = {m[0]: m.start() for m in re.finditer(r"`+", text)}
+        markers = re.finditer(r"`+", text)
+        for opener in markers:
+            if opener.start() == last[opener[0]]:
+                continue
+            closer = next(m for m in markers if m[0] == opener[0])
+            parts.append(_escape_table_text(text[start : opener.start()]))
+            # Markdown normalizes line breaks in code spans to spaces.
+            code = text[opener.start() : closer.end()]
+            parts.append(code.replace("\n", " "))
+            start = closer.end()
+    parts.append(_escape_table_text(text[start:]))
+    return "".join(parts).replace("|", "\\|").replace("\n", "<br>")
 
 
 def _table_to_markdown(table_data: list[list[str]]) -> str:

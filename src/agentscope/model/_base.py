@@ -12,7 +12,11 @@ from pathlib import Path
 from typing import Type, Any, AsyncGenerator
 
 import jsonschema
-from pydantic import BaseModel, ValidationError as PydanticValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError as PydanticValidationError,
+)
 
 from ._continuation import (
     _CONTINUATION_LIMIT,
@@ -137,7 +141,7 @@ def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
             parsed = json.loads(block.input)
             if isinstance(parsed, dict):
                 continue
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             pass
 
         try:
@@ -159,6 +163,8 @@ class ChatModelBase:
     class Parameters(BaseModel):
         """Each subclass should implement this inner class to define its
         parameters."""
+
+        model_config = ConfigDict(extra="forbid")
 
     credential: CredentialBase
     """The API credential."""
@@ -217,7 +223,8 @@ class ChatModelBase:
             max_retries (`int`, defaults to `3`):
                 The maximum number of retries for API calls. Only exceptions
                 listed in ``_get_retryable_exceptions()`` count against this
-                budget; other exceptions are raised immediately.
+                budget; other exceptions are raised immediately. Must be
+                non-negative; zero still permits the initial API call.
             retry_delay (`float`, defaults to `1.0`):
                 Seconds to sleep between retry attempts.
             context_size (`int`, defaults to `32768`):
@@ -241,6 +248,11 @@ class ChatModelBase:
         even before the first chunk. This boundary depends on when the error
         occurs, not just whether ``stream`` is enabled.
         """
+        if max_retries < 0:
+            raise ValueError(
+                f"max_retries must be non-negative, got {max_retries}.",
+            )
+
         self.credential = credential
         self.model = model
         self.parameters = parameters
