@@ -532,7 +532,7 @@ class PermissionEngine:
                     # Review and recheck must see the same ungranted result.
                     tool_decision = PermissionDecision(
                         behavior=PermissionBehavior.PASSTHROUGH,
-                        message="",
+                        message=tool_decision.passthrough_message,
                     )
             if rule is not None:
                 return rule

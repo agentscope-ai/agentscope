@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The bash tool in agentscope."""
 import os
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import AsyncGenerator, Any, List
 import re
 
@@ -11,12 +12,14 @@ from .._constants import (
     DEFAULT_DANGEROUS_FILES,
     DEFAULT_DANGEROUS_DIRECTORIES,
 )
+from ..._logging import logger
 from ...permission import (
     PermissionContext,
     PermissionDecision,
     PermissionBehavior,
     PermissionRule,
 )
+from ...permission._decision import _WorkspaceEditGrant
 from ...message import TextBlock, ToolResultState
 from .._response import ToolChunk
 from ._backend import (
@@ -207,6 +210,45 @@ easier to review tool calls and give permission.
         # Preserve symlink/.. traversal for the backend filesystem.
         return self._backend.join_path(backend_cwd, self._cwd)
 
+    async def _resolve_permission_paths(
+        self,
+        raw_paths: list[str],
+        context: PermissionContext,
+        *,
+        include_roots: bool,
+    ) -> tuple[str, list[str], list[str], dict[str | None, str], list[str]]:
+        """Resolve extracted command targets and optional roots in the
+        backend."""
+        effective_cwd = await self._get_effective_cwd()
+        if not self._backend.isabs(effective_cwd):
+            raise ValueError("Invalid backend working directory")
+        expanded_paths: list[str] = []
+        for raw_path in raw_paths:
+            expanded = await self._backend.expanduser(raw_path)
+            if not self._backend.isabs(expanded):
+                expanded = self._backend.join_path(effective_cwd, expanded)
+            expanded_paths.append(expanded)
+
+        roots: dict[str | None, str] = {}
+        if include_roots:
+            roots[None] = effective_cwd
+            for directory in tuple(context.working_directories):
+                root_path = await self._backend.expanduser(directory)
+                if self._backend.isabs(root_path) and root_path != roots[None]:
+                    roots[directory] = root_path
+
+        resolved = await self._backend.realpaths(
+            [*expanded_paths, *roots.values()],
+        )
+        split = len(expanded_paths)
+        return (
+            effective_cwd,
+            expanded_paths,
+            resolved[:split],
+            roots,
+            resolved[split:],
+        )
+
     async def check_read_only(
         self,
         tool_input: dict[str, Any],
@@ -347,57 +389,12 @@ easier to review tool calls and give permission.
                 bypass_immune=True,
             )
 
-        # 4. Check for dangerous paths in sensitive config files/dirs
-        # (safety check, bypass-immune). Relative targets are resolved
-        # against the effective directory the command will run in, not the
-        # launcher's process cwd.
-        effective_cwd = await self._get_effective_cwd()
+        # 4–6. Resolve extracted file targets (and workspace roots when
+        # eligible for a workspace edit grant) on the backend filesystem in a
+        # single batched realpaths() call so symlinks, ~, and OS-specific
+        # aliases are checked where the command actually executes.
         file_paths = parser.extract_file_paths(command)
-        dangerous_paths = [
-            path
-            for _, path in file_paths
-            if self._is_dangerous_path(path, base_dir=effective_cwd)
-        ]
-        if dangerous_paths:
-            paths_str = ", ".join(dangerous_paths)
-            return PermissionDecision(
-                behavior=PermissionBehavior.ASK,
-                message=f"Permission required: Bash command operates on "
-                f"sensitive paths: {paths_str}",
-                decision_reason="Safety check: dangerous file or "
-                "directory in bash command",
-                bypass_immune=True,
-            )
-
-        # 5. Check for dangerous removal paths: rm/rmdir targeting system
-        # critical directories like /, /usr, /etc, ~ (bypass-immune).
-        # Checked separately from step 4 because these paths are not in the
-        # dangerous_files/directories lists — they are system-level paths
-        # that should never be removed regardless of user configuration.
-        removal_path = await self._check_dangerous_removal_path(
-            file_paths,
-            base_dir=effective_cwd,
-        )
-        if removal_path:
-            return PermissionDecision(
-                behavior=PermissionBehavior.ASK,
-                message=f"Dangerous removal operation detected: "
-                f"'{removal_path}'\n\nThis command would remove a critical "
-                f"system directory. This requires explicit approval and "
-                f"cannot be auto-allowed by permission rules.",
-                decision_reason="Safety check: dangerous removal of "
-                "critical system path",
-                bypass_immune=True,
-            )
-
-        # 6. Auto-allow filesystem commands whose targets all live inside a
-        # working directory. Uses the explicit workspace edit grant and
-        # mirrors Write/Edit's strict
-        # working-directory check — we never auto-allow a bash command that
-        # would touch a path outside the configured working set (e.g.
-        # ``cp /etc/hosts /tmp/x`` must not pass even though ``cp`` is in
-        # the auto-allow list).
-        if context.allow_workspace_edits:
+        if file_paths:
             filesystem_commands = {
                 "mkdir",
                 "touch",
@@ -407,43 +404,141 @@ easier to review tool calls and give permission.
                 "cp",
                 "sed",
             }
-            # Every segment of a compound command must itself be a
-            # filesystem command: checking only the first word of the raw
-            # string would let ``touch ./a && curl ... | sh`` ride on
-            # ``touch`` and auto-allow arbitrary code execution.
-            root = parser.file_root(command)
-            subcommands = parser.split_compound_command(root, command)
-            base_commands = {
-                sub.strip().split()[0] for sub in subcommands if sub.strip()
-            }
-
-            if (
-                base_commands
-                and base_commands <= filesystem_commands
-                and not parser.has_variable_redirect(root)
-            ):
-                # Conservative: only auto-allow when we extracted at least
-                # one target AND every target resolves inside a working
-                # directory. An empty list means the parser found nothing
-                # actionable (or the command has no args) — in that case
-                # we fall through to PASSTHROUGH rather than blindly
-                # allowing. A runtime-expanded argument (e.g. $HOME/x)
-                # cannot be resolved at parse time; fail closed so dropping
-                # it cannot turn an outside target into an auto-allow.
-                if (
-                    file_paths
+            base_commands: set[str] = set()
+            can_workspace_allow = False
+            if context.allow_workspace_edits:
+                # Every segment of a compound command must itself be a
+                # filesystem command: checking only the first word of the raw
+                # string would let ``touch ./a && curl ... | sh`` ride on
+                # ``touch`` and auto-allow arbitrary code execution.
+                root = parser.file_root(command)
+                subcommands = parser.split_compound_command(root, command)
+                base_commands = {
+                    sub.strip().split()[0]
+                    for sub in subcommands
+                    if sub.strip()
+                }
+                # Conservative: fail closed on variable redirects or
+                # runtime-expanded operands (e.g. $HOME/x) so dropping one
+                # cannot turn an outside target into an auto-allow.
+                can_workspace_allow = (
+                    bool(base_commands)
+                    and base_commands <= filesystem_commands
+                    and not parser.has_variable_redirect(root)
                     and not parser.has_indeterminate_file_paths(command)
-                    and all(
-                        self._path_in_allowed_working_path(
-                            path,
-                            context,
-                            base_dir=effective_cwd,
+                )
+
+            try:
+                (
+                    effective_cwd,
+                    expanded_paths,
+                    resolved_targets,
+                    roots,
+                    resolved_roots,
+                ) = await self._resolve_permission_paths(
+                    [path for _, path in file_paths],
+                    context,
+                    include_roots=can_workspace_allow,
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                # Cancellation propagates because asyncio.CancelledError is a
+                # BaseException. Exception messages can carry private paths.
+                code = exc.errno if isinstance(exc, OSError) else None
+                logger.debug(
+                    "Workspace path resolution failed "
+                    "tool=%s backend=%s error=%s errno=%s",
+                    self.name,
+                    type(self._backend).__name__,
+                    type(exc).__name__,
+                    code if isinstance(code, int) else None,
+                )
+                paths_str = ", ".join(path for _, path in file_paths)
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ASK,
+                    message=(
+                        f"Could not verify {self.name} paths: {paths_str}"
+                    ),
+                    decision_reason="Workspace path resolution failed",
+                    bypass_immune=True,
+                )
+
+            # 4. Check for dangerous paths in sensitive config files/dirs
+            # (safety check, bypass-immune).
+            path_type = (
+                PureWindowsPath
+                if self._backend.os_name == "nt"
+                else PurePosixPath
+            )
+            dangerous_paths = [
+                raw_path
+                for (_, raw_path), expanded, resolved in zip(
+                    file_paths,
+                    expanded_paths,
+                    resolved_targets,
+                    strict=True,
+                )
+                if self._is_sensitive_target(path_type(resolved), expanded)
+            ]
+            if dangerous_paths:
+                paths_str = ", ".join(dangerous_paths)
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ASK,
+                    message=f"Permission required: Bash command operates on "
+                    f"sensitive paths: {paths_str}",
+                    decision_reason="Safety check: dangerous file or "
+                    "directory in bash command",
+                    bypass_immune=True,
+                )
+
+            # 5. Check for dangerous removal paths: rm/rmdir targeting system
+            # critical directories like /, /usr, /etc, ~ (bypass-immune).
+            # Checked separately from step 4 because these paths are not in the
+            # dangerous_files/directories lists — they are system-level paths
+            # that should never be removed regardless of user configuration.
+            removal_path = await self._check_dangerous_removal_path(
+                file_paths,
+                base_dir=effective_cwd,
+            )
+            if removal_path:
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ASK,
+                    message=f"Dangerous removal operation detected: "
+                    f"'{removal_path}'\n\nThis command would remove a "
+                    f"critical system directory. This requires explicit "
+                    f"approval and cannot be auto-allowed by permission "
+                    f"rules.",
+                    decision_reason="Safety check: dangerous removal of "
+                    "critical system path",
+                    bypass_immune=True,
+                )
+
+            # 6. Auto-allow filesystem commands whose targets all live inside
+            # authorized working directories. Track covering roots per target
+            # so PermissionEngine can revalidate the grant if policy changes
+            # while awaiting backend path resolution.
+            if can_workspace_allow:
+                target_roots = tuple(
+                    tuple(
+                        key
+                        for key, resolved_root in zip(
+                            roots,
+                            resolved_roots,
+                            strict=True,
                         )
-                        for _, path in file_paths
+                        if self._backend.is_within(
+                            resolved_target,
+                            resolved_root,
+                        )
                     )
-                ):
-                    return PermissionDecision(
+                    for resolved_target in resolved_targets
+                )
+                if target_roots and all(target_roots):
+                    grant = _WorkspaceEditGrant(
                         behavior=PermissionBehavior.ALLOW,
+                        target_roots=target_roots,
+                        passthrough_message=(
+                            f"Execute bash command: {command}"
+                        ),
                         message=f"Permission granted for "
                         f"{' '.join(sorted(base_commands))} "
                         f"command (filesystem command, all targets in "
@@ -455,6 +550,8 @@ easier to review tool calls and give permission.
                             f"within a working directory"
                         ),
                     )
+                    if grant.is_current(context):
+                        return grant
 
         # 7. Passthrough to let Engine continue with rule matching
         return PermissionDecision(

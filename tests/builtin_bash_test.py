@@ -97,6 +97,26 @@ class _PosixSandboxBackend(BackendBase):
         """Return the sandbox's default directory."""
         return "/workspace"
 
+    async def expanduser(self, path: str) -> str:
+        """Expand leading tilde inside the mock POSIX sandbox."""
+        if path == "~":
+            return "/home/sandbox"
+        if path.startswith("~/"):
+            return "/home/sandbox" + path[1:]
+        return path
+
+    async def realpaths(
+        self,
+        paths: list[str],
+        *,
+        include_home: bool = False,
+    ) -> list[str]:
+        """Return normalized sandbox paths without shelling out."""
+        resolved = [self.normpath(path) for path in paths]
+        if include_home:
+            resolved.append("/home/sandbox")
+        return resolved
+
     async def exec_shell(
         self,
         command: list[str],
@@ -610,19 +630,23 @@ class BashShellSelectionTest(IsolatedAsyncioTestCase):
                 with patch("os.name", host_os):
                     bash = Bash(backend=backend)
                 # Verify that permission checks receive the same spelling.
-                with patch.object(
-                    bash,
-                    "_is_dangerous_path",
-                    return_value=True,
-                ) as check_path:
+                with (
+                    patch.object(
+                        backend,
+                        "expanduser",
+                        wraps=backend.expanduser,
+                    ) as expand_path,
+                    patch.object(
+                        bash,
+                        "_is_sensitive_target",
+                        return_value=True,
+                    ),
+                ):
                     decision = await bash.check_permissions(
                         {"command": r"touch C:\Users\alice\.ssh\config"},
                         PermissionContext(allow_workspace_edits=True),
                     )
-                    check_path.assert_called_once_with(
-                        expected,
-                        base_dir="/workspace",
-                    )
+                    expand_path.assert_awaited_once_with(expected)
                     self.assertEqual(
                         (decision.behavior, decision.bypass_immune),
                         (PermissionBehavior.ASK, True),
