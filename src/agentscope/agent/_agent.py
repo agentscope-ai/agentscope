@@ -1140,7 +1140,13 @@ class Agent:
                 # Set before yielding so the suspended loop can observe it.
                 if isinstance(item, ReplyEndEvent):
                     self._receive_reply_end = True
-                    self.state.reply_context.request_ids.clear()
+                    # A rejected tool result ends this attempt, but the
+                    # parked reply still needs its inputs for a retry.
+                    if (
+                        item.finished_reason != ReplyFinishedReason.ERROR
+                        or not self.state.has_awaiting_tool_calls(self.name)
+                    ):
+                        self.state.reply_context.request_ids.clear()
                 yield item
 
     async def _close_failed_tool_calls(
