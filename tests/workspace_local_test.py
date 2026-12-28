@@ -3256,6 +3256,40 @@ class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
             ),
         )
 
+    async def test_initialize_reseeds_a_deleted_seed_skill(self) -> None:
+        """A stale index entry cannot hide a deleted seed copy."""
+        source = self._make_skill("seeded", "seed-skill")
+        await self._workspace(skill_paths=[source])
+        seed_skill = os.path.join(self.skills_dir, ".seed", "seed-skill")
+        self.assertTrue(os.path.isdir(seed_skill))
+
+        # The seeded copy disappears while its index entry survives.
+        shutil.rmtree(seed_skill)
+        restarted = await self._workspace(skill_paths=[source])
+
+        self.assertTrue(os.path.isdir(seed_skill))
+        self.assertEqual(
+            [s.name for s in await restarted.list_skills(agent_id="A")],
+            ["seed-skill"],
+        )
+
+    async def test_initialize_reuses_an_unindexed_seed_skill(self) -> None:
+        """A seed directory missing from the index is not copied twice."""
+        source = self._make_skill("seeded", "seed-skill")
+        ws = await self._workspace(skill_paths=[source])
+        await ws.close()
+        os.remove(os.path.join(self.skills_dir, ".seed", ".index"))
+
+        restarted = await self._workspace(skill_paths=[source])
+
+        self.assertDictEqual(
+            {
+                s.name: os.path.basename(s.dir)
+                for s in await restarted.list_skills(agent_id="A")
+            },
+            {"seed-skill": "seed-skill"},
+        )
+
     async def test_unnamed_caller_gets_the_default_partition(self) -> None:
         """The SDK path, which never names an agent, is just a partition."""
         ws = await self._workspace(

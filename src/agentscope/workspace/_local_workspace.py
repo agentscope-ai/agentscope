@@ -191,6 +191,25 @@ class LocalWorkspace(WorkspaceBase):
         skills_file = await self._load_skills_file(skills_dir)
         existing: dict[str, _SkillEntry] = skills_file["skills"]
 
+        # The persisted index can drift from the template on disk: a
+        # seeded directory may be gone while its entry survives, or a
+        # directory may sit in the template without an entry. Reconcile
+        # before looking hashes up below, otherwise a stale entry makes
+        # the loop skip a configured ``skill_paths`` skill that is no
+        # longer seeded, and an unindexed directory gets copied twice.
+        actual_dirs: set[str] = set()
+        for name in await self._backend.list_dir(skills_dir):
+            if await self._backend.is_dir(os.path.join(skills_dir, name)):
+                actual_dirs.add(name)
+        if actual_dirs != set(existing):
+            mtime = await self._backend.stat_mtime(skills_dir)
+            skills_file = await self._reconcile_skills_dir(
+                skills_dir,
+                skills_file,
+                mtime if mtime is not None else 0.0,
+            )
+            existing = skills_file["skills"]
+
         # Build fast-lookup sets from the current index
         existing_hashes: set[str] = {e["hash"] for e in existing.values()}
         existing_agent_names: set[str] = {
