@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The message class in agentscope."""
 from datetime import datetime
-from typing import Literal, List, overload, Sequence
+from typing import Any, Literal, List, overload, Sequence
 
 import shortuuid
 
@@ -29,6 +29,7 @@ class Msg:
         metadata: dict[str, JSONSerializableObject] | None = None,
         timestamp: str | None = None,
         invocation_id: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None:
         """Initialize the Msg object.
 
@@ -47,6 +48,8 @@ class Msg:
             invocation_id (`str | None`, optional):
                 The related API invocation id, if any. This is useful for
                 tracking the message in the context of an API call.
+            usage (`dict | None`, optional):
+                Usage of the model call that produced this message.
         """
 
         self.name = name
@@ -71,10 +74,11 @@ class Msg:
             )[:-3]
         )
         self.invocation_id = invocation_id
+        self.usage = usage
 
     def to_dict(self) -> dict:
         """Convert the message into JSON dict data."""
-        return {
+        data = {
             "id": self.id,
             "name": self.name,
             "role": self.role,
@@ -82,6 +86,9 @@ class Msg:
             "metadata": self.metadata,
             "timestamp": self.timestamp,
         }
+        if self.usage is not None:
+            data["usage"] = self.usage
+        return data
 
     @classmethod
     def from_dict(cls, json_data: dict) -> "Msg":
@@ -93,6 +100,7 @@ class Msg:
             metadata=json_data.get("metadata", None),
             timestamp=json_data.get("timestamp", None),
             invocation_id=json_data.get("invocation_id", None),
+            usage=json_data.get("usage"),
         )
 
         new_obj.id = json_data.get("id", new_obj.id)

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The ReAct agent unittests."""
+from dataclasses import asdict
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
@@ -10,6 +11,7 @@ from agentscope.formatter import DashScopeChatFormatter
 from agentscope.memory import InMemoryMemory
 from agentscope.message import TextBlock, ToolUseBlock, Msg
 from agentscope.model import ChatModelBase, ChatResponse
+from agentscope.model._model_usage import ChatUsage
 from agentscope.tool import Toolkit
 
 
@@ -95,6 +97,46 @@ async def post_acting_hook(
 
 class ReActAgentTest(IsolatedAsyncioTestCase):
     """Test class for ReActAgent."""
+
+    async def test_reasoning_usage(self) -> None:
+        """Preserve the latest reported usage across streaming and storage."""
+        usage = ChatUsage(input_tokens=12, output_tokens=3, time=0.5)
+
+        class UsageModel(MyModel):
+            async def __call__(self, _messages, **kwargs):
+                response = ChatResponse(
+                    content=self.fake_content_1, usage=usage
+                )
+                if not self.stream:
+                    return response
+
+                async def chunks():
+                    yield ChatResponse(content=self.fake_content_1)
+                    yield response
+                    yield ChatResponse(content=self.fake_content_1)
+
+                return chunks()
+
+        for stream in (False, True):
+            model = UsageModel()
+            model.stream = stream
+            agent = ReActAgent(
+                name="Friday",
+                sys_prompt="Help the user.",
+                model=model,
+                formatter=DashScopeChatFormatter(),
+                memory=InMemoryMemory(),
+                toolkit=Toolkit(),
+            )
+            reply = await agent(Msg("user", "Hello", "user"))
+            self.assertEqual(reply.usage, asdict(usage))
+            self.assertEqual(
+                Msg.from_dict(reply.to_dict()).usage, asdict(usage)
+            )
+            self.assertIsNone(reply.metadata)
+        self.assertIsNone(
+            Msg.from_dict({"name": "u", "content": "", "role": "user"}).usage,
+        )
 
     async def test_react_agent(self) -> None:
         """Test the ReActAgent class"""

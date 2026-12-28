@@ -4,6 +4,7 @@
 # mypy: disable-error-code="list-item"
 """ReAct agent class in agentscope."""
 import asyncio
+from dataclasses import asdict
 from enum import Enum
 from typing import Type, Any, AsyncGenerator, Literal
 
@@ -471,6 +472,7 @@ class ReActAgent(ReActAgentBase):
                             msg_reasoning.get_content_blocks("text"),
                             "assistant",
                             metadata=structured_output,
+                            usage=msg_reasoning.usage,
                         )
                         break
 
@@ -586,6 +588,8 @@ class ReActAgent(ReActAgentBase):
                     async for content_chunk in res:
                         msg.invocation_id = content_chunk.id
                         msg.content = content_chunk.content
+                        if content_chunk.usage is not None:
+                            msg.usage = asdict(content_chunk.usage)
 
                         # The speech generated from multimodal (audio) models
                         # e.g. Qwen-Omni and GPT-AUDIO
@@ -604,6 +608,9 @@ class ReActAgent(ReActAgentBase):
                 else:
                     msg.invocation_id = res.id
                     msg.content = list(res.content)
+                    msg.usage = (
+                        asdict(res.usage) if res.usage is not None else None
+                    )
 
                 if self.tts_model:
                     # Push to TTS model and block to receive the full speech
@@ -761,6 +768,8 @@ class ReActAgent(ReActAgentBase):
                 async for chunk in res:
                     res_msg.invocation_id = chunk.id
                     res_msg.content = chunk.content
+                    if chunk.usage is not None:
+                        res_msg.usage = asdict(chunk.usage)
 
                     # The speech generated from multimodal (audio) models
                     # e.g. Qwen-Omni and GPT-AUDIO
@@ -779,6 +788,9 @@ class ReActAgent(ReActAgentBase):
             else:
                 res_msg.invocation_id = res.id
                 res_msg.content = res.content
+                res_msg.usage = (
+                    asdict(res.usage) if res.usage is not None else None
+                )
 
             if self.tts_model:
                 # Push to TTS model and block to receive the full speech
