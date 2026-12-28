@@ -75,7 +75,12 @@ async def index_corpus(knowledge: KnowledgeBase) -> None:
     embeds and inserts every chunk in a single batch.
     """
     parser = TextParser()
-    chunker = ApproxTokenChunker(chunk_size=256, overlap=32)
+    chunker = ApproxTokenChunker(
+        parameters=ApproxTokenChunker.Parameters(
+            chunk_size=256,
+            overlap=32,
+        ),
+    )
     for filename, file_bytes in KNOWLEDGE.items():
         sections = await parser.parse(file=file_bytes, filename=filename)
         chunks = await chunker.chunk(sections)

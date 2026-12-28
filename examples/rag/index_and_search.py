@@ -150,7 +150,12 @@ async def main() -> None:
         dimensions=1024,
     )
     parser = TextParser()
-    chunker = ApproxTokenChunker(chunk_size=256, overlap=32)
+    chunker = ApproxTokenChunker(
+        parameters=ApproxTokenChunker.Parameters(
+            chunk_size=256,
+            overlap=32,
+        ),
+    )
     store = QdrantStore(location=":memory:")
 
     # ``QdrantStore`` is an async context manager — entering it opens
