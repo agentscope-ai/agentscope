@@ -1713,77 +1713,43 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         )
         self.assertIn("# Current State\ncomplete", agent.state.summary)
 
-    async def test_compression_tool_report_tracks_the_summary(
-        self,
-    ) -> None:
-        """The tool must not claim "unchanged" after a real compression.
-
-        ``_compress_context_tool`` used to decide what to report by
-        comparing the context length before and after. That is not a reliable
-        proxy: when the first message is itself over the reserve budget it is
-        chosen as the boundary message and split by content block, so the
-        reserved list comes out the same length as the original context even
-        though a summary was generated and the context rewritten.
-
-        The context size and the first message's size are swept, because the
-        tokenizer decides which configuration lands on the split boundary. The
-        invariant is asserted directly, so a size that does not reach the
-        boundary simply passes and can never produce a false failure.
-        """
-        for context_size in (180, 200, 220, 240, 260, 280, 320):
-            for block_len in (60, 90, 120, 160, 200):
-                model = RecordingStructuredMockModel(
-                    context_size=context_size,
-                )
-                model.set_structured_response(
-                    StructuredResponse(
-                        content={
-                            "task_overview": "task",
-                            "current_state": "complete",
-                            "important_discoveries": "none",
-                            "next_steps": "None",
-                            "context_to_preserve": "none",
-                        },
-                    ),
-                )
+    async def test_compression_tool_reports_split_first_message(self) -> None:
+        """A split may preserve both the message count and the summary."""
+        for previous in ("", "complete"):
+            with self.subTest(previous=previous):
+                # Only the last block fits in the default 10% reserve.
+                large = TextBlock(text="a" * 10_000)
+                keep = TextBlock(text="keep")
                 agent = Agent(
                     name="Friday",
                     system_prompt="You are helpful.",
-                    model=model,
+                    model=MockModel(
+                        context_size=4096,
+                        mock_structured_response=StructuredResponse(
+                            content={"current_state": "complete"},
+                        ),
+                    ),
                     context_config=ContextConfig(
-                        trigger_ratio=0.9,
-                        reserve_ratio=0.3,
-                        context_buffer_ratio=0.4,
                         compression_tool_enabled=True,
+                        summary_template="{current_state}",
                     ),
                     state=AgentState(
-                        session_id="123",
-                        context=[
-                            UserMsg(
-                                "User",
-                                [
-                                    TextBlock(text="a" * block_len),
-                                    TextBlock(text="b" * block_len),
-                                    TextBlock(text="c" * block_len),
-                                ],
-                            ),
-                            UserMsg("User", "d" * block_len, id="2"),
-                            UserMsg("User", "e" * block_len, id="3"),
-                        ],
+                        summary=previous,
+                        context=[UserMsg("User", [large, keep])],
                     ),
-                    toolkit=Toolkit(),
                 )
 
-                before = agent.state.summary
                 chunk = await agent._compress_context_tool()
-                text = chunk.content[0].text
-                summarised = agent.state.summary != before
 
-                self.assertFalse(
-                    summarised and "remains unchanged" in text,
-                    f"context_size={context_size} block_len={block_len} "
-                    f"reported 'remains unchanged' after producing a "
-                    f"summary: {text!r}",
+                self.assertEqual(
+                    [msg.content for msg in agent.state.context],
+                    [[keep]],
+                )
+                self.assertEqual(agent.state.summary, "complete")
+                self.assertEqual(chunk.state, ToolResultState.SUCCESS)
+                self.assertEqual(
+                    [block.text for block in chunk.content],
+                    ["Context compressed successfully."],
                 )
 
     async def test_compression_tool_skips_small_context(self) -> None:
