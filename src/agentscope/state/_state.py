@@ -373,6 +373,12 @@ class AgentState(BaseModel):
     context: list[Msg] = Field(default_factory=list)
     """The uncompressed conversation context, which will be fed into the LLM"""
 
+    interrupted_input_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Last interrupted input when no assistant message ends the turn."""
+
     offloaded_user_blocks: list[tuple[str, str]] = Field(
         default_factory=list,
         exclude_if=lambda value: not value,

@@ -8,12 +8,17 @@ from ..message import DataBlock, Msg, TextBlock, ToolResultBlock, UserMsg
 
 if TYPE_CHECKING:
     from ._agent import Agent
+    from ..state import AgentState
 
 
-def _pending_request(context: list[Msg]) -> list[Msg]:
-    """Only trailing user messages can start a new request."""
+def _pending_request(state: "AgentState") -> list[Msg]:
+    """Collect trailing user inputs up to the previous turn boundary."""
+    context = state.context
     start = len(context)
-    while start and context[start - 1].role == "user":
+    while start:
+        msg = context[start - 1]
+        if msg.role != "user" or msg.id == state.interrupted_input_id:
+            break
         start -= 1
     return context[start:]
 
@@ -35,7 +40,7 @@ async def _reserve_latest_request(
         ]
     else:
         # Manual compression can precede the first reasoning step.
-        request = _pending_request(state.context)
+        request = _pending_request(state)
         ids = {m.id for m in request}
 
     # The split may already keep the whole request or just its last blocks.
@@ -70,6 +75,25 @@ def _messages_to_offload(
             result.append(msg.model_copy(update={"content": blocks}))
             archived.update((msg.id, b.id) for b in blocks)
     return result
+
+
+def _prune_compression_state(
+    state: "AgentState",
+    archived: set[tuple[str, str]],
+) -> None:
+    """Keep only interruption and archive IDs still present in context."""
+    if state.interrupted_input_id is not None and not any(
+        msg.id == state.interrupted_input_id for msg in state.context
+    ):
+        state.interrupted_input_id = None
+    if archived:
+        state.offloaded_user_blocks = [
+            (msg.id, block.id)
+            for msg in state.context
+            if msg.role == "user"
+            for block in msg.content
+            if (msg.id, block.id) in archived
+        ]
 
 
 def _append_offload_reminder(

@@ -36,6 +36,7 @@ from ._compression import (
     _append_truncation_notice,
     _messages_to_offload,
     _pending_request,
+    _prune_compression_state,
     _reserve_latest_request,
     _should_stop_compression,
 )
@@ -809,14 +810,7 @@ class Agent:
             self.state.retain_authorization(msgs_to_compress)
             self.state.summary = new_summary
             self.state.context = reserved
-            if archived:
-                self.state.offloaded_user_blocks = [
-                    (msg.id, block.id)
-                    for msg in reserved
-                    if msg.role == "user"
-                    for block in msg.content
-                    if (msg.id, block.id) in archived
-                ]
+            _prune_compression_state(self.state, archived)
 
             if (
                 current_reply_usage is not None
@@ -1025,6 +1019,12 @@ class Agent:
                 finished_reason=ReplyFinishedReason.INTERRUPTED,
             ),
         ]
+        # Without an assistant message, the interrupted input still looks
+        # like a pending request after the session is restored.
+        request_ids = state.reply_context.request_ids
+        if request_ids and state.get_reply_message(name) is None:
+            state.interrupted_input_id = request_ids[-1]
+        request_ids.clear()
         yield from events
 
     async def _reply(
@@ -1298,7 +1298,7 @@ class Agent:
                 self.state.reply_context = ReplyContext(
                     reply_id=_generate_id(),
                     request_ids=[
-                        msg.id for msg in _pending_request(self.state.context)
+                        msg.id for msg in _pending_request(self.state)
                     ],
                     cur_iter=0,
                     structured_schema=structured_schema,

@@ -25,7 +25,12 @@ from agentscope.model import (
     StructuredResponse,
 )
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
-from agentscope.event import ReplyEndEvent, ToolResultEndEvent
+from agentscope.event import (
+    ModelCallEndEvent,
+    ReplyEndEvent,
+    ReplyStartEvent,
+    ToolResultEndEvent,
+)
 from agentscope.exception import (
     ContentBlockedError,
     ModelGenerationError,
@@ -3542,6 +3547,58 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
                 self.assertEqual(self._ids(remaining), [])
                 self.assertEqual(agent.state.reply_context.request_ids, [])
 
+    async def test_direct_interrupt_ends_request_before_checkpoint(
+        self,
+    ) -> None:
+        """Do not restore an interrupted input after reloading the state."""
+        for stop in (ReplyStartEvent, ModelCallEndEvent):
+            with self.subTest(stop=stop):
+                history = []
+                if stop is ReplyStartEvent:
+                    history.append(AssistantMsg("Friday", _text("h", 700)))
+                agent, model = self._make_agent(history, system_tokens=120)
+                model.set_responses(
+                    [
+                        ChatResponse(
+                            content=[TextBlock(text=_text("a", 700))],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                stream = agent.reply_stream(
+                    UserMsg("User", "Draft it", id="draft"),
+                )
+                async for event in stream:
+                    if isinstance(event, stop):
+                        break
+                else:
+                    self.fail(f"Missing {stop.__name__}")
+                await stream.aclose()
+                self.assertEqual(
+                    agent.state.reply_context.request_ids,
+                    ["draft"],
+                )
+
+                events = list(Agent.interrupt_reply(agent.state, agent.name))
+                self.assertEqual([type(e) for e in events], [ReplyEndEvent])
+                self.assertEqual(agent.state.reply_context.request_ids, [])
+                saved = agent.state.model_dump_json()
+                agent.state = AgentState.model_validate_json(saved)
+                await agent.compress_context()
+
+                self.assertEqual(len(model.recorded_structured_messages), 1)
+                self.assertEqual(agent.state.context, [])
+                self.assertIsNone(agent.state.interrupted_input_id)
+
+                if stop is ReplyStartEvent:
+                    # A new user input can immediately follow the old one.
+                    agent.state = AgentState.model_validate_json(saved)
+                    await agent.reply(UserMsg("User", "Review it", id="new"))
+                    self.assertEqual(
+                        self._ids(model.recorded_messages[-1][2:]),
+                        ["new"],
+                    )
+
     async def test_restored_request_is_archived_once(self) -> None:
         """Archive each block once across compression and state reload."""
 
@@ -3592,7 +3649,10 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
                             UserMsg("User", "Proofread it", id="next"),
                         ],
                     )
-                    await agent.compress_context()
+                    # Force offload even with a short temporary directory.
+                    await agent.compress_context(
+                        context_config=ContextConfig(reserve_ratio=0.05),
+                    )
                     self.assertEqual(self._ids(agent.state.context), ["next"])
                     self.assertEqual(archived_blocks(path), blocks)
                     self.assertEqual(
