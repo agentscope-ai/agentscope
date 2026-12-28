@@ -10,13 +10,27 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import MagicMock, patch
 from typing import Any, Coroutine
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+import httpx
 
 from agentscope.agent import ContextConfig, ReActConfig
+from agentscope.app.access import (
+    DenyAllResourceAccessPolicy,
+    ResourceKind,
+    ResourcePermission,
+    ResourceRef,
+)
+from agentscope.app.deps import (
+    get_current_user_id,
+    get_message_bus,
+    get_storage,
+    get_workspace_manager,
+)
 from agentscope.app._manager import ChatRunRegistry, WakeupDispatcher
+from agentscope.app._router._agent import agent_router
 from agentscope.app._router._schema import UpdateSessionRequest
-from agentscope.app._router._session import update_session
-from agentscope.app._service import SessionService
+from agentscope.app._router._session import session_router, update_session
+from agentscope.app._service import ResourceAccessService, SessionService
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
 from agentscope.app.middleware import ToolOffloadMiddleware
 from agentscope.message import HintBlock
@@ -448,4 +462,293 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             await self.bus.registry_getall(self.checkpoint_key),
             {},
+        )
+
+    def _build_session_agent_app(
+        self,
+        *,
+        caller_user_id: str | None = None,
+        policy: Any = None,
+        workspace_manager: Any = None,
+    ) -> FastAPI:
+        """Mount session and agent routers against this test's backends."""
+        app = FastAPI()
+        app.include_router(session_router)
+        app.include_router(agent_router)
+        app.state.resource_access_service = ResourceAccessService(
+            self.storage,
+            policy or DenyAllResourceAccessPolicy(),
+        )
+        app.state.session_service = SessionService(
+            self.storage,
+            self.bus,
+            workspace_manager,
+        )
+        app.dependency_overrides.update(
+            {
+                get_storage: lambda: self.storage,
+                get_message_bus: lambda: self.bus,
+                get_workspace_manager: lambda: workspace_manager,
+                get_current_user_id: lambda: caller_user_id or self.user_id,
+            },
+        )
+        return app
+
+    async def test_create_session_before_delete_agent_leaves_no_orphan(
+        self,
+    ) -> None:
+        """Concurrent delete waits for an in-flight create and removes it."""
+        app = self._build_session_agent_app()
+        writing = asyncio.Event()
+        resume = asyncio.Event()
+        upsert = self.storage.upsert_session
+        acquire = self.bus.acquire_lock
+
+        async def paused_upsert(*args: Any, **kwargs: Any) -> Any:
+            if not writing.is_set():
+                writing.set()
+                await resume.wait()
+            return await upsert(*args, **kwargs)
+
+        @asynccontextmanager
+        async def observe_lock(
+            key: str,
+            **kwargs: Any,
+        ) -> AsyncIterator[None]:
+            if writing.is_set() and await self.bus.is_locked(key):
+                resume.set()
+            async with acquire(key, **kwargs):
+                yield
+
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            with (
+                patch.object(
+                    self.storage,
+                    "upsert_session",
+                    side_effect=paused_upsert,
+                ),
+                patch.object(self.bus, "acquire_lock", observe_lock),
+            ):
+                async with asyncio.timeout(5):
+                    create_task = asyncio.create_task(
+                        client.post(
+                            f"{session_router.prefix}/",
+                            json={
+                                "agent_id": self.agent_id,
+                                "workspace_id": "workspace-new",
+                            },
+                        ),
+                    )
+                    await writing.wait()
+                    delete_task = asyncio.create_task(
+                        client.delete(
+                            f"{agent_router.prefix}/{self.agent_id}",
+                        ),
+                    )
+                    delete_task.add_done_callback(lambda _: resume.set())
+                    create_resp, delete_resp = await asyncio.gather(
+                        create_task,
+                        delete_task,
+                    )
+
+        self.assertEqual(create_resp.status_code, 201)
+        self.assertEqual(delete_resp.status_code, 204)
+        self.assertIsNone(
+            await self.storage.get_agent(self.user_id, self.agent_id),
+        )
+        self.assertEqual(
+            await self.storage.list_sessions(self.user_id, self.agent_id),
+            [],
+        )
+
+    async def test_delete_agent_before_create_session_returns_404(
+        self,
+    ) -> None:
+        """Create racing a committed delete returns 404 without orphan."""
+        root = self._stack.enter_context(tempfile.TemporaryDirectory())
+        manager = await self._stack.enter_async_context(
+            LocalWorkspaceManager(root),
+        )
+        app = self._build_session_agent_app(workspace_manager=manager)
+        deleting = asyncio.Event()
+        resume = asyncio.Event()
+        delete_agent = self.storage.delete_agent
+        acquire = self.bus.acquire_lock
+
+        async def paused_delete(user_id: str, agent_id: str) -> bool:
+            if not deleting.is_set():
+                deleting.set()
+                await resume.wait()
+            return await delete_agent(user_id, agent_id)
+
+        @asynccontextmanager
+        async def observe_lock(
+            key: str,
+            **kwargs: Any,
+        ) -> AsyncIterator[None]:
+            if deleting.is_set() and await self.bus.is_locked(key):
+                resume.set()
+            async with acquire(key, **kwargs):
+                yield
+
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            with (
+                patch.object(
+                    self.storage,
+                    "delete_agent",
+                    side_effect=paused_delete,
+                ),
+                patch.object(
+                    manager,
+                    "assign_workspace_id",
+                    wraps=manager.assign_workspace_id,
+                ) as assign_ws,
+                patch.object(self.bus, "acquire_lock", observe_lock),
+            ):
+                async with asyncio.timeout(5):
+                    delete_task = asyncio.create_task(
+                        client.delete(
+                            f"{agent_router.prefix}/{self.agent_id}",
+                        ),
+                    )
+                    await deleting.wait()
+                    create_task = asyncio.create_task(
+                        client.post(
+                            f"{session_router.prefix}/",
+                            json={"agent_id": self.agent_id},
+                        ),
+                    )
+                    create_task.add_done_callback(lambda _: resume.set())
+                    delete_resp, create_resp = await asyncio.gather(
+                        delete_task,
+                        create_task,
+                    )
+
+        self.assertEqual(delete_resp.status_code, 204)
+        self.assertEqual(create_resp.status_code, 404)
+        assign_ws.assert_not_awaited()
+        self.assertIsNone(
+            await self.storage.get_agent(self.user_id, self.agent_id),
+        )
+        self.assertEqual(
+            await self.storage.list_sessions(self.user_id, self.agent_id),
+            [],
+        )
+
+    async def test_shared_agent_delete_blocks_viewer_session_creation(
+        self,
+    ) -> None:
+        """Shared viewer racing owner delete serializes on the owner lock."""
+
+        class _ShareReadPolicy(DenyAllResourceAccessPolicy):
+            def __init__(self, owner_id: str, agent_id: str) -> None:
+                self.owner_id = owner_id
+                self.agent_id = agent_id
+
+            async def list_accessible(
+                self,
+                viewer_id: str,
+                kind: ResourceKind,
+                storage: Any,
+            ) -> list[ResourceRef]:
+                if viewer_id == "viewer" and kind == ResourceKind.AGENT:
+                    return [
+                        ResourceRef(
+                            kind=ResourceKind.AGENT,
+                            owner_id=self.owner_id,
+                            resource_id=self.agent_id,
+                            permission=ResourcePermission.READ,
+                        ),
+                    ]
+                return []
+
+        policy = _ShareReadPolicy(self.user_id, self.agent_id)
+        viewer_app = self._build_session_agent_app(
+            caller_user_id="viewer",
+            policy=policy,
+        )
+        owner_app = self._build_session_agent_app(
+            caller_user_id=self.user_id,
+            policy=policy,
+        )
+        deleting = asyncio.Event()
+        resume = asyncio.Event()
+        delete_agent = self.storage.delete_agent
+        acquire = self.bus.acquire_lock
+
+        async def paused_delete(user_id: str, agent_id: str) -> bool:
+            if not deleting.is_set():
+                deleting.set()
+                await resume.wait()
+            return await delete_agent(user_id, agent_id)
+
+        @asynccontextmanager
+        async def observe_lock(
+            key: str,
+            **kwargs: Any,
+        ) -> AsyncIterator[None]:
+            if deleting.is_set() and await self.bus.is_locked(key):
+                resume.set()
+            async with acquire(key, **kwargs):
+                yield
+
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=owner_app,
+                    raise_app_exceptions=False,
+                ),
+                base_url="http://test",
+            ) as owner_client,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=viewer_app,
+                    raise_app_exceptions=False,
+                ),
+                base_url="http://test",
+            ) as viewer_client,
+        ):
+            with (
+                patch.object(
+                    self.storage,
+                    "delete_agent",
+                    side_effect=paused_delete,
+                ),
+                patch.object(self.bus, "acquire_lock", observe_lock),
+            ):
+                async with asyncio.timeout(5):
+                    delete_task = asyncio.create_task(
+                        owner_client.delete(
+                            f"{agent_router.prefix}/{self.agent_id}",
+                        ),
+                    )
+                    await deleting.wait()
+                    create_task = asyncio.create_task(
+                        viewer_client.post(
+                            f"{session_router.prefix}/",
+                            json={
+                                "agent_id": self.agent_id,
+                                "workspace_id": "viewer-ws",
+                            },
+                        ),
+                    )
+                    create_task.add_done_callback(lambda _: resume.set())
+                    delete_resp, create_resp = await asyncio.gather(
+                        delete_task,
+                        create_task,
+                    )
+
+        self.assertEqual(delete_resp.status_code, 204)
+        self.assertEqual(create_resp.status_code, 404)
+        self.assertEqual(
+            await self.storage.list_sessions("viewer", self.agent_id),
+            [],
         )

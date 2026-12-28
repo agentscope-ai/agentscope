@@ -614,6 +614,12 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     _SCHEDULE_LIFECYCLE = "agentscope:schedule:lifecycle"
 
     @classmethod
+    def agent_lock(cls, user_id: str, agent_id: str) -> str:
+        """Serialize session creation and deletion for the same agent."""
+        scope = json.dumps([user_id, agent_id], separators=(",", ":"))
+        return f"agentscope:agent:lock:{scope}"
+
+    @classmethod
     def schedule_lock(cls, schedule_id: str) -> str:
         """Serialize changes to the same schedule across API processes."""
         return f"agentscope:schedule:lock:{schedule_id}"
