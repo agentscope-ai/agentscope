@@ -2621,103 +2621,103 @@ class TestReasoningReplay(IsolatedAsyncioTestCase):
             "id": "rs_1",
             "summary": [{"type": "summary_text", "text": "Check"}],
         }
-        blocks = [
-            TextBlock(text="before"),
-            ThinkingBlock(id="thought", thinking="Check"),
-            TextBlock(text="after"),
-            ThinkingBlock(
-                id="thought",
-                thinking="",
-                reasoning_item_id=item["id"],
-                reasoning_item_raw=item,
+        output = [
+            _mock_message("m1", [("output_text", "before")]),
+            _MockReasoningItem.model_validate(item),
+            _mock_message("m2", [("output_text", "after")]),
+        ]
+        completed = _mock_completion()
+        completed.output = output
+        deltas = [
+            _make_event(
+                "response.output_text.delta",
+                item_id="m1",
+                delta="before",
             ),
+            _make_event(
+                "response.reasoning_summary_text.delta",
+                item_id="rs_1",
+                summary_index=0,
+                delta="Check",
+            ),
+            _make_event(
+                "response.output_text.delta",
+                item_id="m2",
+                delta="after",
+            ),
+            _make_event("response.completed", response=completed),
         ]
-        model = MockModel()
-        model.set_responses(
-            [[ChatResponse(content=[b], is_last=False) for b in blocks]],
-        )
-        agent = Agent(
-            "assistant",
-            "Confirm orders.",
-            model,
-            injection_config=InjectionConfig(inject_runtime_state=False),
-        )
-        events = [e async for e in agent.reply_stream(UserMsg("user", "Go"))]
-        replay = AssistantMsg("assistant", [], id=events[0].reply_id)
-        for event in events:
-            replay.append_event(
-                type(event).model_validate_json(event.model_dump_json()),
-            )
-        formatter = OpenAIResponseFormatter()
-        self.assertEqual(
-            await formatter.format([replay]),
-            [
-                {
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "before"}],
-                },
-                item,
-                {
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "after"}],
-                },
-            ],
-        )
-        kinds = (
-            TextBlockStartEvent,
-            ThinkingBlockStartEvent,
-            ThinkingBlockDeltaEvent,
-            ThinkingBlockEndEvent,
-        )
-        self.assertEqual(
-            [type(e) for e in events if isinstance(e, kinds)],
-            [*kinds, TextBlockStartEvent],
-        )
-
-    async def test_custom_fields_do_not_interfere_with_events(self) -> None:
-        """Keep distinct blocks even if provider fields name event fields."""
-        blocks = [
-            ThinkingBlock(
-                thinking=item_id,
-                reasoning_item_id=item_id,
-                reasoning_item_raw={
-                    "type": "reasoning",
-                    "id": item_id,
-                    "summary": [],
-                },
-                block_id="custom",
-                delta="custom",
-                metadata="custom",
-            )
-            for item_id in ("rs_one", "rs_two")
-        ]
-        model = MockModel()
-        model.set_responses(
-            [
-                ChatResponse(
-                    content=[*blocks, TextBlock(text="Done")],
-                    is_last=True,
-                ),
-            ],
-        )
-        agent = Agent("assistant", "Confirm orders.", model)
-        replay = await self._replay(agent)
-        self.assertEqual(
-            [
-                (b.thinking, b.model_extra)
-                for b in replay.get_content_blocks("thinking")
-            ],
-            [
-                (
-                    b.thinking,
-                    {
-                        "reasoning_item_id": b.reasoning_item_id,
-                        "reasoning_item_raw": b.reasoning_item_raw,
-                    },
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                model = _make_model(stream=stream)
+                self.addAsyncCleanup(model.client.close)
+                model.client.responses.create = AsyncMock(
+                    return_value=_MockAsyncEventStream(deltas)
+                    if stream
+                    else completed,
                 )
-                for b in blocks
-            ],
-        )
+                agent = Agent(
+                    "assistant",
+                    "Confirm orders.",
+                    model,
+                    injection_config=InjectionConfig(
+                        inject_runtime_state=False,
+                    ),
+                )
+                events = [
+                    e async for e in agent.reply_stream(UserMsg("user", "Go"))
+                ]
+                replay = AssistantMsg("assistant", [], id=events[0].reply_id)
+                for event in events:
+                    replay.append_event(
+                        type(event).model_validate_json(
+                            event.model_dump_json(),
+                        ),
+                    )
+                self.assertEqual(
+                    await model.formatter.format([replay]),
+                    await model.formatter.format([agent.state.context[-1]]),
+                )
+                kinds = (
+                    TextBlockStartEvent,
+                    ThinkingBlockStartEvent,
+                    ThinkingBlockDeltaEvent,
+                    ThinkingBlockEndEvent,
+                )
+                self.assertEqual(
+                    [type(e) for e in events if isinstance(e, kinds)],
+                    [*kinds, TextBlockStartEvent],
+                )
+
+    async def test_default_thinking_grouping(self) -> None:
+        """Ordinary models keep a single thought across source IDs."""
+        for raw in ({}, "custom"):
+            with self.subTest(raw=raw):
+                blocks = [
+                    ThinkingBlock(
+                        thinking=text,
+                        reasoning_item_raw=raw,
+                        block_id="custom",
+                        delta="custom",
+                        metadata="custom",
+                    )
+                    for text in ("a", "b", "c")
+                ]
+                chunks = [
+                    ChatResponse(content=[b], is_last=False)
+                    for b in [*blocks, TextBlock(text="Done")]
+                ]
+                model = MockModel()
+                model.set_responses([chunks])
+                agent = Agent("assistant", "Confirm orders.", model)
+                replay = await self._replay(agent)
+                self.assertEqual(
+                    [
+                        (b.thinking, b.model_extra)
+                        for b in replay.get_content_blocks("thinking")
+                    ],
+                    [("abc", {})],
+                )
 
 
 class _TrackedBody(httpx.AsyncByteStream):

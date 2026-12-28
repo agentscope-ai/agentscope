@@ -344,22 +344,25 @@ class Msg(BaseModel):
                 self.error = event.error
 
             case EventType.MODEL_CALL_END:
-                # Responses metadata may arrive after the thinking block
-                # ended. Preserve its original position and timestamps.
-                items = event.metadata.get("reasoning_items")
+                # Replay only extras. A provider cannot replace block fields
+                # or change the display order by sending late metadata.
+                items = event.metadata.get("agentscope.thinking_replay")
                 if isinstance(items, dict):
                     for block in self.content:
                         if not isinstance(block, ThinkingBlock):
                             continue
                         item = items.get(block.id)
-                        if not isinstance(item, dict):
+                        extras = block.model_extra
+                        if not isinstance(item, dict) or extras is None:
                             continue
-                        item_id = item.get("reasoning_item_id")
-                        raw = item.get("reasoning_item_raw")
-                        if isinstance(item_id, str):
-                            block.reasoning_item_id = item_id
-                        if isinstance(raw, dict):
-                            block.reasoning_item_raw = raw
+                        for key, value in item.items():
+                            if (
+                                isinstance(key, str)
+                                and key not in ThinkingBlock.model_fields
+                                and not key.startswith("_")
+                                and not hasattr(ThinkingBlock, key)
+                            ):
+                                extras[key] = value
                 if event.finished_reason == "content_filter":
                     # A streamed call remains pending until tool dispatch.
                     self.content = [
@@ -472,10 +475,6 @@ class Msg(BaseModel):
                     )
                 elif event.type == EventType.THINKING_BLOCK_DELTA:
                     block.thinking += event.delta
-                    if event.reasoning_item_id is not None:
-                        block.reasoning_item_id = event.reasoning_item_id
-                    if event.reasoning_item_raw is not None:
-                        block.reasoning_item_raw = event.reasoning_item_raw
                 else:
                     block.finished_at = event.created_at
 

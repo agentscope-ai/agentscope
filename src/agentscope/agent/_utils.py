@@ -4,13 +4,13 @@ import asyncio
 from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, AsyncGenerator, Callable, Literal
+from typing import Any, AsyncGenerator, Callable, Iterator, Literal
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel
 
 from ..tool import ToolChoice
-from ..message import ToolCallBlock, HintBlock, Msg
+from ..message import ToolCallBlock, HintBlock, Msg, ThinkingBlock
 from ..event import AgentEvent
 from ..exception import (
     ContentBlockedError,
@@ -18,6 +18,7 @@ from ..exception import (
     ModelGenerationError,
 )
 from ..model import ChatResponse
+from ..types import JSONSerializableObject
 from .._logging import logger
 
 
@@ -25,6 +26,26 @@ _ModelAttempts = AsyncGenerator[
     ChatResponse | AsyncGenerator[ChatResponse, None],
     None,
 ]
+
+
+def _thinking_deltas(
+    blocks: list[ThinkingBlock],
+    fields: list[JSONSerializableObject],
+) -> Iterator[tuple[str | None, str, dict[str, Any]]]:
+    """Keep one display stream unless the adapter requests block replay."""
+    if not blocks:
+        return
+    if not fields:
+        yield None, "".join(b.thinking for b in blocks), {}
+        return
+
+    for block in blocks:
+        extras = {
+            key: value
+            for key, value in (block.model_extra or {}).items()
+            if key in fields and value is not None
+        }
+        yield block.id, block.thinking, extras
 
 
 def _model_retry_action(

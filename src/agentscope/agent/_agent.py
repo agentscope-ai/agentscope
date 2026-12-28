@@ -66,6 +66,7 @@ from ._utils import (
     _recover_model_stream,
     _resolve_timezone,
     _stream_through_middleware,
+    _thinking_deltas,
 )
 from .._logging import logger
 from .._utils._common import (
@@ -4826,10 +4827,20 @@ class Agent:
             elif isinstance(block, DataBlock):
                 data_blocks.append(block)
 
-        # A continued reply can alternate text and thinking in one frame.
-        if thinking_blocks and any(b.continues_text for b in text_blocks):
+        # Process interleaved blocks in their original order.
+        fields = chunk.metadata.get("agentscope.thinking_replay_fields")
+        if not isinstance(fields, list):
+            fields = []
+        if thinking_blocks and (
+            (fields and len(thinking_blocks) != len(chunk.content))
+            or any(b.continues_text for b in text_blocks)
+        ):
             for _, group in groupby(chunk.content, key=type):
-                part = ChatResponse(content=list(group), is_last=False)
+                part = ChatResponse(
+                    content=list(group),
+                    is_last=False,
+                    metadata=chunk.metadata,
+                )
                 async for event in self._convert_chat_response_to_event(
                     block_ids,
                     part,
@@ -4837,47 +4848,39 @@ class Agent:
                     yield event
             return
 
-        # Responses can deliver several reasoning items in one final chunk.
-        # Keep each source block separate, including metadata-only deltas.
         thinking_ids = block_ids["thinking"]
         closed_ids = block_ids["closed_thinking"]
-        for block in thinking_blocks:
-            # Responses finalizes reasoning after the answer. Attach late
-            # metadata at model end without reopening a finished block.
-            if not block.thinking and block.id in closed_ids:
-                update = block.model_dump(
-                    include={"reasoning_item_id", "reasoning_item_raw"},
-                    exclude_none=True,
-                )
-                if update:
-                    metadata = block_ids["end_metadata"]
-                    items = metadata.setdefault("reasoning_items", {})
-                    items.setdefault(closed_ids[block.id], {}).update(update)
-                    continue
-            if block.id not in thinking_ids:
-                closed_ids.pop(block.id, None)
-                thinking_ids[block.id] = _generate_id()
+        for source, delta, extras in _thinking_deltas(thinking_blocks, fields):
+            # An adapter can finalize a block after its display has ended.
+            closed = not delta and source in closed_ids
+            if not closed and source not in thinking_ids:
+                closed_ids.pop(source, None)
+                thinking_ids[source] = _generate_id()
                 yield ThinkingBlockStartEvent(
                     reply_id=self.state.reply_id,
-                    block_id=thinking_ids[block.id],
+                    block_id=thinking_ids[source],
                 )
-            extras = block.model_extra or {}
-            yield ThinkingBlockDeltaEvent(
-                reply_id=self.state.reply_id,
-                block_id=thinking_ids[block.id],
-                delta=block.thinking,
-                reasoning_item_id=extras.get("reasoning_item_id"),
-                reasoning_item_raw=extras.get("reasoning_item_raw"),
-            )
+            if extras:
+                target = closed_ids[source] if closed else thinking_ids[source]
+                metadata = block_ids["end_metadata"]
+                items = metadata.setdefault("agentscope.thinking_replay", {})
+                items.setdefault(target, {}).update(extras)
+            if not closed:
+                yield ThinkingBlockDeltaEvent(
+                    reply_id=self.state.reply_id,
+                    block_id=thinking_ids[source],
+                    delta=delta,
+                )
 
         # A data-only chunk can arrive between deltas of the same thought.
         if not thinking_blocks and not data_blocks:
-            for thinking_id in thinking_ids.values():
+            for source, thinking_id in thinking_ids.items():
                 yield ThinkingBlockEndEvent(
                     reply_id=self.state.reply_id,
                     block_id=thinking_id,
                 )
-            closed_ids.update(thinking_ids)
+                if source is not None:
+                    closed_ids[source] = thinking_id
             thinking_ids.clear()
 
         # Deltas for a source block can arrive in separate frames.

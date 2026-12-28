@@ -1134,7 +1134,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
 
 
 class ThinkingBlockReplayTest(TestCase):
-    """Replay only the fields needed to restore Responses reasoning."""
+    """Restore adapter metadata without changing the thinking event schema."""
 
     def test_legacy_delta_pickle(self) -> None:
         """Old deltas still replay without adding null metadata."""
@@ -1143,8 +1143,18 @@ class ThinkingBlockReplayTest(TestCase):
             block_id=_B_THINK,
             delta="Check order",
         )
-        del delta.__dict__["reasoning_item_id"]
-        del delta.__dict__["reasoning_item_raw"]
+        self.assertEqual(
+            set(delta.model_dump()),
+            {
+                "id",
+                "created_at",
+                "metadata",
+                "type",
+                "reply_id",
+                "block_id",
+                "delta",
+            },
+        )
         msg = AssistantMsg("assistant", [], id=_REPLY_ID)
         msg.append_event(
             ThinkingBlockStartEvent(reply_id=_REPLY_ID, block_id=_B_THINK),
@@ -1159,14 +1169,21 @@ class ThinkingBlockReplayTest(TestCase):
         """Late metadata must not replace text or block attributes."""
         raw = {"id": "rs_1", "type": "reasoning", "summary": []}
         start = ThinkingBlockStartEvent(reply_id=_REPLY_ID, block_id=_B_THINK)
-        delta = ThinkingBlockDeltaEvent(
+        end = ModelCallEndEvent(
             reply_id=_REPLY_ID,
-            block_id=_B_THINK,
-            delta="",
-            thinking="unrelated",
-            finished_at="unrelated",
-            reasoning_item_id="rs_1",
-            reasoning_item_raw=raw,
+            input_tokens=1,
+            output_tokens=1,
+            metadata={
+                "agentscope.thinking_replay": {
+                    _B_THINK: {
+                        "id": "unrelated",
+                        "thinking": "unrelated",
+                        "finished_at": "unrelated",
+                        "reasoning_item_id": "rs_1",
+                        "reasoning_item_raw": raw,
+                    },
+                },
+            },
         )
         msg = AssistantMsg("assistant", [], id=_REPLY_ID)
         msg.append_event(start)
@@ -1178,9 +1195,7 @@ class ThinkingBlockReplayTest(TestCase):
             ),
         )
         msg.append_event(
-            ThinkingBlockDeltaEvent.model_validate_json(
-                delta.model_dump_json(),
-            ),
+            ModelCallEndEvent.model_validate_json(end.model_dump_json()),
         )
         self.assertEqual(
             [block.model_dump() for block in msg.content],
