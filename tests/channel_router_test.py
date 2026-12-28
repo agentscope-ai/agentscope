@@ -43,6 +43,11 @@ class _OwnedStorage:
         _ = channel_id
         return SimpleNamespace(user_id=_USER)
 
+    async def get_credential(self, user_id: str, credential_id: str) -> None:
+        """Return no stored credential for the OAuth guard."""
+        _ = user_id, credential_id
+        return None
+
 
 class _LostRaceService:
     """Service stub where a concurrent delete already won."""

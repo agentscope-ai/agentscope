@@ -1826,6 +1826,45 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         )
         self.assertIn("# Current State\ncomplete", agent.state.summary)
 
+    async def test_compression_tool_reports_split_first_message(self) -> None:
+        """A split may preserve both the message count and the summary."""
+        for previous in ("", "complete"):
+            with self.subTest(previous=previous):
+                # Only the last block fits in the default 10% reserve.
+                large = TextBlock(text="a" * 10_000)
+                keep = TextBlock(text="keep")
+                agent = Agent(
+                    name="Friday",
+                    system_prompt="You are helpful.",
+                    model=MockModel(
+                        context_size=4096,
+                        mock_structured_response=StructuredResponse(
+                            content={"current_state": "complete"},
+                        ),
+                    ),
+                    context_config=ContextConfig(
+                        compression_tool_enabled=True,
+                        summary_template="{current_state}",
+                    ),
+                    state=AgentState(
+                        summary=previous,
+                        context=[UserMsg("User", [large, keep])],
+                    ),
+                )
+
+                chunk = await agent._compress_context_tool()
+
+                self.assertEqual(
+                    [msg.content for msg in agent.state.context],
+                    [[keep]],
+                )
+                self.assertEqual(agent.state.summary, "complete")
+                self.assertEqual(chunk.state, ToolResultState.SUCCESS)
+                self.assertEqual(
+                    [block.text for block in chunk.content],
+                    ["Context compressed successfully."],
+                )
+
     async def test_compression_tool_skips_small_context(self) -> None:
         """The tool leaves a context below the recommended ratio untouched,
         so that a spontaneous call doesn't lose details for nothing."""

@@ -164,6 +164,11 @@ class _Storage:
         self.calls += 1
         return self.record
 
+    async def get_credential(self, user_id: str, credential_id: str) -> None:
+        """Return no stored credential for the OAuth guard."""
+        _ = user_id, credential_id
+        return None
+
     async def upsert_channel(
         self,
         record: ChannelRecord,

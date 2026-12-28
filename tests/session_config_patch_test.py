@@ -225,7 +225,11 @@ class SessionChatModelConfigTest(_SessionConfigTestCase):
         )
         self.recorded_states.clear()
         invalid = {**chat, "parameters": {"temperature": 99}}
+        typo = {**chat, "parameters": {"temprature": 0.5}}
         for body, status in (
+            ({"chat_model_config": typo}, 400),
+            ({"fallback_chat_model_config": typo}, 400),
+            ({"pipeline_voice_config": {"chat_model_config": typo}}, 400),
             ({"chat_model_config": invalid}, 400),
             ({"fallback_chat_model_config": invalid}, 400),
             ({"pipeline_voice_config": {"chat_model_config": invalid}}, 400),

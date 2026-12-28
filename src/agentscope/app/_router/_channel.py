@@ -33,6 +33,7 @@ from .._service import (
     validate_chat_model_config,
 )
 from .._service._credential_binding import BindingView
+from .._service._oauth import OAUTH, failure
 from ..deps import (
     get_channel_clients,
     get_credential_binding_service,
@@ -179,6 +180,7 @@ async def list_channels(
 @channel_router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_channel(
     body: CreateChannelRequest,
+    storage: StorageBase = Depends(get_storage),
     service: ChannelService = Depends(get_channel_service),
     registry: ChannelTypeRegistry = Depends(get_channel_type_registry),
     bindings: CredentialBindingService = Depends(
@@ -188,6 +190,7 @@ async def create_channel(
     access: ResourceAccessService = Depends(get_resource_access_service),
 ) -> ChannelResponse:
     """Create a channel, from a completed binding or from the body."""
+    await _check_channel_models(body.session, storage, user_id)
     await _validate_session_models(body.session, user_id, access)
     credentials = body.credentials
     if body.credential_binding_id:
@@ -296,10 +299,10 @@ async def update_channel(
 ) -> ChannelResponse:
     """Update routing / session / config / enabled."""
     await _owned(channel_id, user_id, storage)
-    if body.session is not None:
-        await _validate_session_models(body.session, user_id, access)
     updates = body.model_dump(exclude_unset=True)
     if body.session is not None:
+        await _check_channel_models(body.session, storage, user_id)
+        await _validate_session_models(body.session, user_id, access)
         updates["session"] = body.session
     if not updates:
         raise HTTPException(
@@ -420,3 +423,23 @@ async def list_chat_ids(
         if cid not in platform_ids:
             chats.append(ChannelChatId(chat_id=cid, source="recorded"))
     return ChannelChatIdsResponse(chats=chats)
+
+
+async def _check_channel_models(
+    session: SessionSettings,
+    storage: StorageBase,
+    user_id: str,
+) -> None:
+    """Subscription credentials cannot run unattended channel traffic."""
+    for config in (
+        session.chat_model_config,
+        session.fallback_chat_model_config,
+    ):
+        if not config:
+            continue
+        cid = config.get("credential_id")
+        row = await storage.get_credential(user_id, cid) if cid else None
+        if config.get("type") == OAUTH or (
+            row and row.data.get("type") == OAUTH
+        ):
+            raise failure("oauth_requires_interactive_chat", 422)

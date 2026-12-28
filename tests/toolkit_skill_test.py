@@ -4,13 +4,26 @@ import json
 import os
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString
 
+from agentscope.exception import ToolGroupInactiveError
+from agentscope.message import ToolCallBlock, ToolResultState
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionDecision,
+)
 from agentscope.skill import SkillLoaderBase, Skill
-from agentscope.tool import Toolkit, ToolChunk, ToolResponse, ToolGroup
-from agentscope.message import ToolCallBlock
 from agentscope.state import AgentState
+from agentscope.tool import (
+    ToolBase,
+    ToolChunk,
+    ToolGroup,
+    Toolkit,
+    ToolResponse,
+)
 
 
 def _make_skill(
@@ -413,4 +426,290 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             chunks[0].content[0].text,
             "# Repair Skill\nUse this for repair tasks.",
+        )
+
+    async def _assert_tool_call(
+        self,
+        toolkit: Toolkit,
+        state: AgentState,
+        call: ToolCallBlock,
+        *,
+        text: str,
+        chunk_state: ToolResultState,
+        response_state: ToolResultState,
+    ) -> None:
+        """Check the full text chunk and final response in stream order."""
+        results = [item async for item in toolkit.call_tool(call, state)]
+        content = [
+            {
+                "type": "text",
+                "created_at": AnyString(),
+                "finished_at": None,
+                "id": AnyString(),
+                "text": text,
+            },
+        ]
+        self.assertEqual(
+            [type(item) for item in results],
+            [ToolChunk, ToolResponse],
+        )
+        self.assertEqual(
+            [item.model_dump() for item in results],
+            [
+                {
+                    "content": content,
+                    "state": chunk_state,
+                    "is_last": True,
+                    "metadata": {},
+                    "id": AnyString(),
+                },
+                {
+                    "content": content,
+                    "state": response_state,
+                    "metadata": {},
+                    "id": call.id,
+                },
+            ],
+        )
+
+    async def _assert_inactive_skill(
+        self,
+        toolkit: Toolkit,
+        expected_error: str,
+    ) -> AgentState:
+        """Check that both entry points give the same activation hint."""
+        state = AgentState()
+        with self.assertRaises(ToolGroupInactiveError) as ctx:
+            await toolkit.check_tool_available(
+                "Skill",
+                state.tool_context.activated_groups,
+            )
+        self.assertEqual(ctx.exception.message, expected_error)
+        await self._assert_tool_call(
+            toolkit,
+            state,
+            ToolCallBlock(
+                id="inactive",
+                name="Skill",
+                input=json.dumps({"skill": "repair_skill"}),
+            ),
+            text=expected_error,
+            chunk_state=ToolResultState.ERROR,
+            response_state=ToolResultState.ERROR,
+        )
+        self.assertEqual(state.tool_context.activated_groups, [])
+        return state
+
+    async def _assert_repair_activation(
+        self,
+        toolkit: Toolkit,
+        state: AgentState,
+        skill: Skill,
+    ) -> None:
+        """Activate the group providing the requested skill and retry."""
+        await self._assert_tool_call(
+            toolkit,
+            state,
+            ToolCallBlock(
+                id="reset",
+                name="reset_tools",
+                input=json.dumps({"repair": True}),
+            ),
+            text="The currently activated tool group(s): repair.",
+            chunk_state=ToolResultState.SUCCESS,
+            response_state=ToolResultState.SUCCESS,
+        )
+        self.assertEqual(state.tool_context.activated_groups, ["repair"])
+        await self._assert_tool_call(
+            toolkit,
+            state,
+            ToolCallBlock(
+                id="active",
+                name="Skill",
+                input=json.dumps({"skill": skill.name}),
+            ),
+            text=skill.markdown,
+            chunk_state=ToolResultState.RUNNING,
+            response_state=ToolResultState.SUCCESS,
+        )
+
+    async def test_inactive_skill_hint_reuses_loader_result(self) -> None:
+        """Each lookup must read the inactive loader only once."""
+        skill = _make_skill("repair_skill")
+        loader = MockSkillLoader([skill])
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup("repair", "Repair", skills_or_loaders=[loader]),
+            ],
+        )
+        error = (
+            "ToolGroupInactiveError: The tool 'Skill' in group 'repair' "
+            "is currently inactive. You should first activate the group "
+            "by calling the 'reset_tools' tool."
+        )
+        with patch.object(
+            loader,
+            "list_skills",
+            side_effect=[[skill], RuntimeError("Unexpected refresh")],
+        ) as listing:
+            with self.assertRaises(ToolGroupInactiveError) as ctx:
+                await toolkit.check_tool_available("Skill", [])
+            self.assertEqual(ctx.exception.message, error)
+            listing.assert_awaited_once_with()
+
+            listing.reset_mock()
+            listing.side_effect = [[skill], RuntimeError("Unexpected refresh")]
+            await self._assert_tool_call(
+                toolkit,
+                AgentState(),
+                ToolCallBlock(
+                    id="inactive",
+                    name="Skill",
+                    input=json.dumps({"skill": skill.name}),
+                ),
+                text=error,
+                chunk_state=ToolResultState.ERROR,
+                response_state=ToolResultState.ERROR,
+            )
+            listing.assert_awaited_once_with()
+
+    async def test_skill_appearing_in_active_group_on_lookup(self) -> None:
+        """A refreshed active group makes the viewer available immediately."""
+        skill = _make_skill("repair_skill")
+        skill.markdown = "# Repair"
+        loader = MockSkillLoader([skill])
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup("repair", "Repair", skills_or_loaders=[loader]),
+                ToolGroup(
+                    "other",
+                    "Other",
+                    skills_or_loaders=[_make_skill("other_skill")],
+                ),
+            ],
+        )
+        state = AgentState()
+        state.tool_context.activated_groups = ["repair"]
+        call = ToolCallBlock(
+            id="refreshed",
+            name="Skill",
+            input=json.dumps({"skill": skill.name}),
+        )
+        with patch.object(
+            loader,
+            "list_skills",
+            side_effect=[[], [skill], [skill]],
+        ) as listing:
+            self.assertIs(
+                await toolkit.check_tool_available("Skill", ["repair"]),
+                toolkit.builtin_skill_viewer.tool,
+            )
+            listing.side_effect = [[], [skill], [skill]]
+            await self._assert_tool_call(
+                toolkit,
+                state,
+                call,
+                text=skill.markdown,
+                chunk_state=ToolResultState.RUNNING,
+                response_state=ToolResultState.SUCCESS,
+            )
+
+    async def test_inactive_single_skill_group_reports_actual_group(
+        self,
+    ) -> None:
+        """The activation hint names the group needed to read the skill."""
+        skill = _make_skill("repair_skill")
+        skill.markdown = "# Repair Skill\nUse this for repair tasks."
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup("repair", "Repair", skills_or_loaders=[skill]),
+            ],
+        )
+        state = await self._assert_inactive_skill(
+            toolkit,
+            "ToolGroupInactiveError: The tool 'Skill' in group 'repair' "
+            "is currently inactive. You should first activate the group "
+            "by calling the 'reset_tools' tool.",
+        )
+        await self._assert_repair_activation(toolkit, state, skill)
+
+    async def test_inactive_multiple_skill_groups_lists_only_skill_groups(
+        self,
+    ) -> None:
+        """The hint directs the agent to the requested skill's group."""
+        skill = _make_skill("repair_skill")
+        skill.markdown = "# Repair"
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup(
+                    "repair",
+                    "Repair",
+                    skills_or_loaders=[MockSkillLoader([skill])],
+                ),
+                ToolGroup("billing", "Billing tools without skills"),
+                ToolGroup(
+                    "analytics",
+                    "Analytics",
+                    skills_or_loaders=[_make_skill("analytics_skill")],
+                ),
+            ],
+        )
+        state = await self._assert_inactive_skill(
+            toolkit,
+            "ToolGroupInactiveError: The tool 'Skill' has skills in "
+            "inactive groups ('repair', 'analytics'). Use 'reset_tools' "
+            "to activate the group that provides the requested skill.",
+        )
+        await self._assert_repair_activation(toolkit, state, skill)
+
+    async def test_custom_skill_tool_in_inactive_group_reports_its_own_group(
+        self,
+    ) -> None:
+        """A custom tool named Skill in an inactive group reports its own
+        group rather than builtin skill groups."""
+
+        class _CustomSkillTool(ToolBase):
+            name = "Skill"
+            description = "Custom Skill tool"
+            input_schema = {"type": "object", "properties": {}}
+            is_concurrency_safe = True
+            is_read_only = True
+
+            async def check_permissions(
+                self,
+                tool_input: dict,
+                context: PermissionContext,
+            ) -> PermissionDecision:
+                """Allow custom tool."""
+                return PermissionDecision(
+                    behavior=PermissionBehavior.ALLOW,
+                    message="allowed",
+                )
+
+            async def call(self) -> ToolChunk:
+                """Return placeholder."""
+                return ToolChunk(content=[])
+
+        toolkit = Toolkit(
+            tool_groups=[
+                ToolGroup(
+                    name="repair",
+                    description="Repair tools",
+                    skills_or_loaders=[
+                        MockSkillLoader([_make_skill("repair_skill")]),
+                    ],
+                ),
+                ToolGroup(
+                    name="custom_tools",
+                    description="Custom tools",
+                    tools=[_CustomSkillTool()],
+                ),
+            ],
+        )
+
+        await self._assert_inactive_skill(
+            toolkit,
+            "ToolGroupInactiveError: The tool 'Skill' in group "
+            "'custom_tools' is currently inactive. You should first "
+            "activate the group by calling the 'reset_tools' tool.",
         )

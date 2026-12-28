@@ -4,7 +4,7 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, List, TYPE_CHECKING, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from . import _oauth
 from .._utils import (
@@ -242,7 +242,7 @@ class OpenAIResponseModel(ChatModelBase):
 
     _provider = "openai"
 
-    class Parameters(BaseModel):
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the OpenAI Response API model."""
 
         max_tokens: int | None = Field(

@@ -334,6 +334,84 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_external_replay_keeps_normalized_input(self) -> None:
+        """Replaying the external execution stream keeps repaired input."""
+        self.agent.toolkit = Toolkit(
+            tools=[MockExternalSequentialTool()],
+        )
+        malformed_input = "{'input': 'test1'}"
+        self.model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id=self.tool_call_id_1,
+                                name=self.sequential_tool_name,
+                                input=malformed_input,
+                            ),
+                        ],
+                        is_last=False,
+                        usage=None,
+                    ),
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id=self.tool_call_id_1,
+                                name=self.sequential_tool_name,
+                                input=malformed_input,
+                            ),
+                        ],
+                        is_last=True,
+                        usage=None,
+                    ),
+                ],
+            ],
+        )
+
+        events = []
+        async for event in self.agent.reply_stream(
+            UserMsg(name="user", content=self.user_input_text),
+        ):
+            events.append(event)
+
+        replayed = Msg(
+            id=self.agent.state.reply_id,
+            name="Friday",
+            role="assistant",
+            content=[],
+        )
+        submitted = []
+        for event in events:
+            replayed.append_event(event)
+            if isinstance(event, RequireExternalExecutionEvent):
+                submitted.extend(event.tool_calls)
+
+        stored = self.agent.state.context[-1].get_content_blocks("tool_call")
+        replayed_calls = list(replayed.get_content_blocks("tool_call"))
+        expected_call = {
+            "type": "tool_call",
+            "id": self.tool_call_id_1,
+            "name": self.sequential_tool_name,
+            "input": self.tool_input_1,
+            "state": "submitted",
+            "suggested_rules": [],
+            "created_at": AnyString(),
+            "finished_at": None,
+        }
+        self.assertEqual(
+            {
+                "stored": [call.model_dump() for call in stored],
+                "submitted": [call.model_dump() for call in submitted],
+                "replayed": [call.model_dump() for call in replayed_calls],
+            },
+            {
+                "stored": [expected_call],
+                "submitted": [expected_call],
+                "replayed": [{**expected_call, "finished_at": AnyString()}],
+            },
+        )
+
     async def test_single_external_execution(self) -> None:
         """Test single external execution tool call.
 
