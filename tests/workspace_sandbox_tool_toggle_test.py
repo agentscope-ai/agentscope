@@ -14,11 +14,15 @@ from fastapi import FastAPI
 from mcp.types import Tool, ToolAnnotations
 
 from agentscope.app._router import _workspace as routes
+from agentscope.app._service import WorkspaceService
 from agentscope.mcp import HttpMCPConfig, MCPClient
 from agentscope.mcp._config import MCPToolSummary
 from agentscope.tool import LocalBackend, ToolChunk
 from agentscope.workspace import DockerWorkspace
-from agentscope.workspace._base import MCPPersistenceError
+from agentscope.workspace._base import (
+    MCPConcurrentMutationError,
+    MCPPersistenceError,
+)
 from agentscope.workspace._gateway_client import GatewayClient
 from agentscope.workspace._mcp_gateway._mcp_gateway_app import (
     _build_app,
@@ -76,7 +80,11 @@ class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
         self.enterContext(patch.object(gateway, "exec_request", relay))
         app = FastAPI()
         app.include_router(routes.workspace_router)
-        service = Mock(resolve=AsyncMock(return_value=self.workspace))
+        service = WorkspaceService(
+            AsyncMock(),
+            Mock(get_workspace=AsyncMock(return_value=self.workspace)),
+            "secret",
+        )
         app.dependency_overrides[
             routes.get_workspace_service
         ] = lambda: service
@@ -571,6 +579,23 @@ class SandboxToolToggleTest(_SandboxGatewayTestCase):
         )
         await self.workspace.add_mcp(replacement, **self.scope)
         self.assertEqual(await snapshot(self.scope), (False, []))
+
+    async def test_held_session_is_refused_once_purged(self) -> None:
+        """A cleared session registers nothing on the gateway."""
+        late = MCPClient(
+            name="late",
+            is_stateful=False,
+            mcp_config=HttpMCPConfig(url="https://late.invalid"),
+        )
+        with self.workspace.hold_mcp_session(**self.scope):
+            await self.workspace.purge_session(**self.scope)
+            for operation in (
+                self.workspace.add_mcp(late, **self.scope),
+                self.workspace.remove_mcp("files", **self.scope),
+            ):
+                with self.assertRaises(MCPConcurrentMutationError):
+                    await operation
+        self.assertEqual((self.calls, self.workspace._mcp_specs), ([], {}))
 
     async def test_remove_after_cold_patch(self) -> None:
         """Removing a cold declaration sends no requests to the gateway."""

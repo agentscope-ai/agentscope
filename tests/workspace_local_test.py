@@ -46,7 +46,10 @@ from agentscope.workspace import (
     LocalWorkspace,
     WorkspaceBase,
 )
-from agentscope.workspace._base import MCPPersistenceError
+from agentscope.workspace._base import (
+    MCPConcurrentMutationError,
+    MCPPersistenceError,
+)
 from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.message import (
     Msg,
@@ -2831,6 +2834,31 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                 )
             ],
             ["seed"],
+        )
+
+    async def test_held_session_is_refused_once_purged(self) -> None:
+        """Only the cleared session's holder loses access to its id."""
+        ws = await self._workspace(default_mcps=[self._make_mcp("seed")])
+        scope = {"agent_id": "agent-A", "session_id": "sess-1"}
+
+        with ws.hold_mcp_session(**scope):
+            await ws.add_mcp(self._make_mcp("before"), **scope)
+            await ws.purge_session(**scope)
+            for operation in (
+                ws.add_mcp(self._make_mcp("late"), **scope),
+                ws.remove_mcp("seed", **scope),
+                ws.set_mcp_enabled("seed", False, **scope),
+                ws.list_mcps(**scope),
+            ):
+                with self.assertRaises(MCPConcurrentMutationError):
+                    await operation
+            await ws.add_mcp(self._make_mcp("other"), session_id="sess-2")
+        self.assertNotIn("agent-A", self._read_mcp_file()["mcps"])
+
+        await ws.add_mcp(self._make_mcp("new"), **scope)
+        self.assertEqual(
+            [m.name for m in await ws.list_mcps(**scope)],
+            ["seed", "new"],
         )
 
     async def test_capacity_never_evicts_the_caller(self) -> None:

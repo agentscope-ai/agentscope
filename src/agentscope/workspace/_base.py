@@ -70,10 +70,11 @@ import os
 import tarfile
 import time
 from abc import abstractmethod
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
-from typing import AsyncIterator, Literal, Self
+from typing import AsyncIterator, Iterator, Literal, Self
 from weakref import WeakValueDictionary
 
 import anyio
@@ -238,6 +239,12 @@ class MCPConcurrentMutationError(RuntimeError):
 
 class _MCPListingScope:
     """Identity shared by in-flight listings until their session is cleared."""
+
+
+#: The session identity held by :meth:`WorkspaceBase.hold_mcp_session`.
+_held_mcp_session: ContextVar[
+    tuple["WorkspaceBase", tuple[str, str], _MCPListingScope] | None
+] = ContextVar("held_mcp_session", default=None)
 
 
 @asynccontextmanager
@@ -724,11 +731,58 @@ class WorkspaceBase:
         A session missing from :attr:`_mcp_specs` has never been
         modified and inherits fresh copies of :attr:`default_mcps`; an
         empty list means it explicitly has none.
+
+        Every MCP operation reads the declarations under its lock before
+        it changes anything, so this is also where one that holds a
+        cleared session is refused.
+
+        Raises:
+            MCPConcurrentMutationError:
+                The session held by :meth:`hold_mcp_session` was cleared.
         """
-        declared = self._mcp_specs.get((agent_id, session_id))
+        scope = (agent_id, session_id)
+        held = _held_mcp_session.get()
+        if (
+            held is not None
+            and held[:2] == (self, scope)
+            and self._mcp_listing_scopes.get(scope) is not held[2]
+        ):
+            raise MCPConcurrentMutationError("MCP session was cleared.")
+        declared = self._mcp_specs.get(scope)
         if declared is not None:
             return declared
         return self.list_mcp_specs(agent_id=agent_id, session_id=session_id)
+
+    @contextmanager
+    def hold_mcp_session(
+        self,
+        *,
+        agent_id: str,
+        session_id: str,
+    ) -> Iterator[None]:
+        """Tie the MCP operations in this block to the session as it is now.
+
+        If :meth:`purge_session` clears the session meanwhile, they raise
+        :class:`MCPConcurrentMutationError` instead of starting or saving
+        MCPs again. Session ids can be reused, so the id alone does not
+        tell a cleared session from a new one.
+
+        Args:
+            agent_id (`str`):
+                The owning agent.
+            session_id (`str`):
+                The session to hold.
+        """
+        scope = (agent_id, session_id)
+        listing = self._mcp_listing_scopes.setdefault(
+            scope,
+            _MCPListingScope(),
+        )
+        token = _held_mcp_session.set((self, scope, listing))
+        try:
+            yield
+        finally:
+            _held_mcp_session.reset(token)
 
     def list_mcp_specs(
         self,

@@ -263,7 +263,10 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
             **options,
         )
         self._client = self.enterContext(TestClient(app))
+        self._scope = self._new_scope()
 
+    def _new_scope(self) -> dict[str, str]:
+        """Create an agent with one session."""
         agent_id = self._client.post(
             "/agent/",
             json={"name": "tester", "system_prompt": "hi"},
@@ -274,7 +277,7 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
             json={"agent_id": agent_id},
             headers=HEADERS,
         ).json()["session_id"]
-        self._scope = {"agent_id": agent_id, "session_id": session_id}
+        return {"agent_id": agent_id, "session_id": session_id}
 
 
 class WorkspaceStdioAllowlistTest(_WorkspaceRouterTestCase):
@@ -855,81 +858,103 @@ class HubRouterTest(_WorkspaceRouterTestCase):
             ],
         )
 
-    def test_mcp_adds_racing_session_deletion(self) -> None:
-        """An add that lands after the purge leaves nothing behind."""
+    def _delete_after_read(self, read: int, recreate: bool) -> Any:
+        """Build a ``get_session`` that deletes after its n-th read."""
+        state = self._client.app.state
+        get_session = state.storage.get_session
+        reads = 0
+
+        async def read_then_delete(*args: str) -> Any:
+            """Return what was read, although the session is gone by now."""
+            nonlocal reads
+            record = await get_session(*args)
+            reads += 1
+            if reads == read:
+                await SessionService(
+                    state.storage,
+                    state.message_bus,
+                    state.workspace_manager,
+                ).delete_session(*args)
+                if recreate:
+                    await state.storage.upsert_session(
+                        user_id=args[0],
+                        agent_id=args[1],
+                        config=record.config,
+                        session_id=args[2],
+                    )
+            return record
+
+        return read_then_delete
+
+    def test_mcp_requests_racing_session_deletion(self) -> None:
+        """A request that outlives its session starts and saves nothing."""
         library_id = self._install_mcp(
             "gitlab",
             values={"api_key": "secret"},
         ).json()["id"]
-        typed = {
-            "name": "typed",
-            "is_stateful": True,
-            "mcp_config": {
-                "type": "stdio_mcp",
-                "command": "npx",
-                "env": {"API_KEY": "secret"},
-            },
+        config = {
+            "type": "stdio_mcp",
+            "command": "npx",
+            "env": {"API_KEY": "secret"},
         }
-        resolve = WorkspaceService.resolve
+        typed = {"name": "typed", "is_stateful": True, "mcp_config": config}
+        requests: list[tuple[str, str, dict | None]] = [
+            ("POST", "", typed),
+            ("POST", "/from-library", {"mcp_ids": [library_id]}),
+            ("GET", "", None),
+            ("PATCH", "/seed", {"enabled": False}),
+            ("PATCH", "/seed/tools", {"tool_name": "t", "enabled": False}),
+            ("DELETE", "/seed", None),
+        ]
         state = self._client.app.state
-
-        async def resolve_then_delete(
-            service: WorkspaceService,
-            user_id: str,
-            agent_id: str,
-            session_id: str,
-        ) -> Any:
-            """Delete the whole session right after the session check."""
-            workspace = await resolve(service, user_id, agent_id, session_id)
-            await SessionService(
-                state.storage,
-                state.message_bus,
-                state.workspace_manager,
-            ).delete_session(user_id, agent_id, session_id)
-            return workspace
-
-        live: set[str] = set()
+        state.workspace_manager._default_mcps = [
+            MCPClient.model_validate({**typed, "name": "seed"}),
+        ]
+        started: list[str] = []
 
         async def connect(client: MCPClient) -> None:
             """Record a started server without spawning it."""
-            live.add(client.name)
+            started.append(client.name)
             client._is_connected = True
 
-        async def close(client: MCPClient, *_: Any, **__: Any) -> None:
-            """Record a stopped server."""
-            live.discard(client.name)
-            client._is_connected = False
-
-        agent_id = self._scope["agent_id"]
-        for path, body in (
-            ("/workspace/mcp", typed),
-            ("/workspace/mcp/from-library", {"mcp_ids": [library_id]}),
+        # The first read finds the session and the second confirms it
+        # once its workspace is open.
+        for read, recreate, expected in (
+            (1, False, 404),
+            (1, True, 404),
+            (2, False, 409),
         ):
-            session_id = self._client.post(
-                "/sessions/",
-                json={"agent_id": agent_id},
-                headers=HEADERS,
-            ).json()["session_id"]
-            with (
-                self.subTest(path=path),
-                patch.object(WorkspaceService, "resolve", resolve_then_delete),
-                patch.object(MCPClient, "connect", connect),
-                patch.object(MCPClient, "close", close),
-            ):
-                response = self._client.post(
-                    path,
-                    params={"agent_id": agent_id, "session_id": session_id},
-                    json=body,
-                    headers=HEADERS,
-                )
+            for method, path, body in requests:
+                scope = self._new_scope()
+                started.clear()
+                with (
+                    self.subTest(
+                        read=read,
+                        recreate=recreate,
+                        request=f"{method} {path}",
+                    ),
+                    patch.object(
+                        state.storage,
+                        "get_session",
+                        self._delete_after_read(read, recreate),
+                    ),
+                    patch.object(MCPClient, "connect", connect),
+                ):
+                    response = self._client.request(
+                        method,
+                        f"/workspace/mcp{path}",
+                        params=scope,
+                        json=body,
+                        headers=HEADERS,
+                    )
 
-                self.assertEqual(response.status_code, 404)
-                self.assertEqual(live, set())
-                saved = next(Path(self._workdir).glob("**/.mcp")).read_text(
-                    encoding="utf-8",
-                )
-                self.assertNotIn(session_id, saved)
-                self.assertNotIn("secret", saved)
+                    self.assertEqual(response.status_code, expected)
+                    self.assertEqual(started, [])
+                    for saved in Path(self._workdir).glob("**/.mcp"):
+                        self.assertNotIn(
+                            scope["session_id"],
+                            saved.read_text(encoding="utf-8"),
+                        )
 
         # A typed-in MCP is not saved for a session that is gone.
         records = self._client.get("/mcp", headers=HEADERS).json()

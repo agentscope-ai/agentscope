@@ -23,6 +23,7 @@ from ..._logging import logger
 from ...tool import BackendBase, LocalBackend
 from ...tool._builtin._backend import PathResolutionUnavailable
 from ...workspace import WorkspaceBase
+from ...workspace._base import MCPConcurrentMutationError
 from ...workspace._overwrite import WriteUnconfirmedError
 
 #: Ceilings on one upload. Peak memory is a chunk per concurrent
@@ -571,40 +572,58 @@ class WorkspaceService:
         )
         return workspace
 
-    async def discard_if_session_deleted(
+    @asynccontextmanager
+    async def open_mcp_session(
         self,
         user_id: str,
         agent_id: str,
         session_id: str,
-        workspace: WorkspaceBase,
-    ) -> None:
-        """Undo a workspace write whose session was deleted meanwhile.
+    ) -> AsyncIterator[WorkspaceBase]:
+        """Open a session's workspace for MCP operations.
 
-        Call this after the write. Deletion removes the session record
-        before it purges the workspace, so a record that still exists
-        means any later purge covers the write. A missing record means
-        the purge may already have run, so it is repeated here. Session
-        ids can be reused, so the workspace cannot refuse them for good.
+        Opening a workspace can take long enough for the session to be
+        deleted, or deleted and recreated under the same id. The session
+        is therefore held first and read again after, so that a deletion
+        either shows in the record or clears the held session.
 
         Args:
             user_id (`str`): The authenticated user ID.
             agent_id (`str`): The agent owning the session.
-            session_id (`str`): The session the write was for.
-            workspace (`WorkspaceBase`): The workspace written to.
+            session_id (`str`): The session to open.
+
+        Yields:
+            `WorkspaceBase`: The session's workspace.
 
         Raises:
-            `HTTPException`: 404 when the session no longer exists.
+            `HTTPException`: 404 when the session does not exist, or 409
+                when it is cleared before an operation in the block.
         """
-        if await self._storage.get_session(user_id, agent_id, session_id):
-            return
-        await workspace.purge_session(
+        record, workspace = await self._resolve_record(
+            user_id,
+            agent_id,
+            session_id,
+        )
+        with workspace.hold_mcp_session(
             agent_id=agent_id,
             session_id=session_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Session {session_id!r} not found.",
-        )
+        ):
+            current = await self._storage.get_session(
+                user_id,
+                agent_id,
+                session_id,
+            )
+            if current is None or current.generation != record.generation:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Session {session_id!r} not found.",
+                )
+            try:
+                yield workspace
+            except MCPConcurrentMutationError as e:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=str(e),
+                ) from e
 
     async def read_status(
         self,

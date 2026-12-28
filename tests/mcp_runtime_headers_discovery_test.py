@@ -18,6 +18,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import ListToolsResult, Tool
 
 from agentscope.app._router import _workspace as routes
+from agentscope.app._service import WorkspaceService
 from agentscope.mcp import HttpMCPConfig, MCPClient
 from agentscope.mcp._stateful_http import StatefulToolHTTPClient
 from agentscope.tool import MCPTool
@@ -181,7 +182,11 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(workspace.close)
         app = FastAPI()
         app.include_router(routes.workspace_router)
-        service = Mock(resolve=AsyncMock(return_value=workspace))
+        service = WorkspaceService(
+            AsyncMock(),
+            Mock(get_workspace=AsyncMock(return_value=workspace)),
+            "secret",
+        )
         app.dependency_overrides[
             routes.get_workspace_service
         ] = lambda: service
