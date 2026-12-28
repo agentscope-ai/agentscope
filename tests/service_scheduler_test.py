@@ -34,7 +34,7 @@ from utils import AnyString, FakeWorkspaceManager
 
 from agentscope.app import create_app
 from agentscope.app._manager import SchedulerManager
-from agentscope.app.message_bus import RedisMessageBus
+from agentscope.app.message_bus import MessageBusKeys, RedisMessageBus
 from agentscope.app.storage import (
     ChatModelConfig,
     RedisStorage,
@@ -378,8 +378,7 @@ class TestSchedulerReconcile(_SchedulerOwnershipTestBase):
         self.assertListEqual(self.job_ids(), [])
 
     async def test_reconcile_reregisters_an_edited_record(self) -> None:
-        """A changed ``updated_at`` replaces the job; an unchanged one
-        leaves it alone."""
+        """An edited record replaces the job; an unchanged one keeps it."""
         record = _make_record()
         await self.storage.upsert_schedule("u", record)
         await self.manager.reconcile()
@@ -395,6 +394,35 @@ class TestSchedulerReconcile(_SchedulerOwnershipTestBase):
 
         self.assertListEqual(self.job_ids(), [record.id])
         self.assertIsNot(self.manager._scheduler.get_job(record.id), first)
+
+    async def test_reconcile_edit_with_same_timestamp(self) -> None:
+        """Only the replacement timer can deliver after a timestamp tie."""
+        scheduler = self.manager._scheduler
+        scheduler.start(paused=True)
+        self.addCleanup(scheduler.shutdown, wait=False)
+        record = _make_record()
+        record.data.timezone = "UTC"
+        await self.storage.upsert_schedule("u", record)
+        await self.manager.reconcile()
+        previous = scheduler.get_job(record.id)
+
+        # Leave updated_at unchanged to simulate two writes that round
+        # to the same stored second.
+        record.data.cron_expression = "30 3 * * *"
+        await self.storage.upsert_schedule("u", record)
+        await self.manager.reconcile()
+        current = scheduler.get_job(record.id)
+        self.assertIsNot(current, previous)
+        self.assertEqual(current.next_run_time.hour, 3)
+        self.assertEqual(current.next_run_time.minute, 30)
+        await self.manager.reconcile()
+        self.assertIs(scheduler.get_job(record.id), current)
+
+        queue = MessageBusKeys.wakeup_queue()
+        await previous.func()
+        self.assertEqual(await self.bus.queue_drain(queue), [])
+        await current.func()
+        self.assertEqual(len(await self.bus.queue_drain(queue)), 1)
 
     async def test_reconcile_survives_an_unparseable_cron(self) -> None:
         """One bad record must not cost every schedule after it."""
@@ -496,10 +524,7 @@ class TestSchedulerReconcile(_SchedulerOwnershipTestBase):
         record = await self._race_stale_and_fresh_reconcile("edit")
 
         self.assertListEqual(self.job_ids(), [record.id])
-        self.assertEqual(
-            self.manager._versions[record.id],
-            record.updated_at,
-        )
+        self.assertEqual(self.manager._registered[record.id], record)
 
 
 class TestSchedulerOwnership(_SchedulerOwnershipTestBase):

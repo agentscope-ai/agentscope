@@ -3,7 +3,6 @@
 import asyncio
 import json
 from collections.abc import Callable, Coroutine
-from datetime import datetime
 from zoneinfo import ZoneInfoNotFoundError
 
 from typing import Literal, Self, TYPE_CHECKING
@@ -128,9 +127,9 @@ class SchedulerManager:
         self._workspace_manager = workspace_manager
         self._enabled = enabled
         self._scheduler = AsyncIOScheduler()
-        # ``updated_at`` of each registered job, so a reconcile can tell
-        # an edited schedule from an unchanged one.
-        self._versions: dict[str, datetime] = {}
+        # Two edits can share a stored updated_at. Compare the same
+        # snapshot the callback uses to reject stale deliveries.
+        self._registered: dict[str, ScheduleRecord] = {}
         # Serialises reconcile. The periodic loop and the lifecycle listener
         # both call it, and a slow read must not apply its stale snapshot
         # after a newer reconcile has already changed the job set.
@@ -547,9 +546,8 @@ class SchedulerManager:
         """Drive the local job set to match the enabled records.
 
         Adds jobs that are missing, drops jobs whose record is gone or
-        no longer enabled, and re-registers those whose ``updated_at``
-        moved. Safe to call repeatedly — that is how a dropped
-        notification heals.
+        no longer enabled, and re-registers changed records. Repeated
+        calls recover changes missed when a notification was dropped.
 
         Both the periodic loop and the lifecycle listener call this
         method, so concurrent runs are serialised across the storage read
@@ -571,13 +569,13 @@ class SchedulerManager:
 
         desired = {r.id: r for r in records if r.data.enabled}
 
-        for schedule_id in set(self._versions) - set(desired):
+        for schedule_id in set(self._registered) - set(desired):
             self._remove_job(schedule_id)
 
         for schedule_id, record in desired.items():
-            if self._versions.get(schedule_id) == record.updated_at:
+            if self._registered.get(schedule_id) == record:
                 continue
-            if schedule_id in self._versions:
+            if schedule_id in self._registered:
                 self._remove_job(schedule_id)
             try:
                 self._add_job(record)
@@ -655,6 +653,8 @@ class SchedulerManager:
             record.data.cron_expression,
             record.data.timezone,
         )
+        # Storage may reuse a mutable record across reads.
+        record = record.model_copy(deep=True)
         job = self._scheduler.add_job(
             self._build_trigger(record),
             trigger=self.validate_schedule(record),
@@ -662,7 +662,7 @@ class SchedulerManager:
             name=record.data.name,
             misfire_grace_time=300,
         )
-        self._versions[record.id] = record.updated_at
+        self._registered[record.id] = record
         logger.info(
             "Schedule %s(%s) registered, next_run=%s",
             record.id,
@@ -680,7 +680,7 @@ class SchedulerManager:
         """
         from apscheduler.jobstores.base import JobLookupError
 
-        self._versions.pop(schedule_id, None)
+        self._registered.pop(schedule_id, None)
         try:
             self._scheduler.remove_job(schedule_id)
             logger.info("Schedule job %s removed", schedule_id)
