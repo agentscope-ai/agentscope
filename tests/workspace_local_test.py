@@ -3081,14 +3081,17 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                     )
 
     async def test_local_requires_connection_rules(self) -> None:
-        """Local stateless clients skip connect; closed stateful ones fail."""
-        stateless = self._make_mcp("stateless")
-        stateful = self._make_stateful_mcp("stateful")
-        ws = await self._workspace(default_mcps=[stateless, stateful])
-        connect_calls: list[str] = []
+        """Only a stateful local client needs a connection and a refresh."""
+        ws = await self._workspace(
+            default_mcps=[
+                self._make_mcp("stateless"),
+                self._make_stateful_mcp("stateful"),
+            ],
+        )
+        calls: list[str] = []
 
         async def connect(client: MCPClient) -> None:
-            connect_calls.append(client.name)
+            calls.append(client.name)
             client._is_connected = True
 
         async def close(client: MCPClient, **_kwargs: bool) -> None:
@@ -3098,31 +3101,21 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
             patch.object(MCPClient, "connect", connect),
             patch.object(MCPClient, "close", close),
         ):
-            clients = await ws.list_mcps(session_id="s1")
-            by_name = {client.name: client for client in clients}
-            self.assertEqual(
-                (
-                    connect_calls,
-                    by_name["stateless"].requires_connection,
-                    by_name["stateful"].requires_connection,
-                ),
-                (["stateful"], False, True),
+            stateless, stateful = await ws.list_mcps(session_id="s1")
+            self.assertEqual(calls, ["stateful"])
+            cached = await ws.get_mcp_client(
+                "stateless",
+                session_id="s1",
+                connect_if_missing=False,
             )
-            self.assertIs(
-                await ws.get_mcp_client(
-                    "stateless",
-                    session_id="s1",
-                    connect_if_missing=False,
-                ),
-                by_name["stateless"],
-            )
+            self.assertIs(cached, stateless)
             self.assertEqual(
                 await ws.list_mcps(session_id="s1"),
-                [by_name["stateless"], by_name["stateful"]],
+                [stateless, stateful],
             )
-            self.assertEqual(connect_calls, ["stateful"])
+            self.assertEqual(calls, ["stateful"])
 
-            await by_name["stateful"].close(ignore_errors=False)
+            await stateful.close(ignore_errors=False)
             with self.assertRaisesRegex(
                 RuntimeError,
                 "Refresh the MCP list and retry.",
@@ -3132,16 +3125,13 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                     session_id="s1",
                     connect_if_missing=False,
                 )
-
-            refreshed = await ws.list_mcps(session_id="s1")
-            self.assertEqual(
-                (refreshed, by_name["stateful"].is_connected, connect_calls),
-                (
-                    [by_name["stateless"], by_name["stateful"]],
-                    True,
-                    ["stateful", "stateful"],
-                ),
-            )
+            first, second = await ws.list_mcps(session_id="s1")
+            self.assertIs(first, stateless)
+            self.assertIs(second, stateful)
+            self.assertTrue(stateful.is_connected)
+            self.assertEqual(calls, ["stateful", "stateful"])
+            self.assertFalse(stateless.requires_connection)
+            self.assertTrue(stateful.requires_connection)
             await ws.close()
 
 
