@@ -6,7 +6,7 @@ import asyncio
 import json
 import warnings
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta
 from itertools import islice
 from random import uniform
@@ -39,7 +39,11 @@ from ._model import (
     TeamRecord,
     VoiceProfileRecord,
 )
-from ._utils import _dump_with_secrets
+from ._utils import (
+    _TeamMutationAborted,
+    _dump_with_secrets,
+    _remove_team_member,
+)
 from ...credential import CredentialBase
 from ...message import Msg
 from ...sop import SOPPhase, SOPRunState
@@ -886,20 +890,12 @@ class RedisStorage(StorageBase):
         # is unaffected because the team is being torn down anyway.
         teams = await self.list_teams(user_id)
         for team in teams:
-            dirty = False
-            if agent_id in team.data.member_ids:
-                team.data.member_ids = [
-                    mid for mid in team.data.member_ids if mid != agent_id
-                ]
-                dirty = True
-            filtered_members = [
-                m for m in team.data.members if m.agent_id != agent_id
-            ]
-            if len(filtered_members) != len(team.data.members):
-                team.data.members = filtered_members
-                dirty = True
-            if dirty:
-                await self.upsert_team(user_id, team)
+            if _remove_team_member(team, agent_id):
+                await self._mutate_team(
+                    user_id,
+                    team.id,
+                    lambda current: _remove_team_member(current, agent_id),
+                )
 
         key = self._key(
             self.key_config.agent,
@@ -2024,6 +2020,52 @@ class RedisStorage(StorageBase):
         await self._set_with_ttl(key, record.model_dump_json())
         await self._client.sadd(index_key, record.id)
         return record
+
+    async def _mutate_team(
+        self,
+        user_id: str,
+        team_id: str,
+        mutate: Callable[[TeamRecord], bool],
+    ) -> TeamRecord | None:
+        """Apply a team change to the latest record with WATCH/MULTI."""
+        key = self._key(
+            self.key_config.team,
+            user_id=user_id,
+            team_id=team_id,
+        )
+        index = self._key(self.key_config.team_index, user_id=user_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for attempt in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        return None
+                    team = TeamRecord.model_validate_json(raw)
+                    if not mutate(team):
+                        return team
+                    team.updated_at = datetime.now()
+                    pipe.multi()
+                    pipe.set(key, team.model_dump_json(), ex=self.key_ttl)
+                    pipe.sadd(index, team.id)
+                    await pipe.execute()
+                    return team
+                except _watch_error() as exc:
+                    # redis-py also wraps connection failures in WatchError.
+                    # Its null EXEC reply is raised with this exact message
+                    # and "from None". An ambient handled exception can be
+                    # present in __context__ even for that confirmed abort.
+                    if (
+                        str(exc) != "Watched variable changed."
+                        or exc.__cause__ is not None
+                        or not exc.__suppress_context__
+                    ):
+                        raise
+                    if attempt == 2:
+                        raise _TeamMutationAborted(
+                            "Team changed repeatedly; retry the change.",
+                        ) from exc
+        return None
 
     async def get_team(
         self,

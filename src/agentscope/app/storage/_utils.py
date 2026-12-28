@@ -55,7 +55,7 @@ async def _ensure_team_members(
     already populated it is returned verbatim (idempotent fast path).
     Otherwise, it rebuilds the roster from ``member_ids`` — each legacy
     entry is tagged ``role="created"`` — persists it back via
-    :meth:`StorageBase.upsert_team`, and returns the new list. A
+    an atomic roster mutation, and returns the new list. A
     ``member_id`` whose sole session has been deleted out from under
     the team is dropped from the migrated roster (nothing to route to
     anyway).
@@ -73,39 +73,121 @@ async def _ensure_team_members(
         `list[TeamMember]`:
             The team's current roster.
     """
-    if team.data.members:
-        return team.data.members
+    while not team.data.members and team.data.member_ids:
+        legacy_ids = list(team.data.member_ids)
+        migrated: list[TeamMember] = []
+        for agent_id in legacy_ids:
+            sessions = await storage.list_sessions(user_id, agent_id)
+            if not sessions:
+                continue
+            migrated.append(
+                TeamMember(
+                    owner_id=user_id,
+                    agent_id=agent_id,
+                    session_id=sessions[0].id,
+                    role="created",
+                ),
+            )
 
-    if not team.data.member_ids:
-        return []
+        def apply_migration(current: "TeamRecord") -> bool:
+            # A concurrent roster mutation may have migrated the record or
+            # removed one of the legacy entries while we looked up sessions.
+            if current.data.members or current.data.member_ids != legacy_ids:
+                return False
+            current.data.members = migrated
+            current.data.member_ids = [m.agent_id for m in migrated]
+            return True
 
-    migrated: list[TeamMember] = []
-    for agent_id in team.data.member_ids:
-        sessions = await storage.list_sessions(user_id, agent_id)
-        if not sessions:
-            # Session already deleted — nothing sensible to route to.
-            continue
-        migrated.append(
-            TeamMember(
-                owner_id=user_id,
-                agent_id=agent_id,
-                session_id=sessions[0].id,
-                role="created",
-            ),
+        # pylint: disable-next=protected-access
+        current = await storage._mutate_team(
+            user_id,
+            team.id,
+            apply_migration,
         )
+        if current is None:
+            return []
+        team.data.members = current.data.members
+        team.data.member_ids = current.data.member_ids
+    return team.data.members
 
-    team.data.members = migrated
-    # Sync the legacy list to match. Dropping entries with no surviving
-    # session from ``members`` without also removing them from
-    # ``member_ids`` would leave the two disagreeing, and would cause
-    # this migration to re-run on every future read whenever the
-    # migrated result is empty (empty ``members`` fails the fast-path
-    # truthiness check, so we would fall through here again). Writing
-    # ``member_ids`` to match ``migrated`` keeps the record consistent
-    # and terminates the migration.
-    team.data.member_ids = [m.agent_id for m in migrated]
-    await storage.upsert_team(user_id, team)
-    return migrated
+
+class _TeamMutationAborted(RuntimeError):
+    """The backend confirmed that no roster change was committed."""
+
+
+async def _append_team_member(
+    storage: "StorageBase",
+    user_id: str,
+    team_id: str,
+    member: TeamMember,
+    *,
+    created_name: str | None = None,
+    checked_sessions: set[str] | None = None,
+) -> bool:
+    """Append a member without overwriting other roster entries.
+
+    Return false if the team disappeared or the agent already joined it.
+    Created members maintain the legacy roster. For a created member,
+    validate names added after the caller's snapshot outside the transaction
+    and only commit if the current roster has no unchecked sessions.
+    """
+    checked = set(checked_sessions or ())
+
+    def append(current: "TeamRecord") -> bool:
+        if any(m.agent_id == member.agent_id for m in current.data.members):
+            return False
+        if created_name is not None and any(
+            m.session_id not in checked for m in current.data.members
+        ):
+            return False
+        current.data.members.append(member)
+        if member.role == "created":
+            current.data.member_ids.append(member.agent_id)
+        return True
+
+    for _ in range(3):
+        # pylint: disable-next=protected-access
+        team = await storage._mutate_team(user_id, team_id, append)
+        if team is None:
+            return False
+        if any(m.session_id == member.session_id for m in team.data.members):
+            return True
+        if any(m.agent_id == member.agent_id for m in team.data.members):
+            return False
+        if created_name is None:
+            return False
+        for current in team.data.members:
+            if current.session_id in checked:
+                continue
+            agent = await storage.get_agent(current.owner_id, current.agent_id)
+            if agent is not None and agent.data.name == created_name:
+                raise _TeamMutationAborted(
+                    f"a team member named {created_name!r} already exists.",
+                )
+            checked.add(current.session_id)
+    raise _TeamMutationAborted(
+        "Team changed repeatedly; retry creating member.",
+    )
+
+
+def _remove_team_member(
+    team: "TeamRecord",
+    agent_id: str,
+    session_id: str | None = None,
+) -> bool:
+    """Remove a member by session, or all entries for a deleted agent."""
+    if session_id is None:
+        members = [m for m in team.data.members if m.agent_id != agent_id]
+    else:
+        members = [m for m in team.data.members if m.session_id != session_id]
+        if members == team.data.members:
+            return False
+    member_ids = [mid for mid in team.data.member_ids if mid != agent_id]
+    if members == team.data.members and member_ids == team.data.member_ids:
+        return False
+    team.data.members = members
+    team.data.member_ids = member_ids
+    return True
 
 
 @dataclass(frozen=True)

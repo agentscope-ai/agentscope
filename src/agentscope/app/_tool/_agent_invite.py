@@ -26,7 +26,12 @@ from ._constants import HANDLE_LEN
 from ._team_tool_base import _TeamToolBase
 from .._bus_ops import deliver_to_inbox
 from ..storage import SessionConfig, TeamMember, TeamOrigin
-from ..storage._utils import _ensure_team_members, _resolve_team_leader
+from ..storage._utils import (
+    _TeamMutationAborted,
+    _append_team_member,
+    _ensure_team_members,
+    _resolve_team_leader,
+)
 from ...message import HintBlock, TextBlock, ToolResultState
 from ...state import AgentState
 from ...tool import ToolChunk, ParamsBase
@@ -415,16 +420,28 @@ class AgentInvite(_TeamToolBase):
                 team.id,
             )
 
-            team.data.members = [
-                *existing_members,
-                TeamMember(
-                    owner_id=invited.user_id,
-                    agent_id=invited.id,
-                    session_id=borrowed.id,
-                    role="invited",
-                ),
-            ]
-            await self._storage.upsert_team(self._user_id, team)
+            try:
+                if not await _append_team_member(
+                    self._storage,
+                    self._user_id,
+                    team.id,
+                    TeamMember(
+                        owner_id=invited.user_id,
+                        agent_id=invited.id,
+                        session_id=borrowed.id,
+                        role="invited",
+                    ),
+                ):
+                    raise _TeamMutationAborted(
+                        "team no longer exists or agent is already a member.",
+                    )
+            except _TeamMutationAborted as exc:
+                await self._storage.delete_session(
+                    self._user_id,
+                    invited.id,
+                    borrowed.id,
+                )
+                return _error(f"AgentInvite: {exc}")
 
             hint = HintBlock(
                 hint=(

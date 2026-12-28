@@ -4,7 +4,7 @@
 import asyncio
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Any, Self
 
@@ -1137,6 +1137,25 @@ class StorageBase(ABC):
         Returns:
             `TeamRecord`: The stored record (with ``updated_at`` refreshed).
         """
+
+    async def _mutate_team(
+        self,
+        user_id: str,
+        team_id: str,
+        mutate: Callable[[TeamRecord], bool],
+    ) -> TeamRecord | None:
+        """Apply a synchronous change to the current team, if it exists.
+
+        The callback returns whether to persist the changed record. It must
+        not have side effects, since a backend may retry it after a conflict.
+        Built-in stores implement this atomically. The default retains
+        compatibility with custom stores using their existing read/write
+        methods; such stores can override it to provide atomicity.
+        """
+        team = await self.get_team(user_id, team_id)
+        if team is not None and mutate(team):
+            return await self.upsert_team(user_id, team)
+        return team
 
     @abstractmethod
     async def get_team(
