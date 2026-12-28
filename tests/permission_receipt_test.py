@@ -10,9 +10,11 @@ from agentscope.event import (
     ConfirmResult,
     RequireUserConfirmEvent,
     ToolResultEndEvent,
+    ToolResultStartEvent,
     UserConfirmResultEvent,
 )
-from agentscope.message import ToolCallBlock
+from agentscope.message import TextBlock, ToolCallBlock
+from agentscope.model import ChatResponse
 from agentscope.permission import PermissionRule
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
@@ -158,6 +160,75 @@ class ReceiptTest(IsolatedAsyncioTestCase):
             if isinstance(e, ToolResultEndEvent)
         ]
         self.assertEqual((ends, msg.metadata, self.executed), (["b"], {}, []))
+
+    async def test_retry_after_denial_runs_pending_approval_once(self) -> None:
+        """Retry a saved batch without replaying denials or changing grants."""
+        first = await self.prompt("a")
+        second = await self.prompt("b")
+        edited = second.tool_calls[0].model_copy(
+            update={"input": '{"value":"approved"}'},
+        )
+        batch = UserConfirmResultEvent(
+            reply_id=first.reply_id,
+            confirm_results=[
+                ConfirmResult(
+                    request_id=first.id,
+                    confirmed=False,
+                    tool_call=first.tool_calls[0],
+                ),
+                ConfirmResult(
+                    request_id=second.id,
+                    confirmed=True,
+                    tool_call=edited,
+                ),
+            ],
+        )
+        stream = self.agent.reply_stream(batch)
+        async for event in stream:
+            if isinstance(event, ToolResultEndEvent):
+                self.assertEqual(
+                    (event.tool_call_id, event.state),
+                    ("a", "denied"),
+                )
+                break
+        else:
+            self.fail("Missing denied result")
+        await stream.aclose()
+        state = AgentState.model_validate_json(
+            self.agent.state.model_dump_json(),
+        )
+        self.agent.state = state
+        self.assertEqual((self.executed, state.cur_iter), ([], 0))
+        for request_id, tool in (
+            ("old", edited),
+            (second.id, second.tool_calls[0]),
+        ):
+            stale = batch.model_copy(deep=True)
+            stale.confirm_results[1].request_id = request_id
+            stale.confirm_results[1].tool_call = tool
+            self.assertEqual(
+                [e async for e in self.agent.reply_stream(stale)],
+                [],
+            )
+
+        self.agent.model.set_responses(
+            [ChatResponse(content=[TextBlock(text="done")], is_last=True)],
+        )
+        starts, ends = [], []
+        async for event in self.agent.reply_stream(batch):
+            if isinstance(event, ToolResultStartEvent):
+                starts.append(event.tool_call_id)
+                self.assertEqual(
+                    state.confirmation_status("agent", batch),
+                    "stale",
+                )
+            if isinstance(event, ToolResultEndEvent):
+                ends.append((event.tool_call_id, event.state))
+        duplicate = [e async for e in self.agent.reply_stream(batch)]
+        self.assertEqual(
+            (starts, ends, self.executed, state.cur_iter, duplicate),
+            (["b"], [("b", "success")], ["approved"], 2, []),
+        )
 
     async def test_invalid_edit_does_not_save_grant(self) -> None:
         """An edited call missing a required argument cannot save a rule."""

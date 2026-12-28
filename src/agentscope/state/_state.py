@@ -276,6 +276,12 @@ class ReplyContext(BaseModel):
         exclude_if=lambda value: not value,
     )
 
+    pending_approval_requests: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
+    """Approved calls awaiting dispatch while denial events are streamed."""
+
     cur_iter: int = 0
     """The current iteration of the agent's reasoning-acting loop in this
     reply."""
@@ -780,6 +786,19 @@ class AgentState(BaseModel):
             if call is None:
                 return "invalid"
             if call.state in (ToolCallState.SUBMITTED, ToolCallState.FINISHED):
+                continue
+            if call.state == ToolCallState.ALLOWED:
+                # A retry may resume the saved invocation, never amend it.
+                pending = self.reply_context.pending_approval_requests
+                if (
+                    not result.confirmed
+                    or result.request_id is None
+                    or result.request_id != pending.get(call.id)
+                    or result.tool_call.name != call.name
+                    or result.tool_call.input != call.input
+                ):
+                    return "stale"
+                ready = True
                 continue
             if call.state != ToolCallState.ASKING:
                 return "invalid"
