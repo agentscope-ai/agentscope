@@ -1770,6 +1770,13 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         await self.storage.upsert_schedule("user-2", s2)
 
         self.assertEqual(
+            await self.storage.get_schedules(
+                "user-1",
+                [s1.id, s2.id, "missing"],
+            ),
+            {s1.id: s1},
+        )
+        self.assertEqual(
             sorted(x.id for x in await self.storage.list_schedules("user-1")),
             [s1.id],
         )
@@ -1937,7 +1944,10 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                         "parameters": {},
                     },
                     "fallback_chat_model_config": None,
-                    "permission_mode": "default",
+                    "permission_mode": "ask",
+                    "read_only": False,
+                    "allow_workspace_edits": False,
+                    "interactive": True,
                 },
                 "created_at": AnyString(),
                 "updated_at": AnyString(),

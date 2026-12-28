@@ -5,6 +5,52 @@ from enum import StrEnum
 from ._base import DeveloperOrientedException
 
 
+class ModelGenerationError(RuntimeError):
+    """The provider did not confirm a successful generation."""
+
+    continuation_content: list[dict] | None = None
+    """Provider content for manual resumption of a paused turn, if any."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str,
+        reason: str | None,
+        request_id: str | None = None,
+        partial_output: bool = False,
+        retryable: bool = False,
+        fallback_allowed: bool = True,
+    ) -> None:
+        """Record the upstream signal and permitted recovery actions.
+
+        Args:
+            message: Diagnostic message.
+            provider: Model provider identifier.
+            reason: Original status or finish code, if present.
+            request_id: Provider request or response identifier.
+            partial_output: Whether output was delivered before the error.
+            retryable: Whether the agent may retry the same model.
+            fallback_allowed: Whether the agent may switch models.
+        """
+        super().__init__(message)
+        self.provider = provider
+        self.reason = reason
+        self.request_id = request_id
+        self.partial_output = partial_output
+        self.retryable = retryable
+        self.fallback_allowed = fallback_allowed
+
+    @property
+    def can_retry_and_fallback(self) -> bool:
+        """Whether both recovery paths remain open before any output."""
+        return (
+            not self.partial_output
+            and self.retryable
+            and self.fallback_allowed
+        )
+
+
 class ContentBlockedPhase(StrEnum):
     """The phase in which a model provider blocked content."""
 
@@ -24,6 +70,9 @@ class ContentBlockedError(DeveloperOrientedException):
     The normalized fields let agent-level recovery logic handle different
     provider protocols without depending on their SDK exception classes.
     """
+
+    allow_agent_recovery: bool = True
+    """Whether the provider permits agent retries or fallback after a block."""
 
     def __init__(
         self,
@@ -65,8 +114,21 @@ class ContentBlockedError(DeveloperOrientedException):
         self.partial_output = partial_output
         self.requires_review = requires_review
 
+    @property
+    def can_recover(self) -> bool:
+        """Whether the agent may consider retry or fallback for this block."""
+        return (
+            self.allow_agent_recovery
+            and not self.partial_output
+            and not self.requires_review
+        )
+
 
 class StructuredOutputError(DeveloperOrientedException):
     """Raised when the model fails to produce a valid structured output,
     e.g. it does not call the structured-output tool, returns an empty
     response, or the returned arguments fail JSON/schema validation."""
+
+
+class _IncompleteStructuredOutputError(StructuredOutputError):
+    """A filtered or unfinished response cannot use another strategy."""

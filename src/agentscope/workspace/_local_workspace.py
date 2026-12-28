@@ -839,8 +839,25 @@ class LocalWorkspace(WorkspaceBase):
             skills_file = await self._load_skills_file(skills_dir)
             existing: dict[str, _SkillEntry] = skills_file["skills"]
 
-            existing_hashes: set[str] = {e["hash"] for e in existing.values()}
-            if skill_hash in existing_hashes:
+            # An indexed copy may have been moved since the last listing.
+            # Reconcile only a stale match so a rename within the partition
+            # still counts as an existing install.
+            matched = next(
+                (d for d, e in existing.items() if e["hash"] == skill_hash),
+                None,
+            )
+            if matched is not None and not await self._backend.is_dir(
+                os.path.join(skills_dir, matched),
+            ):
+                mtime = await self._backend.stat_mtime(skills_dir)
+                skills_file = await self._reconcile_skills_dir(
+                    skills_dir,
+                    skills_file,
+                    mtime if mtime is not None else 0.0,
+                )
+                existing = skills_file["skills"]
+
+            if any(e["hash"] == skill_hash for e in existing.values()):
                 logger.info(
                     "Skill '%s' (hash: %s...) already exists, skipping",
                     raw_name,
