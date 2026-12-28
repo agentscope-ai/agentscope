@@ -4,6 +4,7 @@
 import asyncio
 import tempfile
 from dataclasses import asdict
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -81,6 +82,17 @@ def _multimodal_resp(**kwargs: Any) -> SimpleNamespace:
         },
         usage={"input_tokens": 1, "image_tokens": 0},
     )
+
+
+def _indexed_multimodal_resp(indices: list[int]) -> SimpleNamespace:
+    """Give each response row a distinct vector to expose ordering errors."""
+    response = _multimodal_resp(input=indices, dimension=1)
+    for position, index in enumerate(indices):
+        response.output["embeddings"][position] = {
+            "index": index,
+            "embedding": [float(position + 1)],
+        }
+    return response
 
 
 def _multimodal_model(
@@ -744,30 +756,29 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
         inputs = ["first", "second"]
         for indices in ([0], [0, 0], [-1, 1], [0, 2], [0, True], [0, 1, 2]):
             with self.subTest(indices=indices), TemporaryDirectory() as path:
+                sdk.reset_mock()
                 model = _multimodal_model(
                     1,
                     "qwen3-vl-embedding",
                     FileEmbeddingCache(path),
                 )
-                invalid = _multimodal_resp(input=indices, dimension=1)
-                for row, index in zip(invalid.output["embeddings"], indices):
-                    row["index"] = index
-                sdk.side_effect = [
-                    invalid,
-                    _multimodal_resp(input=inputs, dimension=1),
-                ]
+                sdk.return_value = _indexed_multimodal_resp(indices)
                 with self.assertRaises(ValueError):
                     await model(inputs)
-                self.assertEqual((await model(inputs)).source, "api")
-                self.assertEqual((await model(inputs)).source, "cache")
+                self.assertEqual(list(Path(path).iterdir()), [])
+                self.assertEqual(sdk.call_count, 1)
+
+                sdk.return_value = _indexed_multimodal_resp([1, 0])
+                for source in ("api", "cache"):
+                    result = await model(inputs)
+                    self._assert_response(result, [[2.0], [1.0]], source)
+                    self.assertEqual(sdk.call_count, 2)
 
     @patch("dashscope.MultiModalEmbedding.call")
     async def test_explicit_qwen3_fusion(self, sdk: Any) -> None:
         """Reuse a fused vector separately from independent embeddings."""
         inputs = ["describe this", _img()]
-        fused = _multimodal_resp(input=["combined"], dimension=1)
-        fused.output["embeddings"][0]["index"] = 0
-        sdk.side_effect = [fused, _multimodal_resp(input=inputs, dimension=1)]
+        sdk.return_value = _indexed_multimodal_resp([0])
         with TemporaryDirectory() as path:
             model = _multimodal_model(
                 1,
@@ -776,22 +787,26 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
             )
             first = await model(inputs, enable_fusion=True)
             self.assertTrue(sdk.call_args.kwargs["enable_fusion"])
-            self.assertEqual(first.embeddings, [[0.25]])
+            self._assert_response(first, [[1.0]], "api")
             cached = await model(inputs, enable_fusion=True)
-            self.assertEqual(cached.source, "cache")
-            self.assertEqual(cached.embeddings, first.embeddings)
-            self.assertEqual(len((await model(inputs)).embeddings), 2)
+            self._assert_response(cached, [[1.0]], "cache")
+            self.assertEqual(sdk.call_count, 1)
+
+            sdk.return_value = _indexed_multimodal_resp([1, 0])
+            independent = await model(inputs)
+            self._assert_response(independent, [[2.0], [1.0]], "api")
             self.assertEqual(sdk.call_count, 2)
 
     @patch("dashscope.MultiModalEmbedding.call")
     async def test_refresh_short_multimodal_cache(self, sdk: Any) -> None:
         """Replace an incomplete cache entry after a successful retry."""
         inputs = ["first", "second"]
-        sdk.side_effect = _multimodal_resp
+        sdk.return_value = _indexed_multimodal_resp([1, 0])
         with TemporaryDirectory() as path:
             cache = FileEmbeddingCache(path)
             model = _multimodal_model(1, "qwen3-vl-embedding", cache)
-            await model(inputs)
+            first = await model(inputs)
+            self._assert_response(first, [[2.0], [1.0]], "api")
             identifier = dict(sdk.call_args.kwargs)
             identifier.pop("api_key")
             await cache.store(
@@ -799,11 +814,10 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
                 identifier=identifier,
                 overwrite=True,
             )
-            refreshed = await model(inputs)
-            self.assertEqual(refreshed.source, "api")
-            self.assertEqual(refreshed.embeddings, [[0.25], [0.25]])
-            self.assertEqual((await model(inputs)).source, "cache")
-            self.assertEqual(sdk.call_count, 2)
+            for source in ("api", "cache"):
+                result = await model(inputs)
+                self._assert_response(result, [[2.0], [1.0]], source)
+                self.assertEqual(sdk.call_count, 2)
 
     @patch("dashscope.MultiModalEmbedding.call")
     async def test_mixed_multimodal_indices(self, sdk: Any) -> None:
@@ -814,10 +828,11 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
         rows[0].update(index=0, embedding=[0.5])
         sdk.return_value = response
         result = await model(["a", "b"])
-        self.assertEqual(result.embeddings, [[0.5], [0.25]])
+        self._assert_response(result, [[0.5], [0.25]], "api")
         rows[0]["index"] = 1
         with self.assertRaises(ValueError):
             await model(["a", "b"])
+        self.assertEqual(sdk.call_count, 2)
 
     async def test_multimodal_batching_by_image_limit(self) -> None:
         """8 images with max_images=5 produces 2 batches (5+3)."""
@@ -866,14 +881,14 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
     def _assert_response(
         self,
         response: EmbeddingResponse,
-        dimension: int,
+        embeddings: list[list[float]],
         source: str,
     ) -> None:
         """Compare the complete response, matching only dynamic fields."""
         self.assertEqual(
             asdict(response),
             {
-                "embeddings": [[0.25] * dimension],
+                "embeddings": embeddings,
                 "id": AnyValue(),
                 "created_at": AnyValue(),
                 "type": "embedding",
@@ -938,9 +953,9 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
                     for dimension in (512, 1024)
                 ],
             )
-            self._assert_response(first, 512, "api")
-            self._assert_response(second, 1024, "api")
-            self._assert_response(repeated, 512, "cache")
+            self._assert_response(first, [[0.25] * 512], "api")
+            self._assert_response(second, [[0.25] * 1024], "api")
+            self._assert_response(repeated, [[0.25] * 512], "cache")
 
     @patch("dashscope.MultiModalEmbedding.call", side_effect=_multimodal_resp)
     async def test_explicit_dimension_override(self, sdk: Any) -> None:
@@ -975,9 +990,9 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
                     ),
                 ],
             )
-            self._assert_response(first, 512, "api")
-            self._assert_response(second, 512, "cache")
-            self._assert_response(reordered, 512, "cache")
+            self._assert_response(first, [[0.25] * 512], "api")
+            self._assert_response(second, [[0.25] * 512], "cache")
+            self._assert_response(reordered, [[0.25] * 512], "cache")
 
     @patch("dashscope.MultiModalEmbedding.call", side_effect=_multimodal_resp)
     async def test_multimodal_dimensions(self, sdk: Any) -> None:
@@ -997,7 +1012,7 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
                         ),
                     ],
                 )
-                self._assert_response(response, 512, "api")
+                self._assert_response(response, [[0.25] * 512], "api")
 
 
 class DashScopeMultimodalCancellationTest(IsolatedAsyncioTestCase):
