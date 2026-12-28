@@ -281,8 +281,12 @@ def create_app(
             Executables that callers may add to a workspace as stdio
             MCPs. A stdio server runs a local process, so unrestricted
             registration can execute code as the service's OS user.
-            Commands match exactly, including any path. Direct
-            registration rejects a disallowed command with HTTP 403.
+            Commands match exactly, including any path. When an
+            allowlist is configured, dangerous loader/path environment
+            overrides (such as ``PATH``, ``LD_PRELOAD``, ``NODE_OPTIONS``,
+            and ``PYTHONPATH``) are also rejected. Direct registration
+            rejects a disallowed command or environment variable with
+            HTTP 403.
             Adding from the library, including from an installed hub
             card, reports each rejected entry in ``failed``.
             ``None`` (the default) allows any command. An empty list
