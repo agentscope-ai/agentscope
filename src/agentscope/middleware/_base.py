@@ -107,6 +107,11 @@ class MiddlewareBase:  # pylint: disable=unused-argument
     ) -> AsyncGenerator:
         """Hook for intercepting the reasoning process.
 
+        Replacing the final assistant message cannot retract deltas already
+        forwarded to stream consumers or replay. Filter, transform, or
+        buffer deltas before yielding them if the visible output must match
+        the replacement or requires redaction.
+
         Args:
             agent: The Agent instance executing this middleware
             input_kwargs: Dictionary containing:

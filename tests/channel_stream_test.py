@@ -16,14 +16,17 @@ from unittest.mock import patch
 
 from agentscope.app._bus_ops import publish_session_event
 from agentscope.app.channel._stream import open_reply_stream
+from agentscope.app.channel._base import _EVENT_ADAPTER
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
 from agentscope.event import (
+    ModelCallFailedEvent,
+    ModelCallStartEvent,
     ReplyEndEvent,
     ReplyStartEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
 )
-from agentscope.types import ReplyFinishedReason
+from agentscope.types import ErrorInfo, ReplyFinishedReason
 
 
 async def _drain(bus: InMemoryMessageBus, session_id: str) -> list[str]:
@@ -133,6 +136,50 @@ class _BrokenSubscriptionBus(InMemoryMessageBus):
 
 class EventStreamTest(IsolatedAsyncioTestCase):
     """The stream is gap-free and always terminates."""
+
+    async def test_model_failure_before_reply_end(self) -> None:
+        """Read both live and retained events with the strict decoder."""
+        start = ModelCallStartEvent(reply_id="r-1", model_name="m")
+        failed = ModelCallFailedEvent(
+            reply_id="r-1",
+            error=ErrorInfo(message="Model call failed."),
+        )
+        end = ReplyEndEvent(
+            reply_id="r-1",
+            session_id="s-1",
+            finished_reason=ReplyFinishedReason.ERROR,
+            error=ErrorInfo(message="Reply failed."),
+        )
+        for suffix in ([failed, end], [end]):
+            bus = InMemoryMessageBus()
+            cursor = await publish_session_event(
+                bus,
+                "s-1",
+                start.model_dump(mode="json"),
+            )
+            live = await open_reply_stream(bus, "s-1")
+            async with aclosing(live):
+                self.assertEqual(
+                    _EVENT_ADAPTER.validate_python(await anext(live)),
+                    start,
+                )
+                for event in suffix:
+                    await _publish(bus, "s-1", event)
+                self.assertEqual(
+                    [_EVENT_ADAPTER.validate_python(e) async for e in live],
+                    suffix,
+                )
+            await bus.registry_set(
+                MessageBusKeys.session_event_checkpoint("s-1"),
+                MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+                cursor,
+            )
+            replay = await open_reply_stream(bus, "s-1")
+            async with aclosing(replay):
+                self.assertEqual(
+                    [_EVENT_ADAPTER.validate_python(e) async for e in replay],
+                    suffix,
+                )
 
     async def test_replays_events_published_before_subscribing(
         self,

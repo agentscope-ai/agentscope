@@ -18,7 +18,7 @@ class ReplyFinishedReason(StrEnum):
 
 
 class ErrorType(StrEnum):
-    """Classification of a fatal error that terminated a reply.
+    """Classification of a model call or reply error.
 
     Not model-specific: the status-derived members apply to any upstream
     service reached during a reply (chat model, embedding, TTS, MCP)."""
@@ -47,7 +47,7 @@ class ErrorType(StrEnum):
 
 
 class ErrorInfo(BaseModel):
-    """Structured, UI-facing description of a fatal reply error."""
+    """Structured, UI-facing description of a model call or reply error."""
 
     type: ErrorType = ErrorType.UNKNOWN
     """Stable classification key; the frontend localizes off it."""

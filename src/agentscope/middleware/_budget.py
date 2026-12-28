@@ -66,8 +66,10 @@ def _retire_budget_hints(agent: "Agent") -> None:
 class ReplyBudgetControlMiddleware(MiddlewareBase):
     """Middleware that enforces a weighted token budget per reply.
 
-    Tracks cumulative weighted token usage across all reasoning steps within
-    a single reply. The weighted cost is computed as::
+    Counts usage reported by model call end events within a single reply,
+    including confirmed usage from interrupted calls and continuations.
+    Failed calls emit no end event, so the provider may bill more tokens
+    than this budget tracks. The weighted cost is computed as::
 
     cost = input_token_weight * input_tokens + output_token_weight * \
     output_tokens

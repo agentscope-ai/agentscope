@@ -2,8 +2,7 @@
 """The utility classes used in building the agent class."""
 import asyncio
 from contextlib import AsyncExitStack, aclosing
-from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Callable, Literal
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -18,6 +17,7 @@ from ..exception import (
     ModelGenerationError,
 )
 from ..model import ChatResponse
+from ..model._utils import _response_delta
 from .._logging import logger
 
 
@@ -94,13 +94,7 @@ async def _recover_model_stream(
                             "Missing final model response.",
                         ) from error
                     if result.content:
-                        yield replace(
-                            result,
-                            content=deepcopy(result.content),
-                            metadata=deepcopy(result.metadata),
-                            is_last=False,
-                            usage=None,
-                        )
+                        yield _response_delta(result)
                     yield result
                     return
                 stream = result

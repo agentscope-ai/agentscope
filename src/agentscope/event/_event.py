@@ -37,6 +37,7 @@ class EventType(StrEnum):
 
     MODEL_CALL_START = "MODEL_CALL_START"
     MODEL_CALL_END = "MODEL_CALL_END"
+    MODEL_CALL_FAILED = "MODEL_CALL_FAILED"
 
     TEXT_BLOCK_START = "TEXT_BLOCK_START"
     TEXT_BLOCK_DELTA = "TEXT_BLOCK_DELTA"
@@ -166,6 +167,21 @@ class ModelCallEndEvent(EventBase):
     """The requested model name after routing or fallback. It is absent
     when the model is unknown or the accumulated usage cannot be attributed
     to the final model alone."""
+
+
+class ModelCallFailedEvent(EventBase):
+    """A logical model call failed. The reply may still recover.
+
+    This event carries no usage, even if a provider returned token counts
+    before the failure. Replay retains usage from earlier model call ends.
+    """
+
+    type: Literal[EventType.MODEL_CALL_FAILED] = EventType.MODEL_CALL_FAILED
+    """Event type."""
+    reply_id: str
+    """ID of the reply this model call belongs to."""
+    error: ErrorInfo
+    """Sanitized error for this call, independent of the reply outcome."""
 
 
 class TextBlockStartEvent(EventBase):
@@ -736,6 +752,7 @@ AgentEvent: TypeAlias = (
     | RequireExternalExecutionEvent
     | ModelCallStartEvent
     | ModelCallEndEvent
+    | ModelCallFailedEvent
     | TextBlockStartEvent
     | TextBlockDeltaEvent
     | TextBlockEndEvent

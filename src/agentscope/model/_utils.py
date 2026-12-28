@@ -1,7 +1,12 @@
 # -*- coding: utf-8 -*-
 """Internal utilities for the model module."""
+import asyncio
 import base64
+import inspect
 from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from dataclasses import replace
 from typing import Any, Self, TypeAlias
 from urllib.parse import urlparse
 
@@ -42,6 +47,106 @@ _OPENAI_ENDPOINTS = (
     ("amazonaws.com", "bedrock"),
     ("api.x.ai", "xai"),
 )
+
+
+def _response_delta(response: ChatResponse) -> ChatResponse:
+    """Expose buffered content without sharing mutations or repeating usage."""
+    return replace(
+        response,
+        content=deepcopy(response.content),
+        metadata=deepcopy(response.metadata),
+        is_last=False,
+        usage=None,
+    )
+
+
+def _reraise_masked_cancellation(
+    error: Exception,
+    task: asyncio.Task | None,
+    before: int,
+) -> None:
+    """Restore a new caller cancellation wrapped by provider cleanup."""
+    if task is None or task.cancelling() <= before:
+        return
+    cancelled = None
+    # Explicit chaining can hide cancellation in __context__. Check both
+    # links without changing which cause takes priority for error messages.
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        cause = pending.pop()
+        if id(cause) in seen:
+            continue
+        seen.add(id(cause))
+        if isinstance(cause, asyncio.CancelledError):
+            cancelled = cause
+            break
+        if isinstance(cause, GeneratorExit):
+            # Delegated cleanup can leave only GeneratorExit as the context
+            # of an error raised after the new cancellation.
+            cancelled = asyncio.CancelledError()
+        if cause.__cause__ is not None:
+            pending.append(cause.__cause__)
+        if cause.__context__ is not None:
+            pending.append(cause.__context__)
+        if isinstance(cause, BaseExceptionGroup):
+            pending.extend(cause.exceptions)
+    if cancelled is not None:
+        logger.warning(
+            "Model stream cleanup failed (%s).",
+            type(error).__name__,
+        )
+        raise cancelled from None
+
+
+async def _next_model_chunk(
+    stream: AsyncIterator[ChatResponse],
+) -> ChatResponse:
+    """Preserve a read cancellation masked by the provider's own cleanup."""
+    task = asyncio.current_task()
+    before = task.cancelling() if task is not None else 0
+    try:
+        return await anext(stream)
+    except Exception as error:
+        _reraise_masked_cancellation(error, task, before)
+        raise
+
+
+@asynccontextmanager
+async def _closing_model_stream(stream: Any) -> AsyncIterator[None]:
+    """Await delegated cleanup without masking a pending stream failure."""
+
+    async def close(*, preserve_error: bool) -> None:
+        task = asyncio.current_task()
+        before = task.cancelling() if task is not None else 0
+        try:
+            aclose = getattr(stream, "aclose", None)
+            if aclose is None:
+                return
+            result = aclose()
+            if inspect.isawaitable(result):
+                await result
+        except (Exception, asyncio.CancelledError) as error:
+            # Awaiting a cancelled worker does not cancel the caller.
+            if isinstance(error, asyncio.CancelledError):
+                if task is None or task.cancelling() > before:
+                    raise
+            else:
+                _reraise_masked_cancellation(error, task, before)
+            if not preserve_error:
+                raise
+            logger.warning(
+                "Model stream cleanup failed (%s).",
+                type(error).__name__,
+            )
+
+    try:
+        yield
+    except BaseException as exc:
+        # Explicit aclose has no pending failure to protect.
+        await close(preserve_error=not isinstance(exc, GeneratorExit))
+        raise
+    await close(preserve_error=False)
 
 
 def _openai_provider(base_url: str) -> str:

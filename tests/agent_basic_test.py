@@ -240,7 +240,20 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
         self.assertIs(caught.exception, failure)
         self.assertEqual(
             [event.type for event in events],
-            ["REPLY_START", "MODEL_CALL_START", "REPLY_END"],
+            [
+                "REPLY_START",
+                "MODEL_CALL_START",
+                "MODEL_CALL_FAILED",
+                "REPLY_END",
+            ],
+        )
+        self.assertEqual(
+            events[-2].model_dump(),
+            {
+                **self._get_event_base(events[0].reply_id),
+                "type": "MODEL_CALL_FAILED",
+                "error": events[-1].error.model_dump(),
+            },
         )
         self.assertEqual(
             events[-1].model_dump(),

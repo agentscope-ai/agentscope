@@ -12,8 +12,6 @@ from typing import (
     TYPE_CHECKING,
 )
 
-import aioitertools
-
 from opentelemetry import context as otel_context
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import StatusCode
@@ -27,6 +25,7 @@ from ...event import (
 )
 from ...message import Msg, ToolCallBlock
 from ...model import ChatModelBase
+from ...model._utils import _closing_model_stream
 from ...tool import ToolResponse
 
 from ._attributes import SpanAttributes, OperationNameValues
@@ -116,9 +115,10 @@ async def _trace_async_generator_wrapper(
     the last yielded chunk before the span is closed."""
     last_chunk = None
     try:
-        async for chunk in aioitertools.iter(res):
-            last_chunk = chunk
-            yield chunk
+        async with _closing_model_stream(res):
+            async for chunk in res:
+                last_chunk = chunk
+                yield chunk
 
     except (GeneratorExit, asyncio.CancelledError):
         _set_chat_model(span, requested, last_chunk)

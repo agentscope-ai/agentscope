@@ -21,6 +21,7 @@ from agentscope.event import (
     ExceedMaxItersEvent,
     ExternalExecutionResultEvent,
     ModelCallEndEvent,
+    ModelCallFailedEvent,
     ModelCallStartEvent,
     ReplyEndEvent,
     ReplyStartEvent,
@@ -364,6 +365,98 @@ class AGUIProtocolStepTest(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         """The async setup method."""
         self.mw = AGUIProtocolMiddleware(app=MagicMock())
+
+    async def test_interleaved_steps(self) -> None:
+        """Isolate SSE responses even when they replay the same reply."""
+
+        async def frames(name: str) -> AsyncGenerator[str, None]:
+            for event in (
+                ModelCallStartEvent(reply_id="r", model_name=name),
+                ModelCallStartEvent(reply_id="s", model_name="other"),
+                ModelCallEndEvent(
+                    reply_id="r",
+                    model_name="routed",
+                    input_tokens=1,
+                    output_tokens=2,
+                ),
+            ):
+                yield f"data: {event.model_dump_json()}\n\n"
+
+        first = self.mw._convert_stream(frames("first"))
+        second = self.mw._convert_stream(frames("second"))
+        for stream in (first, second, first, second):
+            await anext(stream)
+        for stream, name in ((first, "first"), (second, "second")):
+            frame = await anext(stream)
+            self.assertEqual(
+                json.loads(frame.removeprefix(b"data: ")),
+                {"type": "STEP_FINISHED", "stepName": name},
+            )
+            await stream.aclose()
+
+    async def test_failed_step_replay(self) -> None:
+        """Close a failed step once and keep the reply error separate."""
+        failed = ModelCallFailedEvent(
+            reply_id="r",
+            error=ErrorInfo(message="Model call failed."),
+        ).model_dump_json()
+        start = ModelCallStartEvent(reply_id="r", model_name="primary")
+        end = ReplyEndEvent(
+            session_id="s",
+            reply_id="r",
+            finished_reason="error",
+            error=ErrorInfo(message="Reply failed."),
+        )
+        frames = [start.model_dump_json(), failed, end.model_dump_json()]
+        body = await _collect_stream(
+            self.mw,
+            [f"data: {frame}\n\n" for frame in frames],
+        )
+        self.assertEqual(
+            [
+                json.loads(f.removeprefix("data: "))
+                for f in body.split("\n\n")
+                if f
+            ],
+            [
+                {"type": "STEP_STARTED", "stepName": "primary"},
+                {"type": "STEP_FINISHED", "stepName": "primary"},
+                {
+                    "type": "RUN_ERROR",
+                    "message": "Reply failed.",
+                    "code": "unknown",
+                },
+            ],
+        )
+        # A cursor may resume immediately after the start event.
+        self.assertEqual(
+            json.loads(await _collect_stream(self.mw, [failed])),
+            {"type": "STEP_FINISHED", "stepName": "model_call"},
+        )
+
+    async def test_recovered_step(self) -> None:
+        """A failed step can be followed by a successful one in this run."""
+        events = [
+            ModelCallStartEvent(reply_id="r", model_name="a"),
+            ModelCallFailedEvent(reply_id="r", error=ErrorInfo(message="bad")),
+            ModelCallStartEvent(reply_id="r", model_name="b"),
+            ModelCallEndEvent(reply_id="r", input_tokens=1, output_tokens=2),
+            ReplyEndEvent(reply_id="r", session_id="s"),
+        ]
+        body = await _collect_stream(
+            self.mw,
+            [event.model_dump_json() for event in events],
+        )
+        self.assertEqual(
+            [json.loads(line) for line in body.splitlines()],
+            [
+                {"type": "STEP_STARTED", "stepName": "a"},
+                {"type": "STEP_FINISHED", "stepName": "a"},
+                {"type": "STEP_STARTED", "stepName": "b"},
+                {"type": "STEP_FINISHED", "stepName": "b"},
+                {"type": "RUN_FINISHED", "threadId": "s", "runId": "r"},
+            ],
+        )
 
     async def test_model_call_start_to_step_started(self) -> None:
         """Test ModelCallStartEvent -> STEP_STARTED."""

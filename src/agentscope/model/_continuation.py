@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Helpers for continuing a length-limited chat response."""
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Annotated
 
@@ -7,9 +8,11 @@ from pydantic import Field, TypeAdapter
 
 from ._model_response import (
     ChatResponse,
+    FinishedReason,
     _MIXED_MODEL_USAGE,
     _MIXED_PROVIDER_USAGE,
 )
+from ..message import TextBlock
 
 _CONTINUE_PROMPT = (
     "Continue your previous answer exactly where it stopped. "
@@ -70,15 +73,71 @@ def _requires_single_response(kwargs: dict, extra_body: dict | None) -> bool:
     )
 
 
+def _continuation_aligner(
+    combined: ChatResponse | None,
+) -> Callable[[ChatResponse], None]:
+    """Align one segment's deltas and final snapshot to the same prefix."""
+    tail = combined.content[-1] if combined is not None else None
+    first_block_id: str | None = None
+    first_text_id: str | None = None
+
+    def align(chunk: ChatResponse) -> None:
+        # Join only adjacent text blocks across the boundary.
+        nonlocal first_block_id, first_text_id
+        if combined is None:
+            return
+        chunk.id = combined.id
+        if not chunk.content:
+            return
+        first_block_id = first_block_id or chunk.content[0].id
+        original = chunk.content
+        for index, block in enumerate(original):
+            if not isinstance(block, TextBlock):
+                continue
+            first_text_id = first_text_id or block.id
+            update: dict[str, str | bool]
+            if isinstance(tail, TextBlock) and block.id == first_block_id:
+                update = {"id": tail.id}
+            elif block.id == first_text_id:
+                update = {"continues_text": True}
+            else:
+                continue
+            if chunk.content is original:
+                chunk.content = original.copy()
+            chunk.content[index] = block.model_copy(update=update)
+
+    return align
+
+
+def _interrupted_continuation(
+    combined: ChatResponse | None,
+    part: ChatResponse | None,
+) -> ChatResponse:
+    """Carry confirmed usage across cancellation without committing blocks."""
+    if part is None:
+        assert combined is not None
+        return replace(
+            combined,
+            content=[],
+            finished_reason=FinishedReason.INTERRUPTED,
+        )
+    return _append_continuation(
+        replace(combined, content=[]) if combined is not None else None,
+        replace(part, content=[], finished_reason=FinishedReason.INTERRUPTED),
+    )
+
+
 def _append_continuation(
-    combined: ChatResponse,
+    combined: ChatResponse | None,
     part: ChatResponse,
-) -> None:
+) -> ChatResponse:
     """Merge new blocks and account for each request's usage once."""
+    if combined is None:
+        return part
     combined.finished_reason = part.finished_reason
     if not part.content and part.usage is None:
         # Only the finish reason changes when the request contributed nothing.
-        return
+        return combined
 
     previous = combined.usage
     # Once the total includes a different model, later segments cannot
@@ -119,3 +178,4 @@ def _append_continuation(
                 + usage.cache_creation_input_tokens
             ),
         )
+    return combined
