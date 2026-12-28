@@ -299,6 +299,26 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         self.assertIsNone(await self.storage.get_credential("user-2", cid))
         self.assertEqual(await self.storage.list_credentials("user-2"), [])
 
+    async def test_update_credential_is_owner_scoped(self) -> None:
+        """Another user's credential is as absent as a missing one."""
+        cid = await self.storage.upsert_credential(
+            "user-1",
+            DashScopeCredential(api_key=SecretStr("sk-1")),
+        )
+        for user_id, credential_id in (("user-2", cid), ("user-1", "gone")):
+            with self.subTest(user_id=user_id, credential_id=credential_id):
+                with self.assertRaises(KeyError):
+                    await self.storage.update_credential(
+                        user_id,
+                        DashScopeCredential(
+                            id=credential_id,
+                            api_key=SecretStr("sk-2"),
+                        ),
+                    )
+        (kept,) = await self.storage.list_credentials("user-1")
+        self.assertEqual(kept.data["api_key"], "sk-1")
+        self.assertEqual(await self.storage.list_credentials("user-2"), [])
+
     # ------------------------------------------------------------------
     # Agents
     # ------------------------------------------------------------------

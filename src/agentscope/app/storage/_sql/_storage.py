@@ -849,6 +849,51 @@ class AsyncSQLAlchemyStorage(StorageBase):
             await sess.commit()
         return record.id
 
+    async def update_credential(
+        self,
+        user_id: str,
+        credential_data: CredentialBase,
+    ) -> CredentialRecord:
+        """Replace the data of an existing credential, never creating one.
+
+        Raises:
+            `KeyError`: If the user has no such credential.
+        """
+        if not credential_data.name:
+            credential_data.name = await self._generate_credential_name(
+                user_id,
+                credential_data,
+            )
+
+        record = CredentialRecord(
+            id=credential_data.id,
+            user_id=user_id,
+            data=_dump_with_secrets(credential_data),
+        )
+        owned = (
+            CredentialRow.id == record.id,
+            CredentialRow.user_id == user_id,
+        )
+        async with self._session() as sess:
+            # A plain UPDATE has no insert branch for a deleted row.
+            result = await sess.execute(
+                sa.update(CredentialRow)
+                .where(*owned)
+                .values(
+                    payload=_from_record(CredentialRow, record).payload,
+                    updated_at=_utcnow(),
+                ),
+            )
+            row = None
+            if result.rowcount:
+                row = await sess.scalar(
+                    sa.select(CredentialRow).where(*owned),
+                )
+            await sess.commit()
+        if row is None:
+            raise KeyError(f"Credential {record.id!r} not found.")
+        return _to_record(row, CredentialRecord)
+
     async def list_credentials(self, user_id: str) -> list[CredentialRecord]:
         """Return every credential for *user_id*."""
         from sqlalchemy import select

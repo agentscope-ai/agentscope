@@ -76,6 +76,41 @@ class StorageBase(ABC):
                 The credential id.
         """
 
+    async def update_credential(
+        self,
+        user_id: str,
+        credential_data: CredentialBase,
+    ) -> CredentialRecord:
+        """Replace the data of an existing credential, never creating one.
+
+        The built-in backends decide existence in the write itself, so an
+        update that overlaps a delete cannot bring the credential back. This
+        default keeps custom backends working on top of their upsert, but
+        leaves a gap between the check and the write; override it to close
+        that gap.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            credential_data (`CredentialBase`):
+                The new credential data, carrying the id to update.
+
+        Returns:
+            `CredentialRecord`:
+                The updated record.
+
+        Raises:
+            `KeyError`:
+                If the user has no such credential.
+        """
+        credential_id = credential_data.id
+        if await self.get_credential(user_id, credential_id) is not None:
+            await self.upsert_credential(user_id, credential_data)
+            record = await self.get_credential(user_id, credential_id)
+            if record is not None:
+                return record
+        raise KeyError(f"Credential {credential_id!r} not found.")
+
     @abstractmethod
     async def list_credentials(self, user_id: str) -> list[CredentialRecord]:
         """List all credentials for a given user.
