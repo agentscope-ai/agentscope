@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from markdown_it import MarkdownIt
 from rag_parser_test_support.fixtures import (
     _PNG_PIXEL,
     _PNG_PIXEL_B64,
@@ -391,6 +392,40 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
                     "metadata": {},
                 },
             ],
+        )
+
+    async def test_markdown_preserves_inline_code_in_cells(self) -> None:
+        """Only text outside matched code spans needs HTML escaping."""
+        workbook = _make_xlsx_simple(
+            {
+                "S1": [
+                    ["Example", "Notes"],
+                    ["A<br>B & `A<br>B`", "`x < y && z` & `R&D`"],
+                    ["``a ` b & c`` < d", "`unpaired <br> &lt;"],
+                    ["`A\nB`\nC", r"`a\b | c`"],
+                ],
+            },
+        )
+        parser = ExcelParser(include_sheet_names=False)
+        sections = await parser.parse(workbook, "code.xlsx")
+        markdown = sections[0].content.text
+        self.assertEqual(
+            markdown,
+            "| Example | Notes |\n"
+            "| --- | --- |\n"
+            "| A&lt;br&gt;B &amp; `A<br>B` | `x < y && z` &amp; `R&D` |\n"
+            "| ``a ` b & c`` &lt; d | `unpaired &lt;br&gt; &amp;lt; |\n"
+            "| `A B`<br>C | `a\\b \\| c` |\n",
+        )
+        tokens = MarkdownIt().enable("table").parse(markdown)
+        self.assertEqual(
+            [
+                child.content
+                for token in tokens
+                for child in token.children or []
+                if child.type == "code_inline"
+            ],
+            ["A<br>B", "x < y && z", "R&D", "a ` b & c", "A B", r"a\b | c"],
         )
 
     async def test_single_sheet_json(self) -> None:
