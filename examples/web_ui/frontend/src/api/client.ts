@@ -2,9 +2,36 @@ import i18n from 'i18next';
 import { toast } from 'sonner';
 
 export const gatewayMode = import.meta.env.VITE_AGENTSCOPE_GATEWAY === 'true';
-export const getBaseUrl = () =>
-	gatewayMode ? location.origin : (localStorage.getItem('server_url') ?? '');
-export const getUserId = () => (gatewayMode ? 'gateway' : (localStorage.getItem('username') ?? ''));
+// A profile change reloads the page. In-flight work keeps its original identity.
+const pageUrl = gatewayMode ? location.origin : (localStorage.getItem('server_url') ?? '');
+const pageUser = gatewayMode ? 'gateway' : (localStorage.getItem('username') ?? '');
+export const getBaseUrl = () => pageUrl;
+export const getUserId = () => pageUser;
+
+let tabId: Promise<string> | undefined;
+
+// A popup or duplicate tab may inherit a copy of the opener's sessionStorage.
+// Reuse a saved ID after navigation only when no live document owns it.
+function claimTab(freshId?: string): Promise<string> {
+	if (!navigator.locks) return Promise.resolve(crypto.randomUUID());
+	const key = JSON.stringify(['oauth-tab', pageUrl, pageUser]);
+	const id = freshId ?? sessionStorage.getItem(key) ?? crypto.randomUUID();
+	return new Promise((resolve, reject) => {
+		function hold(lock: Lock | null) {
+			if (!lock) return resolve(claimTab(crypto.randomUUID()));
+			sessionStorage.setItem(key, id);
+			resolve(id);
+			return new Promise<void>((release) => {
+				function onHide() {
+					tabId = undefined;
+					release();
+				}
+				window.addEventListener('pagehide', onHide, { once: true });
+			});
+		}
+		void navigator.locks.request(`oauth-tab:${id}`, { ifAvailable: true }, hold).catch(reject);
+	});
+}
 
 export function csrfToken() {
 	return gatewayMode
@@ -121,11 +148,20 @@ async function streamRequest(path: string, options: RequestOptions = {}): Promis
 	let res: Response;
 	try {
 		const isFormData = body instanceof FormData;
+		const headers = buildHeaders(body !== undefined && !isFormData, userId);
+		const oauth = path.startsWith('/credential/openai-oauth/');
+		if (oauth && !gatewayMode && /\/(login|complete|status|cancel)$/.test(path)) {
+			tabId ??= claimTab().catch((error: unknown) => {
+				tabId = undefined;
+				throw error;
+			});
+			headers['X-AgentScope-OAuth-Tab'] = await tabId;
+		}
 		res = await fetch(url.toString(), {
 			method,
-			headers: buildHeaders(body !== undefined && !isFormData, userId),
+			headers,
 			body: isFormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
-			redirect: path.startsWith('/credential/openai-oauth/') ? 'error' : 'follow',
+			redirect: oauth ? 'error' : 'follow',
 			signal: combined,
 		});
 	} catch (e) {

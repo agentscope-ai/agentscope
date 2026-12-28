@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Opt-in, single-owner HTTP boundary for the App and its ChatGPT sessions."""
+"""HTTP boundary for trusted desktops and authenticated gateways."""
 import hmac
 import re
 from dataclasses import dataclass, field
@@ -36,22 +36,22 @@ def check_oauth_input(inputs: Msg | list[Msg]) -> None:
 
 @dataclass(frozen=True)
 class OpenAIOAuthConfig:
-    """Require loopback or an authenticated same-origin HTTPS gateway."""
+    """Use user_id=None only for profiles on one trusted desktop."""
 
     mode: Literal["local_browser", "manual_callback"]
-    user_id: str
+    user_id: str | None
     origin: str
     gateway_secret: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         parsed = urlsplit(self.origin)
         if (
-            not self.user_id.strip()
+            (self.user_id is not None and not self.user_id.strip())
             or not parsed.hostname
             or parsed.username is not None
             or self.origin != f"{parsed.scheme}://{parsed.netloc}"
         ):
-            raise ValueError("Expected one owner and an exact UI origin.")
+            raise ValueError("Invalid owner or UI origin.")
         if self.mode == "local_browser":
             if parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
                 raise ValueError("The desktop UI must run on loopback.")
@@ -59,10 +59,11 @@ class OpenAIOAuthConfig:
                 raise ValueError("Invalid desktop UI scheme.")
         elif (
             self.mode != "manual_callback"
+            or not self.user_id
             or parsed.scheme != "https"
             or len(self.gateway_secret) < 32
         ):
-            raise ValueError("Manual login needs HTTPS and a gateway secret.")
+            raise ValueError("Expected a gateway owner, HTTPS and secret.")
 
 
 class OAuthBoundary:
@@ -72,40 +73,59 @@ class OAuthBoundary:
         self.app = app
         self.config = config
 
-    def _session(self, scope: Scope, headers: Headers) -> str | None:
+    def _desktop_allowed(self, scope: Scope, headers: Headers) -> bool:
+        """Check the loopback transport before applying route exceptions."""
+        client, server = scope.get("client"), scope.get("server")
+        if not client or not server:
+            return False
+        port = server[1]
+        host = headers.get("host")
+        origin = headers.get("origin")
+        if (
+            client[0] != "127.0.0.1"
+            or server[0] != "127.0.0.1"
+            or host not in (f"127.0.0.1:{port}", f"localhost:{port}")
+            or origin not in (None, self.config.origin)
+        ):
+            return False
+
+        path = scope["path"]
+        owner = self.config.user_id
+        if scope["type"] == "websocket":
+            # The ASR handler checks its signed token.
+            return (
+                owner is None
+                and origin is not None
+                and path == "/asr/realtime"
+            )
+        method = scope["method"]
+        if method == "OPTIONS":
+            return origin is not None
+        users = headers.getlist("x-user-id")
+        if not users and method == "GET":
+            # Native downloads carry a resource-bound token instead.
+            return bool(
+                re.fullmatch(
+                    r"/workspace/files|/knowledge_bases/[^/]+/documents/[^/]+",
+                    path,
+                )
+                and QueryParams(scope["query_string"]).get("token"),
+            )
+        if len(users) != 1 or not users[0] or users[0] != users[0].strip():
+            return False
+        if owner is not None:
+            return origin is not None and users[0] == owner
+        return origin is not None or (
+            method in ("GET", "HEAD")
+            and not path.startswith("/credential/openai-oauth")
+        )
+
+    def _gateway_session(self, scope: Scope, headers: Headers) -> str | None:
+        """Validate the gateway identity and replace client-supplied IDs."""
         config = self.config
         origin = headers.get("origin")
         host = headers.get("host")
-        if config.mode == "local_browser":
-            client = scope.get("client")
-            server = scope.get("server")
-            if not client or not server:
-                return None
-            if (
-                client[0] != "127.0.0.1"
-                or server[0] != "127.0.0.1"
-                or host != f"127.0.0.1:{server[1]}"
-                or origin not in (None, config.origin)
-            ):
-                return None
-            # Browser downloads have no custom headers. Only these two
-            # GET routes verify a signed, resource-bound token themselves.
-            if (
-                scope["method"] == "GET"
-                and "x-user-id" not in headers
-                and re.fullmatch(
-                    r"/workspace/files|/knowledge_bases/[^/]+/documents/[^/]+",
-                    scope["path"],
-                )
-                and QueryParams(scope["query_string"]).get("token")
-            ):
-                return "desktop"
-            if origin != config.origin:
-                return None
-            if scope["method"] == "OPTIONS":
-                return "desktop"
-            owner = headers.getlist("x-user-id") == [config.user_id]
-            return "desktop" if owner else None
+        assert config.user_id is not None
         key = config.gateway_secret.encode()
         session = headers.get("x-agentscope-session", "")
         if (
@@ -136,27 +156,40 @@ class OAuthBoundary:
         receive: Receive,
         send: Send,
     ) -> None:
-        if scope["type"] == "websocket":
-            await send({"type": "websocket.close", "code": 1008})
-            return
-        if scope["type"] != "http":
+        if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
+
         headers = Headers(scope=scope)
-        for name in (
+        names = (
             "host",
             "origin",
             "x-agentscope-gateway",
             "x-agentscope-session",
             "x-agentscope-csrf",
-        ):
-            if len(headers.getlist(name)) > 1:
-                await JSONResponse(
-                    {"detail": "Ambiguous request headers."},
-                    status_code=400,
-                )(scope, receive, send)
-                return
-        session = self._session(scope, headers)
+        )
+        ambiguous = any(len(headers.getlist(name)) > 1 for name in names)
+        local = self.config.mode == "local_browser"
+        allowed = (
+            local and not ambiguous and self._desktop_allowed(scope, headers)
+        )
+        if scope["type"] == "websocket":
+            if allowed:
+                await self.app(scope, receive, send)
+            else:
+                await send({"type": "websocket.close", "code": 1008})
+            return
+        if ambiguous:
+            await JSONResponse(
+                {"detail": "Ambiguous request headers."},
+                status_code=400,
+            )(scope, receive, send)
+            return
+
+        if local:
+            session = "desktop" if allowed else None
+        else:
+            session = self._gateway_session(scope, headers)
         if not session:
             await JSONResponse(
                 {"detail": "Untrusted request."},
@@ -164,7 +197,7 @@ class OAuthBoundary:
             )(scope, receive, send)
             return
         scope.setdefault("state", {})["oauth_session"] = session
-        if self.config.mode == "local_browser":
+        if local:
             await self.app(scope, receive, send)
             return
         csrf = hmac.digest(

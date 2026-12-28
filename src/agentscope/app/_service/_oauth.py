@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Single-owner authorization attempts and exclusive credential mutations."""
+"""User-scoped authorization attempts and exclusive credential mutations."""
 from __future__ import annotations
 
 import asyncio
@@ -43,7 +43,7 @@ class Attempt:
         }
 
     def finish(self, phase: str, error: str | None = None) -> None:
-        """Drop all single-use values, retaining only a short summary."""
+        """Release one-time values immediately and retain a brief summary."""
         self.phase = phase
         self.error_code = error
         self.pending = self.manual = self.task = None
@@ -60,24 +60,42 @@ class OAuthService:
     ) -> None:
         self.config = config
         self.storage = storage
-        self._lock = asyncio.Lock()
-        self._attempt: Attempt | None = None
-        self._busy: set[str] = set()
-        self._readers: dict[str, int] = {}
+        self._starting: set[str] = set()
+        self._attempts: dict[str, Attempt] = {}
+        self._busy: set[tuple[str, str]] = set()
+        self._readers: dict[tuple[str, str], int] = {}
         self._runtime = _runtime()
 
-    def _active(self) -> Attempt | None:
-        item = self._attempt
+    def _check_user(self, user_id: str) -> None:
+        if not user_id or self.config.user_id not in (None, user_id):
+            raise failure("oauth_disabled", 403)
+
+    def _active(self, user_id: str) -> Attempt | None:
+        item = self._attempts.get(user_id)
         if item and item.phase in ("waiting", "committing"):
             return item
         return None
 
-    async def credential(self, cid: str) -> OpenAIOAuthCredential:
+    def _prune(self, user_id: str | None = None) -> None:
+        """Sweep all profiles on login, but only the caller when polling."""
+        now = time.time()
+        users = (user_id,) if user_id is not None else tuple(self._attempts)
+        for user in users:
+            item = self._attempts.get(user)
+            if item and item.expires_at <= now and not self._active(user):
+                del self._attempts[user]
+
+    async def credential(
+        self,
+        user_id: str,
+        cid: str,
+    ) -> OpenAIOAuthCredential:
         """Never resolve shared profiles or adopt a default SDK profile."""
-        row = await self.storage.get_credential(self.config.user_id, cid)
+        self._check_user(user_id)
+        row = await self.storage.get_credential(user_id, cid)
         if (
             not row
-            or row.user_id != self.config.user_id
+            or row.user_id != user_id
             or row.data.get("type") != OAUTH
             or not str(row.data.get("profile")).startswith("app_")
         ):
@@ -87,35 +105,41 @@ class OAuthService:
     @asynccontextmanager
     async def use(
         self,
+        user_id: str,
         cid: str,
         *,
         exclusive: bool = False,
     ) -> AsyncIterator[OpenAIOAuthCredential]:
         """Hold a lease for a reply, catalog lookup or destructive change."""
-        current = self._active()
+        key = (user_id, cid)
+        current = self._active(user_id)
         if (
-            cid in self._busy
+            key in self._busy
             or (current and current.credential_id == cid)
-            or (exclusive and cid in self._readers)
+            or (exclusive and key in self._readers)
         ):
             raise failure("credential_busy")
         if exclusive:
-            self._busy.add(cid)
+            self._busy.add(key)
         else:
-            self._readers[cid] = self._readers.get(cid, 0) + 1
+            self._readers[key] = self._readers.get(key, 0) + 1
         try:
-            yield await self.credential(cid)
+            yield await self.credential(user_id, cid)
         finally:
             if exclusive:
-                self._busy.remove(cid)
+                self._busy.remove(key)
             else:
-                self._readers[cid] -= 1
-                if not self._readers[cid]:
-                    del self._readers[cid]
+                self._readers[key] -= 1
+                if not self._readers[key]:
+                    del self._readers[key]
 
-    async def require_connected(self, credential_id: str) -> None:
+    async def require_connected(
+        self,
+        user_id: str,
+        credential_id: str,
+    ) -> None:
         """Check local plan access without making a provider request."""
-        async with self.use(credential_id) as credential:
+        async with self.use(user_id, credential_id) as credential:
             try:
                 info = await credential.status()
             except Exception:
@@ -125,13 +149,19 @@ class OAuthService:
 
     async def start(
         self,
+        user_id: str,
         session: str,
         name: str | None,
         cid: str | None,
     ) -> dict:
         """Allocate a stable App record before opening the browser."""
-        async with self._lock:
-            current = self._active()
+        self._check_user(user_id)
+        self._prune()
+        if user_id in self._starting:
+            raise failure("login_busy")
+        self._starting.add(user_id)
+        try:
+            current = self._active(user_id)
             if current:
                 if current.session == session and current.credential_id == cid:
                     return {"credential_id": cid, **current.summary()}
@@ -143,7 +173,7 @@ class OAuthService:
                 )
                 lease = nullcontext(new)
             else:
-                lease = self.use(cid, exclusive=True)
+                lease = self.use(user_id, cid, exclusive=True)
             async with lease as credential:
                 try:
                     pending = await asyncio.to_thread(
@@ -154,7 +184,7 @@ class OAuthService:
                     raise failure("storage_unavailable", 503) from None
                 if cid is None:
                     cid = await self.storage.upsert_credential(
-                        self.config.user_id,
+                        user_id,
                         credential,
                     )
                 manual = self.config.mode == "manual_callback"
@@ -166,12 +196,14 @@ class OAuthService:
                     pending,
                     pending.manual() if manual else None,
                 )
-                self._attempt = attempt
+                self._attempts[user_id] = attempt
                 response = {"credential_id": cid, **attempt.summary()}
                 if attempt.manual:
                     response["authorization_url"] = attempt.manual.url()
                 attempt.task = asyncio.create_task(self._wait(attempt))
                 return response
+        finally:
+            self._starting.remove(user_id)
 
     async def _wait(self, item: Attempt) -> None:
         try:
@@ -202,27 +234,36 @@ class OAuthService:
 
     def attempt(
         self,
+        user_id: str,
         cid: str,
         session: str,
         aid: str | None,
     ) -> Attempt | None:
         """Only the initiator can inspect or submit a pending request."""
-        item = self._attempt
+        self._check_user(user_id)
+        self._prune(user_id)
+        item = self._attempts.get(user_id)
         if (
             item
             and item.credential_id == cid
             and item.session == session
             and (aid is None or aid == item.attempt_id)
         ):
-            if item is self._active() or time.time() < item.expires_at:
-                return item
+            return item
         if aid is not None:
             raise failure("attempt_unknown", 404)
         return None
 
-    def complete(self, cid: str, session: str, aid: str, url: str) -> dict:
+    def complete(
+        self,
+        user_id: str,
+        cid: str,
+        session: str,
+        aid: str,
+        url: str,
+    ) -> dict:
         """Claim the attempt without yielding between validation and commit."""
-        item = self.attempt(cid, session, aid)
+        item = self.attempt(user_id, cid, session, aid)
         assert item is not None
         if item.phase == "expired" or (
             item.phase == "waiting" and time.time() >= item.expires_at
@@ -256,8 +297,9 @@ class OAuthService:
 
     async def close(self) -> None:
         """Join token writes before shutting down the application."""
-        item = self._active()
-        if item and item.phase == "waiting":
-            await self.cancel(item)
-        elif item and item.task:
-            await asyncio.shield(item.task)
+        for item in list(self._attempts.values()):
+            if item.phase == "waiting":
+                await self.cancel(item)
+            elif item.task:
+                await asyncio.shield(item.task)
+        self._attempts.clear()
