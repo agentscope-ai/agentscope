@@ -1213,6 +1213,27 @@ This skill is added through a tilde path.
         # Verify empty list is returned
         self.assertListEqual(skills, [])
 
+    async def test_add_skill_with_extra_frontmatter_keys(self) -> None:
+        """Installing and listing must preserve the actual Markdown body."""
+        skill_dir = self._create_test_skill(
+            "demo",
+            "Demo skill",
+            {
+                "SKILL.md": (
+                    "---\nname: demo\ndescription: Demo skill\n"
+                    "content: extra\nhandler: custom\n---\nInstructions"
+                ),
+            },
+        )
+        workspace = LocalWorkspace(workdir=self.temp_dir.name)
+        await workspace.initialize()
+        await workspace.add_skill(skill_dir)
+
+        skills = await workspace.list_skills()
+        self.assertEqual([skill.name for skill in skills], ["demo"])
+        self.assertEqual(skills[0].description, "Demo skill")
+        self.assertEqual(skills[0].markdown, "Instructions")
+
     async def test_add_skill_with_utf8_bom(self) -> None:
         """Test installing and listing a skill with a UTF-8 BOM."""
         skill_dir = self._create_test_skill(

@@ -127,6 +127,25 @@ This is the subdir2 skill content.
                 ["valid_skill"],
             )
 
+    async def test_extra_frontmatter_keys(self) -> None:
+        """Extra metadata must not conflict with frontmatter.Post arguments."""
+        for key in ("content", "handler"):
+            with self.subTest(key=key):
+                with open(
+                    os.path.join(self.test_dir, "SKILL.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write(
+                        "---\nname: demo\ndescription: Demo skill\n"
+                        f"{key}: extra metadata\n---\nActual instructions",
+                    )
+
+                skills = await LocalSkillLoader(self.test_dir).list_skills()
+                self.assertEqual([skill.name for skill in skills], ["demo"])
+                self.assertEqual(skills[0].description, "Demo skill")
+                self.assertEqual(skills[0].markdown, "Actual instructions")
+
     async def test_subdir_skill_md_case_insensitive(self) -> None:
         """A ``skill.md`` in any casing is found in subdirectories.
 

@@ -86,11 +86,12 @@ class LocalSkillLoader(SkillLoaderBase):
                 # the opening front matter delimiter.
                 encoding="utf-8-sig",
             ) as f:
-                content_str = await f.read()
-                content = frontmatter.loads(content_str)
+                # Avoid passing metadata keys such as "content" or "handler"
+                # as duplicate arguments to frontmatter.Post.
+                metadata, markdown = frontmatter.parse(await f.read())
 
-            name = content.get("name")
-            description = content.get("description")
+            name = metadata.get("name")
+            description = metadata.get("description")
 
             # YAML may parse these fields as a list/dict/number, and a
             # whitespace-only string is truthy; both count as missing
@@ -112,7 +113,7 @@ class LocalSkillLoader(SkillLoaderBase):
                 name=name,
                 description=description,
                 dir=skill_root,
-                markdown=content.content,
+                markdown=markdown,
                 updated_at=updated_at,
             )
 

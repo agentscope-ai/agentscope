@@ -644,11 +644,11 @@ class ClawSkillHub(SkillHubBase):
         item["owner"] = payload.get("owner")
 
         card = self._to_card(item)
-        parsed = await asyncio.to_thread(
-            frontmatter.loads,
+        metadata, body = await asyncio.to_thread(
+            frontmatter.parse,
             markdown.text.removeprefix("\ufeff"),
         )
-        card.markdown = parsed.content
+        card.markdown = body
         if not card.description:
-            card.description = str(parsed.get("description", ""))
+            card.description = str(metadata.get("description", ""))
         return card
