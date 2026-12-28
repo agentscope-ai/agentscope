@@ -471,6 +471,44 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         self.assertEqual(fetched.team_id, "team-9")
         self.assertEqual(fetched.generation, session.generation)
 
+    async def test_upsert_session_team_id_atomic_create_and_preserve_on_update(
+        self,
+    ) -> None:
+        """``upsert_session`` writes ``team_id`` on create and preserves it on
+        update."""
+        agent = _agent_record("user-1")
+        await self.storage.upsert_agent("user-1", agent)
+
+        created = await self.storage.upsert_session(
+            user_id="user-1",
+            agent_id=agent.id,
+            config=_session_config(),
+            team_id="team-atomic",
+        )
+        self.assertEqual(created.team_id, "team-atomic")
+        fetched = await self.storage.get_session(
+            "user-1",
+            agent.id,
+            created.id,
+        )
+        self.assertEqual(fetched.team_id, "team-atomic")
+
+        # Updating config/state without passing team_id keeps the existing
+        # value.
+        updated = await self.storage.upsert_session(
+            user_id="user-1",
+            agent_id=agent.id,
+            config=_session_config().model_copy(update={"name": "renamed"}),
+            session_id=created.id,
+        )
+        self.assertEqual(updated.team_id, "team-atomic")
+        fetched_after = await self.storage.get_session(
+            "user-1",
+            agent.id,
+            created.id,
+        )
+        self.assertEqual(fetched_after.team_id, "team-atomic")
+
     async def test_tied_sessions_list_in_a_total_order(self) -> None:
         """Sessions sharing a ``created_at`` still come back in one order.
 

@@ -460,11 +460,7 @@ optional):
                 ),
                 state=worker_state,
                 origin=TeamOrigin(),
-            )
-            await self._storage.set_session_team_id(
-                self._user_id,
-                worker_session.id,
-                team.id,
+                team_id=team.id,
             )
 
             # 3. Append worker to the team roster. Write both the

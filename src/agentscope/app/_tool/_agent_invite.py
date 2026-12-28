@@ -408,11 +408,7 @@ class AgentInvite(_TeamToolBase):
                 ),
                 state=worker_state,
                 origin=TeamOrigin(),
-            )
-            await self._storage.set_session_team_id(
-                self._user_id,
-                borrowed.id,
-                team.id,
+                team_id=team.id,
             )
 
             team.data.members = [

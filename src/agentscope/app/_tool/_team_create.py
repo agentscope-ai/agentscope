@@ -4,7 +4,7 @@ from pydantic import Field
 
 from ._team_tool_base import _TeamToolBase
 from .._oauth import OAUTH_TYPES
-from ..storage import TeamData, TeamRecord
+from ..storage import TeamData, TeamOrigin, TeamRecord
 from ...message import TextBlock, ToolResultState
 from ...tool import ToolChunk, ParamsBase
 
@@ -117,6 +117,18 @@ one team at a time.
                                 "session can only lead one team at a "
                                 "time — dissolve the current one with "
                                 "TeamDelete first."
+                            ),
+                        ),
+                    ],
+                    state=ToolResultState.ERROR,
+                )
+            if isinstance(session.origin, TeamOrigin):
+                return ToolChunk(
+                    content=[
+                        TextBlock(
+                            text=(
+                                "TeamCreate: a team member session cannot "
+                                "create a new team."
                             ),
                         ),
                     ],
