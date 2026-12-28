@@ -12,7 +12,7 @@ from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from agentscope.tool import LocalBackend
+from agentscope.tool import ExecResult, LocalBackend
 from agentscope.workspace import AgentPurgedError, WorkspaceBase
 
 
@@ -244,3 +244,144 @@ class TestWorkspaceBaseSkillSeed(IsolatedAsyncioTestCase):
                 self.assertEqual(len(seeded), 2)
                 self.assertTrue(any("name: one" in text for text in seeded))
                 self.assertTrue(any("name: two" in text for text in seeded))
+
+    @staticmethod
+    def _make_skill(parent: str, name: str) -> str:
+        """Create ``<parent>/<name>/SKILL.md`` and return the skill dir."""
+        path = os.path.join(parent, name)
+        os.makedirs(path)
+        with open(os.path.join(path, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write(f"---\nname: {name}\ndescription: d\n---\n\nBody.\n")
+        return path
+
+    @staticmethod
+    async def _seed_entries(workspace: _BareWorkspace) -> list[str]:
+        """Return sorted entries of the seed template, or ``[]``."""
+        backend = workspace.get_backend()
+        seed = workspace._skill_seed_dir
+        if not await backend.is_dir(seed):
+            return []
+        return sorted(await backend.list_dir(seed))
+
+    async def test_partial_seed_failure_retries_and_cleans_up(self) -> None:
+        """A mid-extraction failure leaves no partial seed or leaked tar.
+
+        The next startup must retry and produce the full template rather
+        than treating the partial seed as complete.
+        """
+        with (
+            tempfile.TemporaryDirectory() as workdir,
+            tempfile.TemporaryDirectory() as src,
+        ):
+            first = self._make_skill(src, "alpha")
+            second = self._make_skill(src, "beta")
+            workspace = _BareWorkspace(workdir)
+            workspace.skill_paths = [first, second]
+            backend = workspace.get_backend()
+            real_exec = backend.exec_shell
+            calls: list[list[str]] = []
+            failed = False
+
+            async def partial_fail_exec(
+                command: list[str],
+                **kwargs: Any,
+            ) -> Any:
+                """Simulate an extraction crash after writing one skill."""
+                nonlocal failed
+                if not failed and len(command) >= 5 and command[1] == "-c":
+                    failed = True
+                    calls.append(list(command))
+                    target_dir = command[4]
+                    partial_md = backend.join_path(
+                        target_dir,
+                        "partial",
+                        "SKILL.md",
+                    )
+                    await backend.write_file(partial_md, b"partial")
+                    return ExecResult(
+                        exit_code=1,
+                        stdout=b"",
+                        stderr=b"simulated disk full",
+                    )
+                calls.append(list(command))
+                return await real_exec(command, **kwargs)
+
+            with patch.object(backend, "exec_shell", partial_fail_exec):
+                await workspace._setup_skills()
+
+            self.assertListEqual(await self._seed_entries(workspace), [])
+            first_tmp = calls[0][3]
+            self.assertFalse(await backend.file_exists(first_tmp))
+
+            await workspace._setup_skills()
+
+            self.assertListEqual(
+                await self._seed_entries(workspace),
+                ["alpha", "beta"],
+            )
+            for name in ("alpha", "beta"):
+                skill_md = backend.join_path(
+                    workspace._skill_seed_dir,
+                    name,
+                    "SKILL.md",
+                )
+                self.assertTrue(await backend.file_exists(skill_md))
+
+            second_tmp = calls[-1][3]
+            self.assertFalse(await backend.file_exists(second_tmp))
+            leftover_staging = [
+                entry
+                for entry in await backend.list_dir(workspace._skills_dir)
+                if entry.startswith(".seed-staging-")
+            ]
+            self.assertListEqual(leftover_staging, [])
+
+    async def test_setup_skills_publishes_into_existing_empty_seed(
+        self,
+    ) -> None:
+        """An existing empty seed dir is replaced without nested staging."""
+        with (
+            tempfile.TemporaryDirectory() as workdir,
+            tempfile.TemporaryDirectory() as src,
+        ):
+            skill = self._make_skill(src, "alpha")
+            workspace = _BareWorkspace(workdir)
+            workspace.skill_paths = [skill]
+            backend = workspace.get_backend()
+            placeholder = backend.join_path(
+                workspace._skill_seed_dir,
+                ".placeholder",
+            )
+            await backend.write_file(placeholder, b"")
+            await backend.delete_path(placeholder)
+
+            await workspace._setup_skills()
+
+            self.assertListEqual(
+                await self._seed_entries(workspace),
+                ["alpha"],
+            )
+
+    async def test_setup_skills_keeps_existing_nonempty_seed(self) -> None:
+        """A non-empty pre-existing seed template still skips re-seeding."""
+        with (
+            tempfile.TemporaryDirectory() as workdir,
+            tempfile.TemporaryDirectory() as src,
+        ):
+            skill = self._make_skill(src, "alpha")
+            workspace = _BareWorkspace(workdir)
+            workspace.skill_paths = [skill]
+            backend = workspace.get_backend()
+            existing = backend.join_path(
+                workspace._skill_seed_dir,
+                "custom",
+                "SKILL.md",
+            )
+            await backend.write_file(existing, b"user owned")
+
+            await workspace._setup_skills()
+
+            self.assertListEqual(
+                await self._seed_entries(workspace),
+                ["custom"],
+            )
