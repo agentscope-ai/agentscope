@@ -58,7 +58,11 @@ function buildHeaders(hasJsonBody: boolean, userId?: string): Record<string, str
 
 /** Parse the response body and extract the `detail` field if the backend returned JSON. */
 async function extractErrorDetail(res: Response): Promise<{ detail: string; code?: string }> {
-	const text = await res.text();
+	// Keep the status even if the connection drops after the headers.
+	const text = await res.text().catch((error) => {
+		if (error instanceof DOMException && error.name === 'AbortError') throw error;
+		return res.statusText || `HTTP ${res.status}`;
+	});
 	try {
 		const json = JSON.parse(text) as { detail?: unknown };
 		if (typeof json.detail === 'string') return { detail: json.detail };

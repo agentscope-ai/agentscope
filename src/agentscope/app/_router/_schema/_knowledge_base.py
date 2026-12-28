@@ -283,25 +283,22 @@ class KbMiddlewareParametersSchemaResponse(BaseModel):
 class ListSupportedContentTypesResponse(BaseModel):
     """Response body advertising the parser-supported upload types.
 
-    Aggregated across every parser registered on the app — the union of
-    each parser's :attr:`supported_media_types` and
-    :meth:`supported_extensions`.  The front-end uses this to populate
+    Explicit Excel routes are advertised only for lowercase keys.
+    Standard types select individual workbook extensions. Custom aliases
+    retain all extensions declared by the parser.
+    The front-end uses this to populate
     ``<input accept>`` and to reject unsupported drops on the client
     before the file leaves the browser.
     """
 
     media_types: list[str] = Field(
-        description=(
-            "Union of IANA media types every registered parser claims "
-            "to handle.  Deduplicated and sorted."
-        ),
+        description="Registered media types, deduplicated and sorted.",
     )
     extensions: list[str] = Field(
         description=(
-            "Filename extensions (each starting with `.`) every "
-            "registered parser claims to handle.  Deduplicated and "
-            "sorted.  Derived from `mimetypes` by the base parser; "
-            "subclasses may override the default."
+            "Advertised filename extensions (each starting with `.`). "
+            "Deduplicated and sorted. The base parser uses `mimetypes` "
+            "unless a subclass overrides the default."
         ),
     )
 

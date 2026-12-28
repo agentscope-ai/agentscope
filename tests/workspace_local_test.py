@@ -1856,6 +1856,40 @@ class TestLocalWorkspaceMCPInit(IsolatedAsyncioTestCase):
     #  persisted .mcp
     # -----------------------------------------------------------------
 
+    async def test_restore_legacy_mcp_tool_names(self) -> None:
+        """A paused catalog uses current aliases without rediscovery."""
+        names = ["read.file", "read/file", "readxfile"]
+        entry = self._make_http_mcp("files")
+        entry["enabled"] = False
+        entry["disable_tools"] = ["read/file"]
+        entry["last_tool_catalog"] = [
+            {
+                "name": "mcp__files__readxfile",
+                "raw_name": name,
+                "description": f"Run {name}",
+            }
+            for name in names
+        ]
+        await self._write_mcp_file([entry])
+        ws = LocalWorkspace(workdir=self.temp_dir.name)
+        await ws.initialize()
+        self.addAsyncCleanup(ws.close)
+        scope = {"agent_id": "", "session_id": ""}
+        (spec,) = ws.list_mcp_specs(**scope)
+        self.assertEqual(
+            ws.get_mcp_catalog("files", **scope),
+            spec.summarize_tools(
+                [
+                    Tool(name=n, description=f"Run {n}", inputSchema={})
+                    for n in names
+                ],
+            ),
+        )
+        self.assertEqual(
+            (spec.enabled, spec.disable_tools),
+            (False, ["read/file"]),
+        )
+
     async def test_initialize_skips_bad_entry_keeps_good(self) -> None:
         """A persisted .mcp with one bad entry should skip it and still
         load the valid entry."""

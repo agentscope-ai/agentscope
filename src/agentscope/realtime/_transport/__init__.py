@@ -5,6 +5,7 @@ from ._base import (
     AudioFrame,
     ControlFrame,
     ControlFrameType,
+    ImageFrame,
     TransportBase,
     TransportFrame,
 )
@@ -14,6 +15,7 @@ __all__ = [
     "AudioFrame",
     "ControlFrame",
     "ControlFrameType",
+    "ImageFrame",
     "TransportBase",
     "TransportFrame",
 ]

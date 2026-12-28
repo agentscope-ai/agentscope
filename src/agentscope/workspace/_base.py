@@ -1095,16 +1095,22 @@ class WorkspaceBase:
 
             candidate_mapping = dict(self._mcp_specs)
             candidate_mapping[key] = candidate_session
+            candidate_catalogs = self._mcp_catalogs
             if tool_name is None and not enabled and live is not None:
-                catalogs = self._mcp_catalogs.setdefault(key, {})
-                if mcp_name not in catalogs:
+                existing_catalogs = self._mcp_catalogs.get(key, {})
+                if mcp_name not in existing_catalogs:
                     discovered = live.cached_tool_summaries()
                     if discovered is not None:
-                        catalogs[mcp_name] = discovered
+                        candidate_catalogs = dict(self._mcp_catalogs)
+                        candidate_catalogs[key] = {
+                            **existing_catalogs,
+                            mcp_name: discovered,
+                        }
             write = asyncio.create_task(
                 self._persist_mcp_specs(
                     candidate_mapping,
                     atomic=True,
+                    catalogs=candidate_catalogs,
                 ),
             )
             # The backend may already have replaced .mcp when cancelled.
@@ -1112,6 +1118,7 @@ class WorkspaceBase:
             cancellation = await self._finish_mcp_write(write)
 
             self._mcp_specs = candidate_mapping
+            self._mcp_catalogs = candidate_catalogs
             # A cold handshake may have published its client during the write.
             live = self._mcp_instances.get(key, {}).get(mcp_name)
             if live is not None:
@@ -1428,6 +1435,9 @@ class WorkspaceBase:
         specs_mapping: dict[tuple[str, str], list[MCPClient]],
         *,
         atomic: bool,
+        catalogs: (
+            dict[tuple[str, str], dict[str, list[MCPToolSummary]]] | None
+        ) = None,
     ) -> None:
         """Persist MCP declarations to the workspace.
 
@@ -1437,6 +1447,9 @@ class WorkspaceBase:
             atomic (`bool`):
                 Tool toggles require an atomic write before updating memory.
                 Other operations write directly and log failures.
+            catalogs (`dict[...] | None`, optional):
+                Candidate catalog snapshot to persist with ``specs_mapping``.
+                Defaults to :attr:`_mcp_catalogs`.
 
         Raises:
             MCPPersistenceError:
@@ -1451,6 +1464,7 @@ class WorkspaceBase:
                     f"Workspace {self.workspace_id!r} has no backend.",
                 )
             return
+        active_catalogs = self._mcp_catalogs if catalogs is None else catalogs
         # Nested {agent_id: {session_id: [...]}} on disk rather than a
         # joined key, so no separator can collide with an id.
         mcps: dict[str, dict[str, list[dict]]] = {}
@@ -1458,11 +1472,10 @@ class WorkspaceBase:
             entries = []
             for spec in specs:
                 entry = spec.model_dump(mode="json")
-                catalog = self.get_mcp_catalog(
-                    spec.name,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                )
+                catalog = active_catalogs.get(
+                    (agent_id, session_id),
+                    {},
+                ).get(spec.name)
                 if catalog is not None:
                     entry["last_tool_catalog"] = [
                         tool.model_dump() for tool in catalog
@@ -1558,6 +1571,9 @@ class WorkspaceBase:
                         ).validate_python(m["last_tool_catalog"])
                     except ValidationError:
                         continue
+                    # Stored display names may predate MCP tool aliases.
+                    for tool in catalog:
+                        tool.name = spec.get_model_tool_name(tool.raw_name)
                     self._mcp_catalogs.setdefault(
                         (agent_id, session_id),
                         {},

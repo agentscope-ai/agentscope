@@ -207,8 +207,21 @@ def create_app(
             ones for overlapping types, with a warning); pass a
             **dict** ``media_type → parser`` for explicit routing
             (one parser bound to multiple types, type aliases, ...).
+            Use lowercase keys. The worker lowercases the upload's
+            Content-Type before lookup but keeps dict keys unchanged.
             Defaults to ``[TextParser()]`` when
             ``knowledge_base_manager`` is set.
+
+            To accept only XLSM workbooks, including uploads labeled
+            ``application/vnd.ms-excel.sheet.macroEnabled.12``, use:
+
+            .. code-block:: python
+
+                from agentscope.rag import ExcelParser
+
+                xlsm = "application/vnd.ms-excel.sheet.macroenabled.12"
+                knowledge_parsers = {xlsm: ExcelParser()}
+
         knowledge_chunkers (`list[Type[ChunkerBase]] | None`, optional):
             The chunker classes users can choose from when creating a
             knowledge base. The selected type and parameters are stored
@@ -302,6 +315,10 @@ def create_app(
             availability depends on the caller (per-tenant integrations,
             user-specific credentials).  The returned tools are added to
             the workspace-derived tools in the toolkit's ``"basic"`` group.
+            For a bound method whose instance cannot be weakly referenced,
+            return the same :class:`~agentscope.tool.FunctionTool` instance
+            when resuming a pending approval. Rewrapping the method will
+            prompt the user again.
         custom_subagent_templates (`list[SubAgentTemplate] | None`, optional):
             Reusable blueprints for sub-agent creation within teams.
             Each template defines a sub-agent *type* (e.g. ``"researcher"``,

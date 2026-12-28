@@ -54,6 +54,7 @@ import {
 import { Message, MessageFooter, MessageContent } from '@/components/ui/message';
 import { useAudioBlock, useReplayController } from '@/context/AudioContext';
 import { useTranslation } from '@/i18n/useI18n';
+import { STEERING_HINT_SOURCE } from '@/lib/message-events';
 import { cn } from '@/lib/utils';
 import { copyToClipboard, formatNumber, formatTime } from '@/utils/common';
 import 'streamdown/styles.css';
@@ -72,8 +73,6 @@ interface ToolCallGroupBlock {
 }
 
 type ExtendedContentBlock = ContentBlock | ToolCallGroupBlock;
-
-const STEERING_HINT_SOURCE = 'chat_input_steering';
 
 const isSteeringHint = (block: ExtendedContentBlock): block is HintBlock =>
 	block.type === 'hint' && block.source === STEERING_HINT_SOURCE;

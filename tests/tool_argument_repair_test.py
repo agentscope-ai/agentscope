@@ -360,7 +360,7 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
                 self.assertListEqual(tool.executed, expected)
                 self.assertListEqual(
                     tool.permission_inputs,
-                    [{"value": value} for value in expected],
+                    [{"value": value} for value in expected] * 2,
                 )
 
     async def test_repaired_arguments_reach_permission_and_execution(
@@ -396,7 +396,8 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
 
         await agent.reply(UserMsg(name="user", content="Record 42"))
 
-        self.assertListEqual(tool.permission_inputs, [{"value": 42}])
+        # Both the initial check and the dispatch check see the repair.
+        self.assertListEqual(tool.permission_inputs, [{"value": 42}] * 2)
         self.assertListEqual(tool.executed, [42])
         self.assertEqual(tool_call.input, '{"value": "42"}')
         self.assertListEqual(

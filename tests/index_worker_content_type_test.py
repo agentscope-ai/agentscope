@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Regression tests for Content-Type dispatch and indexing status."""
+import base64
 from io import BytesIO
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -18,7 +19,10 @@ from rag_parser_test_support.fixtures import (
 )
 from utils import AnyString
 
-from agentscope.app._service._index_worker import IndexWorker
+from agentscope.app._service._index_worker import (
+    IndexWorker,
+    _sanitise_error,
+)
 from agentscope.app.message_bus import InMemoryMessageBus
 from agentscope.app.storage import KnowledgeDocumentData
 from agentscope.rag import (
@@ -494,6 +498,10 @@ class IndexWorkerSearchableContentTest(IsolatedAsyncioTestCase):
             [text[:2048], text[1848:]],
         )
 
+    def test_error_without_message_uses_class_once(self) -> None:
+        """Empty exception messages should not duplicate the class name."""
+        self.assertEqual(_sanitise_error(TimeoutError()), "TimeoutError")
+
     async def test_empty_text_document_reports_error(self) -> None:
         """Empty and whitespace-only text fail before vector indexing."""
         for payload in (b"", b" \t\n"):
@@ -698,6 +706,64 @@ class IndexWorkerGenericContentTypeTest(IsolatedAsyncioTestCase):
                             "size_bytes": 7,
                         },
                     },
+                )
+
+    async def test_webp_fallback_without_system_mime_mapping(self) -> None:
+        """Index WebP even when the host has no mapping for the suffix."""
+        # One lossless WebP pixel, independent of Pillow's codec support.
+        pixel = "UklGRhoAAABXRUJQVlA4TA4AAAAvAAAAAAcQEf0PRET/Aw=="
+        payload = base64.b64decode(pixel)
+        for content_type in (None, "", "application/octet-stream"):
+            with self.subTest(content_type=content_type):
+                storage = _Storage(
+                    content_type,
+                    filename="photo.WEBP",
+                    size=len(payload),
+                )
+                worker, manager = _worker(storage, [ImageParser()])
+                worker.blob_content = payload
+                manager.knowledge.embedding_model.supports_multimodal = True
+
+                with patch("mimetypes.guess_type", return_value=(None, None)):
+                    await worker.run_pipeline()
+
+                self.assertListEqual(
+                    storage.statuses,
+                    ["parsing", "chunking", "indexing", "ready"],
+                )
+                self.assertDictEqual(
+                    manager.knowledge.inserted_metadata,
+                    {
+                        "filename": "photo.WEBP",
+                        "media_type": "image/webp",
+                        "size_bytes": len(payload),
+                    },
+                )
+                self.assertEqual(
+                    [
+                        chunk.model_dump()
+                        for chunk in manager.knowledge.inserted_chunks
+                    ],
+                    [
+                        {
+                            "content": {
+                                "type": "data",
+                                "id": AnyString(),
+                                "created_at": AnyString(),
+                                "finished_at": None,
+                                "source": {
+                                    "type": "base64",
+                                    "data": pixel,
+                                    "media_type": "image/webp",
+                                },
+                                "name": "photo.WEBP",
+                            },
+                            "source": "photo.WEBP",
+                            "chunk_index": 0,
+                            "total_chunks": 1,
+                            "metadata": {"media_type": "image/webp"},
+                        },
+                    ],
                 )
 
     async def test_xlsx_fallback_without_system_mime_mapping(self) -> None:

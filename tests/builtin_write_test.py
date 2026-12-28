@@ -330,7 +330,10 @@ class WriteToolTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
-                engine.add_rule(first.suggested_rules[0])
+                engine.add_confirmed_rules(
+                    self.write_tool,
+                    first.suggested_rules or [],
+                )
                 approved = await engine.check_permission(
                     self.write_tool,
                     tool_input,

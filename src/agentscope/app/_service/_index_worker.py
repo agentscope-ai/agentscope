@@ -36,6 +36,7 @@ from ...rag import (
     MarkdownHeaderChunker,
 )
 from ...rag._chunker import BUILTIN_CHUNKERS
+from ...rag._parser._excel import EXCEL_MEDIA_TYPES
 from ...rag._vdb._vector_store import InvalidChunkLayoutError
 from ..message_bus import MessageBusKeys
 from ..rag.knowledge_base_manager._base import _get_ready_knowledge
@@ -77,7 +78,7 @@ _GENERIC_MEDIA_TYPE = "application/octet-stream"
 
 # Windows associates ``.csv`` with the legacy Excel type, both in
 # browsers' multipart uploads and in ``mimetypes.guess_type``.
-_LEGACY_EXCEL_MEDIA_TYPE = "application/vnd.ms-excel"
+_LEGACY_EXCEL_MEDIA_TYPE = EXCEL_MEDIA_TYPES[".xls"]
 _CSV_MEDIA_TYPE = "text/csv"
 
 
@@ -87,16 +88,14 @@ def _filename_extension(filename: str) -> str:
     return f".{suffix}".lower() if dot and suffix else ""
 
 
-# Text and workbook formats that may be missing from the system MIME table.
+# Formats that may be missing from the system MIME table.
 _EXTENSION_MEDIA_TYPES: dict[str, str] = {
     ".md": "text/markdown",
     ".markdown": "text/markdown",
     ".rst": "text/x-rst",
     ".tsv": "text/tab-separated-values",
-    ".xls": _LEGACY_EXCEL_MEDIA_TYPE,
-    ".xlsx": (
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    ),
+    ".webp": "image/webp",
+    **EXCEL_MEDIA_TYPES,
     ".yaml": "application/yaml",
     ".yml": "application/yaml",
 }
@@ -1201,8 +1200,7 @@ def _sanitise_error(exc: BaseException) -> str:
     kept — stack traces and filesystem paths stay inside the worker
     log and out of the user-visible record.
     """
-    raw = str(exc) or exc.__class__.__name__
-    first_line = raw.splitlines()[0].strip()
+    first_line = (str(exc).splitlines() or [""])[0].strip()
     cls = exc.__class__.__name__
     if not first_line:
         return cls

@@ -6,7 +6,7 @@ from contextlib import aclosing
 from typing import Any, AsyncGenerator, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse
@@ -33,7 +33,11 @@ async def _iter_payloads(
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Decode SSE events or JSON lines without suppressing malformed data."""
     data: list[str] = []
+    first_line = True
     async for line in response.aiter_lines():
+        if first_line:
+            line = line.removeprefix("\ufeff")
+            first_line = False
         if line.startswith("data:"):
             data.append(line[5:].lstrip(" "))
             continue
@@ -62,7 +66,7 @@ class MiniMaxTTSModel(TTSModelBase):
     <https://platform.minimax.io/docs/api-reference/speech-t2a-http>`_.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(TTSModelBase.Parameters):
         """Frontend-exposed parameters for MiniMax TTS models."""
 
         voice: str = Field(
