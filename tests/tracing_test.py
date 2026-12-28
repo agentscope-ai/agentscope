@@ -2123,3 +2123,268 @@ class TracingTest(IsolatedAsyncioTestCase):
                     [event.name for event in spans[0].events],
                     ["exception"],
                 )
+
+    async def _open_traced_stream(
+        self,
+        middleware: TracingMiddleware,
+        span_name: str,
+        stream_factory: Callable[[Any], Any],
+    ) -> Any:
+        """Open a traced stream for the given hook name."""
+        tool_call = ToolCallBlock(id="t1", name="get_weather", input="{}")
+        if span_name == "chat":
+
+            async def model_handler(**_kwargs: Any) -> Any:
+                return stream_factory(_make_text_response("partial"))
+
+            return await middleware.on_model_call(
+                self.agent,
+                {"current_model": self.model},
+                model_handler,
+            )
+        if span_name == "execute_tool":
+            return middleware.on_acting(
+                self.agent,
+                {"tool_call": tool_call},
+                lambda **_: stream_factory(
+                    ToolChunk(
+                        content=[TextBlock(text="partial")],
+                        is_last=False,
+                    ),
+                ),
+            )
+        return middleware.on_reply(
+            self.agent,
+            {"inputs": UserMsg(name="user", content="hi")},
+            lambda **_: stream_factory(
+                UserMsg(name="user", content="partial"),
+            ),
+        )
+
+    async def test_early_close_closes_downstream_generators_before_span_end(
+        self,
+    ) -> None:
+        """Early close must finish downstream cleanup before ending spans."""
+        middleware = TracingMiddleware()
+
+        for span_name in ("chat", "execute_tool", "invoke_agent"):
+            with self.subTest(span=span_name):
+                self.exporter.clear()
+                state: dict[str, Any] = {
+                    "closed": False,
+                    "finished_count": None,
+                }
+
+                def _build_factory(
+                    name: str,
+                    record: dict[str, Any],
+                ) -> Callable[[Any], Any]:
+                    def _factory(item: Any) -> Any:
+                        async def _gen() -> Any:
+                            try:
+                                yield item
+                                await asyncio.Event().wait()
+                            finally:
+                                record["closed"] = True
+                                record["finished_count"] = len(
+                                    self._spans_by_name(name),
+                                )
+
+                        return _gen()
+
+                    return _factory
+
+                gen = await self._open_traced_stream(
+                    middleware,
+                    span_name,
+                    _build_factory(span_name, state),
+                )
+                await anext(gen)
+                await gen.aclose()
+                self.assertTrue(state["closed"])
+                self.assertEqual(state["finished_count"], 0)
+                self._assert_cancelled_span(span_name)
+
+        # Cross-task close on a streaming model call must emit no OTel
+        # detach error and must still close the downstream generator.
+        self.exporter.clear()
+        model_closed = False
+
+        async def model_stream() -> Any:
+            nonlocal model_closed
+            try:
+                yield _make_text_response("partial")
+                await asyncio.Event().wait()
+            finally:
+                model_closed = True
+
+        async def cross_task_model_handler(**_kwargs: Any) -> Any:
+            return model_stream()
+
+        model_gen = await middleware.on_model_call(
+            self.agent,
+            {"current_model": self.model},
+            cross_task_model_handler,
+        )
+        with self.assertNoLogs("opentelemetry.context", level="ERROR"):
+            await self._drive_then_close_from_other_task(model_gen)
+        self.assertTrue(model_closed)
+        self._assert_cancelled_span("chat")
+
+    async def test_passthrough_early_close_closes_downstream_generators(
+        self,
+    ) -> None:
+        """Passthrough branches must close wrapped streams on early close."""
+        middleware = TracingMiddleware()
+        tool_call = ToolCallBlock(id="t1", name="get_weather", input="{}")
+
+        for case in ("reply_disabled", "acting_disabled", "acting_non_tool"):
+            with self.subTest(case=case):
+                state = {"closed": False}
+
+                def _build_factory(
+                    record: dict[str, bool],
+                ) -> Callable[[Any], Any]:
+                    def _factory(item: Any) -> Any:
+                        async def _gen() -> Any:
+                            try:
+                                yield item
+                                await asyncio.Event().wait()
+                            finally:
+                                record["closed"] = True
+
+                        return _gen()
+
+                    return _factory
+
+                make_stream = _build_factory(state)
+
+                enabled = case == "acting_non_tool"
+                with patch.object(
+                    _trace,
+                    "_check_tracing_enabled",
+                    return_value=enabled,
+                ):
+                    if case == "reply_disabled":
+                        gen = middleware.on_reply(
+                            self.agent,
+                            {"inputs": UserMsg(name="user", content="hi")},
+                            lambda _f=make_stream, **_: _f(
+                                UserMsg(name="user", content="partial"),
+                            ),
+                        )
+                    elif case == "acting_disabled":
+                        gen = middleware.on_acting(
+                            self.agent,
+                            {"tool_call": tool_call},
+                            lambda _f=make_stream, **_: _f(
+                                ToolChunk(
+                                    content=[TextBlock(text="partial")],
+                                    is_last=False,
+                                ),
+                            ),
+                        )
+                    else:
+                        gen = middleware.on_acting(
+                            self.agent,
+                            {"tool_call": None},
+                            lambda _f=make_stream, **_: _f(
+                                ToolChunk(
+                                    content=[TextBlock(text="partial")],
+                                    is_last=False,
+                                ),
+                            ),
+                        )
+                    await anext(gen)
+                    await gen.aclose()
+                self.assertTrue(state["closed"])
+
+    async def test_streaming_model_call_preserves_chat_parent_span(
+        self,
+    ) -> None:
+        """Streaming model calls keep the chat span active only inside the
+        generator's iteration and cleanup steps, not across yield."""
+        middleware = TracingMiddleware()
+        tracer = otel_trace.get_tracer(__name__)
+        span_id_during_emit: int | None = None
+        span_id_during_close: int | None = None
+
+        async def model_stream() -> Any:
+            nonlocal span_id_during_emit, span_id_during_close
+            try:
+                span_id_during_emit = (
+                    otel_trace.get_current_span().get_span_context().span_id
+                )
+                with tracer.start_as_current_span("model_stream_child"):
+                    pass
+                yield _make_text_response("partial")
+                await asyncio.Event().wait()
+            finally:
+                span_id_during_close = (
+                    otel_trace.get_current_span().get_span_context().span_id
+                )
+
+        async def model_handler(**_kwargs: Any) -> Any:
+            return model_stream()
+
+        gen = await middleware.on_model_call(
+            self.agent,
+            {"current_model": self.model},
+            model_handler,
+        )
+        await anext(gen)
+        consumer_span_id = (
+            otel_trace.get_current_span().get_span_context().span_id
+        )
+        await gen.aclose()
+
+        chat_span = self._assert_cancelled_span("chat")
+        child_spans = self._spans_by_name("model_stream_child")
+        self.assertEqual(len(child_spans), 1)
+        chat_id = chat_span.get_span_context().span_id
+        self.assertEqual(span_id_during_emit, chat_id)
+        self.assertEqual(span_id_during_close, chat_id)
+        self.assertEqual(child_spans[0].parent.span_id, chat_id)
+        self.assertNotEqual(consumer_span_id, chat_id)
+
+    async def test_cleanup_error_during_early_close_marks_span_error(
+        self,
+    ) -> None:
+        """A cleanup exception raised on early close propagates and records
+        ERROR on the enclosing span."""
+        middleware = TracingMiddleware()
+
+        for span_name in ("chat", "execute_tool", "invoke_agent"):
+            with self.subTest(span=span_name):
+                self.exporter.clear()
+                error = RuntimeError("cleanup failed")
+
+                def make_stream(
+                    item: Any,
+                    exc: RuntimeError = error,
+                ) -> Any:
+                    async def _gen() -> Any:
+                        try:
+                            yield item
+                            await asyncio.Event().wait()
+                        finally:
+                            raise exc
+
+                    return _gen()
+
+                gen = await self._open_traced_stream(
+                    middleware,
+                    span_name,
+                    make_stream,
+                )
+                await anext(gen)
+                with self.assertRaises(RuntimeError) as raised:
+                    await gen.aclose()
+                self.assertIs(raised.exception, error)
+                spans = self._spans_by_name(span_name)
+                self.assertEqual(len(spans), 1)
+                self.assertEqual(spans[0].status.status_code, StatusCode.ERROR)
+                self.assertEqual(
+                    [event.name for event in spans[0].events],
+                    ["exception"],
+                )
