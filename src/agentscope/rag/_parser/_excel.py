@@ -16,7 +16,9 @@ intact inside a section and is split downstream by a
 import base64
 import io
 import json
+from collections.abc import Iterator
 from typing import Any, Literal
+from zipfile import is_zipfile
 
 from ..._logging import logger
 from ...message import Base64Source, DataBlock, TextBlock
@@ -313,6 +315,26 @@ def _sheet_is_visible(excel_file: Any, sheet_name: str) -> bool:
     return True
 
 
+def _iter_merged_ranges(worksheet: Any) -> Iterator[Any]:
+    """Read merges from one worksheet without loading other sheets."""
+    if not hasattr(worksheet, "_get_source"):
+        merged = getattr(worksheet, "merged_cells", None)
+        yield from getattr(merged, "ranges", ())
+        return
+
+    # ReadOnlyWorksheet omits merge metadata but exposes the sheet XML.
+    from openpyxl.worksheet.cell_range import CellRange
+    from openpyxl.xml.constants import SHEET_MAIN_NS
+    from openpyxl.xml.functions import iterparse
+
+    merge_tag = f"{{{SHEET_MAIN_NS}}}mergeCell"
+    with worksheet._get_source() as source:
+        for _, element in iterparse(source):
+            if element.tag == merge_tag:
+                yield CellRange(element.attrib["ref"])
+            element.clear()
+
+
 def _fill_merged_cells(
     df: Any,
     worksheet: Any = None,
@@ -324,8 +346,8 @@ def _fill_merged_cells(
     Excel keeps the value of a merged range only in its top-left cell,
     so pandas leaves the other cells of the range empty: a header merged
     across three columns would lose its label in two of them. The ranges
-    are read from the openpyxl worksheet (``merged_cells.ranges``) or
-    the xlrd sheet (``merged_cells``); both sources are optional.
+    are read from the openpyxl worksheet or the xlrd sheet. Both
+    sources are optional.
 
     Args:
         df (`pandas.DataFrame`):
@@ -339,14 +361,7 @@ def _fill_merged_cells(
     # Zero-based, half-open ``(row, column, row_end, column_end)`` ranges.
     ranges: list[tuple[int, int, int, int]] = []
 
-    for cell_range in (
-        getattr(
-            getattr(worksheet, "merged_cells", None),
-            "ranges",
-            None,
-        )
-        or []
-    ):
+    for cell_range in _iter_merged_ranges(worksheet):
         try:
             ranges.append(
                 (
@@ -523,23 +538,24 @@ class ExcelParser(ParserBase):
         workbook = None
         xls_book = None
         try:
+            engine = getattr(excel_file, "engine", None)
+            # Calamine handles both binary and ZIP-based Excel workbooks.
+            is_xls = engine == "xlrd" or (
+                engine == "calamine" and not is_zipfile(io.BytesIO(file))
+            )
+            needs_workbook = self.include_image or self.fill_merged_cells
             if (
-                self.include_image
+                needs_workbook
                 and self.visible_sheets_only
-                and excel_file.engine == "openpyxl"
-                # The read-only book carries no merged cell ranges.
-                and not self.fill_merged_cells
+                and engine == "openpyxl"
             ):
                 # A second, eager load would read hidden drawings too.
                 workbook = excel_file.book
-            elif self.include_image or self.fill_merged_cells:
+            elif needs_workbook and not is_xls:
                 try:
                     from openpyxl import load_workbook
 
-                    if isinstance(file, str):
-                        workbook = load_workbook(file)
-                    else:
-                        workbook = load_workbook(io.BytesIO(file))
+                    workbook = load_workbook(io.BytesIO(file))
                 except ImportError:
                     logger.warning(
                         "openpyxl not available, image extraction and "
@@ -552,9 +568,8 @@ class ExcelParser(ParserBase):
                         e,
                     )
 
-            engine = getattr(excel_file, "engine", None)
             # xlrd only records merged cells with ``formatting_info=True``.
-            if self.fill_merged_cells and engine in ("xlrd", "calamine"):
+            if self.fill_merged_cells and is_xls:
                 try:
                     import xlrd
 

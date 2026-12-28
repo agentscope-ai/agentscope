@@ -5,6 +5,7 @@ import json
 import os
 import warnings
 import zipfile
+from itertools import product
 from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -910,15 +911,14 @@ class ExcelParserVisibleSheetsTest(IsolatedAsyncioTestCase):
                 )
 
     async def test_missing_hidden_image_keeps_visible_image(self) -> None:
-        """A missing image on a skipped sheet cannot affect visible images."""
+        """Missing hidden images cannot affect visible images or merges."""
         from openpyxl import Workbook
         from openpyxl.drawing.image import Image
 
-        expected = [
+        expected: list[dict[str, Any]] = [
             {
                 "content": {
                     "type": "text",
-                    "text": "Sheet: Report\n| Total |\n| --- |\n",
                     "id": AnyString(),
                     "created_at": AnyString(),
                     "finished_at": None,
@@ -952,7 +952,9 @@ class ExcelParserVisibleSheetsTest(IsolatedAsyncioTestCase):
             report = book.active
             report.title = "Report"
             report.append(["Total"])
-            report.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A2")
+            report.merge_cells("A1:B1")
+            report.append(["Q1", "Q2"])
+            report.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A3")
             hidden = book.create_sheet("Inputs")
             hidden.sheet_state = state
             hidden.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A1")
@@ -969,19 +971,30 @@ class ExcelParserVisibleSheetsTest(IsolatedAsyncioTestCase):
                         if name != missing:
                             target.writestr(name, source.read(name))
 
-            for split in (False, True):
-                with self.subTest(state=state, separate_sheet=split):
+            for split, fill, images in product((False, True), repeat=3):
+                with self.subTest(
+                    state=state,
+                    separate_sheet=split,
+                    fill_merged_cells=fill,
+                    include_image=images,
+                ):
                     sections = await ExcelParser(
-                        include_image=True,
+                        include_image=images,
                         visible_sheets_only=True,
+                        fill_merged_cells=fill,
                         separate_sheet=split,
                     ).parse(damaged.getvalue(), "report.xlsx")
+                    label = "Total" if fill else ""
+                    expected[0]["content"]["text"] = (
+                        f"Sheet: Report\n| Total | {label} |\n"
+                        "| --- | --- |\n| Q1 | Q2 |\n"
+                    )
                     expected[0]["metadata"] = (
                         {"sheet": "Report"} if split else {}
                     )
                     self.assertEqual(
                         [s.model_dump() for s in sections],
-                        expected,
+                        expected if images else expected[:1],
                     )
 
     async def test_visible_sheets_only_merges_visible_sheets(self) -> None:
@@ -1180,12 +1193,14 @@ class ExcelParserMergedCellsTest(IsolatedAsyncioTestCase):
         self.assertIn("| Region |  |  | Total |", default)
         self.assertIn("|  | Q1 | Q2 | 7 |", default)
 
-        self.assertEqual(
-            await self._text(
+        with self.assertNoLogs("as", level="WARNING"):
+            text = await self._text(
                 self._make_xls(),
                 "merged.xls",
                 fill_merged_cells=True,
-            ),
+            )
+        self.assertEqual(
+            text,
             "| Region | Region | Region | Total |\n"
             "| --- | --- | --- | --- |\n"
             "| North | Q1 | Q2 | 10 |\n"
@@ -1197,12 +1212,7 @@ class ExcelParserMergedCellsTest(IsolatedAsyncioTestCase):
     async def test_fill_merged_cells_with_images_and_visible_sheets(
         self,
     ) -> None:
-        """Images and merged ranges are read together.
-
-        Without ``fill_merged_cells`` the parser reuses pandas' read-only
-        workbook when images and ``visible_sheets_only`` are combined;
-        that book carries no merged ranges, so the eager load is needed.
-        """
+        """Read visible images and merged ranges from the read-only book."""
         from openpyxl import Workbook
         from openpyxl.drawing.image import Image as XLImage
 
