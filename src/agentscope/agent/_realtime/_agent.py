@@ -78,7 +78,7 @@ from ...permission import (
     PermissionDecision,
     PermissionReviewer,
 )
-from ...state import AgentState, TaskContext, ToolContext
+from ...state import AgentState, ToolContext
 from ...permission._engine import ApprovalRecheck
 from ...permission._evidence import retain_authorization_evidence
 from ...tool import (
@@ -157,7 +157,6 @@ class _ClientDelegation:
     generation: int
     agent: "Agent | None" = None
     prompt_id: str = ""
-    last_tasks: TaskContext | None = None
     last_tools: ToolContext | None = None
     baseline_ids: set[str] = field(default_factory=set)
     synced_ids: set[str] = field(default_factory=set)
@@ -252,9 +251,10 @@ class RealtimeAgent:
             delegation_agent_factory (`Callable[[AgentState], Agent] | None`,
             optional):
                 Builds a chat agent for each client-delegated Live task from
-                the supplied isolated session state. Its model, toolkit, and
-                permission state normally come from the current persisted
-                chat session. The returned agent must have the same name
+                a session snapshot. While active, the backend shares the
+                Live task list so both sides use the same task IDs.
+                Its model, toolkit, and permissions normally come from the
+                persisted chat session. The agent must have the same name
                 as this realtime agent so tool routing and checkpoint
                 recovery use the same assistant identity. A mismatched
                 name fails the delegation before backend execution.
@@ -503,6 +503,7 @@ class RealtimeAgent:
                         ),
                     )
                 self._sync_delegation_state(delegation)
+                self._finish_client_delegation(delegation.delegation_id)
         self._delegations.clear()
         self._delegation_queue.clear()
         self._delegated_tool_calls.clear()
@@ -1560,9 +1561,6 @@ class RealtimeAgent:
             self._activate_next_client_delegation()
             return
         try:
-            delegation.last_tasks = self.state.tasks_context.model_copy(
-                deep=True,
-            )
             delegation.last_tools = self.state.tool_context.model_copy(
                 deep=True,
             )
@@ -1619,6 +1617,9 @@ class RealtimeAgent:
             if agent.state is not self.state:
                 # pylint: disable-next=protected-access
                 agent.state._delegation_parent = lambda: self.state
+        # TaskCreate allocates and appends without yielding. Use one list
+        # before any tool result or state notification can publish an ID.
+        agent.state.tasks_context = self.state.tasks_context
         delegation.agent = agent
         delegation.prompt_id = delegation.prompt.id
         delegation.baseline_ids = {
@@ -2131,20 +2132,11 @@ class RealtimeAgent:
         )
         # A Live tool can run while the backend awaits a result. Only
         # replace a context still matching the last backend snapshot.
-        # Tasks use sequential IDs, so merging two divergent lists by ID
-        # could silently turn one task into another.
         if self.state.tool_context == delegation.last_tools:
             self.state.tool_context = backend_state.tool_context.model_copy(
                 deep=True,
             )
-        if self.state.tasks_context == delegation.last_tasks:
-            self.state.tasks_context = backend_state.tasks_context.model_copy(
-                deep=True,
-            )
         delegation.last_tools = backend_state.tool_context.model_copy(
-            deep=True,
-        )
-        delegation.last_tasks = backend_state.tasks_context.model_copy(
             deep=True,
         )
         self.state.middle_context = deepcopy(backend_state.middle_context)
@@ -2204,6 +2196,11 @@ class RealtimeAgent:
         delegation = self._delegations.pop(delegation_id, None)
         if delegation is not None:
             self._cancel_delegation_timeout(delegation)
+            if delegation.agent is not None:
+                # Retained backend references must not edit later tasks.
+                self.state.tasks_context = self.state.tasks_context.model_copy(
+                    deep=True,
+                )
         stale = [
             tool_call_id
             for tool_call_id, owner in self._delegated_tool_calls.items()

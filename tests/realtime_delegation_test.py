@@ -11,6 +11,8 @@ from permission_review_test import _review, _tool
 from utils import MockModel
 
 from agentscope.agent import Agent, RealtimeAgent
+from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
+from agentscope.app.middleware import StateChangeMiddleware
 from agentscope.permission import PermissionBehavior, PermissionMode
 from agentscope.permission._evidence import ScheduleAuthorization
 from agentscope.credential import OpenAICredential
@@ -22,13 +24,24 @@ from agentscope.event import (
     UserConfirmResultEvent,
 )
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultBlock
+from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse
 from agentscope.realtime import OpenAILiveModel
 from agentscope.state import AgentState
-from agentscope.tool import AskUser, FunctionTool, TaskCreate, Toolkit
+from agentscope.tool import (
+    AskUser,
+    FunctionTool,
+    TaskCreate,
+    TaskUpdate,
+    Toolkit,
+)
 
 
-def _create_live_agent(model: MockModel, toolkit: Toolkit) -> RealtimeAgent:
+def _create_live_agent(
+    model: MockModel,
+    toolkit: Toolkit,
+    middlewares: list[MiddlewareBase] | None = None,
+) -> RealtimeAgent:
     """Build a Live agent backed by a real Agent and a deterministic model."""
 
     def factory(state: AgentState) -> Agent:
@@ -39,6 +52,7 @@ def _create_live_agent(model: MockModel, toolkit: Toolkit) -> RealtimeAgent:
             model,
             state=state,
             toolkit=toolkit,
+            middlewares=middlewares,
         )
 
     live_model = OpenAILiveModel(
@@ -254,7 +268,7 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             _agent_state=live.state,
         )
         live.state.tool_context.activated_groups.append("booking")
-        self.assertFalse(backend.state.tasks_context.tasks)
+        self.assertIs(backend.state.tasks_context, live.state.tasks_context)
         self.assertFalse(backend.state.tool_context.activated_groups)
 
         await live.send(self._input(backend, True, ["one"]))
@@ -266,20 +280,65 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(live.state.tool_context.activated_groups, ["booking"])
 
-    async def test_conflicting_task_ids_keep_the_live_task(self) -> None:
-        """Independent TaskCreate calls both allocate the next numeric ID."""
-        live, backend, _ = await self._start(True, ["one"])
-        for agent, name in [(live, "Call"), (backend, "Review")]:
-            await TaskCreate()(
-                subject=name,
-                description="Lease",
-                _agent_state=agent.state,
-            )
-        await live.send(self._input(backend, True, ["one"]))
+    async def test_delegated_task_ids_match_history_and_updates(self) -> None:
+        """Delegated creates account for tasks added after activation."""
+        bus = InMemoryMessageBus()
+        model = MockModel(context_size=10000)
+        create = TaskCreate()
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="create",
+                            name="TaskCreate",
+                            input='{"subject":"Review","description":"Lease"}',
+                        ),
+                    ],
+                    is_last=True,
+                ),
+                ChatResponse(content=[TextBlock(text="Done.")], is_last=True),
+            ],
+        )
+        live = _create_live_agent(
+            model,
+            Toolkit(tools=[create]),
+            [StateChangeMiddleware(bus, "session")],
+        )
+        self.addAsyncCleanup(live.close)
+        live._start_client_delegation("task")
+        await create(
+            subject="Call",
+            description="Lease",
+            _agent_state=live.state,
+        )
         await asyncio.gather(*list(live._tasks))
+        tasks = live.state.tasks_context
+        events = await bus.log_read(MessageBusKeys.session_events("session"))
+        updates = [
+            event["value"]["tasks_context"]
+            for _, event in events
+            if event["name"] == "state_updated"
+        ]
+        self.assertTrue(updates)
+        for update in updates:
+            self.assertEqual(update, tasks.model_dump(mode="json"))
         self.assertEqual(
-            [(t.id, t.subject) for t in live.state.tasks_context.tasks],
-            [("1", "Call")],
+            [
+                result.output[0].text
+                for msg in live.state.context
+                for result in msg.get_content_blocks("tool_result")
+            ],
+            ["Task (id=2) created successfully: Review"],
+        )
+        await TaskUpdate()(
+            task_id="2",
+            status="completed",
+            _agent_state=live.state,
+        )
+        self.assertEqual(
+            [(t.id, t.subject, t.state) for t in tasks.tasks],
+            [("1", "Call", "pending"), ("2", "Review", "completed")],
         )
 
     async def test_delegated_tasks_sync_without_aliasing(self) -> None:
@@ -300,6 +359,20 @@ class RealtimeDelegationDedupTest(IsolatedAsyncioTestCase):
             live.state.tasks_context.tasks[0],
             backend.state.tasks_context.tasks[0],
         )
+
+    async def test_close_detaches_unfinished_delegation_tasks(self) -> None:
+        """Closing before the backend runs must release its task list."""
+        live = _create_live_agent(MockModel(), Toolkit())
+        live._start_client_delegation("task")
+        backend = live._delegations["task"].agent
+        assert backend is not None
+        await live.close()
+        await TaskCreate()(
+            subject="Late",
+            description="After close",
+            _agent_state=backend.state,
+        )
+        self.assertEqual(live.state.tasks_context.tasks, [])
 
     async def test_duplicates_during_execution_and_result_send(self) -> None:
         """A queued duplicate cannot send failure after the success result."""
@@ -742,6 +815,10 @@ class RealtimeDelegationErrorTest(IsolatedAsyncioTestCase):
                         ):
                             await live._expire_client_delegation(delegation)
                         send_result.assert_awaited_once()
+                    self.assertIsNot(
+                        delegation.agent.state.tasks_context,
+                        live.state.tasks_context,
+                    )
                     reply = live.state.get_reply_message("Friday")
                     assert reply is not None
                     self.assertEqual(
