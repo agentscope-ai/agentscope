@@ -20,6 +20,7 @@ import { toast } from 'sonner';
 import { chatApi, sessionApi, takeFreshlyCreated } from '@/api';
 import type { ChatQueueItem } from '@/api/chat';
 import { ApiError, type ApiRequestOptions } from '@/api/client';
+import { invalidateOAuthStatusOnError } from '@/api/oauth';
 import { useAudioManager, useReplayController } from '@/context/AudioContext';
 import {
 	getQueueMessages,
@@ -154,6 +155,7 @@ export function useMessages(
 	sessionId: string | null,
 	options?: {
 		sessionName?: string | null;
+		oauthCredentialId?: string;
 		onSendAccepted?: () => void;
 		/** Route playback, including deferred ownership or a pending block end. */
 		onVoiceEvent?: (event: AgentEvent) => VoicePlayback;
@@ -193,6 +195,7 @@ export function useMessages(
 	const queryClient = useQueryClient();
 	const sessionName = options?.sessionName || sessionId;
 	const onSendAccepted = options?.onSendAccepted;
+	const oauthCredentialId = options?.oauthCredentialId;
 	// A new identity for each visit also rejects late responses after A -> B -> A.
 	const session = useMemo(() => ({ agentId, sessionId }), [agentId, sessionId]);
 	const [missingSession, setMissingSession] = useState<typeof session | null>(null);
@@ -227,7 +230,7 @@ export function useMessages(
 	const [phase, setPhase] = useState<ReplyPhase>('idle');
 	const [streamConnected, setStreamConnected] = useState(false);
 	const [startingInputId, setStartingInputId] = useState<string | null>(null);
-	// Only a running reply accepts steering. Parked replies retain their
+	// Only a steerable reply exposes its ID here. Parked replies retain their
 	// streaming phase and currentReplyRef for confirmation and Stop.
 	const [activeReplyId, setActiveReplyId] = useState<string | null>(null);
 	const [error, setError] = useState<Error | null>(null);
@@ -518,7 +521,7 @@ export function useMessages(
 					msgsRef.current = [...msgsRef.current, msg];
 					currentReplyRef.current = msg;
 				}
-				setActiveReplyId(e.reply_id);
+				setActiveReplyId(e.metadata?.steerable === false ? null : e.reply_id);
 				clearInterruptTimer();
 				setPhase('streaming');
 			} else {
@@ -665,7 +668,7 @@ export function useMessages(
 		currentReplyRef.current = pending
 			? (messages.find((message) => message.id === pending.replyId) ?? null)
 			: active;
-		setActiveReplyId(active?.id ?? null);
+		setActiveReplyId(active?.metadata?.steerable === false ? null : (active?.id ?? null));
 		setPhase(isRunning || pending ? 'streaming' : 'idle');
 		setMsgs([...messages]);
 	}, []);
@@ -847,7 +850,9 @@ export function useMessages(
 						currentReplyRef.current = parked
 							? (messages.find((message) => message.id === parked.replyId) ?? null)
 							: active;
-						setActiveReplyId(active?.id ?? null);
+						setActiveReplyId(
+							active?.metadata?.steerable === false ? null : (active?.id ?? null),
+						);
 						const starting = is_running && tail?.role !== 'assistant';
 						setPhase(active || parked || starting ? 'streaming' : 'idle');
 						setMsgs([...msgsRef.current]);
@@ -1036,6 +1041,7 @@ export function useMessages(
 				observer?.accepted(queueId);
 				if (activeSessionRef.current === session) onSendAccepted?.();
 			} catch (e) {
+				invalidateOAuthStatusOnError(queryClient, oauthCredentialId, e);
 				if (activeSessionRef.current !== session) {
 					if (!observer) {
 						const key =
@@ -1080,6 +1086,8 @@ export function useMessages(
 			addOptimistic,
 			acceptOptimistic,
 			rollbackOptimistic,
+			queryClient,
+			oauthCredentialId,
 			onSendAccepted,
 			sessionName,
 			t,

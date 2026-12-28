@@ -227,6 +227,9 @@ const ChatPageInner = () => {
 		const seedConfig = currentView?.session.config ?? sessions[0]?.session.config;
 		const res = await createSession({
 			agent_id: urlAgentId,
+			// Keep an intentionally empty chat empty across subsequent new chats.
+			inherit_chat_model:
+				!!seedConfig?.chat_model_config || seedConfig?.auto_select_chat_model === false,
 			...(seedConfig?.chat_model_config
 				? { chat_model_config: seedConfig.chat_model_config }
 				: {}),
