@@ -1,0 +1,58 @@
+{
+  "session_id": "legacy",
+  "summary": "older turns",
+  "context": [
+    {
+      "name": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "prior request",
+          "id": "id-1",
+          "created_at": "2026-01-01 00:00:00.000",
+          "finished_at": null
+        }
+      ],
+      "role": "user",
+      "id": "old-input",
+      "metadata": {
+        "edits": [],
+        "authorization_source": "unverified"
+      },
+      "created_at": "2026-01-01 00:00:00.000",
+      "usage": null,
+      "finished_at": null,
+      "finished_reason": null,
+      "structured_output": null,
+      "error": null
+    }
+  ],
+  "authorization_evidence_complete": false,
+  "authorization_version": 1,
+  "reply_context": {
+    "reply_id": "old-reply",
+    "cur_iter": 2,
+    "structured_schema": null,
+    "structured_output": null
+  },
+  "permission_context": {
+    "mode": "ask",
+    "read_only": false,
+    "allow_workspace_edits": false,
+    "interactive": true,
+    "working_directories": {},
+    "allow_rules": {},
+    "deny_rules": {},
+    "ask_rules": {}
+  },
+  "tool_context": {
+    "max_cache_files": 100,
+    "max_cache_bytes": 25000,
+    "read_file_cache": [],
+    "activated_groups": []
+  },
+  "tasks_context": {
+    "tasks": []
+  },
+  "middle_context": {}
+}

@@ -2,9 +2,13 @@
 """Resume or interrupt tool results reconstructed from streamed events."""
 import base64
 from collections.abc import Collection, Iterator
+from copy import deepcopy
+from typing import Any
 
+from ._metadata import copy_tool_metadata
 from ..event import (
     AgentEvent,
+    ExternalExecutionResultEvent,
     ToolResultEndEvent,
     ToolResultStartEvent,
     ToolResultTextDeltaEvent,
@@ -165,6 +169,69 @@ def interrupted_tool_events(
         reply_id=reply_id,
         tool_call_id=call.id,
         state=ToolResultState.INTERRUPTED,
+    )
+
+
+def snapshot_receipt(
+    event: ExternalExecutionResultEvent,
+) -> ExternalExecutionResultEvent:
+    """Detach results and freeze the receipt ID and correlation marker."""
+    # Event metadata can contain runtime objects that cannot be deep-copied.
+    return event.model_copy(
+        update={
+            "metadata": event.metadata.copy(),
+            "execution_results": [
+                result.model_copy(
+                    update={
+                        "output": deepcopy(result.output),
+                        "metadata": copy_tool_metadata(result.metadata),
+                    },
+                )
+                for result in event.execution_results
+            ],
+        },
+    )
+
+
+def matches_prepared_receipt(
+    receipt: ExternalExecutionResultEvent | None,
+    event: ExternalExecutionResultEvent,
+) -> bool:
+    """Reuse validation only for unchanged, fully detached JSON metadata."""
+    if receipt is None or len(event.execution_results) != len(
+        receipt.execution_results,
+    ):
+        return False
+
+    seen: set[int] = set()
+
+    def same_data(old: Any, new: Any) -> bool:
+        # Custom equality, cycles and shared handles require revalidation.
+        if type(old) is not type(new) or id(old) in seen:
+            return False
+        if type(old) in (dict, list):
+            seen.add(id(old))
+        if type(old) is dict:
+            return old.keys() == new.keys() and all(
+                type(key) is str and same_data(value, new[key])
+                for key, value in old.items()
+            )
+        if type(old) is list:
+            return len(old) == len(new) and all(
+                same_data(a, b) for a, b in zip(old, new, strict=True)
+            )
+        return type(old) in (str, int, float, bool, type(None)) and old == new
+
+    return (
+        all(
+            same_data(old.metadata, new.metadata)
+            for old, new in zip(
+                receipt.execution_results,
+                event.execution_results,
+                strict=True,
+            )
+        )
+        and receipt == event
     )
 
 

@@ -1,0 +1,574 @@
+{
+  "asking": {
+    "stream": [
+      {
+        "id": "ask-7",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "REPLY_START",
+        "session_id": "session",
+        "reply_id": "ask-6",
+        "name": "assistant",
+        "role": "assistant"
+      },
+      {
+        "id": "ask-10",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "MODEL_CALL_START",
+        "reply_id": "ask-6",
+        "model_name": "mock-model"
+      },
+      {
+        "id": "ask-13",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TOOL_CALL_START",
+        "reply_id": "ask-6",
+        "tool_call_id": "call",
+        "tool_call_name": "mock_mixed_sequential_tool"
+      },
+      {
+        "id": "ask-14",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TOOL_CALL_DELTA",
+        "reply_id": "ask-6",
+        "tool_call_id": "call",
+        "delta": "{\"input\":\"draft\"}"
+      },
+      {
+        "id": "ask-15",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TOOL_CALL_END",
+        "reply_id": "ask-6",
+        "tool_call_id": "call"
+      },
+      {
+        "id": "ask-16",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "MODEL_CALL_END",
+        "reply_id": "ask-6",
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "finished_reason": "completed"
+      },
+      {
+        "id": "ask-17",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "REQUIRE_USER_CONFIRM",
+        "reply_id": "ask-6",
+        "tool_calls": [
+          {
+            "type": "tool_call",
+            "id": "call",
+            "name": "mock_mixed_sequential_tool",
+            "input": "{\"input\":\"draft\"}",
+            "state": "asking",
+            "suggested_rules": [
+              {
+                "tool_name": "mock_mixed_sequential_tool",
+                "rule_content": null,
+                "behavior": "allow",
+                "source": "suggested"
+              }
+            ],
+            "created_at": "2026-01-01 00:00:00.000",
+            "finished_at": null
+          }
+        ]
+      },
+      {
+        "name": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I'm waiting for your permission or the external execution to finish.",
+            "id": "ask-18",
+            "created_at": "2026-01-01 00:00:00.000",
+            "finished_at": null
+          }
+        ],
+        "role": "assistant",
+        "id": "ask-6",
+        "metadata": {},
+        "created_at": "2026-01-01 00:00:00.000",
+        "usage": null,
+        "finished_at": null,
+        "finished_reason": null,
+        "structured_output": null,
+        "error": null
+      }
+    ],
+    "state": {
+      "session_id": "session",
+      "summary": "",
+      "context": [
+        {
+          "name": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "hello",
+              "id": "ask-2",
+              "created_at": "2026-01-01 00:00:00.000",
+              "finished_at": null
+            }
+          ],
+          "role": "user",
+          "id": "ask-3",
+          "metadata": {
+            "edits": []
+          },
+          "created_at": "2026-01-01 00:00:00.000",
+          "usage": null,
+          "finished_at": "2026-01-01 00:00:00.000",
+          "finished_reason": null,
+          "structured_output": null,
+          "error": null
+        },
+        {
+          "name": "assistant",
+          "content": [
+            {
+              "type": "tool_call",
+              "id": "call",
+              "name": "mock_mixed_sequential_tool",
+              "input": "{\"input\":\"draft\"}",
+              "state": "asking",
+              "suggested_rules": [
+                {
+                  "tool_name": "mock_mixed_sequential_tool",
+                  "rule_content": null,
+                  "behavior": "allow",
+                  "source": "suggested"
+                }
+              ],
+              "created_at": "2026-01-01 00:00:00.000",
+              "finished_at": null
+            }
+          ],
+          "role": "assistant",
+          "id": "ask-6",
+          "metadata": {
+            "pending_confirmations": {
+              "call": "ask-17"
+            }
+          },
+          "created_at": "2026-01-01 00:00:00.000",
+          "usage": null,
+          "finished_at": null,
+          "finished_reason": null,
+          "structured_output": null,
+          "error": null
+        }
+      ],
+      "authorization_version": 1,
+      "reply_context": {
+        "reply_id": "ask-6",
+        "tool_approvals": {
+          "call": {
+            "user_confirmed": false,
+            "confirmation_target": "fixture-external-v1"
+          }
+        },
+        "cur_iter": 0,
+        "structured_schema": null,
+        "structured_output": null
+      },
+      "permission_context": {
+        "mode": "ask",
+        "read_only": false,
+        "allow_workspace_edits": false,
+        "interactive": true,
+        "working_directories": {},
+        "allow_rules": {},
+        "deny_rules": {},
+        "ask_rules": {}
+      },
+      "tool_context": {
+        "max_cache_files": 100,
+        "max_cache_bytes": 25000,
+        "read_file_cache": [],
+        "activated_groups": []
+      },
+      "tasks_context": {
+        "tasks": []
+      },
+      "middle_context": {}
+    },
+    "model_calls": 1,
+    "permission_checks": 1
+  },
+  "submitted": {
+    "stream": [
+      {
+        "id": "submit-3",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TOOL_RESULT_START",
+        "reply_id": "ask-6",
+        "tool_call_id": "call",
+        "tool_call_name": "mock_mixed_sequential_tool"
+      },
+      {
+        "id": "submit-4",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "REQUIRE_EXTERNAL_EXECUTION",
+        "reply_id": "ask-6",
+        "tool_calls": [
+          {
+            "type": "tool_call",
+            "id": "call",
+            "name": "mock_mixed_sequential_tool",
+            "input": "{\"input\": \"review\"}",
+            "state": "submitted",
+            "suggested_rules": [
+              {
+                "tool_name": "mock_mixed_sequential_tool",
+                "rule_content": null,
+                "behavior": "allow",
+                "source": "suggested"
+              }
+            ],
+            "created_at": "2026-01-01 00:00:00.000",
+            "finished_at": null
+          }
+        ]
+      },
+      {
+        "name": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I'm waiting for your permission or the external execution to finish.",
+            "id": "submit-5",
+            "created_at": "2026-01-01 00:00:00.000",
+            "finished_at": null
+          }
+        ],
+        "role": "assistant",
+        "id": "ask-6",
+        "metadata": {},
+        "created_at": "2026-01-01 00:00:00.000",
+        "usage": null,
+        "finished_at": null,
+        "finished_reason": null,
+        "structured_output": null,
+        "error": null
+      }
+    ],
+    "state": {
+      "session_id": "session",
+      "summary": "",
+      "context": [
+        {
+          "name": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "hello",
+              "id": "ask-2",
+              "created_at": "2026-01-01 00:00:00.000",
+              "finished_at": null
+            }
+          ],
+          "role": "user",
+          "id": "ask-3",
+          "metadata": {
+            "edits": []
+          },
+          "created_at": "2026-01-01 00:00:00.000",
+          "usage": null,
+          "finished_at": "2026-01-01 00:00:00.000",
+          "finished_reason": null,
+          "structured_output": null,
+          "error": null
+        },
+        {
+          "name": "assistant",
+          "content": [
+            {
+              "type": "tool_call",
+              "id": "call",
+              "name": "mock_mixed_sequential_tool",
+              "input": "{\"input\": \"review\"}",
+              "state": "submitted",
+              "suggested_rules": [
+                {
+                  "tool_name": "mock_mixed_sequential_tool",
+                  "rule_content": null,
+                  "behavior": "allow",
+                  "source": "suggested"
+                }
+              ],
+              "created_at": "2026-01-01 00:00:00.000",
+              "finished_at": null
+            }
+          ],
+          "role": "assistant",
+          "id": "ask-6",
+          "metadata": {},
+          "created_at": "2026-01-01 00:00:00.000",
+          "usage": null,
+          "finished_at": null,
+          "finished_reason": null,
+          "structured_output": null,
+          "error": null
+        }
+      ],
+      "authorization_version": 1,
+      "reply_context": {
+        "reply_id": "ask-6",
+        "tool_approvals": {
+          "call": {
+            "user_confirmed": false,
+            "external_request_id": "submit-4",
+            "external_result_schema": {}
+          }
+        },
+        "cur_iter": 0,
+        "structured_schema": null,
+        "structured_output": null
+      },
+      "permission_context": {
+        "mode": "ask",
+        "read_only": false,
+        "allow_workspace_edits": false,
+        "interactive": true,
+        "working_directories": {},
+        "allow_rules": {},
+        "deny_rules": {},
+        "ask_rules": {}
+      },
+      "tool_context": {
+        "max_cache_files": 100,
+        "max_cache_bytes": 25000,
+        "read_file_cache": [],
+        "activated_groups": []
+      },
+      "tasks_context": {
+        "tasks": []
+      },
+      "middle_context": {}
+    },
+    "model_calls": 0,
+    "permission_checks": 2
+  },
+  "completed": {
+    "stream": [
+      {
+        "id": "finish-5",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TOOL_RESULT_TEXT_DELTA",
+        "reply_id": "ask-6",
+        "tool_call_id": "call",
+        "delta": "first"
+      },
+      {
+        "id": "finish-6",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TOOL_RESULT_END",
+        "reply_id": "ask-6",
+        "tool_call_id": "call",
+        "state": "success",
+        "external_request_id": "finish-1"
+      },
+      {
+        "id": "finish-9",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "MODEL_CALL_START",
+        "reply_id": "ask-6",
+        "model_name": "mock-model"
+      },
+      {
+        "id": "finish-13",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TEXT_BLOCK_START",
+        "reply_id": "ask-6",
+        "block_id": "finish-12"
+      },
+      {
+        "id": "finish-14",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TEXT_BLOCK_DELTA",
+        "reply_id": "ask-6",
+        "block_id": "finish-12",
+        "delta": "done"
+      },
+      {
+        "id": "finish-15",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "TEXT_BLOCK_END",
+        "reply_id": "ask-6",
+        "block_id": "finish-12",
+        "text": null
+      },
+      {
+        "id": "finish-16",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "MODEL_CALL_END",
+        "reply_id": "ask-6",
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "finished_reason": "completed"
+      },
+      {
+        "id": "finish-17",
+        "created_at": "2026-01-01 00:00:00.000",
+        "metadata": {},
+        "type": "REPLY_END",
+        "session_id": "session",
+        "reply_id": "ask-6",
+        "finished_reason": "completed",
+        "error": null
+      },
+      {
+        "name": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "done",
+            "id": "finish-2",
+            "created_at": "2026-01-01 00:00:00.000",
+            "finished_at": null
+          }
+        ],
+        "role": "assistant",
+        "id": "ask-6",
+        "metadata": {},
+        "created_at": "2026-01-01 00:00:00.000",
+        "usage": null,
+        "finished_at": null,
+        "finished_reason": "completed",
+        "structured_output": null,
+        "error": null
+      }
+    ],
+    "state": {
+      "session_id": "session",
+      "summary": "",
+      "context": [
+        {
+          "name": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "hello",
+              "id": "ask-2",
+              "created_at": "2026-01-01 00:00:00.000",
+              "finished_at": null
+            }
+          ],
+          "role": "user",
+          "id": "ask-3",
+          "metadata": {
+            "edits": []
+          },
+          "created_at": "2026-01-01 00:00:00.000",
+          "usage": null,
+          "finished_at": "2026-01-01 00:00:00.000",
+          "finished_reason": null,
+          "structured_output": null,
+          "error": null
+        },
+        {
+          "name": "assistant",
+          "content": [
+            {
+              "type": "tool_call",
+              "id": "call",
+              "name": "mock_mixed_sequential_tool",
+              "input": "{\"input\": \"review\"}",
+              "state": "finished",
+              "suggested_rules": [
+                {
+                  "tool_name": "mock_mixed_sequential_tool",
+                  "rule_content": null,
+                  "behavior": "allow",
+                  "source": "suggested"
+                }
+              ],
+              "created_at": "2026-01-01 00:00:00.000",
+              "finished_at": null
+            },
+            {
+              "type": "tool_result",
+              "id": "call",
+              "name": "mock_mixed_sequential_tool",
+              "output": "first",
+              "state": "success",
+              "metadata": {},
+              "created_at": "2026-01-01 00:00:00.000",
+              "finished_at": null
+            },
+            {
+              "type": "text",
+              "text": "done",
+              "id": "finish-2",
+              "created_at": "2026-01-01 00:00:00.000",
+              "finished_at": null
+            }
+          ],
+          "role": "assistant",
+          "id": "ask-6",
+          "metadata": {
+            "external_result_receipts": {
+              "call": "finish-1"
+            }
+          },
+          "created_at": "2026-01-01 00:00:00.000",
+          "usage": null,
+          "finished_at": null,
+          "finished_reason": null,
+          "structured_output": null,
+          "error": null
+        }
+      ],
+      "authorization_version": 1,
+      "reply_context": {
+        "reply_id": "ask-6",
+        "cur_iter": 2,
+        "structured_schema": null,
+        "structured_output": null
+      },
+      "permission_context": {
+        "mode": "ask",
+        "read_only": false,
+        "allow_workspace_edits": false,
+        "interactive": true,
+        "working_directories": {},
+        "allow_rules": {},
+        "deny_rules": {},
+        "ask_rules": {}
+      },
+      "tool_context": {
+        "max_cache_files": 100,
+        "max_cache_bytes": 25000,
+        "read_file_cache": [],
+        "activated_groups": []
+      },
+      "tasks_context": {
+        "tasks": []
+      },
+      "middle_context": {}
+    },
+    "model_calls": 1,
+    "permission_checks": 0
+  }
+}
