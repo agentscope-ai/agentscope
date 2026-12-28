@@ -374,13 +374,14 @@ async def add_mcp(
     that MCP is defined, and adding it to a second workspace must not
     silently redefine it.
 
-    A stdio MCP makes the server spawn ``command`` as a local process. When
-    the app was created with ``allowed_stdio_commands``, any other command
-    is refused before anything is started or stored.
+    A stdio MCP runs ``command`` as a local process on the server. When
+    ``allowed_stdio_commands`` is configured, the server checks the command
+    and environment variable names before starting the process or storing
+    the MCP. Blocked names such as ``PATH`` are matched case-insensitively.
 
     Raises:
-        `HTTPException`: 403 if a stdio ``command`` is not in the
-            configured allowlist, or 409 if the name is already taken.
+        `HTTPException`: 403 for a disallowed stdio command or a blocked
+            environment variable, or 409 if the name is already taken.
     """
     rejection = _stdio_rejection_reason(mcp, allowed)
     if rejection is not None:
@@ -429,9 +430,11 @@ async def add_mcps_from_library(
     The rendered config never leaves the server, so the client sends ids
     rather than configs — it has no way to reconstruct one.
 
-    Entries already in the workspace are skipped. For new entries, a
-    disallowed stdio command or a connection failure is reported in
-    ``failed`` and the remaining entries are processed.
+    Entries already in the workspace are skipped. When the app sets
+    ``allowed_stdio_commands``, it rejects new stdio entries with an
+    unlisted command or a blocked environment variable. The server
+    reports rejections and connection failures in ``failed`` and
+    continues processing the remaining entries.
     """
     workspace = await workspace_service.resolve(
         user_id,
