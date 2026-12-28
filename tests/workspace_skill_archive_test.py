@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Test cases for installing a skill from an archive stream."""
+
 import io
 import os
 import shutil
@@ -9,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from pathlib import Path
 from typing import AsyncIterator, Sequence
 from unittest.async_case import IsolatedAsyncioTestCase
 
@@ -384,17 +386,16 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
     """Regression tests for tar link escapes, special nodes, and PEP 706."""
 
     async def asyncSetUp(self) -> None:
-        """Create an isolated workspace next to an outside sentinel file."""
+        """Place a sentinel beside the extraction directories."""
         # enterContext is the unittest equivalent of "with", which
         # pylint does not recognize.
         # pylint: disable=consider-using-with
         self.root = self.enterContext(tempfile.TemporaryDirectory())
         self.workdir = os.path.join(self.root, "work")
-        self.secret = os.path.join(self.root, "outside_secret.txt")
-        with open(self.secret, "w", encoding="utf-8") as handle:
-            handle.write("secret")
         self.workspace = LocalWorkspace(workdir=self.workdir)
         await self.workspace.initialize()
+        self.secret = Path(self.workdir) / "outside_secret.txt"
+        self.secret.write_text("secret", encoding="utf-8")
 
     @staticmethod
     def _build_tar(
@@ -451,13 +452,71 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "unsafe archive path"):
             await self.workspace.add_skill_archive(
                 _chunks(payload),
                 "tar",
                 "pack",
             )
+        self.assertEqual(self.secret.read_text(encoding="utf-8"), "secret")
         self.assertEqual(await self.workspace.list_skills(), [])
+
+    async def test_symlink_parent_preserves_target(self) -> None:
+        """Resolve a directory link before applying its parent component."""
+        root = Path(self.root)
+        if os.name == "nt":
+            try:
+                (root / "probe").symlink_to(
+                    self.workdir,
+                    target_is_directory=True,
+                )
+            except OSError as exc:
+                if exc.winerror == 1314:
+                    self.skipTest("Creating symlinks requires privileges.")
+                raise
+
+        entries = [
+            self._file_entry("pack/SKILL.md", _skill_md("manual")),
+            self._file_entry("pack/manual.txt", "overview"),
+            self._file_entry("pack/assets/bin/run.py", ""),
+            self._link_entry(
+                "pack/current",
+                "tools/../manual.txt",
+                tarfile.SYMTYPE,
+            ),
+            self._link_entry("pack/tools", "assets/bin", tarfile.SYMTYPE),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "unresolved archive link"):
+            await self.workspace.add_skill_archive(
+                _chunks(self._build_tar(entries)),
+                "tar",
+                "pack",
+            )
+
+        entries.append(
+            self._file_entry("pack/assets/manual.txt", "asset manual"),
+        )
+        payload = self._build_tar(entries)
+        await self.workspace.add_skill_archive(
+            _chunks(payload),
+            "tar",
+            "pack",
+        )
+        installed = Path(self.workdir) / "skills" / "default" / "manual"
+        archive = root / "manual.tar"
+        archive.write_bytes(payload)
+        dst = root / "extracted"
+        subprocess.run(
+            [sys.executable, "-c", _EXTRACT_TAR_SHIM, archive, dst],
+            check=True,
+        )
+        self.assertEqual(
+            [
+                (folder / "current").read_text(encoding="utf-8")
+                for folder in (installed, dst / "pack")
+            ],
+            ["asset manual", "asset manual"],
+        )
 
     async def test_multihop_symlink_chain_is_refused(self) -> None:
         """Chained symlinks cannot escape staging through prior links."""
@@ -569,7 +628,7 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
         for label, entries in cases:
             with self.subTest(case=label):
                 tar_path = os.path.join(self.root, f"{label}.tar")
-                dst = os.path.join(self.root, f"dst_{label}")
+                dst = os.path.join(self.workdir, f"dst_{label}")
                 with open(tar_path, "wb") as handle:
                     handle.write(self._build_tar(entries))
                 proc = subprocess.run(
@@ -579,6 +638,7 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
                     check=False,
                 )
                 self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("unsafe archive path", proc.stderr)
                 self.assertFalse(os.path.exists(os.path.join(dst, "pack")))
                 self.assertFalse(os.path.exists(os.path.join(dst, "sub")))
 
