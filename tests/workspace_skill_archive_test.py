@@ -462,7 +462,7 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
         self.assertEqual(await self.workspace.list_skills(), [])
 
     async def test_symlink_parent_preserves_target(self) -> None:
-        """Resolve a directory link before applying its parent component."""
+        """Both link types follow directory symlinks before applying '..'."""
         root = Path(self.root)
         if os.name == "nt":
             try:
@@ -493,8 +493,26 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
                 "pack",
             )
 
-        entries.append(
-            self._file_entry("pack/assets/manual.txt", "asset manual"),
+        hardlink = self._link_entry(
+            "pack/copy.txt",
+            "pack/tools/../manual.txt",
+            tarfile.LNKTYPE,
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"unresolved archive link: pack/copy\.txt",
+        ):
+            await self.workspace.add_skill_archive(
+                _chunks(self._build_tar([*entries, hardlink])),
+                "tar",
+                "pack",
+            )
+
+        entries.extend(
+            [
+                self._file_entry("pack/assets/manual.txt", "asset manual"),
+                hardlink,
+            ],
         )
         payload = self._build_tar(entries)
         await self.workspace.add_skill_archive(
@@ -512,10 +530,15 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             [
-                (folder / "current").read_text(encoding="utf-8")
+                (folder / name).read_text(encoding="utf-8")
                 for folder in (installed, dst / "pack")
+                for name in ("current", "copy.txt")
             ],
-            ["asset manual", "asset manual"],
+            ["asset manual"] * 4,
+        )
+        pack = dst / "pack"
+        self.assertTrue(
+            (pack / "copy.txt").samefile(pack / "assets" / "manual.txt"),
         )
 
     async def test_multihop_symlink_chain_is_refused(self) -> None:
