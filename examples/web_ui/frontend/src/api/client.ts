@@ -1,3 +1,4 @@
+import i18n from 'i18next';
 import { toast } from 'sonner';
 
 export const gatewayMode = import.meta.env.VITE_AGENTSCOPE_GATEWAY === 'true';
@@ -148,8 +149,12 @@ async function streamRequest(path: string, options: RequestOptions = {}): Promis
 
 	if (!res.ok) {
 		const { detail, code } = await extractErrorDetail(res);
-		const error = new ApiError(res.status, detail, code);
-		if (!silent) toast.error(detail);
+		const message =
+			code === 'unsupported_media'
+				? i18n.t('messageBubble.error.unsupported_media', { defaultValue: detail })
+				: detail;
+		const error = new ApiError(res.status, message, code);
+		if (!silent) toast.error(message);
 		throw error;
 	}
 

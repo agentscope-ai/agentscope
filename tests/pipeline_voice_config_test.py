@@ -1114,6 +1114,25 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             ["error"],
         )
 
+    async def test_media_arriving_before_oauth_dispatch(self) -> None:
+        """Catch incompatible context added after the message was queued."""
+        plan = _oauth_model()
+        self.session.config.chat_model_config = plan
+        audio = Base64Source(data="YWJj", media_type="audio/wav")
+        self.session.state.context = [
+            UserMsg("user", [DataBlock(source=audio)]),
+        ]
+        with patch("agentscope.app._service._chat.get_oauth_model") as model:
+            await self._run(
+                UserMsg("user", "continue"),
+                queued_chat_config=ChatModelSnapshot(primary=plan),
+            )
+            model.assert_not_awaited()
+        self.assertEqual(
+            self.storage.messages[-1].error.type,
+            "unsupported_media",
+        )
+
     async def test_background_result_after_oauth_switch(self) -> None:
         """Defer a late tool result until the next interactive turn."""
         await self._run(UserMsg("user", "start"))

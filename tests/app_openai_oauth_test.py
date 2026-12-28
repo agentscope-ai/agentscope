@@ -25,7 +25,7 @@ from agentscope.app.storage import (
     AsyncSQLAlchemyStorage,
     ChatModelConfig,
 )
-from agentscope.message import AssistantMsg, UserMsg
+from agentscope.message import AssistantMsg, Base64Source, DataBlock, UserMsg
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.credential import OpenAIOAuthCredential
 from agentscope.credential._openai_oauth import _session, _storage
@@ -542,8 +542,8 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
             self.check_delete(confirmed=False)
         self.assertNotIn("tokens", store.read())
 
-    async def test_interactive_reply(self) -> None:
-        """Drive a queued user message through SSE with no title request."""
+    async def _chat_setup(self) -> tuple[str, dict]:
+        """Create an agent and an authorized model using the test gateway."""
         self.setup_app()
         self.begin()
         await self.authorize()
@@ -561,6 +561,104 @@ class AppOAuthTest(IsolatedAsyncioTestCase):
             "model_class": "openai_response",
             "parameters": {},
         }
+        return agent, config
+
+    async def test_oauth_history(self) -> None:
+        """Validate the active context before switching or queuing."""
+        agent, model = await self._chat_setup()
+        storage = self.app.state.storage
+        call = self.client.portal.call
+        params = {"agent_id": agent}
+        sid = self.client.post("/sessions/", json=params).json()["session_id"]
+        path = f"/sessions/{sid}"
+        state = call(storage.get_session, "owner", agent, sid).state
+
+        def set_media(mime: str) -> None:
+            source = Base64Source(data="YWJj", media_type=mime)
+            state.context = [UserMsg("user", [DataBlock(source=source)])]
+            call(storage.update_session_state, "owner", agent, sid, state)
+
+        for mime in ("audio/wav", "video/mp4", "image/png"):
+            set_media(mime)
+            response = self.client.patch(
+                path,
+                params=params,
+                json={"chat_model_config": model},
+            )
+            saved = call(storage.get_session, "owner", agent, sid)
+            self.assertEqual(saved.state.context, state.context)
+            if mime == "image/png":
+                self.assertEqual(response.status_code, 200, response.text)
+                continue
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertEqual(
+                response.json()["detail"]["code"],
+                "unsupported_media",
+            )
+            self.assertIsNone(saved.config.chat_model_config)
+
+        set_media("audio/wav")
+        with patch("agentscope.app._router._chat.enqueue_chat_input") as put:
+            response = self.client.post(
+                "/chat/",
+                json={
+                    **params,
+                    "session_id": sid,
+                    "input": UserMsg("user", "hello").model_dump(mode="json"),
+                },
+            )
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertEqual(
+                response.json()["detail"]["code"],
+                "unsupported_media",
+            )
+            put.assert_not_awaited()
+
+    async def test_inherit_oauth_model(self) -> None:
+        """A stale connection leaves a new chat awaiting model selection."""
+        agent, model = await self._chat_setup()
+        body = {"agent_id": agent, "chat_model_config": model}
+
+        def inherit() -> dict:
+            response = self.client.post(
+                "/sessions/",
+                json={**body, "inherit_chat_model": True},
+            )
+            self.assertEqual(response.status_code, 201, response.text)
+            sid = response.json()["session_id"]
+            sessions = self.client.get(
+                "/sessions/",
+                params={"agent_id": agent},
+            ).json()["sessions"]
+            return next(
+                item["session"]["config"]
+                for item in sessions
+                if item["session"]["id"] == sid
+            )
+
+        self.assertEqual(inherit()["chat_model_config"], model)
+        with patch.object(_session, "discover", side_effect=ValueError):
+            self.assertEqual(
+                self.client.post(f"{self.url}/logout").status_code,
+                200,
+            )
+        for remove in (False, True):
+            if remove:
+                self.assertEqual(self.client.delete(self.url).status_code, 200)
+            config = inherit()
+            self.assertIsNone(config["chat_model_config"])
+            self.assertIsNone(config["fallback_chat_model_config"])
+            self.assertFalse(config["auto_select_chat_model"])
+        self.assertEqual(
+            self.client.post("/sessions/", json=body).status_code,
+            404,
+        )
+
+    async def test_interactive_reply(self) -> None:
+        """Drive a queued user message through SSE with no title request."""
+        agent, config = await self._chat_setup()
+        storage = self.app.state.storage
+        portal = self.client.portal
         for bad in (
             {"fallback_chat_model_config": config},
             {

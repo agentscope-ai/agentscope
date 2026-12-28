@@ -338,6 +338,7 @@
 			"authentication": "Authentication failed — check the model's API key or credential.",
 			"permission": "Request not allowed — the credential lacks permission for this model or endpoint.",
 			"rate_limit": "Rate limit or quota exceeded — please try again later.",
+			"unsupported_media": "This chat contains audio or video that the selected model cannot use. Start a new chat to use this model.",
 			"invalid_request": "The request to the model was rejected as invalid.",
 			"upstream": "The upstream model service returned an error.",
 			"connection": "Could not reach the model service — network error or timeout.",

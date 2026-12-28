@@ -47,6 +47,10 @@ _GENERIC_MESSAGE: dict[ErrorType, str] = {
     ErrorType.INVALID_REQUEST: (
         "The request to the model was rejected as invalid."
     ),
+    ErrorType.UNSUPPORTED_MEDIA: (
+        "This chat contains audio or video that the selected model cannot "
+        "use. Start a new chat to use this model."
+    ),
     ErrorType.UPSTREAM: "The upstream model service returned an error.",
     ErrorType.CONNECTION: (
         "Could not reach the model service — network error or timeout."
@@ -126,6 +130,8 @@ def _classify_type(e: Exception) -> ErrorType:
                 return ErrorType.RATE_LIMIT
             if exc.reason in ("oauth_session_PermissionError", "http_401"):
                 return ErrorType.AUTHENTICATION
+            if exc.reason == "unsupported_audio_or_video":
+                return ErrorType.UNSUPPORTED_MEDIA
             if exc.reason == "http_503":
                 return ErrorType.UPSTREAM
     status = _extract_status(e)

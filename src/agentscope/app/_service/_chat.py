@@ -101,6 +101,7 @@ from .._oauth import OAUTH, check_oauth_input, failure
 from ...tool import Toolkit
 from ...credential import OpenAIOAuthCredential
 from ._model import (
+    check_oauth_history,
     get_oauth_model,
     get_model,
     REPLY_CHAT_CONFIG,
@@ -991,13 +992,7 @@ class ChatService:
         service = self._access.oauth
         if not service or service.config.user_id != user_id:
             raise failure("oauth_disabled", 403)
-        async with service.use(credential_id) as credential:
-            try:
-                info = await credential.status()
-            except Exception:
-                raise failure("storage_unavailable", 503) from None
-            if not info["signed_in"] or not info["plan_enabled"]:
-                raise failure("login_required", 401)
+        await service.require_connected(credential_id)
 
     async def pipeline_snapshot(
         self,
@@ -1850,6 +1845,7 @@ class ChatService:
                         raise failure("oauth_requires_interactive_chat", 400)
                     if isinstance(input_msg, (Msg, list)):
                         check_oauth_input(input_msg)
+                    check_oauth_history(session_record.state.context)
                     # A later session change cannot add paid speech.
                     default_tts = initial_tts = None
                     # A prior worker may have left a steering reservation.

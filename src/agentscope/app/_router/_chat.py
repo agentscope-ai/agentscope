@@ -47,7 +47,7 @@ from .._service import (
 )
 from ..message_bus import MessageBus, MessageBusKeys
 from ..storage import ChatModelSnapshot, SessionRecord, StorageBase
-from .._service._model import check_oauth
+from .._service._model import check_oauth, check_oauth_history
 from .._oauth import OAUTH, check_oauth_input, failure
 from .._bus_ops import (
     ChatSubmissionConflictError,
@@ -661,6 +661,7 @@ async def chat(
                 fallback = session.config.fallback_chat_model_config
                 if primary.type == OAUTH:
                     check_oauth_input(request.input)
+                    check_oauth_history(session.state.context)
                     check_oauth(primary, fallback)
                     if session.config.tts_model_config:
                         raise failure("oauth_text_only", 422)

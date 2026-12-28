@@ -113,6 +113,16 @@ class OAuthService:
                 if not self._readers[cid]:
                     del self._readers[cid]
 
+    async def require_connected(self, credential_id: str) -> None:
+        """Check local plan access without making a provider request."""
+        async with self.use(credential_id) as credential:
+            try:
+                info = await credential.status()
+            except Exception:
+                raise failure("storage_unavailable", 503) from None
+            if not info["signed_in"] or not info["plan_enabled"]:
+                raise failure("login_required", 401)
+
     async def start(
         self,
         session: str,

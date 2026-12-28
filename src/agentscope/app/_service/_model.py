@@ -11,7 +11,11 @@ from ._access import ResourceAccessService
 from ._oauth import OAUTH, failure
 from ..storage import ChatModelConfig, RealtimeModelConfig
 from ...credential import CredentialBase, CredentialFactory
+from ...exception import ModelGenerationError
+from ...exception._classification import _classify_error
+from ...message import Msg
 from ...model import ChatModelBase, ModelCard, OpenAIResponseModel
+from ...model._openai_response._oauth import check_inputs
 from ...model._continuation import _CONTINUATION_LIMIT
 from ...realtime import RealtimeModelBase
 from ..._logging import logger
@@ -147,6 +151,18 @@ async def validate_chat_model_config(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid chat model parameters for {config.model!r}.",
+        ) from exc
+
+
+def check_oauth_history(context: list[Msg]) -> None:
+    """Apply the model's media restrictions to the active context."""
+    try:
+        check_inputs(context)
+    except ModelGenerationError as exc:
+        info = _classify_error(exc)
+        raise HTTPException(
+            status_code=422,
+            detail={"code": info.type, "message": info.message},
         ) from exc
 
 

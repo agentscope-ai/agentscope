@@ -935,7 +935,11 @@ export function ChatViewport({
 		if (sessionModel) {
 			setSelectedModel(sessionModel);
 		} else {
-			const firstModel = getFirstAvailableModel();
+			// A missing inherited ChatGPT connection requires an explicit choice.
+			const firstModel =
+				view.session.config.auto_select_chat_model === false
+					? null
+					: getFirstAvailableModel();
 			if (firstModel) {
 				setSelectedModel(firstModel);
 				if (sessionId && agentId) {
