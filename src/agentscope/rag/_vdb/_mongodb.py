@@ -638,9 +638,9 @@ class MongoDBStore(VectorStoreBase):
     ) -> list[Chunk]:
         """List one document's chunks ordered by ``chunk_index``.
 
-        Uses a native ``find + sort + skip + limit`` query on the
-        ``chunk.chunk_index`` field — MongoDB is the only backend that
-        supports server-side ordering directly.
+        The page covers chunk indices in ``[offset, offset + limit)``.
+        A metadata filter can leave gaps in this window without moving
+        later chunks into the page.
 
         Args:
             collection (`str`):
@@ -648,7 +648,7 @@ class MongoDBStore(VectorStoreBase):
             document_id (`str`):
                 The source document whose chunks should be listed.
             offset (`int`, defaults to ``0``):
-                Number of leading chunks to skip.
+                First chunk index in the requested window.
             limit (`int`, defaults to ``30``):
                 Maximum number of chunks to return.
             metadata_filter (`dict[str, Any] | None`, optional):
@@ -662,7 +662,10 @@ class MongoDBStore(VectorStoreBase):
         _reject_none_metadata_values("MongoDBStore", metadata_filter)
         if limit <= 0:
             return []
-        query: dict[str, Any] = {"document_id": document_id}
+        query: dict[str, Any] = {
+            "document_id": document_id,
+            "chunk.chunk_index": {"$gte": offset, "$lt": offset + limit},
+        }
         for key, value in (metadata_filter or {}).items():
             query[f"chunk.metadata.{key}"] = {"$eq": value}
 
@@ -670,7 +673,6 @@ class MongoDBStore(VectorStoreBase):
             self._col(collection)
             .find(query, projection={"chunk": True})
             .sort("chunk.chunk_index", 1)
-            .skip(offset)
             .limit(limit)
         )
         return [Chunk.model_validate(row["chunk"]) async for row in cursor]

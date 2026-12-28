@@ -289,6 +289,11 @@ class _FakeMongoCollection:
                 if not cls._matches_metadata_filter(doc, match):
                     return False
                 continue
+            if key == "chunk.chunk_index" and isinstance(expected, dict):
+                index = _read_dotted(doc, key)
+                if not expected["$gte"] <= index < expected["$lt"]:
+                    return False
+                continue
             if isinstance(expected, dict) and "$eq" in expected:
                 expected = expected["$eq"]
             if _read_dotted(doc, key) != expected:
@@ -1328,6 +1333,7 @@ class MongoDBStoreTest(_MongoDBStoreTestCase):
             collection.find.call_args.args[0],
             {
                 "document_id": "doc",
+                "chunk.chunk_index": {"$gte": 0, "$lt": 30},
                 "chunk.metadata.scope": {"$eq": {"$ne": "alpha"}},
                 "chunk.metadata.label": {"$eq": {"$regex": "^private"}},
             },
@@ -1750,6 +1756,27 @@ class MongoDBStoreTest(_MongoDBStoreTestCase):
         self.assertTrue(
             all(c.content.text.startswith("doc2") for c in other),
         )
+
+    async def test_list_chunks_keeps_filtered_index_window(self) -> None:
+        """Filtering leaves gaps without pulling in later chunks."""
+        await self.store.create_collection("kb", dimensions=3)
+        records = []
+        for index, category in enumerate(("a", "b", "a")):
+            row = _make_record("note", [1.0, 0.0, 0.0], "doc", index, 3)
+            row.chunk.metadata["category"] = category
+            records.append(row)
+        await self.store.insert("kb", records)
+
+        for offset, limit, expected in [(0, 2, [0]), (1, 1, []), (2, 1, [2])]:
+            with self.subTest(offset=offset, limit=limit):
+                page = await self.store.list_chunks(
+                    "kb",
+                    "doc",
+                    offset=offset,
+                    limit=limit,
+                    metadata_filter={"category": "a"},
+                )
+                self.assertEqual([c.chunk_index for c in page], expected)
 
     async def test_list_chunks_metadata_filter(self) -> None:
         """list_chunks applies the metadata_filter tenant scoping."""
