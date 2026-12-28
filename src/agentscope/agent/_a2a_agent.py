@@ -375,6 +375,7 @@ class A2AAgent:
         # Observed messages are earlier context, so they lead this input.
         # They stay cached until the reply is committed to sending below,
         # so a rejected pre-flight keeps them for the retry.
+        observed_count = len(self.state.observed_context)
         input_msgs = [*self.state.observed_context, *input_msgs]
 
         if not input_msgs:
@@ -428,8 +429,8 @@ class A2AAgent:
         finished_reason = ReplyFinishedReason.COMPLETED
         run = _TextRun()
 
-        # The message is going out now: consume the observed messages.
-        self.state.observed_context.clear()
+        # Keep observations appended during get_task or at ReplyStartEvent.
+        del self.state.observed_context[:observed_count]
 
         async for response in self._client.send_message(request):
             events: list[AgentEvent] = []
