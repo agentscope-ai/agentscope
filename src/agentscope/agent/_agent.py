@@ -2199,6 +2199,9 @@ class Agent:
             )
 
         if isinstance(event, UserConfirmResultEvent):
+            awaiting_confirmations.extend(
+                self.state.reply_context.pending_approval_requests,
+            )
             if not awaiting_confirmations:
                 raise ValueError(
                     f"Agent is not waiting for user confirmation, "
@@ -2350,12 +2353,14 @@ class Agent:
         if event is None or last_msg is None:
             return
 
+        # Commit the whole batch before a consumer can close at a denial.
+        deferred_events = []
+        reply = self.state.reply_context
         if isinstance(event, UserConfirmResultEvent):
+            approved = reply.pending_approval_requests.copy()
             for tool_call, confirmation in event.matching_results(last_msg):
                 if confirmation.confirmed:
-                    approval = self.state.reply_context.approval_for(
-                        tool_call.id,
-                    )
+                    approval = reply.approval_for(tool_call.id)
                     if confirmation.rules:
                         target = await self._confirmed_rule_target(
                             confirmation.tool_call,
@@ -2373,24 +2378,15 @@ class Agent:
                                 target,
                                 confirmation.rules,
                             )
-                    # Update state and wait for execution in the next step
                     approval.user_confirmed = True
                     self._update_tool_call_state(
                         tool_call.id,
                         ToolCallState.ALLOWED,
+                        target=confirmation.tool_call,
                     )
-
-                    # Update name and  input in case user modification is
-                    # allowed
-                    tool_call.name = confirmation.tool_call.name
-                    tool_call.input = confirmation.tool_call.input
-
+                    if confirmation.request_id is not None:
+                        approved[tool_call.id] = confirmation.request_id
                 else:
-                    self._update_tool_call_state(
-                        tool_call.id,
-                        ToolCallState.FINISHED,
-                    )
-                    # Record the denied result.
                     async for evt in self._handle_error_tool_call(
                         tool_call,
                         message=(
@@ -2400,7 +2396,9 @@ class Agent:
                         ),
                         state=ToolResultState.DENIED,
                     ):
-                        yield evt
+                        deferred_events.append(evt)
+            if deferred_events:
+                reply.pending_approval_requests = approved
 
         elif isinstance(event, ExternalExecutionResultEvent):
             receipt = self._prepared_receipt
@@ -2455,17 +2453,15 @@ class Agent:
 
         else:
             raise ValueError(f"Invalid event type: {event}")
-        # Close replayed local calls before counting the resumed round.
-        for evt in interrupt_running_results(
-            self.state,
-            self.name,
-            resuming=True,
-        ):
-            yield evt
-
-        # Count the round if this event completed its last tool call.
+        deferred_events.extend(
+            interrupt_running_results(self.state, self.name, resuming=True),
+        )
         if not self.state.get_unfinished_tool_calls(self.name):
             self.state.cur_iter += 1
+        for evt in deferred_events:
+            yield evt
+        # Once dispatch can start, a receipt must never restart the tool.
+        reply.pending_approval_requests.clear()
 
     async def _handle_incoming_messages(
         self,
@@ -3592,12 +3588,6 @@ class Agent:
                 tool_call_input=rewritten_input,
             )
 
-        result = ToolChunk(
-            content=[TextBlock(text=message)],
-            state=state,
-        )
-
-        # Return the result directly to the agent
         self._save_to_context(
             [
                 ToolResultBlock(
@@ -3609,11 +3599,11 @@ class Agent:
             ],
         )
 
-        async for evt in self._convert_tool_chunk_to_event(
-            tool_call.id,
-            result.content,
-        ):
-            yield evt
+        yield ToolResultTextDeltaEvent(
+            reply_id=self.state.reply_id,
+            tool_call_id=tool_call.id,
+            delta=message,
+        )
 
         self._update_tool_call_state(
             tool_call.id,

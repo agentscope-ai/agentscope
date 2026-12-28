@@ -276,6 +276,12 @@ class ReplyContext(BaseModel):
         exclude_if=lambda value: not value,
     )
 
+    pending_approval_requests: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
+    """Approved calls awaiting dispatch while denial events are streamed."""
+
     cur_iter: int = 0
     """The current iteration of the agent's reasoning-acting loop in this
     reply."""
@@ -775,11 +781,25 @@ class AgentState(BaseModel):
             )
         ready = False
         reissue = False
+        matched_approvals: dict[str, bool] = {}
         for result in event.confirm_results:
             call = calls.get(result.tool_call.id)
             if call is None:
                 return "invalid"
             if call.state in (ToolCallState.SUBMITTED, ToolCallState.FINISHED):
+                continue
+            if call.state == ToolCallState.ALLOWED:
+                # Only the first matching receipt for each saved call counts.
+                if matched_approvals.get(call.id):
+                    continue
+                pending = self.reply_context.pending_approval_requests
+                matched_approvals[call.id] = (
+                    result.confirmed
+                    and result.request_id is not None
+                    and result.request_id == pending.get(call.id)
+                    and result.tool_call.name == call.name
+                    and result.tool_call.input == call.input
+                )
                 continue
             if call.state != ToolCallState.ASKING:
                 return "invalid"
@@ -788,9 +808,11 @@ class AgentState(BaseModel):
                 reissue = True
             elif result.answers(call, request):
                 ready = True
+        if not all(matched_approvals.values()):
+            return "stale"
         if reissue:
             return "reissue"
-        return "ready" if ready else "stale"
+        return "ready" if ready or matched_approvals else "stale"
 
     def pending_external_results(
         self,
