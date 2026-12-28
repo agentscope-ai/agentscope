@@ -62,6 +62,8 @@ from agentscope.tui._chat import ComposerUI, HitlUI, _ComposerTextArea
 from agentscope.tui._launcher import _AgentScopeTUI, _RealtimeTUI
 from agentscope.tui._messages import (
     _diff_stats,
+    _elapsed,
+    _human_size,
     MessageUI,
     TextBlockUI,
     ThinkingUI,
@@ -2037,3 +2039,32 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FormatHelpersTest(unittest.TestCase):
+    """Elapsed times and sizes move up a unit when rounding reaches it."""
+
+    def test_elapsed_picks_the_unit_after_rounding(self) -> None:
+        start = "2026-01-01T00:00:00"
+        cases = {
+            "00:00:09.940": "9.9s",
+            "00:00:09.970": "10s",
+            "00:00:10.400": "10s",
+            "00:00:59.400": "59s",
+            "00:00:59.600": "1m 00s",
+            "00:01:00": "1m 00s",
+            "00:01:05.900": "1m 05s",
+        }
+        for end, expected in cases.items():
+            self.assertEqual(
+                _elapsed(start, f"2026-01-01T{end}"),
+                expected,
+                end,
+            )
+
+    def test_human_size_picks_the_unit_after_rounding(self) -> None:
+        self.assertEqual(_human_size(1023), "1023B")
+        self.assertEqual(_human_size(1024), "1KB")
+        self.assertEqual(_human_size(1024 * 1023 + 511), "1023KB")
+        self.assertEqual(_human_size(1024 * 1024 - 1), "1MB")
+        self.assertEqual(_human_size(1024**3 - 1), "1.0GB")

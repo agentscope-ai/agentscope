@@ -49,18 +49,22 @@ def _elapsed(created_at: str, finished_at: str | None) -> str:
     except ValueError:
         return ""
     seconds = max(0.0, ended - started)
-    if seconds < 10:
+    # Compare the rounded value, so 9.97s reads 10s, not 10.0s, and 59.6s
+    # reads 1m 00s, not 60s.
+    if round(seconds, 1) < 10:
         return f"{seconds:.1f}s"
-    if seconds < 60:
+    if round(seconds) < 60:
         return f"{seconds:.0f}s"
-    minutes, remainder = divmod(int(seconds), 60)
+    # 59.5s up to 60s also lands here and reads 1m 00s
+    minutes, remainder = divmod(max(60, int(seconds)), 60)
     return f"{minutes}m {remainder:02d}s"
 
 
 def _human_size(n_bytes: int) -> str:
     size = float(n_bytes)
     for unit in ("B", "KB", "MB"):
-        if size < 1024:
+        # Compare the rounded value, so 1023.6 KB reads 1MB, not 1024KB.
+        if round(size) < 1024:
             return f"{size:.0f}{unit}"
         size /= 1024
     return f"{size:.1f}GB"
