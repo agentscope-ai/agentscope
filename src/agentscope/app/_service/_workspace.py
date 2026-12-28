@@ -571,6 +571,41 @@ class WorkspaceService:
         )
         return workspace
 
+    async def discard_if_session_deleted(
+        self,
+        user_id: str,
+        agent_id: str,
+        session_id: str,
+        workspace: WorkspaceBase,
+    ) -> None:
+        """Undo a workspace write whose session was deleted meanwhile.
+
+        Call this after the write. Deletion removes the session record
+        before it purges the workspace, so a record that still exists
+        means any later purge covers the write. A missing record means
+        the purge may already have run, so it is repeated here. Session
+        ids can be reused, so the workspace cannot refuse them for good.
+
+        Args:
+            user_id (`str`): The authenticated user ID.
+            agent_id (`str`): The agent owning the session.
+            session_id (`str`): The session the write was for.
+            workspace (`WorkspaceBase`): The workspace written to.
+
+        Raises:
+            `HTTPException`: 404 when the session no longer exists.
+        """
+        if await self._storage.get_session(user_id, agent_id, session_id):
+            return
+        await workspace.purge_session(
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Session {session_id!r} not found.",
+        )
+
     async def read_status(
         self,
         user_id: str,

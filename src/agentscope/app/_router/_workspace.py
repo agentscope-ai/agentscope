@@ -381,7 +381,9 @@ async def add_mcp(
 
     Raises:
         `HTTPException`: 403 for a disallowed stdio command or a blocked
-            environment variable, or 409 if the name is already taken.
+            environment variable, 404 if the session does not exist or
+            is deleted during the add, or 409 if the name is already
+            taken.
     """
     rejection = _stdio_rejection_reason(mcp, allowed)
     if rejection is not None:
@@ -402,6 +404,13 @@ async def add_mcp(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(e),
         ) from e
+
+    await workspace_service.discard_if_session_deleted(
+        user_id,
+        agent_id,
+        session_id,
+        workspace,
+    )
 
     if await storage.get_mcp_by_name(user_id, mcp.name) is None:
         # No hub_id or card_id — this one has no card behind it, which
@@ -435,6 +444,10 @@ async def add_mcps_from_library(
     unlisted command or a blocked environment variable. The server
     reports rejections and connection failures in ``failed`` and
     continues processing the remaining entries.
+
+    Raises:
+        `HTTPException`: 404 if the session does not exist or is deleted
+            during the add.
     """
     workspace = await workspace_service.resolve(
         user_id,
@@ -474,6 +487,12 @@ async def add_mcps_from_library(
             continue
         added.append(record.client.name)
 
+    await workspace_service.discard_if_session_deleted(
+        user_id,
+        agent_id,
+        session_id,
+        workspace,
+    )
     return AddFromLibraryResponse(added=added, failed=failed)
 
 
