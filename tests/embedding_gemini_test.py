@@ -755,6 +755,82 @@ class GeminiMultimodalCallTest(IsolatedAsyncioTestCase):
         self.assertEqual(result["embeddings"], [[0.1]] * 8)
         self.assertEqual(call_count, 2)
 
+    async def _assert_media_type_batches(
+        self,
+        media_type: str,
+        count: int,
+        expected: list[int],
+    ) -> None:
+        """Assert how inputs of one media type are split into batches."""
+        model = self._make_multimodal_model()
+        sizes: list[int] = []
+
+        async def call_multimodal(
+            inputs: list,
+            **_kw: Any,
+        ) -> EmbeddingResponse:
+            sizes.append(len(inputs))
+            return _mock_resp([[0.1]] * len(inputs))
+
+        model._call_multimodal = call_multimodal  # type: ignore[assignment]
+        block = DataBlock(
+            source=Base64Source(
+                data="aW1n",
+                media_type=media_type,
+            ),
+        )
+        result = await model([block] * count)
+        self.assertEqual(result["embeddings"], [[0.1]] * count)
+        self.assertEqual(sizes, expected)
+
+    async def test_mixed_case_and_parameterized_media_limits(self) -> None:
+        """Count media types regardless of case or MIME parameters."""
+        cases = (
+            ("Image/PNG", 7, [6, 1]),
+            ("image/PNG;name=Logo.PNG", 7, [6, 1]),
+            ("Video/MP4", 2, [1, 1]),
+            ("AUDIO/WAV", 2, [1, 1]),
+            ("Application/PDF", 2, [1, 1]),
+            ("application/pdf;name=Doc.PDF", 2, [1, 1]),
+        )
+        for media_type, count, batches in cases:
+            with self.subTest(media_type=media_type):
+                await self._assert_media_type_batches(
+                    media_type,
+                    count,
+                    batches,
+                )
+
+    async def test_request_part_normalizes_mime_type(self) -> None:
+        """Lowercase the MIME type passed to the SDK without mutating it."""
+        model = self._make_multimodal_model()
+        model.client = MagicMock()
+        model.client.aio.models.embed_content = AsyncMock(
+            return_value=MagicMock(
+                embeddings=[MagicMock(values=[0.1])],
+            ),
+        )
+        block = DataBlock(
+            source=Base64Source(
+                data="aW1n",
+                media_type="Image/PNG;name=Logo.PNG",
+            ),
+        )
+
+        await model([block])
+
+        contents = model.client.aio.models.embed_content.call_args.kwargs[
+            "contents"
+        ]
+        self.assertEqual(
+            contents[0].parts[0].inline_data.mime_type,
+            "image/png;name=Logo.PNG",
+        )
+        self.assertEqual(
+            block.source.media_type,
+            "Image/PNG;name=Logo.PNG",
+        )
+
     async def test_multimodal_failure_waits_for_sibling_cleanup(self) -> None:
         """A failed first or last batch joins its sibling's async cleanup."""
 
