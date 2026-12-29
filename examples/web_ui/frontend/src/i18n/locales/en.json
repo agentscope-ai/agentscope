@@ -907,6 +907,7 @@
 		"endAt": "End Date",
 		"end_at": "End At",
 		"executionHistory": "Execution History",
+		"freqCustom": "Custom",
 		"freqDaily": "Daily",
 		"freqMonthly": "Monthly",
 		"freqOnce": "Once",

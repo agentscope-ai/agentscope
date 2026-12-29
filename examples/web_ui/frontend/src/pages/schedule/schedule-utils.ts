@@ -41,38 +41,54 @@ export function getScheduleEndAt(date: Date | undefined, timezone: string): stri
 
 export interface ParsedSchedule {
 	frequency: 'daily' | 'weekly' | 'monthly' | 'once' | 'custom';
-	time: string; // HH:mm format
+	time: string; // HH:mm format, or the cron expression itself for custom
 	weekday?: number; // 0-6 for weekly
 	dayOfMonth?: number; // 1-31 for monthly
 	date?: Date; // for once
 }
 
+const WEEKDAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+/** Read a cron weekday field that selects a single day, where 0 and 7 are both Sunday. */
+function parseWeekday(field: string): number | undefined {
+	if (/^[0-7]$/.test(field)) return Number(field) % 7;
+	const index = WEEKDAY_NAMES.indexOf(field.toLowerCase());
+	return index === -1 ? undefined : index;
+}
+
+/**
+ * Describe a cron expression by its frequency. Agents can create any 5-field
+ * expression, so steps, ranges and lists that fit no simple frequency are
+ * reported as custom instead of being read as their first number.
+ */
 export function parseCronExpression(cronExpression: string, startedAt: string): ParsedSchedule {
 	const parts = cronExpression.trim().split(/\s+/);
-	if (parts.length !== 5) {
-		return { frequency: 'custom', time: '00:00' };
-	}
+	const custom: ParsedSchedule = { frequency: 'custom', time: parts.join(' ') };
+	const isNumber = (field: string) => /^\d{1,2}$/.test(field);
 
 	const [minute, hour, day, month, weekday] = parts;
+	if (parts.length !== 5 || !isNumber(minute) || !isNumber(hour)) {
+		return custom;
+	}
 	const time = `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
 
-	if (day === '*' && month === '*' && weekday === '*') {
-		return { frequency: 'daily', time };
+	if (day === '*' && month === '*') {
+		if (weekday === '*') return { frequency: 'daily', time };
+		const weekdayIndex = parseWeekday(weekday);
+		return weekdayIndex === undefined
+			? custom
+			: { frequency: 'weekly', time, weekday: weekdayIndex };
 	}
 
-	if (day === '*' && month === '*' && weekday !== '*') {
-		return { frequency: 'weekly', time, weekday: parseInt(weekday) };
+	if (weekday !== '*' || !isNumber(day)) {
+		return custom;
 	}
 
-	if (day !== '*' && month === '*' && weekday === '*') {
-		return { frequency: 'monthly', time, dayOfMonth: parseInt(day) };
+	if (month === '*') {
+		return { frequency: 'monthly', time, dayOfMonth: Number(day) };
 	}
 
-	if (day !== '*' && month !== '*') {
-		return { frequency: 'once', time, date: new Date(startedAt) };
-	}
-
-	return { frequency: 'custom', time };
+	return isNumber(month) ? { frequency: 'once', time, date: new Date(startedAt) } : custom;
 }
 
 export function getFrequencyLabel(parsed: ParsedSchedule, t: (key: string) => string): string {
@@ -86,6 +102,6 @@ export function getFrequencyLabel(parsed: ParsedSchedule, t: (key: string) => st
 		case 'once':
 			return t('schedule.freqOnce');
 		default:
-			return 'Custom';
+			return t('schedule.freqCustom');
 	}
 }

@@ -906,6 +906,7 @@
 		"endAt": "结束日期",
 		"end_at": "结束时间",
 		"executionHistory": "执行历史",
+		"freqCustom": "自定义",
 		"freqDaily": "每天",
 		"freqMonthly": "每月",
 		"freqOnce": "一次",
