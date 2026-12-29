@@ -10,11 +10,10 @@ from pydantic import Field
 from .. import _events as me
 from .._base import ModelDisconnectedError, RealtimeModelBase
 from .._model_card import RealtimeModelCard
+from .._url import build_openai_websocket_url
 from ..._logging import logger
 from ...credential import OpenAICredential
 from ...message import TextBlock, ToolCallBlock, ToolResultBlock
-
-_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
 class OpenAIRealtimeModel(RealtimeModelBase):
@@ -109,6 +108,13 @@ class OpenAIRealtimeModel(RealtimeModelBase):
         """Open the WebSocket and send the session config."""
         import websockets
 
+        credential: OpenAICredential = self.credential  # type: ignore
+        ws_url = build_openai_websocket_url(
+            credential.base_url,
+            "/realtime",
+            model=self.model,
+        )
+
         # Stop the previous session and drop its terminal events.
         await self.close()
         while not self._queue.empty():
@@ -123,8 +129,6 @@ class OpenAIRealtimeModel(RealtimeModelBase):
                 update={"turn_detection": "none"},
             )
 
-        credential: OpenAICredential = self.credential  # type: ignore
-        base_url = (credential.base_url or _OPENAI_BASE_URL).rstrip("/")
         headers = {
             "Authorization": f"Bearer "
             f"{credential.api_key.get_secret_value()}",
@@ -132,10 +136,8 @@ class OpenAIRealtimeModel(RealtimeModelBase):
         if credential.organization:
             headers["OpenAI-Organization"] = credential.organization
 
-        # ``https`` -> ``wss``, ``http`` -> ``ws``.
-        url = base_url.replace("http", "ws", 1)
         self._ws = await websockets.connect(
-            f"{url}/realtime?model={self.model}",
+            ws_url,
             additional_headers=headers,
         )
         self._reader = asyncio.create_task(self._read(), name="openai-rt")

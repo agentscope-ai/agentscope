@@ -607,3 +607,88 @@ class OpenAIDisconnectTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual((model._response_id, model._item_id), ("", ""))
         await model.close()
+
+    async def test_connect_builds_websocket_url_from_custom_base_url(
+        self,
+    ) -> None:
+        """Custom base_url query, scheme, host, and fragment are normalized."""
+        cases = (
+            (
+                None,
+                "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+            ),
+            (
+                "https://gateway.example/v1?tenant=blue",
+                "wss://gateway.example/v1/realtime"
+                "?tenant=blue&model=gpt-realtime-2.1",
+            ),
+            (
+                "HTTPS://gateway.example/v1/",
+                "wss://gateway.example/v1/realtime?model=gpt-realtime-2.1",
+            ),
+            (
+                "HTTP://localhost:8080/v1",
+                "ws://localhost:8080/v1/realtime?model=gpt-realtime-2.1",
+            ),
+            (
+                "wss://http-proxy.example/v1",
+                "wss://http-proxy.example/v1/realtime?model=gpt-realtime-2.1",
+            ),
+            (
+                "ws://http-proxy.example:9000/v1",
+                "ws://http-proxy.example:9000/v1/realtime"
+                "?model=gpt-realtime-2.1",
+            ),
+            (
+                "https://gateway.example/v1?tenant=a%23b#note",
+                "wss://gateway.example/v1/realtime"
+                "?tenant=a%23b&model=gpt-realtime-2.1",
+            ),
+            (
+                "https://gateway.example/v1?tenant=blue&model=stale",
+                "wss://gateway.example/v1/realtime"
+                "?tenant=blue&model=gpt-realtime-2.1",
+            ),
+            (
+                "https://gateway.example",
+                "wss://gateway.example/realtime?model=gpt-realtime-2.1",
+            ),
+        )
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                cred = OpenAICredential(api_key="sk-x", base_url=base_url)
+                model = OpenAIRealtimeModel("gpt-realtime-2.1", cred)
+                dial = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+                with patch("websockets.connect", dial):
+                    with self.assertRaises(ConnectionRefusedError):
+                        await model.connect(instructions="test")
+                    await model.close()
+                dial.assert_awaited_once()
+                self.assertEqual(dial.await_args.args[0], expected)
+
+    async def test_connect_rejects_invalid_base_url(self) -> None:
+        """Unsupported schemes or hostless base URLs fail before dialing."""
+        for bad_url in ("ftp://gateway.example/v1", "gateway.example/v1"):
+            with self.subTest(base_url=bad_url):
+                cred = OpenAICredential(api_key="sk-x", base_url=bad_url)
+                model = OpenAIRealtimeModel("gpt-realtime-2.1", cred)
+                dial = AsyncMock()
+                with patch("websockets.connect", dial):
+                    with self.assertRaises(ValueError):
+                        await model.connect(instructions="test")
+                    await model.close()
+                dial.assert_not_awaited()
+
+    def test_build_openai_websocket_url_encodes_model_name(self) -> None:
+        """Special characters in the model name are percent-encoded."""
+        from agentscope.realtime._url import build_openai_websocket_url
+
+        self.assertEqual(
+            build_openai_websocket_url(
+                "https://gateway.example/v1?tenant=a%23b#note",
+                "/realtime",
+                model="org/my model#1",
+            ),
+            "wss://gateway.example/v1/realtime"
+            "?tenant=a%23b&model=org%2Fmy%20model%231",
+        )
