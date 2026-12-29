@@ -12,6 +12,7 @@ from agentscope.app.workspace_manager import (
     DaytonaWorkspaceManager,
     IsolationPolicy,
 )
+from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.workspace import DaytonaWorkspace
 
 
@@ -350,8 +351,21 @@ class TestDaytonaWorkspaceManager(IsolatedAsyncioTestCase):
                             return_value=True,
                         ),
                         _derive_sdk_paths=AsyncMock(),
-                        _restore_mcp_specs=AsyncMock(return_value={}),
+                        _restore_mcp_specs=AsyncMock(
+                            return_value={
+                                ("", ""): [
+                                    MCPClient(
+                                        name="seed",
+                                        mcp_config=StdioMCPConfig(
+                                            command="true",
+                                        ),
+                                        is_stateful=True,
+                                    ),
+                                ],
+                            },
+                        ),
                         _ensure_workspace_layout=AsyncMock(),
+                        _ensure_system_runtime=AsyncMock(),
                         _setup_mcp_gateway=AsyncMock(side_effect=TimeoutError),
                     ),
                     self.assertRaises(TimeoutError),

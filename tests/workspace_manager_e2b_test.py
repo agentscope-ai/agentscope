@@ -14,6 +14,7 @@ from agentscope.app.workspace_manager import (
     IsolationPolicy,
     PrewarmConfig,
 )
+from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.workspace import E2BWorkspace
 
 
@@ -215,8 +216,19 @@ class TestE2BGatewayFailure(IsolatedAsyncioTestCase):
             patch.multiple(
                 E2BWorkspace,
                 _find_existing_sandbox=self.find,
-                _restore_mcp_specs=AsyncMock(return_value={}),
+                _restore_mcp_specs=AsyncMock(
+                    return_value={
+                        ("", ""): [
+                            MCPClient(
+                                name="seed",
+                                mcp_config=StdioMCPConfig(command="true"),
+                                is_stateful=True,
+                            ),
+                        ],
+                    },
+                ),
                 _ensure_workspace_layout=AsyncMock(),
+                _ensure_system_runtime=AsyncMock(),
                 _setup_mcp_gateway=self.gateway,
                 _migrate_skill_layout=AsyncMock(),
                 _setup_skills=AsyncMock(),

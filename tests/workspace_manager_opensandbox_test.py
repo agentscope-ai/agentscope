@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 from agentscope.app.workspace_manager import (
     OpenSandboxWorkspaceManager,
 )
+from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.workspace import OpenSandboxWorkspace
 
 
@@ -96,8 +97,21 @@ class TestOpenSandboxGatewayFailure(IsolatedAsyncioTestCase):
                             return_value=sandbox,
                         ),
                         _create_sandbox=AsyncMock(return_value=sandbox),
-                        _restore_mcp_specs=AsyncMock(return_value={}),
+                        _restore_mcp_specs=AsyncMock(
+                            return_value={
+                                ("", ""): [
+                                    MCPClient(
+                                        name="seed",
+                                        mcp_config=StdioMCPConfig(
+                                            command="true",
+                                        ),
+                                        is_stateful=True,
+                                    ),
+                                ],
+                            },
+                        ),
                         _ensure_workspace_layout=AsyncMock(),
+                        _ensure_system_runtime=AsyncMock(),
                         _setup_mcp_gateway=AsyncMock(side_effect=TimeoutError),
                     ),
                     self.assertRaises(TimeoutError),
