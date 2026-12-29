@@ -7,6 +7,7 @@ the reader and the run are decoupled — the reader can start before the
 run does, or attach to one already in flight.
 """
 import asyncio
+from contextlib import aclosing
 from typing import AsyncGenerator
 
 from ...event import EventType
@@ -27,6 +28,40 @@ _TERMINAL_EVENTS = frozenset(
         EventType.REQUIRE_EXTERNAL_EXECUTION,
     },
 )
+# Text fragments a reader appends in order, so adjacent ones can be joined.
+_TEXT_DELTA_EVENTS = frozenset(
+    {
+        EventType.TEXT_BLOCK_DELTA,
+        EventType.THINKING_BLOCK_DELTA,
+        EventType.TOOL_CALL_DELTA,
+        EventType.TOOL_RESULT_TEXT_DELTA,
+    },
+)
+# Fields that differ between two fragments of the same block.
+_FRAGMENT_FIELDS = frozenset(
+    {"id", "created_at", "delta", "_entry_id", "_previous_entry_id"},
+)
+
+
+def _join_text_delta(last: dict, evt: dict) -> bool:
+    """Append ``evt`` to ``last`` if both are fragments of one text block.
+
+    Args:
+        last (`dict`): The newest buffered event, extended in place.
+        evt (`dict`): The event that follows it.
+
+    Returns:
+        `bool`: Whether ``evt`` was joined onto ``last``.
+    """
+    if evt.get("type") not in _TEXT_DELTA_EVENTS:
+        return False
+    if any(
+        last.get(field) != evt.get(field)
+        for field in (last.keys() | evt.keys()) - _FRAGMENT_FIELDS
+    ):
+        return False
+    last["delta"] += evt["delta"]
+    return True
 
 
 def _feeder_closed(task: asyncio.Task[None]) -> None:
@@ -59,11 +94,39 @@ async def open_reply_stream(
     queue: asyncio.Queue[dict | Exception] = asyncio.Queue()
 
     async def feeder() -> None:
-        """Buffer live subscription events into the local queue."""
+        """Buffer live subscription events into the local queue.
+
+        A platform call can hold the reader up for a while. Once half a
+        replay window is waiting, text fragments are joined instead of
+        queued. The other half is left for the events that cannot be joined,
+        so the reply stays complete while the queue stays bounded.
+        """
+        limit = MessageBusKeys.SESSION_REPLAY_MAX_LEN
+        last: dict = {}
         try:
-            async for evt in bus.subscribe(event_key, on_ready=ready.set):
-                if MessageBusKeys.SESSION_BARRIER_FIELD not in evt:
-                    await queue.put(evt)
+            async with aclosing(
+                bus.subscribe(event_key, on_ready=ready.set),
+            ) as events:
+                async for evt in events:
+                    if MessageBusKeys.SESSION_BARRIER_FIELD in evt:
+                        continue
+                    if queue.qsize() >= limit // 2 and _join_text_delta(
+                        last,
+                        evt,
+                    ):
+                        continue
+                    if queue.qsize() >= limit:
+                        # A burst can fill the queue before a healthy
+                        # reader had a turn to read from it.
+                        await asyncio.sleep(0)
+                    if queue.qsize() >= limit:
+                        raise RuntimeError(
+                            f"Reply stream reader is {limit} events behind",
+                        )
+                    # Copied because the bus may share one dict between
+                    # subscribers and ``last`` can be extended in place.
+                    last = dict(evt)
+                    await queue.put(last)
         except Exception as error:
             await queue.put(error)
             raise
@@ -89,6 +152,13 @@ async def open_reply_stream(
             MessageBusKeys.session_event_checkpoint(session_id),
             MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
         )
+        # Read now rather than on the first iteration: a reader that starts
+        # late would otherwise find its first events trimmed from the log.
+        replay = await bus.log_read(
+            event_key,
+            since=cursor,
+            max_count=MessageBusKeys.SESSION_REPLAY_MAX_LEN,
+        )
     except BaseException:
         # A bus may block while closing. Let it finish off the caller's path.
         _closing_feeders.add(feeder_task)
@@ -101,15 +171,13 @@ async def open_reply_stream(
             await ready_task
         except asyncio.CancelledError:
             pass
-    return _read(bus, event_key, queue, feeder_task, cursor)
+    return _read(replay, queue, feeder_task)
 
 
 async def _read(
-    bus: MessageBus,
-    event_key: str,
+    replay: list[tuple[str, dict]],
     queue: "asyncio.Queue[dict | Exception]",
     feeder_task: "asyncio.Task",
-    after: str | None,
 ) -> AsyncGenerator[dict, None]:
     """Replay the log, then go live, stopping at the terminal event.
 
@@ -117,24 +185,19 @@ async def _read(
     missed nor double-counted.
 
     Args:
-        bus (`MessageBus`): The application message bus.
-        event_key (`str`): The session's event log / channel key.
+        replay (`list[tuple[str, dict]]`): Logged events after the persisted
+            checkpoint, read once the subscription was live.
         queue (`asyncio.Queue[dict | Exception]`): Live events or a
             subscription failure buffered so far.
         feeder_task (`asyncio.Task`): The subscription, cancelled on close.
-        after (`str | None`): Persisted checkpoint cursor to replay after.
 
     Yields:
         `dict`: Each session event, up to and including the terminal one.
     """
-    seen: set[str] = set()
+    # Only the replayed events can arrive a second time.
+    seen = {str(entry_id) for entry_id, _ in replay}
     try:
-        for entry_id, evt in await bus.log_read(
-            event_key,
-            since=after,
-            max_count=MessageBusKeys.SESSION_REPLAY_MAX_LEN,
-        ):
-            seen.add(str(entry_id))
+        for _, evt in replay:
             yield evt
             if evt.get("type", "") in _TERMINAL_EVENTS:
                 return
@@ -143,10 +206,8 @@ async def _read(
             if isinstance(evt, Exception):
                 raise evt
             eid = evt.get("_entry_id")
-            if eid is not None:
-                if str(eid) in seen:
-                    continue
-                seen.add(str(eid))
+            if eid is not None and str(eid) in seen:
+                continue
             if "_previous_entry_id" in evt:
                 evt = {
                     k: v for k, v in evt.items() if k != "_previous_entry_id"

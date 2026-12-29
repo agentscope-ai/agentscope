@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=protected-access
 """Tests for the channel reply-delivery stream.
 
 ``event_stream`` replaced a durable outbound queue: instead of handing
@@ -22,6 +23,7 @@ from agentscope.event import (
     ReplyStartEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
+    TextBlockDeltaEvent,
 )
 from agentscope.types import ReplyFinishedReason
 
@@ -308,3 +310,117 @@ class EventStreamTest(IsolatedAsyncioTestCase):
             await asyncio.wait_for(_drain(bus, "s-1"), timeout=2.0),
             ["REPLY_START", "REQUIRE_EXTERNAL_EXECUTION"],
         )
+
+
+class SlowReaderTest(IsolatedAsyncioTestCase):
+    """A reader held up by its platform neither loses text nor piles up
+    events without limit."""
+
+    def setUp(self) -> None:
+        """Use a small window so that a few events fill it."""
+        self.limit = 4
+        patcher = patch.object(
+            MessageBusKeys,
+            "SESSION_REPLAY_MAX_LEN",
+            self.limit,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.key = MessageBusKeys.session_events("s-1")
+
+    @staticmethod
+    def _delta(block_id: str, text: str) -> TextBlockDeltaEvent:
+        """One text fragment of the reply."""
+        return TextBlockDeltaEvent(
+            reply_id="r-1",
+            block_id=block_id,
+            delta=text,
+        )
+
+    async def test_reply_finishing_during_a_stall_is_complete(self) -> None:
+        """Text is joined early enough to leave room for the events that
+        cannot be, such as the one ending the reply."""
+        bus = InMemoryMessageBus()
+        stream = await open_reply_stream(bus, "s-1")
+        async with aclosing(stream), asyncio.timeout(5):
+            await _publish(bus, "s-1", _start())
+            for number in range(20):
+                await _publish(bus, "s-1", self._delta("b-1", f"{number},"))
+                await asyncio.sleep(0)
+            for event in (self._delta("b-2", "next"), _end()):
+                await _publish(bus, "s-1", event)
+                await asyncio.sleep(0)
+            events = [event async for event in stream]
+
+        self.assertListEqual(
+            [
+                (event["type"], event.get("block_id"), event.get("delta"))
+                for event in events
+            ],
+            [
+                ("REPLY_START", None, None),
+                (
+                    "TEXT_BLOCK_DELTA",
+                    "b-1",
+                    "".join(f"{number}," for number in range(20)),
+                ),
+                ("TEXT_BLOCK_DELTA", "b-2", "next"),
+                ("REPLY_END", None, None),
+            ],
+        )
+
+    async def test_joining_text_leaves_other_subscribers_alone(self) -> None:
+        """The in-memory bus hands one dict to every subscriber."""
+        bus = InMemoryMessageBus()
+        watched: list[dict] = []
+        ready = asyncio.Event()
+
+        async def watch() -> None:
+            """Keep every dict, to check them after the joining."""
+            async for event in bus.subscribe(self.key, on_ready=ready.set):
+                watched.append(event)
+
+        watcher = asyncio.create_task(watch())
+        await ready.wait()
+        stream = await open_reply_stream(bus, "s-1")
+        async with aclosing(stream):
+            for number in range(10):
+                await _publish(bus, "s-1", self._delta("b-1", str(number)))
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        self.assertListEqual(
+            [event["delta"] for event in watched],
+            [str(number) for number in range(10)],
+        )
+
+    async def test_reader_too_far_behind_is_dropped(self) -> None:
+        """Events that cannot be joined end the stream with an error after
+        the buffered ones, and the bus stops buffering for it."""
+        bus = InMemoryMessageBus()
+        stream = await open_reply_stream(bus, "s-1")
+        received = []
+        async with aclosing(stream), asyncio.timeout(5):
+            for _ in range(self.limit * 3):
+                await _publish(bus, "s-1", _start())
+            while bus._subscribers[self.key]:
+                await asyncio.sleep(0)
+            with self.assertRaisesRegex(RuntimeError, "4 events behind"):
+                async for event in stream:
+                    received.append(event["type"])
+        self.assertListEqual(received, ["REPLY_START"] * self.limit)
+
+    async def test_reader_starting_late_keeps_the_order(self) -> None:
+        """Events trimmed from the log before the first read still come
+        first."""
+        bus = InMemoryMessageBus()
+        stream = await open_reply_stream(bus, "s-1")
+        await _publish(bus, "s-1", _start())
+        for number in range(self.limit * 2):
+            await _publish(bus, "s-1", self._delta("b-1", str(number)))
+            await asyncio.sleep(0)
+        async with aclosing(stream), asyncio.timeout(5):
+            events = [await anext(stream) for _ in range(2)]
+        self.assertEqual(events[0]["type"], "REPLY_START")
+        self.assertEqual(events[1]["delta"], "01234567")
