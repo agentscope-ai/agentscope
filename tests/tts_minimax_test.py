@@ -612,3 +612,59 @@ class TestMiniMaxHTTPTransport(IsolatedAsyncioTestCase):
                     await output.aclose()
                 self.assertTrue(stream.closed)
                 self.assertTrue(self.clients[-1].is_closed)
+
+
+class MiniMaxTTSErrorStatusTest(IsolatedAsyncioTestCase):
+    """Boolean status codes must not pass as provider success."""
+
+    def setUp(self) -> None:
+        """Replace the HTTP client with a mock."""
+        self.client = MagicMock()
+        self.client.__aenter__ = AsyncMock(return_value=self.client)
+        self.client.__aexit__ = AsyncMock(return_value=None)
+        self.client_patcher = patch(
+            "httpx.AsyncClient",
+            return_value=self.client,
+        )
+        self.client_patcher.start()
+
+    def tearDown(self) -> None:
+        """Restore the HTTP client constructor."""
+        self.client_patcher.stop()
+
+    async def test_boolean_status_code_is_rejected(self) -> None:
+        """JSON false is not success even though it equals zero."""
+        payload = {
+            "data": {"audio": b"audio".hex(), "status": 2},
+            "base_resp": {"status_code": False, "status_msg": "failed"},
+        }
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json.return_value = payload
+        self.client.post = AsyncMock(return_value=response)
+        model = MiniMaxTTSModel(
+            MiniMaxCredential(api_key="test"),
+            stream=False,
+        )
+        with self.assertRaisesRegex(RuntimeError, "False"):
+            await model.synthesize("Hello")
+
+        lines = [
+            "data: " + json.dumps(payload),
+            "",
+            "data: [DONE]",
+        ]
+        stream_context = MagicMock()
+        stream_context.__aenter__ = AsyncMock(
+            return_value=_StreamResponse(lines),
+        )
+        stream_context.__aexit__ = AsyncMock(return_value=None)
+        self.client.stream = Mock(return_value=stream_context)
+        stream_model = MiniMaxTTSModel(
+            MiniMaxCredential(api_key="test"),
+            stream=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "False"):
+            output = await stream_model.synthesize("Hello")
+            async for _ in output:
+                pass

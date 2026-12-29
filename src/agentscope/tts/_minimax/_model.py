@@ -21,7 +21,7 @@ def _raise_for_api_error(payload: dict[str, Any]) -> None:
     """Raise when the API reports an unsuccessful status code."""
     base_response = payload.get("base_resp") or {}
     status_code = base_response.get("status_code", 0)
-    if status_code != 0:
+    if isinstance(status_code, bool) or status_code != 0:
         status_message = base_response.get("status_msg", "unknown error")
         raise RuntimeError(
             f"MiniMax TTS API error {status_code}: {status_message}",
