@@ -375,12 +375,17 @@ class TeamCleanupTest(IsolatedAsyncioTestCase):
                 )
                 inner = _make_cleanup_stream(marker, cleaned)
                 if path == "resumed_member":
+                    pending_call = member.state.context[-1].content[0]
                     follow_up: Any = UserConfirmResultEvent(
                         reply_id=member.state.reply_id,
                         confirm_results=[
                             ConfirmResult(
+                                request_id=member.state.confirmation_request(
+                                    member.name,
+                                    pending_call.id,
+                                ),
                                 confirmed=True,
-                                tool_call=member.state.context[-1].content[0],
+                                tool_call=pending_call,
                             ),
                         ],
                     )
