@@ -2730,3 +2730,253 @@ class VoiceProfileSQLTest(IsolatedAsyncioTestCase):
             "owner-a",
             "contested-profile",
         )
+
+
+class NamedUpsertConcurrencySQLTest(IsolatedAsyncioTestCase):
+    """Concurrent MCP and skill upserts enforce the ValueError contract."""
+
+    async def asyncSetUp(self) -> None:
+        """Create a file-backed SQLite database shared across sessions."""
+        # pylint: disable=consider-using-with
+        directory = self.enterContext(
+            TemporaryDirectory(prefix="agentscope-named-sql-"),
+        )
+        url = URL.create(
+            "sqlite+aiosqlite",
+            database=str(Path(directory) / "named.db"),
+        ).render_as_string(hide_password=False)
+        self.storage = await self.enterAsyncContext(
+            AsyncSQLAlchemyStorage(url),
+        )
+
+    def _ops(self, kind: str) -> tuple[Any, Any, Any, Any, Any, str]:
+        """Return record helpers and lookup method name for MCP or skill."""
+        if kind == "mcp":
+            return (
+                lambda name, user_id="u1": _mcp_record(user_id, name=name),
+                self.storage.upsert_mcp,
+                self.storage.list_mcps,
+                self.storage.get_mcp_by_name,
+                lambda rec, name: setattr(rec.client, "name", name),
+                "get_mcp_by_name",
+            )
+        return (
+            lambda name, user_id="u1": SkillRecord(
+                user_id=user_id,
+                name=name,
+                markdown=f"# {name}",
+            ),
+            self.storage.upsert_skill,
+            self.storage.list_skills,
+            self.storage.get_skill_by_name,
+            lambda rec, name: setattr(rec, "name", name),
+            "get_skill_by_name",
+        )
+
+    async def test_concurrent_same_name_creation_raises_value_error(
+        self,
+    ) -> None:
+        """Concurrent creations with the same name raise ValueError."""
+        for kind in ("mcp", "skill"):
+            with self.subTest(kind=kind):
+                await self._check_concurrent_same_name(kind)
+
+    async def _check_concurrent_same_name(self, kind: str) -> None:
+        """Race two same-name creations past the pre-write lookup."""
+        user_id = f"user-create-{kind}"
+        make, upsert, listing, by_name, _, lookup_attr = self._ops(kind)
+        rec_a = make("shared", user_id="initial-a")
+        rec_b = make("shared", user_id="initial-b")
+        orig_lookup = getattr(self.storage, lookup_attr)
+        barrier = asyncio.Barrier(2)
+        calls = 0
+
+        async def synced_lookup(uid: str, name: str) -> Any:
+            nonlocal calls
+            result = await orig_lookup(uid, name)
+            if calls < 2:
+                calls += 1
+                await barrier.wait()
+            return result
+
+        with patch.object(
+            self.storage, lookup_attr, side_effect=synced_lookup
+        ):
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    upsert(user_id, rec_a),
+                    upsert(user_id, rec_b),
+                    return_exceptions=True,
+                ),
+                timeout=10,
+            )
+
+        succeeded = [r for r in results if isinstance(r, str)]
+        errors = [r for r in results if isinstance(r, ValueError)]
+        self.assertEqual(len(succeeded), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("already exists", str(errors[0]))
+        self.assertIsInstance(errors[0].__cause__, sa.exc.IntegrityError)
+
+        stored = await listing(user_id)
+        self.assertEqual([item.id for item in stored], succeeded)
+        found = await by_name(user_id, "shared")
+        self.assertIsNotNone(found)
+        self.assertEqual(found.id, succeeded[0])
+
+        loser = rec_b if succeeded[0] == rec_a.id else rec_a
+        expected_uid = "initial-b" if loser is rec_b else "initial-a"
+        self.assertEqual(loser.user_id, expected_uid)
+
+    async def test_concurrent_rename_to_same_name_preserves_loser(
+        self,
+    ) -> None:
+        """Concurrent renames to the same target name keep the loser intact."""
+        for kind in ("mcp", "skill"):
+            with self.subTest(kind=kind):
+                await self._check_concurrent_rename(kind)
+
+    async def _check_concurrent_rename(self, kind: str) -> None:
+        """Race two renames onto one target name."""
+        user_id = f"user-rename-{kind}"
+        make, upsert, listing, by_name, rename, lookup_attr = self._ops(kind)
+        rec_a = make("alpha", user_id=user_id)
+        rec_b = make("beta", user_id=user_id)
+        await upsert(user_id, rec_a)
+        await upsert(user_id, rec_b)
+
+        rename(rec_a, "gamma")
+        rename(rec_b, "gamma")
+        orig_lookup = getattr(self.storage, lookup_attr)
+        barrier = asyncio.Barrier(2)
+        calls = 0
+
+        async def synced_lookup(uid: str, name: str) -> Any:
+            nonlocal calls
+            result = await orig_lookup(uid, name)
+            if calls < 2:
+                calls += 1
+                await barrier.wait()
+            return result
+
+        with patch.object(
+            self.storage, lookup_attr, side_effect=synced_lookup
+        ):
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    upsert(user_id, rec_a),
+                    upsert(user_id, rec_b),
+                    return_exceptions=True,
+                ),
+                timeout=10,
+            )
+
+        succeeded = [r for r in results if isinstance(r, str)]
+        errors = [r for r in results if isinstance(r, ValueError)]
+        self.assertEqual(len(succeeded), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0].__cause__, sa.exc.IntegrityError)
+
+        stored = await listing(user_id)
+        self.assertEqual(len(stored), 2)
+        winner_id = succeeded[0]
+        winner_old = "alpha" if winner_id == rec_a.id else "beta"
+        loser_old = "beta" if winner_id == rec_a.id else "alpha"
+        loser_id = rec_b.id if winner_id == rec_a.id else rec_a.id
+
+        gamma = await by_name(user_id, "gamma")
+        self.assertIsNotNone(gamma)
+        self.assertEqual(gamma.id, winner_id)
+        self.assertIsNone(await by_name(user_id, winner_old))
+        loser_found = await by_name(user_id, loser_old)
+        self.assertIsNotNone(loser_found)
+        self.assertEqual(loser_found.id, loser_id)
+
+    async def test_concurrent_same_id_update_succeeds(self) -> None:
+        """Concurrent updates of the same record succeed and keep created."""
+        for kind in ("mcp", "skill"):
+            with self.subTest(kind=kind):
+                await self._check_concurrent_same_id_update(kind)
+
+    async def _check_concurrent_same_id_update(self, kind: str) -> None:
+        """Race two updates against the same record id."""
+        user_id = f"user-same-id-{kind}"
+        make, upsert, listing, _, _, _ = self._ops(kind)
+        rec = make("steady", user_id=user_id)
+        await upsert(user_id, rec)
+        original_created = rec.created_at
+        rec_1 = rec.model_copy(update={"enabled": False})
+        rec_2 = rec.model_copy(update={"enabled": True})
+
+        ids = await asyncio.wait_for(
+            asyncio.gather(
+                upsert(user_id, rec_1),
+                upsert(user_id, rec_2),
+            ),
+            timeout=10,
+        )
+
+        self.assertEqual(ids, [rec.id, rec.id])
+        self.assertEqual(rec_1.created_at, original_created)
+        self.assertEqual(rec_2.created_at, original_created)
+        stored = await listing(user_id)
+        self.assertEqual(len(stored), 1)
+
+    async def test_mysql_no_result_found_translates_to_value_error(
+        self,
+    ) -> None:
+        """MySQL duplicate-key NoResultFound translates to ValueError."""
+        for kind in ("mcp", "skill"):
+            with self.subTest(kind=kind):
+                await self._check_mysql_no_result_found(kind)
+
+    async def _check_mysql_no_result_found(self, kind: str) -> None:
+        """Translate NoResultFound when another record holds the name."""
+        user_id = f"user-mysql-{kind}"
+        make, upsert, _, _, _, lookup_attr = self._ops(kind)
+        holder = make("claimed", user_id=user_id)
+        await upsert(user_id, holder)
+
+        challenger = make("claimed", user_id="initial-user")
+        no_result = sa.exc.NoResultFound("No row was found when one required")
+        with (
+            patch.object(
+                self.storage,
+                lookup_attr,
+                side_effect=[None, holder],
+            ),
+            patch.object(
+                self.storage,
+                "_write_row",
+                side_effect=no_result,
+            ),
+        ):
+            with self.assertRaises(ValueError) as caught:
+                await upsert(user_id, challenger)
+
+        self.assertIn("already exists", str(caught.exception))
+        self.assertIs(caught.exception.__cause__, no_result)
+        self.assertEqual(challenger.user_id, "initial-user")
+
+    async def test_unrelated_integrity_error_propagates(self) -> None:
+        """Non-name IntegrityErrors are re-raised rather than masked."""
+        for kind in ("mcp", "skill"):
+            with self.subTest(kind=kind):
+                await self._check_unrelated_integrity_error(kind)
+
+    async def _check_unrelated_integrity_error(self, kind: str) -> None:
+        """Re-raise IntegrityError when no conflicting holder exists."""
+        user_id = f"user-other-err-{kind}"
+        make, upsert, _, _, _, _ = self._ops(kind)
+        record = make("free-name", user_id="initial-user")
+        err = sa.exc.IntegrityError(
+            "INSERT",
+            {},
+            Exception("NOT NULL constraint failed"),
+        )
+        with patch.object(self.storage, "_write_row", side_effect=err):
+            with self.assertRaises(sa.exc.IntegrityError) as caught:
+                await upsert(user_id, record)
+
+        self.assertIs(caught.exception, err)
+        self.assertEqual(record.user_id, "initial-user")
