@@ -32,10 +32,12 @@ from agentscope.permission import (
 from agentscope.tool import (
     BackendBase,
     ExecResult,
+    LocalBackend,
     ToolBase,
     ToolChunk,
     Toolkit,
 )
+from agentscope.workspace import SandboxLeaseLost
 
 
 class _RecordingMockModel(MockModel):
@@ -168,13 +170,7 @@ class _DummyTool(ToolBase):
 
 
 class _UnreachableBackend(BackendBase):
-    """A remote backend whose sandbox/container is gone.
-
-    Mirrors the real convention shared by ``E2BBackend``/``DockerBackend``:
-    ``exec_shell`` swallows a transport failure into a normal
-    ``ExecResult(exit_code=-1, ...)``, while ``read_file``/``write_file``
-    raise the raw transport exception on the same failure.
-    """
+    """An E2B transport failure reported as a failed shell result."""
 
     async def exec_shell(
         self,
@@ -774,27 +770,59 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
         )
 
     async def test_agent_reply_survives_unreachable_backend(self) -> None:
-        """Reply should not crash when the sandbox backend is gone.
-
-        ``_ensure_layout`` runs on every reply via ``on_system_prompt``. If
-        the backend cannot be reached, ``file_exists`` (built on
-        ``exec_shell``, which never raises) reports ``False`` for a path
-        whose existence it simply could not check, so ``_ensure_layout``
-        tries to (re)create it. Before the fix that write reached the
-        backend's unguarded ``write_file`` and raised straight out of
-        ``on_system_prompt``, aborting the whole reply.
-        """
+        """A failed index write must not advertise an empty memory store."""
         model = _RecordingMockModel()
         model.set_responses([_text_response("done")])
+        backend = _UnreachableBackend()
         middleware = AgenticMemoryMiddleware(
             workdir=self.temp_dir,
-            backend=_UnreachableBackend(),
+            backend=backend,
         )
         agent = self._make_agent(model, middleware)
 
-        reply = await agent.reply(UserMsg("user", "hello"))
+        with patch.object(backend, "list_dir") as list_dir:
+            reply = await agent.reply(UserMsg("user", "hello"))
+            list_dir.assert_not_awaited()
 
-        self.assertEqual(reply.get_text_content(), "done")
+        self.assertEqual(
+            (
+                reply.get_text_content(),
+                model.chat_messages[0][0].get_text_content(),
+            ),
+            ("done", "You are helpful."),
+        )
+
+    async def test_memory_prompts_recover_after_backend_failure(self) -> None:
+        """Skip unavailable memory and retry on the next prompt."""
+        backend = LocalBackend()
+        middleware = AgenticMemoryMiddleware(
+            workdir=self.temp_dir,
+            backend=backend,
+        )
+        agent = self._make_agent(_RecordingMockModel(), middleware)
+        path = os.path.join(self.temp_dir, "Memory", "MEMORY.md")
+        await backend.write_file(path, b"saved memory")
+        for method, error in (
+            ("file_exists", SandboxLeaseLost("sandbox gone")),
+            ("read_file", PermissionError("cannot read index")),
+        ):
+            with self.subTest(method=method):
+                context = ["previous context"]
+                with patch.object(backend, method, side_effect=error):
+                    system = await middleware.on_system_prompt(agent, "base")
+                    policy = await middleware.on_permission_prompt(
+                        agent,
+                        "policy",
+                        context,
+                    )
+                self.assertEqual(
+                    (system, policy, context),
+                    ("base", "policy", ["previous context"]),
+                )
+                self.assertIn(
+                    "saved memory",
+                    await middleware.on_system_prompt(agent, "base"),
+                )
 
     async def test_agent_reasoning_injects_selected_memory_hint(
         self,
