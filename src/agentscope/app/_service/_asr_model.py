@@ -6,7 +6,7 @@ from typing import Type
 from fastapi import HTTPException, status
 from pydantic import ValidationError
 
-from ..storage import CredentialRecord
+from ..storage import ASRModelConfig, CredentialRecord
 from ._access import ResourceAccessService
 from ...asr import ASRModelBase
 from ...credential import CredentialFactory
@@ -124,3 +124,55 @@ def _resolve_asr_class(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail=f"ASR model {model!r} is not available for this credential.",
     )
+
+
+async def validate_asr_model_config(
+    user_id: str,
+    config: ASRModelConfig | None,
+    access: ResourceAccessService,
+) -> None:
+    """Validate ASR parameters at session write time.
+
+    Resolve the ASR implementation advertised for the configured model
+    without constructing a provider client. Skip omitted or cleared
+    configs and tolerate unknown model names like chat validation;
+    runtime selection still requires a matching model card.
+
+    Raises:
+        `HTTPException`:
+            400 when the credential has no ASR model or the parameters
+            are invalid; 404 when the credential is neither owned by
+            ``user_id`` nor shared to them.
+    """
+    if config is None:
+        return
+    credential_record = await access.resolve_credential(
+        user_id,
+        config.credential_id,
+    )
+    credential = CredentialFactory.from_dict(credential_record.data)
+    classes = credential.get_asr_model_classes()
+    if not classes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The selected credential does not support ASR models.",
+        )
+    asr_cls = next(
+        (
+            candidate
+            for candidate in classes
+            if any(
+                card.name == config.model for card in candidate.list_models()
+            )
+        ),
+        None,
+    )
+    if asr_cls is None or not config.parameters:
+        return
+    try:
+        asr_cls.Parameters(**config.parameters)
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid ASR parameters for {config.model!r}.",
+        ) from error

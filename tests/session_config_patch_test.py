@@ -45,6 +45,7 @@ from agentscope.app.storage import (
 )
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.credential import (
+    DashScopeCredential,
     DeepSeekCredential,
     OpenAICredential,
     TypeSafeCredential,
@@ -253,6 +254,135 @@ class SessionChatModelConfigTest(_SessionConfigTestCase):
             record.config.chat_model_config.model_dump(),
             {**chat, "model_class": ""},
         )
+
+
+class SessionVoiceModelConfigTest(_SessionConfigTestCase):
+    """Check realtime and ASR model settings on both write endpoints."""
+
+    def _write_statuses(self, body: dict) -> tuple[int, int]:
+        created = self.client.post(
+            "/sessions/",
+            headers=HEADERS,
+            json={"agent_id": self.agent_id, **body},
+        )
+        return created.status_code, self._patch(body).status_code
+
+    def test_realtime_parameters_checked_before_session_write(self) -> None:
+        """Reject invalid realtime settings without changing the session."""
+        credential_id = self.portal.call(
+            self.storage.upsert_credential,
+            "alice",
+            OpenAICredential(api_key="test"),
+        )
+        realtime = {
+            "type": "openai_realtime",
+            "credential_id": credential_id,
+            "model": "gpt-realtime",
+            "parameters": {"voice": "marin"},
+        }
+        self.assertEqual(
+            self._write_statuses({"realtime_model_config": realtime}),
+            (201, 200),
+        )
+        self.recorded_states.clear()
+        for body, status in (
+            (
+                {
+                    "realtime_model_config": {
+                        **realtime,
+                        "parameters": {"voice": "not-a-voice"},
+                    },
+                },
+                400,
+            ),
+            (
+                {
+                    "realtime_model_config": {
+                        **realtime,
+                        "type": "bogus_realtime",
+                    },
+                },
+                400,
+            ),
+            (
+                {
+                    "realtime_model_config": {
+                        **realtime,
+                        "parameters": {"vad_threshold": 2.0},
+                    },
+                },
+                400,
+            ),
+            (
+                {
+                    "realtime_model_config": {
+                        **realtime,
+                        "credential_id": "missing",
+                    },
+                },
+                404,
+            ),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self._write_statuses(body), (status, status))
+        self.assertEqual(self.recorded_states, [])
+
+    def test_asr_parameters_checked_before_session_write(self) -> None:
+        """Reject invalid ASR settings without changing the session."""
+        credential_id = self.portal.call(
+            self.storage.upsert_credential,
+            "alice",
+            DashScopeCredential(api_key="test"),
+        )
+        asr = {
+            "type": "dashscope_credential",
+            "credential_id": credential_id,
+            "model": "qwen-audio-3.1-asr-flash",
+            "parameters": {"language_hints": ["zh"]},
+        }
+        self.assertEqual(
+            self._write_statuses({"asr_model_config": asr}),
+            (201, 200),
+        )
+        self.recorded_states.clear()
+        overflow = {
+            **asr,
+            "parameters": {
+                "language_hints": ["zh", "en", "ja", "ko", "fr"],
+            },
+        }
+        for body, status in (
+            ({"asr_model_config": overflow}, 400),
+            (
+                {
+                    "asr_model_config": {
+                        **asr,
+                        "parameters": {"sample_rate": 0},
+                    },
+                },
+                400,
+            ),
+            (
+                {
+                    "pipeline_voice_config": {
+                        "asr_model_config": overflow,
+                    },
+                },
+                400,
+            ),
+            (
+                {
+                    "asr_model_config": {
+                        **asr,
+                        "credential_id": "missing",
+                    },
+                },
+                404,
+            ),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self._write_statuses(body), (status, status))
+        self.assertEqual(self.recorded_states, [])
 
 
 class SessionConfigPatchTest(_SessionConfigTestCase):
