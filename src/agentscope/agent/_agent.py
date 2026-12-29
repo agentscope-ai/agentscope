@@ -71,6 +71,7 @@ from ._utils import (
     _recover_model_stream,
     _resolve_timezone,
     _stream_through_middleware,
+    _thinking_events,
 )
 from .._logging import logger
 from .._utils._common import (
@@ -1919,7 +1920,9 @@ class Agent:
 
         block_ids: dict = {
             "text": {},
-            "thinking": None,
+            "thinking": {},
+            "closed_thinking": {},
+            "end_metadata": {},
             "tools": [],
             "data": [],
         }
@@ -2021,10 +2024,10 @@ class Agent:
                 reply_id=self.state.reply_id,
                 block_id=text_id,
             )
-        if block_ids["thinking"] is not None:
+        for thinking_id in block_ids["thinking"].values():
             yield ThinkingBlockEndEvent(
                 reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
+                block_id=thinking_id,
             )
         for tool_call_id in block_ids["tools"]:
             yield ToolCallEndEvent(
@@ -2072,6 +2075,7 @@ class Agent:
         usage = completed_response.usage
         yield ModelCallEndEvent(
             reply_id=self.state.reply_id,
+            metadata=block_ids["end_metadata"],
             model_name=(
                 None
                 if completed_response.has_mixed_model_usage
@@ -4841,10 +4845,20 @@ class Agent:
             elif isinstance(block, DataBlock):
                 data_blocks.append(block)
 
-        # A continued reply can alternate text and thinking in one frame.
-        if thinking_blocks and any(b.continues_text for b in text_blocks):
+        # Process interleaved blocks in their original order.
+        fields = chunk.metadata.get("agentscope.thinking_replay_fields")
+        if not isinstance(fields, list):
+            fields = []
+        if thinking_blocks and (
+            (fields and len(thinking_blocks) != len(chunk.content))
+            or any(b.continues_text for b in text_blocks)
+        ):
             for _, group in groupby(chunk.content, key=type):
-                part = ChatResponse(content=list(group), is_last=False)
+                part = ChatResponse(
+                    content=list(group),
+                    is_last=False,
+                    metadata=chunk.metadata,
+                )
                 async for event in self._convert_chat_response_to_event(
                     block_ids,
                     part,
@@ -4852,29 +4866,14 @@ class Agent:
                     yield event
             return
 
-        # Handle the thinking stream: continue/open or close.
-        # A data-only chunk can arrive between deltas of the same thought.
-        if thinking_blocks:
-            # Generate a new thinking block id and start event
-            if not block_ids.get("thinking"):
-                block_ids["thinking"] = _generate_id()
-                yield ThinkingBlockStartEvent(
-                    reply_id=self.state.reply_id,
-                    block_id=block_ids["thinking"],
-                )
-            # Generate the thinking delta event with the existing id
-            yield ThinkingBlockDeltaEvent(
-                reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
-                delta="".join([_.thinking for _ in thinking_blocks]),
-            )
-
-        elif block_ids.get("thinking") and not data_blocks:
-            yield ThinkingBlockEndEvent(
-                reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
-            )
-            block_ids["thinking"] = None
+        for event in _thinking_events(
+            self.state.reply_id,
+            block_ids,
+            thinking_blocks,
+            fields,
+            has_data=bool(data_blocks),
+        ):
+            yield event
 
         # Deltas for a source block can arrive in separate frames.
         # Scope event IDs to this call in case a provider reuses its IDs.
