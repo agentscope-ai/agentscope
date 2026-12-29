@@ -16,6 +16,7 @@ long text stays intact inside a section and is split downstream by a
 import base64
 import io
 from collections.abc import Callable, Iterator
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, NamedTuple
 
 from ..._logging import logger
@@ -179,6 +180,18 @@ def _series_name(series: Any) -> str:
     return series._element.xpath("string(./c:tx/c:v)")
 
 
+def _format_chart_value(text: str) -> str:
+    """Keep the usual float formatting only if it preserves the value."""
+    try:
+        formatted = str(float(text))
+        if Decimal(formatted) == Decimal(text):
+            return formatted
+    except (ValueError, InvalidOperation):
+        # Excel errors such as #N/A also appear in numeric caches.
+        pass
+    return text
+
+
 def _chart_columns(
     sources: list[tuple[Any, str]],
 ) -> list[dict[int, str]]:
@@ -206,11 +219,7 @@ def _chart_columns(
                 text = (point.findtext(qn("c:v")) or "").strip()
                 if not text:
                     continue
-                try:
-                    values[index] = str(float(text))
-                except ValueError:
-                    # Preserve Excel errors such as #N/A in their own cell.
-                    values[index] = text
+                values[index] = _format_chart_value(text)
         columns.append(values)
     return columns
 
