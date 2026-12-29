@@ -164,6 +164,9 @@ from ..workspace import Offloader, WorkspaceBase
 # The name of the tool that the agent uses to compress its own context
 _COMPRESSION_TOOL_NAME = "CompressContext"
 _EXTERNAL_REQUEST_ID = "_agentscope_external_request_id"
+_STRUCTURED_OUTPUT_HINT_SOURCE = (
+    '{"label": "System", "sublabel": "Structured Output Requirement"}'
+)
 _ToolProgress = list[ToolResultStartEvent | ToolResultDataDeltaEvent | str]
 
 if TYPE_CHECKING:
@@ -1310,6 +1313,15 @@ class Agent:
                     structured_schema=structured_schema,
                     structured_output=None,
                 )
+                for msg in self.state.context:
+                    msg.content = [
+                        block
+                        for block in msg.content
+                        if not (
+                            isinstance(block, HintBlock)
+                            and block.source == _STRUCTURED_OUTPUT_HINT_SOURCE
+                        )
+                    ]
 
                 start_event = ReplyStartEvent(
                     session_id=self.state.session_id,
@@ -4695,8 +4707,7 @@ class Agent:
                             ),
                         ),
                     ],
-                    source='{"label": "System", "sublabel": '
-                    '"Structured Output Requirement"}',
+                    source=_STRUCTURED_OUTPUT_HINT_SOURCE,
                 ),
                 tool_choice=tool_choice,
             )
