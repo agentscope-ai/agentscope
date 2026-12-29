@@ -2,13 +2,14 @@
 # pylint: disable=protected-access
 """Tests for the Docker build context, which needs no Docker daemon."""
 import shutil
+import tempfile
 import unittest
 from collections.abc import AsyncIterator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from agentscope.workspace._utils import UV_VERSION
 from agentscope.workspace._docker._docker_workspace import DockerWorkspace
-
 from agentscope.workspace._docker._make_dockerfile import (
     prepare_build_context,
 )
@@ -16,6 +17,19 @@ from agentscope.workspace._docker._make_dockerfile import (
 
 class DockerGatewayInstallTest(unittest.TestCase):
     """The gateway image installs agentscope without its dependencies."""
+
+    def test_gateway_script_comes_from_installed_package(self) -> None:
+        """Take the gateway script from the installed AgentScope package."""
+        context, _, payloads = prepare_build_context()
+        self.addCleanup(shutil.rmtree, context)
+        dockerfile = (context / "Dockerfile").read_text("utf-8")
+        self.assertNotIn("_mcp_gateway_app.py", payloads)
+        self.assertIn(
+            "RUN cp .venv/lib/python*/site-packages/agentscope/"
+            "workspace/_mcp_gateway/_mcp_gateway_app.py "
+            "./_mcp_gateway_app.py",
+            dockerfile,
+        )
 
     def test_pip_install_lines(self) -> None:
         """Only requirements.txt is installed with dependencies."""
@@ -40,10 +54,12 @@ class DockerGatewayInstallTest(unittest.TestCase):
         try:
             self.assertEqual(
                 sorted(copy_files),
-                ["_glob_helper.py", "_mcp_gateway_app.py", "requirements.txt"],
+                ["_glob_helper.py", "requirements.txt"],
             )
-            requirements = (ctx_dir / "requirements.txt").read_text()
-            dockerfile = (ctx_dir / "Dockerfile").read_text()
+            requirements = (ctx_dir / "requirements.txt").read_text(
+                encoding="utf-8",
+            )
+            dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
             self.assertIn("certifi>=2026.10.19\n", requirements)
             self.assertIn(
                 f"https://astral.sh/uv/{UV_VERSION}/install.sh",
@@ -69,8 +85,27 @@ class DockerGatewayInstallTest(unittest.TestCase):
         self.assertNotEqual(original_tag, updated_tag)
         self.assertIn(
             "https://astral.sh/uv/0.13.5/install.sh",
-            (updated_dir / "Dockerfile").read_text(),
+            (updated_dir / "Dockerfile").read_text(encoding="utf-8"),
         )
+
+    def test_failed_write_removes_context_dir(self) -> None:
+        """A write that fails midway does not leave the temp dir behind."""
+        for error in (OSError(27, "File too large"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                with tempfile.TemporaryDirectory() as tmp, patch(
+                    "tempfile.tempdir",
+                    tmp,
+                ), patch.object(
+                    Path,
+                    "write_bytes",
+                    side_effect=error,
+                ):
+                    with self.assertRaises(type(error)):
+                        prepare_build_context()
+                    self.assertEqual(
+                        list(Path(tmp).glob("as-ws-build-*")),
+                        [],
+                    )
 
 
 class DockerBuildCompatibilityTest(unittest.IsolatedAsyncioTestCase):

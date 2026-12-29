@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """The edit tool in agentscope."""
 import difflib
-import fnmatch
-import glob
 from typing import Any, List
 
 from .._base import ToolBase, ToolMiddlewareBase
@@ -14,13 +12,13 @@ from ...permission import (
     PermissionContext,
     PermissionDecision,
     PermissionBehavior,
-    PermissionMode,
     PermissionRule,
 )
 from .._response import ToolChunk
 from ...message import TextBlock, ToolResultState
 from ...state import AgentState
 from ._backend import BackendBase, _normalize_newlines
+from ._file_permission import matches_file_rule, suggest_file_pattern
 
 
 class Edit(ToolBase):
@@ -98,7 +96,7 @@ Usage:
         Args:
             dangerous_files (`list[str]`, optional):
                 Sensitive files that require explicit user confirmation,
-                even in BYPASS mode. Matched by basename
+                unless approvals are bypassed. Matched by basename
                 (case-insensitive). Defaults to `DEFAULT_DANGEROUS_FILES`.
                 Pass a custom list to fully replace the defaults, or `[]`
                 to disable the filename check.
@@ -131,7 +129,8 @@ Usage:
 
         This method implements Edit-specific permission checks:
         1. Dangerous path check (safety check, bypass-immune)
-        2. ACCEPT_EDITS mode check for files in working directories
+        2. Workspace edit grants for the backend working directory and
+           additional working directories
 
         Args:
             tool_input (`dict[str, Any]`):
@@ -141,49 +140,16 @@ Usage:
 
         Returns:
             `PermissionDecision`:
-                ASK for dangerous paths, ALLOW for safe operations in
-                ACCEPT_EDITS mode, PASSTHROUGH otherwise
+                ASK for dangerous or unverifiable paths, ALLOW for safe
+                operations covered by a current workspace edit grant,
+                PASSTHROUGH otherwise
         """
 
-        file_path = tool_input.get("file_path")
-        if not file_path:
-            return PermissionDecision(
-                behavior=PermissionBehavior.PASSTHROUGH,
-                message="No file path provided",
-            )
-
-        # 1. Check for dangerous paths (safety check, bypass-immune)
-        if self._is_dangerous_path(file_path):
-            return PermissionDecision(
-                behavior=PermissionBehavior.ASK,
-                message=f"Permission required: Edit operation on "
-                f"sensitive file {file_path}",
-                decision_reason="Safety check: dangerous file or directory",
-                bypass_immune=True,
-            )
-
-        # 2. Auto-allow edits within a working directory. This applies to
-        # ACCEPT_EDITS (interactive) and DONT_ASK (its unattended
-        # counterpart), which trusts in-working-directory edits without a
-        # prompt because no user is available to grant one.
-        if context.mode in (
-            PermissionMode.ACCEPT_EDITS,
-            PermissionMode.DONT_ASK,
-        ):
-            if self._path_in_allowed_working_path(file_path, context):
-                return PermissionDecision(
-                    behavior=PermissionBehavior.ALLOW,
-                    message=f"Permission granted for editing {file_path} "
-                    f"(in working directory)",
-                    decision_reason="File is in working directory and not "
-                    "a dangerous path",
-                )
-
-        # 3. Return PASSTHROUGH to let PermissionEngine check allow rules
-        # This ensures allow rules can grant Edit permissions
-        return PermissionDecision(
-            behavior=PermissionBehavior.PASSTHROUGH,
-            message="",
+        return await self._check_file_permissions(
+            tool_input.get("file_path"),
+            context,
+            self._backend,
+            action="editing",
         )
 
     async def match_rule(
@@ -214,7 +180,7 @@ Usage:
         file_path = tool_input.get("file_path", "")
         if not file_path:
             return False
-        return fnmatch.fnmatch(file_path, rule_content)
+        return matches_file_rule(self._backend, file_path, rule_content)
 
     async def generate_suggestions(
         self,
@@ -238,18 +204,10 @@ Usage:
         if not file_path:
             return []
 
-        parent = self._backend.dirname(file_path)
-        # Glob patterns are POSIX-style strings (matched by fnmatch),
-        # not real filesystem paths — do NOT use backend.join_path here.
-        # ``parent`` is a literal path, so its fnmatch metacharacters must be
-        # escaped, otherwise the suggested rule matches sibling directories.
-        escaped = glob.escape(parent)
-        pattern = (escaped.rstrip("/\\") + "/**") if escaped else "**"
-
         return [
             PermissionRule(
                 tool_name=self.name,
-                rule_content=pattern,
+                rule_content=suggest_file_pattern(self._backend, file_path),
                 behavior=PermissionBehavior.ALLOW,
                 source="suggested",
             ),
@@ -326,14 +284,19 @@ Usage:
                 mtime=mtime,
             )
             if cache is None:
-                # Haven't read this file before
+                if mtime is None:
+                    message = (
+                        "Error: The backend could not report the file's "
+                        "modification time. Once it is available, read the "
+                        "file again before editing it."
+                    )
+                else:
+                    message = (
+                        "Error: To edit a file, you must first read "
+                        "it using the Read tool."
+                    )
                 return ToolChunk(
-                    content=[
-                        TextBlock(
-                            text="Error: To edit a file, you must first read "
-                            "it using the Read tool.",
-                        ),
-                    ],
+                    content=[TextBlock(text=message)],
                     state=ToolResultState.ERROR,
                     is_last=True,
                 )
@@ -344,9 +307,7 @@ Usage:
                 raw = await self._backend.read_file(file_path)
                 # Normalize CRLF/CR to match the cached-content path and
                 # the LF-based old_string the caller supplies.
-                content = _normalize_newlines(
-                    raw.decode("utf-8", errors="replace"),
-                )
+                content = _normalize_newlines(raw.decode("utf-8"))
             except Exception as e:
                 return ToolChunk(
                     content=[TextBlock(text=f"Error reading file: {str(e)}")],

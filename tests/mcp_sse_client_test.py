@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """The MCP client test module in agentscope."""
-import asyncio
 import json
-from multiprocessing import Process
 from unittest.async_case import IsolatedAsyncioTestCase
 
+from http_server_test_support import serve_http
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
@@ -25,16 +24,6 @@ async def tool_1(arg1: str, arg2: list[int]) -> str:
             The second argument named arg2.
     """
     return f"arg1: {arg1}, arg2: {arg2}"
-
-
-def setup_server() -> None:
-    """Set up the streamable HTTP MCP server."""
-    sse_server = MCPServer("SSE")
-    sse_server.tool(
-        description="A test tool function.",
-        annotations=ToolAnnotations(read_only_hint=True),
-    )(tool_1)
-    sse_server.run(transport="sse", port=8003)
 
 
 # ---------------------------------------------------------------------------
@@ -59,31 +48,19 @@ async def tool_with_model(name: str, config: _ItemConfig) -> str:
     return f"name={name}, key={config.key}, count={config.count}"
 
 
-def setup_defs_server() -> None:
-    """Set up an SSE MCP server that exposes a tool with Pydantic
-    sub-models."""
-    server = MCPServer("DefsSSE")
-    server.tool()(tool_with_model)
-    server.run(transport="sse", port=8005)
-
-
 class SseMCPClientTest(IsolatedAsyncioTestCase):
     """Test class for MCP server functionality."""
 
-    async def asyncTearDown(self) -> None:
-        """Tear down the test environment."""
-        del self.toolkit
-
-        while self.process.is_alive():
-            self.process.terminate()
-            await asyncio.sleep(5)
-
     async def asyncSetUp(self) -> None:
         """Set up the test environment."""
-        self.port = 8003
-        self.process = Process(target=setup_server)
-        self.process.start()
-        await asyncio.sleep(10)
+        server = MCPServer("SSE")
+        server.tool(
+            description="A test tool function.",
+            annotations=ToolAnnotations(read_only_hint=True),
+        )(tool_1)
+        self.url = await self.enterAsyncContext(
+            serve_http(server.sse_app(host="127.0.0.1")),
+        )
 
         self.toolkit = Toolkit()
         self.schemas = [
@@ -122,16 +99,16 @@ class SseMCPClientTest(IsolatedAsyncioTestCase):
             is_stateful=False,
             mcp_config=HttpMCPConfig(
                 type="http_mcp",
-                url=f"http://127.0.0.1:{self.port}/sse",
+                url=f"{self.url}/sse",
             ),
         )
 
         mcp_tool_1 = await stateless_client.get_tool("tool_1")
         self.assertTrue(mcp_tool_1.is_read_only)
         # Repeat to ensure idempotency
-        res_1: ToolChunk = await mcp_tool_1(arg1="123", arg2=[1, 2, 3])
-        res_2: ToolChunk = await mcp_tool_1(arg1="345", arg2=[4, 5, 6])
-        res_3: ToolChunk = await mcp_tool_1(arg1="345", arg2=[4, 5, 6])
+        res_1 = await mcp_tool_1(arg1="123", arg2=[1, 2, 3])
+        res_2 = await mcp_tool_1(arg1="345", arg2=[4, 5, 6])
+        res_3 = await mcp_tool_1(arg1="345", arg2=[4, 5, 6])
 
         self.assertEqual(
             res_1.content[0].text,
@@ -186,7 +163,11 @@ class SseMCPClientTest(IsolatedAsyncioTestCase):
         )
 
         self.toolkit.clear()
-        self.assertListEqual(self.toolkit.tool_groups, [])
+        # Only the reserved empty "basic" group is left
+        self.assertListEqual(
+            [_.name for _ in self.toolkit.tool_groups],
+            ["basic"],
+        )
 
         # Try to add the mcp client
         self.toolkit = Toolkit(mcps=[stateless_client])
@@ -206,7 +187,7 @@ class SseMCPClientTest(IsolatedAsyncioTestCase):
             is_stateful=True,
             mcp_config=HttpMCPConfig(
                 type="http_mcp",
-                url=f"http://127.0.0.1:{self.port}/sse",
+                url=f"{self.url}/sse",
             ),
         )
 
@@ -217,9 +198,9 @@ class SseMCPClientTest(IsolatedAsyncioTestCase):
 
         mcp_tool_1 = await stateful_client.get_tool("tool_1")
         # Repeat to ensure idempotency
-        res_1: ToolChunk = await mcp_tool_1(arg1="12", arg2=[1, 2])
-        res_2: ToolChunk = await mcp_tool_1(arg1="34", arg2=[4, 5])
-        res_3: ToolChunk = await mcp_tool_1(arg1="34", arg2=[4, 5])
+        res_1 = await mcp_tool_1(arg1="12", arg2=[1, 2])
+        res_2 = await mcp_tool_1(arg1="34", arg2=[4, 5])
+        res_3 = await mcp_tool_1(arg1="34", arg2=[4, 5])
 
         self.assertEqual(
             res_1.content[0].text,
@@ -273,7 +254,11 @@ class SseMCPClientTest(IsolatedAsyncioTestCase):
 
         # mcp client level test
         self.toolkit.clear()
-        self.assertListEqual(self.toolkit.tool_groups, [])
+        # Only the reserved empty "basic" group is left
+        self.assertListEqual(
+            [_.name for _ in self.toolkit.tool_groups],
+            ["basic"],
+        )
 
         self.toolkit = Toolkit(mcps=[stateful_client])
         self.assertListEqual(
@@ -293,7 +278,7 @@ class SseMCPClientTest(IsolatedAsyncioTestCase):
         shape for key-based SSE MCP servers, e.g. the Amap MCP at
         https://mcp.amap.com/sse?key=API_KEY). Such URLs were misdetected as
         streamable HTTP, and the client then failed to handshake against the
-        SSE server with ``McpError: Session terminated``.
+        SSE server with ``MCPError: Session terminated``.
 
         After the fix, only the URL path is inspected, so the query string no
         longer affects transport detection.
@@ -303,12 +288,12 @@ class SseMCPClientTest(IsolatedAsyncioTestCase):
             is_stateful=False,
             mcp_config=HttpMCPConfig(
                 type="http_mcp",
-                url=f"http://127.0.0.1:{self.port}/sse?key=API_KEY",
+                url=f"{self.url}/sse?key=API_KEY",
             ),
         )
 
         mcp_tool_1 = await client.get_tool("tool_1")
-        res: ToolChunk = await mcp_tool_1(arg1="123", arg2=[1, 2, 3])
+        res = await mcp_tool_1(arg1="123", arg2=[1, 2, 3])
         self.assertEqual(
             res.content[0].text,
             "arg1: 123, arg2: [1, 2, 3]",
@@ -327,10 +312,11 @@ class SseSchemaDefsPreservationTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Start the $defs test server."""
-        self.port = 8005
-        self.process = Process(target=setup_defs_server)
-        self.process.start()
-        await asyncio.sleep(10)
+        server = MCPServer("DefsSSE")
+        server.tool()(tool_with_model)
+        self.url = await self.enterAsyncContext(
+            serve_http(server.sse_app(host="127.0.0.1")),
+        )
 
         self.schemas = [
             {
@@ -367,12 +353,6 @@ class SseSchemaDefsPreservationTest(IsolatedAsyncioTestCase):
             },
         ]
 
-    async def asyncTearDown(self) -> None:
-        """Stop the $defs test server."""
-        while self.process.is_alive():
-            self.process.terminate()
-            await asyncio.sleep(5)
-
     async def test_defs_preserved_and_titles_stripped(self) -> None:
         """$defs from Pydantic sub-model parameters must survive the full
         pipeline.
@@ -393,7 +373,7 @@ class SseSchemaDefsPreservationTest(IsolatedAsyncioTestCase):
             is_stateful=False,
             mcp_config=HttpMCPConfig(
                 type="http_mcp",
-                url=f"http://127.0.0.1:{self.port}/sse",
+                url=f"{self.url}/sse",
             ),
         )
 

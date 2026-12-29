@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from ._tts_response import TTSResponse
 from .._logging import logger
@@ -33,6 +33,8 @@ class TTSModelBase(ABC):
     class Parameters(BaseModel):
         """Base parameter schema for TTS models. Subclasses should override
         this with provider-specific parameters."""
+
+        model_config = ConfigDict(extra="forbid")
 
     credential: CredentialBase
     """The credential used to authenticate against the TTS provider."""
@@ -71,7 +73,17 @@ class TTSModelBase(ABC):
         self.credential = credential
         self.model = model
         self.parameters = parameters or self.Parameters()
+        self.validate_parameters(model, self.parameters)
         self.stream = stream
+
+    @classmethod
+    def validate_parameters(cls, model: str, parameters: BaseModel) -> None:
+        """Validate model-specific constraints before saving or construction.
+
+        Subclasses may raise ``ValueError`` for unsupported model/parameter
+        combinations. This hook must not create clients or perform I/O.
+        The default implementation imposes no additional constraints.
+        """
 
     async def __aenter__(self) -> "TTSModelBase":
         """Enter the async context manager and initialize resources if

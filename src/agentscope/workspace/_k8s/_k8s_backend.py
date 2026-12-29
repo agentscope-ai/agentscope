@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import posixpath
 import shlex
 import tarfile
 from typing import Any, AsyncIterator
 
+from .._overwrite import WriteUnconfirmedError, overwrite_command
 from ...tool import BackendBase, ExecResult
 
 
@@ -75,6 +77,10 @@ class K8sBackend(BackendBase):
         self._container_name = container_name
         self._workdir = workdir
 
+    async def getcwd(self) -> str:
+        """Return the same default directory used by Pod exec."""
+        return self._workdir
+
     # ── exec ───────────────────────────────────────────────────────
 
     async def exec_shell(
@@ -104,7 +110,9 @@ class K8sBackend(BackendBase):
 
         Returns:
             `ExecResult`:
-                The captured exit code, stdout, and stderr.
+                The captured exit code, stdout, and stderr.  ``-1`` when
+                the stream ended before the Pod reported a verdict, so a
+                cut-off command is not read as a successful one.
         """
         from kubernetes_asyncio import client as k8s_client
         from kubernetes_asyncio.stream import WsApiClient
@@ -137,6 +145,7 @@ class K8sBackend(BackendBase):
                 stdout_parts: list[bytes] = []
                 stderr_parts: list[bytes] = []
                 exit_code = 0
+                status_seen = False
 
                 async with ws as sock:
                     async for msg in sock:
@@ -158,8 +167,7 @@ class K8sBackend(BackendBase):
                             elif channel == 2:  # stderr
                                 stderr_parts.append(payload)
                             elif channel == 3:  # error/status
-                                import json
-
+                                status_seen = True
                                 try:
                                     status = json.loads(
                                         payload.decode("utf-8"),
@@ -183,6 +191,10 @@ class K8sBackend(BackendBase):
                         else:
                             break
 
+                # Without a channel-3 status, the exit code is unknown.
+                if not status_seen:
+                    exit_code = -1
+
                 return ExecResult(
                     exit_code=exit_code,
                     stdout=b"".join(stdout_parts),
@@ -201,6 +213,16 @@ class K8sBackend(BackendBase):
             )
 
     # ── file I/O (tar-stream, mirroring DockerBackend) ─────────────
+
+    async def file_exists(self, path: str) -> bool:
+        """Check whether a path exists, raising if the check fails."""
+        result = await self.exec_shell(["test", "-e", path])
+        if result.exit_code not in (0, 1):
+            raise RuntimeError(
+                f"Cannot determine whether {path!r} exists in the Pod "
+                f"(exit code {result.exit_code}).",
+            )
+        return result.ok()
 
     async def read_file(self, path: str) -> bytes:
         """Read a file from the Pod via tar stream extraction.
@@ -225,10 +247,17 @@ class K8sBackend(BackendBase):
         dirname = posixpath.dirname(path) or "/"
         basename = posixpath.basename(path)
 
+        # Prefix option-like names with './'; BSD tar still interprets
+        # a bare '-C' specially even after an option terminator ('--').
+        if basename.startswith("-"):
+            basename = f"./{basename}"
+
         result = await self.exec_shell(
             ["tar", "cf", "-", "-C", dirname, basename],
             cwd="/",
         )
+        if result.exit_code == -1:
+            raise RuntimeError(f"Cannot confirm read of {path!r} in the Pod.")
         if not result.ok():
             stderr_text = result.stderr.decode(errors="replace")
             if "No such file" in stderr_text or "not found" in stderr_text:
@@ -268,7 +297,9 @@ class K8sBackend(BackendBase):
 
         After sending the tar data, this method reads back the exec
         stream to capture any ``tar`` stderr and exit status.  A
-        non-zero exit raises ``RuntimeError``.
+        non-zero exit raises ``RuntimeError``, as does a stream that
+        ends before reporting one: either way the file did not verifiably
+        land.
 
         Args:
             path (`str`):
@@ -296,6 +327,19 @@ class K8sBackend(BackendBase):
             [buf.getvalue()],
             path,
         )
+
+    async def overwrite_file(self, path: str, data: bytes) -> None:
+        """Update the existing inode without extracting tar metadata."""
+        from aiohttp import ClientError
+
+        try:
+            await self._exec_ws_stdin(
+                overwrite_command(path, len(data)),
+                [data],
+                path,
+            )
+        except (ClientError, OSError) as exc:
+            raise WriteUnconfirmedError(path) from exc
 
     async def write_stream(
         self,
@@ -339,7 +383,8 @@ class K8sBackend(BackendBase):
 
         Raises:
             `RuntimeError`:
-                If the command exits non-zero inside the Pod.
+                If the command exits non-zero inside the Pod, or the
+                stream ends before it reports a verdict at all.
         """
         from kubernetes_asyncio import client as k8s_client
         from kubernetes_asyncio.stream import WsApiClient
@@ -360,7 +405,6 @@ class K8sBackend(BackendBase):
                 _preload_content=False,
             )
             stderr_parts: list[bytes] = []
-            exit_code = 0
 
             async with ws as sock:
                 if isinstance(stdin, list):
@@ -386,25 +430,19 @@ class K8sBackend(BackendBase):
                     if channel == 2:
                         stderr_parts.append(payload)
                     elif channel == 3:
-                        import json
-
                         try:
-                            status = json.loads(
-                                payload.decode("utf-8"),
-                            )
-                            if status.get("status") != "Success":
-                                exit_code = 1
-                        except (
-                            json.JSONDecodeError,
-                            ValueError,
-                        ):
-                            exit_code = 1
-
-            if exit_code != 0:
-                stderr_text = b"".join(stderr_parts).decode(
-                    errors="replace",
-                )
-                raise RuntimeError(
-                    f"write to {path!r} failed: "
-                    f"{command[0]} exited {exit_code}: {stderr_text}",
-                )
+                            status = json.loads(payload)
+                        except ValueError as exc:
+                            raise WriteUnconfirmedError(path) from exc
+                        if isinstance(status, dict):
+                            if status.get("status") == "Success":
+                                return
+                            if status.get("status") == "Failure":
+                                stderr = b"".join(stderr_parts).decode(
+                                    errors="replace",
+                                )
+                                raise RuntimeError(
+                                    f"write to {path!r} failed: {stderr}",
+                                )
+                        break
+            raise WriteUnconfirmedError(path)

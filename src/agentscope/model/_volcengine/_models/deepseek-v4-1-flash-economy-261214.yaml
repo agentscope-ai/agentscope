@@ -1,0 +1,24 @@
+# https://docs.volcengine.com/docs/ark/model-list?lang=zh
+name: deepseek-v4-1-flash-economy-261214
+label: DeepSeek V4.1 Flash Economy (261214)
+status: active
+
+input_types:
+  - text/plain
+  - application/x-thinking
+  - image/*
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+context_size: 1024000
+output_size: 384000
+
+# https://ark.volcengine.com/region:cn-beijing/docs/deep-thinking
+parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [low, high, max]
+        type: string
+      - type: "null"

@@ -21,9 +21,11 @@ Speak, hear the reply, and speak over it to interrupt. Ctrl-Q to quit.
 import asyncio
 import os
 
-from agentscope.agent import RealtimeAgent
+from agentscope.agent import Agent, RealtimeAgent
 from agentscope.credential import DashScopeCredential
+from agentscope.model import DashScopeChatModel
 from agentscope.realtime import LocalAudioTransport
+from agentscope.state import AgentState
 from agentscope.tool import Bash, Edit, Read, Toolkit, Write
 from agentscope.tui import launch_realtime_ui
 
@@ -52,11 +54,32 @@ async def main() -> None:
     card = cards[name]
     model = classes[card.model_type](name, credential, model_card=card)
 
+    toolkit = Toolkit(tools=[Bash(), Edit(), Write(), Read()])
+    factory = None
+    if card.delegation_backend == "session_chat":
+        backend = DashScopeChatModel(
+            credential=credential,
+            model=os.environ.get("DASHSCOPE_LIVE_BACKEND_MODEL", "qwen-plus"),
+        )
+
+        def create_backend(state: AgentState) -> Agent:
+            """Keep the local tools and approvals on the chat backend."""
+            return Agent(
+                name="Friday",
+                system_prompt="Return verified, concise results for speech.",
+                model=backend,
+                toolkit=toolkit,
+                state=state,
+            )
+
+        factory = create_backend
+
     agent = RealtimeAgent(
         name="Friday",
         system_prompt="You are a concise voice assistant.",
         model=model,
-        toolkit=Toolkit(tools=[Bash(), Edit(), Write(), Read()]),
+        toolkit=toolkit,
+        delegation_agent_factory=factory,
     )
     transport = LocalAudioTransport(
         input_sample_rate=model.input_sample_rate,

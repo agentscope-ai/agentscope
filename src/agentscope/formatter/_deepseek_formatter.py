@@ -65,7 +65,7 @@ class DeepSeekChatFormatter(_OpenAIFormatterBase):
             tool_calls = []
             pending_media: list[dict[str, Any]] = []
 
-            for block in msg.get_content_blocks():
+            for block in self._merge_continued_text(msg).get_content_blocks():
                 if pending_media and not isinstance(block, ToolResultBlock):
                     messages.extend(pending_media)
                     pending_media = []
@@ -75,7 +75,7 @@ class DeepSeekChatFormatter(_OpenAIFormatterBase):
 
                 # DeepSeek only accepts images in user messages
                 elif isinstance(block, DataBlock) and msg.role == "user":
-                    formatted = self._format_openai_data_block(block)
+                    formatted = await self._format_openai_data_block(block)
                     if formatted is not None:
                         content_blocks.append(formatted)
 
@@ -119,7 +119,7 @@ class DeepSeekChatFormatter(_OpenAIFormatterBase):
                                 )
                             elif isinstance(sub, DataBlock):
                                 hint_parts.append(
-                                    self._format_openai_data_block(sub)
+                                    await self._format_openai_data_block(sub)
                                     or {
                                         "type": "text",
                                         "text": f"[{sub.source.media_type} "
@@ -194,8 +194,10 @@ class DeepSeekChatFormatter(_OpenAIFormatterBase):
                                     {"type": "text", "text": item.text},
                                 )
                             elif isinstance(item, DataBlock):
-                                formatted = self._format_openai_data_block(
-                                    item,
+                                formatted = (
+                                    await self._format_openai_data_block(
+                                        item,
+                                    )
                                 )
                                 if formatted is not None:
                                     promo_content.append(formatted)
@@ -291,12 +293,16 @@ class DeepSeekMultiAgentFormatter(_OpenAIFormatterBase):
                         await self._format_tool_sequence(group),
                     )
                 case "agent_message":
-                    formatted_group = await self._format_agent_message(
+                    (
+                        formatted_group,
+                        has_history,
+                    ) = await self._format_agent_message_with_hints(
                         group,
                         is_first_agent_message,
+                        self._format_agent_message,
                     )
                     formatted_msgs.extend(formatted_group)
-                    if formatted_group:
+                    if has_history:
                         is_first_agent_message = False
 
         return formatted_msgs
@@ -310,6 +316,22 @@ class DeepSeekMultiAgentFormatter(_OpenAIFormatterBase):
         return await DeepSeekChatFormatter(
             input_types=self.input_types,
         ).format(msgs)
+
+    async def _format_hint_message(
+        self,
+        msgs: list[Msg],
+    ) -> list[dict[str, Any]]:
+        """Format hint messages with the DeepSeek chat formatter.
+
+        Args:
+            msgs (`list[Msg]`):
+                One message containing a single ``HintBlock``.
+
+        Returns:
+            `list[dict[str, Any]]`:
+                The DeepSeek user-message representation.
+        """
+        return await self._format_tool_sequence(msgs)
 
     async def _format_agent_message(
         self,
@@ -340,7 +362,7 @@ class DeepSeekMultiAgentFormatter(_OpenAIFormatterBase):
                     content_blocks[-1]["text"] += f"{msg.name}: {block.text}\n"
                     has_history = True
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_openai_data_block(block)
+                    formatted = await self._format_openai_data_block(block)
                     if formatted is not None:
                         content_blocks[-1]["text"] += f"{msg.name}: "
                         content_blocks.extend(

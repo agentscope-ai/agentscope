@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 
 import { credentialApi, realtimeModelApi } from '@/api';
 import type { CredentialView, RealtimeModelCard } from '@/api';
+import { oauthType } from '@/api/oauth';
 
 interface CredentialWithRealtimeModels {
 	credential: CredentialView;
@@ -14,6 +15,7 @@ async function fetchGroups(): Promise<Record<string, CredentialWithRealtimeModel
 	const credentialsByProvider: Record<string, CredentialView[]> = {};
 
 	for (const credential of credentials) {
+		if (credential.data.type === oauthType) continue;
 		const provider = credential.data.type as string | undefined;
 		if (!provider) continue;
 		(credentialsByProvider[provider] ??= []).push(credential);
@@ -24,9 +26,14 @@ async function fetchGroups(): Promise<Record<string, CredentialWithRealtimeModel
 			try {
 				const { models } = await realtimeModelApi.list(provider);
 				if (models.length === 0) return;
-				const sortedModels = [...models].sort((a, b) =>
-					b.name.localeCompare(a.name, undefined, { numeric: true }),
-				);
+				const sortedModels = [...models].sort((a, b) => {
+					const byReleaseDate = (b.release_date ?? '').localeCompare(
+						a.release_date ?? '',
+					);
+					return (
+						byReleaseDate || b.name.localeCompare(a.name, undefined, { numeric: true })
+					);
+				});
 				result[provider] = providerCredentials.map((credential) => ({
 					credential,
 					models: sortedModels,

@@ -38,6 +38,7 @@ from ...message import (
     ToolCallBlock,
     ToolResultBlock,
 )
+from ...message._base import _join_text_blocks
 from ...types import ReplyFinishedReason
 
 if TYPE_CHECKING:
@@ -49,9 +50,33 @@ _NO_TEXT_REPLY = "(Agent returned no text content)"
 _AGENT_ERROR_REPLY = (
     "❌ Agent encountered an error. Please check the agent configuration."
 )
+# Longest tool result shown inline, the same cut the Discord and Feishu
+# approval cards make to tool arguments. A shell command can return 30,000
+# characters, which would bury the answer.
+_MAX_TOOL_RESULT_CHARS = 800
 _WikiEntry = TypeVar("_WikiEntry", "WikiSpace", "WikiNode")
 # Deserialize a bus event dict back into its typed AgentEvent.
 _EVENT_ADAPTER: TypeAdapter = TypeAdapter(AgentEvent)
+
+
+def _tool_result_text(block: ToolResultBlock) -> str:
+    """Render a tool result as a Markdown quote to show inline in a reply.
+
+    Args:
+        block (`ToolResultBlock`): The tool result to show.
+
+    Returns:
+        `str`: The quote, cut when the result is too long to show inline and
+        empty when the result holds no text.
+    """
+    output = block.output
+    text = output if isinstance(output, str) else _join_text_blocks(output)
+    text = text.rstrip()
+    if len(text) > _MAX_TOOL_RESULT_CHARS:
+        text = text[: _MAX_TOOL_RESULT_CHARS - 1] + "…"
+    # Quoting every line keeps a code fence left open by the cut away from
+    # the answer, and the two trailing spaces keep the line breaks.
+    return "  \n".join(f"> {line}" for line in text.splitlines())
 
 
 class ChannelEvent(BaseModel):
@@ -107,38 +132,63 @@ class ChannelEvent(BaseModel):
 class ChannelConfirmationResultEvent(BaseModel):
     """A user's decision on a pending tool-approval, delivered inbound.
 
-    Enters through the *same* gateway entry point as messages. Carries
-    only lookup keys — the authoritative pending tool call is read from
-    the session state, never trusted from this round-tripped payload.
+    Enters through the *same* gateway entry point as messages. The opaque
+    ``approval_id`` selects all server-side routing and authorization data.
     """
 
     channel_id: str
     """Source channel instance identifier."""
 
     chat_id: str
-    """Platform chat the decision came from; routes to the session."""
+    """Platform chat for origin validation. An empty value asks the gateway
+    to use the destination from the approval record."""
 
     channel_user_id: str
-    """Platform user who decided; routes to the session."""
-
-    agent_id: str = ""
-    """Target agent resolved when the card was sent; used directly on
-    click so a re-route or metadata-based rule can't misroute the
-    decision. Empty on older cards → fall back to routing."""
-
-    session_id: str = ""
-    """Target session resolved when the card was sent; paired with
-    ``agent_id`` to resume the exact run that is asking."""
-
-    tool_call_id: str
-    """Id of the tool call being answered — the correlation key, matched
-    against the session's awaiting confirmations."""
+    """Platform user who decided; used for authorization and audit."""
 
     approved: bool
     """The user's decision."""
 
     actor: str = ""
     """Platform-side id of whoever made the decision (for audit)."""
+
+    approval_id: str = ""
+    """Opaque id of the server-side approval record; empty is stale."""
+
+
+class ChannelAuthConfirmationResultEvent(ChannelConfirmationResultEvent):
+    """Read-only authorization probe for a confirmation-card decision.
+
+    The gateway validates the approval, its origin, and its requester, but
+    does not claim the approval or enqueue a resumed run.
+    """
+
+
+class ChannelDecisionStatus(str, Enum):
+    """Outcome returned to a platform after a confirmation-card click."""
+
+    AUTHORIZED = "authorized"
+    """The decision identity was verified without claiming or resuming it."""
+
+    ACCEPTED = "accepted"
+    """The decision passed validation and a resume request was enqueued.
+    Applies to both approve and deny; tool execution may not have started.
+    """
+
+    UNAUTHORIZED = "unauthorized"
+    """The clicker does not match the recorded requester. The pending
+    approval is retained so the requester can still approve or deny it.
+    """
+
+    STALE = "stale"
+    """The approval is missing, invalid for this channel/chat, already
+    claimed, or no longer matches the current pending tool call.
+    """
+
+    ERROR = "error"
+    """An error prevented normal decision processing. Report the failure
+    to the clicker without marking the shared card as resolved.
+    """
 
 
 class ChannelStatus(BaseModel):
@@ -373,7 +423,7 @@ class ChannelBase(ABC):
     _emit: (
         Callable[
             ["ChannelEvent | ChannelConfirmationResultEvent"],
-            Awaitable[None],
+            Awaitable["ChannelDecisionStatus | None"],
         ]
         | None
     ) = None
@@ -393,7 +443,7 @@ class ChannelBase(ABC):
         self,
         emit: Callable[
             ["ChannelEvent | ChannelConfirmationResultEvent"],
-            Awaitable[None],
+            Awaitable["ChannelDecisionStatus | None"],
         ],
     ) -> None:
         """Store ``emit``, set up resources, then connect and loop
@@ -461,14 +511,18 @@ class ChannelBase(ABC):
                 if show_tool_process:
                     parts.append(f"🔧 Calling tool: {block.name}")
             elif isinstance(block, ToolResultBlock):
-                if show_tool_process and isinstance(block.output, str):
-                    parts.append(block.output)
+                if show_tool_process:
+                    parts.append(_tool_result_text(block))
+        if (
+            reply.finished_reason == ReplyFinishedReason.ERROR
+            and not reply.get_text_content().strip()
+        ):
+            # Shown thinking or tool output must not hide the failure.
+            parts.append(_AGENT_ERROR_REPLY)
         # Every block is already folded whole, and Markdown needs a blank
         # line between them or thinking runs into the text that follows.
         text = "\n\n".join(part for part in parts if part.strip()).strip()
-        if reply.finished_reason == ReplyFinishedReason.ERROR:
-            text = text or _AGENT_ERROR_REPLY
-        elif not text and not data:
+        if not text and not data:
             text = _NO_TEXT_REPLY
         blocks: list[TextBlock | DataBlock] = (
             [TextBlock(text=text)] if text else []
