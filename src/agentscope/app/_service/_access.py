@@ -13,6 +13,7 @@ from pydantic import (
     model_validator,
 )
 
+from ._oauth import OAUTH_TYPES, OAuthService, failure
 from ..access import (
     ResourceAccessPolicyBase,
     ResourceKind,
@@ -114,6 +115,18 @@ class KnowledgeBaseView(BaseModel):
             "Chunker configuration pinned at creation. ``None`` for "
             "legacy records created before per-KB chunker support."
         ),
+    )
+    editable_chunker_parameters: dict | None = Field(
+        default=None,
+        description="Saved inputs keyed for the chunker's parameter form.",
+    )
+    reindex_id: str | None = Field(
+        default=None,
+        description="Latest chunker-change batch for this knowledge base.",
+    )
+    reindex_pending: bool = Field(
+        default=False,
+        description="Whether dispatch of this rebuild batch is unfinished.",
     )
     created_at: datetime = Field(description="Creation timestamp.")
     updated_at: datetime = Field(description="Last-update timestamp.")
@@ -223,6 +236,7 @@ class ResourceAccessService:
         """
         self._storage = storage
         self._policy = policy
+        self.oauth: OAuthService | None = None
 
     # ------------------------------------------------------------------
     # list_resource
@@ -295,16 +309,8 @@ class ResourceAccessService:
             key = (ref.owner_id, ref.resource_id)
             if key in seen:
                 continue
-            record = await self._get_owned(
-                resource_kind,
-                ref.owner_id,
-                ref.resource_id,
-            )
+            record = await self._get_shared(ref)
             if record is None:
-                continue
-            # Team workers are not shareable; owner reads still see them
-            # via ``resolve_agent`` (used by ChatService).
-            if isinstance(record, AgentRecord) and record.source == "team":
                 continue
             views.append(
                 self._build_view(
@@ -384,17 +390,13 @@ class ResourceAccessService:
             # "team"`` agents, and we want a single call site.
             return self._build_view(own, viewer_id, True)
 
-        for ref in await self._list_refs(viewer_id, resource_kind):
-            if ref.resource_id != resource_id:
-                continue
-            record = await self._get_owned(
-                resource_kind,
-                ref.owner_id,
-                ref.resource_id,
-            )
+        for ref in await self._resolve_refs(
+            viewer_id,
+            resource_kind,
+            resource_id,
+        ):
+            record = await self._get_shared(ref)
             if record is None:
-                continue
-            if isinstance(record, AgentRecord) and record.source == "team":
                 continue
             return self._build_view(
                 record,
@@ -421,15 +423,17 @@ class ResourceAccessService:
         """
         record = await self._storage.get_credential(viewer_id, credential_id)
         if record is not None:
+            # Only OAuthService can lease an interactive registration.
+            if record.data.get("type") in OAUTH_TYPES:
+                raise failure("oauth_requires_interactive_chat", 422)
             return record
 
-        for ref in await self._list_refs(viewer_id, ResourceKind.CREDENTIAL):
-            if ref.resource_id != credential_id:
-                continue
-            record = await self._storage.get_credential(
-                ref.owner_id,
-                ref.resource_id,
-            )
+        for ref in await self._resolve_refs(
+            viewer_id,
+            ResourceKind.CREDENTIAL,
+            credential_id,
+        ):
+            record = await self._get_shared(ref)
             if record is not None:
                 return record
         raise self._not_found(ResourceKind.CREDENTIAL, credential_id)
@@ -466,9 +470,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(viewer_id, ResourceKind.AGENT):
-            if ref.resource_id != agent_id:
-                continue
+        for ref in await self._resolve_refs(
+            viewer_id,
+            ResourceKind.AGENT,
+            agent_id,
+        ):
             record = await self._storage.get_agent(
                 ref.owner_id,
                 ref.resource_id,
@@ -492,12 +498,11 @@ class ResourceAccessService:
         if record is not None:
             return record
 
-        for ref in await self._list_refs(
+        for ref in await self._resolve_refs(
             viewer_id,
             ResourceKind.KNOWLEDGE_BASE,
+            knowledge_base_id,
         ):
-            if ref.resource_id != knowledge_base_id:
-                continue
             record = await self._storage.get_knowledge_base(
                 ref.owner_id,
                 ref.resource_id,
@@ -539,17 +544,9 @@ class ResourceAccessService:
         if own is not None:
             return viewer_id, own
 
-        for ref in await self._list_refs(viewer_id, kind):
-            if ref.resource_id != resource_id:
-                continue
-            record = await self._get_owned(
-                kind,
-                ref.owner_id,
-                ref.resource_id,
-            )
+        for ref in await self._resolve_refs(viewer_id, kind, resource_id):
+            record = await self._get_shared(ref)
             if record is None:
-                continue
-            if isinstance(record, AgentRecord) and record.source == "team":
                 continue
             if ref.permission != ResourcePermission.EDIT:
                 raise HTTPException(
@@ -565,6 +562,22 @@ class ResourceAccessService:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+
+    async def _get_shared(self, ref: ResourceRef) -> Any:
+        """Keep private registrations and team workers out of policy grants."""
+        record = await self._get_owned(
+            ref.kind,
+            ref.owner_id,
+            ref.resource_id,
+        )
+        if (
+            isinstance(record, CredentialRecord)
+            and record.data.get("type") in OAUTH_TYPES
+        ):
+            return None
+        if isinstance(record, AgentRecord) and record.source == "team":
+            return None
+        return record
 
     async def _get_owned(
         self,
@@ -593,7 +606,10 @@ class ResourceAccessService:
         """
         if isinstance(record, CredentialRecord):
             payload = record.model_dump()
-            if record.user_id != viewer_id:
+            if (
+                record.user_id != viewer_id
+                or record.data.get("type") in OAUTH_TYPES
+            ):
                 payload["data"] = {
                     k: payload["data"][k]
                     for k in ("type", "name")
@@ -608,6 +624,33 @@ class ResourceAccessService:
         return KnowledgeBaseView.model_validate(
             {**record.model_dump(), "editable": editable},
         )
+
+    async def _resolve_refs(
+        self,
+        viewer_id: str,
+        kind: ResourceKind,
+        resource_id: str,
+    ) -> list[ResourceRef]:
+        """Use list priority when a direct lookup has multiple matches."""
+        resolver = getattr(self._policy, "resolve_accessible", None)
+        if resolver is not None:
+            refs = await resolver(viewer_id, kind, resource_id, self._storage)
+            matches = [
+                ref
+                for ref in refs
+                if ref.kind == kind and ref.resource_id == resource_id
+            ]
+            # The inherited resolver already enumerated in list order.
+            if len(matches) <= 1 or (
+                getattr(resolver, "__func__", None)
+                is ResourceAccessPolicyBase.resolve_accessible
+            ):
+                return matches
+
+        # Legacy policies and ambiguous index results use the same ordered
+        # grants as the list endpoint, including each grant's permission.
+        refs = await self._list_refs(viewer_id, kind)
+        return [ref for ref in refs if ref.resource_id == resource_id]
 
     async def _list_refs(
         self,

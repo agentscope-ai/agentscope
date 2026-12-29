@@ -2,14 +2,16 @@
 """Running a SOP.
 
 The engine walks the steps in order, hands resumption events to
-whichever one parked, and spends the attempt budget. It decides from
-each step's :class:`~._state.SOPStepRunState` alone, never from how the
-step reached it.
+whichever one parked, and spends the attempt budget. Step state decides
+advancement; an interrupted final reply stops the current dispatch even
+when the agent consumed the task cancellation rather than raising it.
 """
+from contextlib import ExitStack
 from itertools import zip_longest
 from typing import AsyncGenerator
 
-from ._schema import SOP
+from ._schema import SOP, SOPStep
+from ..state import AgentState
 from ._state import SOPPhase, SOPRunState
 from ..event import (
     AgentEvent,
@@ -19,6 +21,7 @@ from ..event import (
     UserInterruptEvent,
 )
 from ..message import Msg, TextBlock, UserMsg
+from ..types import ReplyFinishedReason
 
 
 class SOPEngine:
@@ -112,6 +115,12 @@ class SOPEngine:
                 continue
             if record.phase is SOPPhase.FAILED:
                 return
+            # A parked reply may still need an interrupt to close it.
+            if not interrupting and record.attempts_exhausted(
+                step.max_attempts,
+            ):
+                record.phase = SOPPhase.FAILED
+                return
 
             while True:
                 # The answer goes to the step that parked; a fresh
@@ -125,11 +134,36 @@ class SOPEngine:
                         "attempt": len(record.verifications) + 1,
                     },
                 )
-                async for event in step.reply_stream(
-                    inputs if resuming else record.given,
-                    record,
+                with ExitStack() as scopes:
+                    if isinstance(step, SOPStep):
+                        source = AgentState(context=self.state.inputs)
+                        for actor in (step.executor, step.verifier):
+                            actor_state = getattr(actor, "state", None)
+                            if isinstance(actor_state, AgentState):
+                                scopes.enter_context(
+                                    actor_state.assignment_scope(
+                                        source,
+                                        f"sop:{self.state.id}",
+                                    ),
+                                )
+                    async for event in step.reply_stream(
+                        inputs if resuming else record.given,
+                        record,
+                    ):
+                        if (
+                            isinstance(event, Msg)
+                            and event.finished_reason
+                            == ReplyFinishedReason.INTERRUPTED
+                        ):
+                            interrupting = True
+                        yield event
+                if (
+                    not interrupting
+                    and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
+                    and record.attempts_exhausted(step.max_attempts)
                 ):
-                    yield event
+                    # Settle the attempt before consumers can checkpoint it.
+                    record.phase = SOPPhase.FAILED
                 yield CustomEvent(
                     name="SOP_STEP_ENDED",
                     value={
@@ -140,7 +174,8 @@ class SOPEngine:
                 inputs, resuming = None, False
 
                 if interrupting:
-                    # The parked reply was closed; nothing is retried.
+                    # An explicit interrupt or an in-flight cancellation ends
+                    # this dispatch without starting another attempt.
                     return
                 if record.phase in (SOPPhase.AWAITING, SOPPhase.FAILED):
                     # Parked for an answer, or given up by the step itself;
@@ -148,9 +183,6 @@ class SOPEngine:
                     return
                 if record.phase is SOPPhase.COMPLETED:
                     break
-                if len(record.verifications) >= step.max_attempts:
-                    record.phase = SOPPhase.FAILED
-                    return
 
     def _handover(self, index: int) -> list[Msg]:
         """What a step is given to work from.
@@ -170,5 +202,6 @@ class SOPEngine:
                     *(self.state.steps[index - 1].submission or []),
                     TextBlock(text="</handover>"),
                 ],
+                metadata={"authorization_source": "generated"},
             ),
         ]

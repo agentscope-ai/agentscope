@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """The DashScope formatter module (OpenAI-compatible format)."""
 
-import base64
+import asyncio
 from typing import Any
-from fnmatch import fnmatch
 from abc import ABC
-from urllib.request import url2pathname
 
 from pydantic import Field
 
-from ._formatter_base import FormatterBase
+from ._formatter_base import (
+    FormatterBase,
+    _read_local_file_as_base64,
+    file_url_to_path,
+)
 from .._logging import logger
 from ..message import (
     Msg,
@@ -45,23 +47,13 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
     )
 
     @property
-    def supported_input_media_types(self) -> list[str]:
-        """Derive supported media types from :attr:`input_types`, excluding
-        ``text/plain`` and ``application/x-thinking``."""
-        return [
-            t
-            for t in self.input_types
-            if t not in ("text/plain", "application/x-thinking")
-        ]
-
-    @property
     def supports_thinking_input(self) -> bool:
         """Return ``True`` if ``application/x-thinking`` is listed in
         :attr:`input_types`, meaning the model accepts ``reasoning_content``
         in the conversation history."""
         return "application/x-thinking" in self.input_types
 
-    def _format_dashscope_data_block(
+    async def _format_dashscope_data_block(
         self,
         block: DataBlock,
     ) -> dict[str, Any] | None:
@@ -87,10 +79,10 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
                 A dictionary representing the formatted DataBlock, or ``None``
                 if the media type is unsupported.
         """
-        if not any(
-            fnmatch(block.source.media_type, pattern)
-            for pattern in self.supported_input_media_types
-        ):
+        # Normalize the MIME type (lowercase, matched case-insensitively)
+        # before the checks below and the data-URI / format built from it.
+        supported = self._get_supported_tool_result_block(block)
+        if supported is None:
             logger.warning(
                 "Unsupported media type %s for DashScope API. Supported "
                 "types: %s. This block will be skipped.",
@@ -98,17 +90,27 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
                 ", ".join(self.supported_input_media_types),
             )
             return None
+        block = supported
 
         main_type = block.source.media_type.split("/")[0]
 
         if main_type == "image":
-            return self._format_image_source(block.source, block.model_extra)
+            return await self._format_image_source(
+                block.source,
+                block.model_extra,
+            )
 
         if main_type == "video":
-            return self._format_video_source(block.source, block.model_extra)
+            return await self._format_video_source(
+                block.source,
+                block.model_extra,
+            )
 
         if main_type == "audio":
-            return self._format_audio_source(block.source, block.model_extra)
+            return await self._format_audio_source(
+                block.source,
+                block.model_extra,
+            )
 
         logger.warning(
             "Unsupported main media type %s for DashScope API. "
@@ -118,7 +120,7 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
         return None
 
     @staticmethod
-    def _format_image_source(
+    async def _format_image_source(
         source: URLSource | Base64Source,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -144,9 +146,10 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
         elif isinstance(source, URLSource):
             url_str = str(source.url)
             if url_str.startswith("file://"):
-                local_path = url2pathname(url_str.removeprefix("file://"))
-                with open(local_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode("utf-8")
+                encoded = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url_str),
+                )
                 url = f"data:{source.media_type};base64,{encoded}"
             else:
                 url = url_str
@@ -162,7 +165,7 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
         return result
 
     @staticmethod
-    def _format_video_source(
+    async def _format_video_source(
         source: URLSource | Base64Source,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -190,9 +193,10 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
         elif isinstance(source, URLSource):
             url_str = str(source.url)
             if url_str.startswith("file://"):
-                local_path = url2pathname(url_str.removeprefix("file://"))
-                with open(local_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode("utf-8")
+                encoded = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url_str),
+                )
                 url = f"data:{source.media_type};base64,{encoded}"
             else:
                 url = url_str
@@ -208,7 +212,7 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
         return result
 
     @staticmethod
-    def _format_audio_source(
+    async def _format_audio_source(
         source: URLSource | Base64Source,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -230,7 +234,9 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
             `dict[str, Any]`:
                 A DashScope audio content item.
         """
-        fmt = source.media_type.split("/")[-1]
+        # Parameters are dropped first, so ``audio/l16;rate=24000`` yields
+        # ``l16`` and parameterized ``audio/mpeg`` still maps to ``mp3``.
+        fmt = source.media_type.partition(";")[0].strip().split("/")[-1]
         if fmt == "mpeg":
             fmt = "mp3"
 
@@ -240,9 +246,10 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
         elif isinstance(source, URLSource):
             url_str = str(source.url)
             if url_str.startswith("file://"):
-                local_path = url2pathname(url_str.removeprefix("file://"))
-                with open(local_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode("utf-8")
+                encoded = await asyncio.to_thread(
+                    _read_local_file_as_base64,
+                    file_url_to_path(url_str),
+                )
                 data = f"data:;base64,{encoded}"
             else:
                 data = url_str
@@ -309,7 +316,7 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                     content_blocks.append({"type": "text", "text": block.text})
 
                 elif isinstance(block, DataBlock):
-                    formatted_block = self._format_dashscope_data_block(
+                    formatted_block = await self._format_dashscope_data_block(
                         block,
                     )
                     if formatted_block:
@@ -332,25 +339,26 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                         tool_calls = []
                         thinking_parts = []
 
-                    if isinstance(block.hint, str):
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
                         formatted_msgs.append(
                             {
                                 "role": "user",
                                 "content": [
-                                    {"type": "text", "text": block.hint},
+                                    {"type": "text", "text": hint},
                                 ],
                             },
                         )
                     else:
                         hint_parts: list[dict] = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 hint_parts.append(
                                     {"type": "text", "text": sub.text},
                                 )
                             elif isinstance(sub, DataBlock):
                                 formatted_sub = (
-                                    self._format_dashscope_data_block(
+                                    await self._format_dashscope_data_block(
                                         sub,
                                     )
                                 )
@@ -416,8 +424,10 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                                     {"type": "text", "text": item.text},
                                 )
                             elif isinstance(item, DataBlock):
-                                fmt_item = self._format_dashscope_data_block(
-                                    item,
+                                fmt_item = (
+                                    await self._format_dashscope_data_block(
+                                        item,
+                                    )
                                 )
                                 if fmt_item is not None:
                                     promo_content.append(fmt_item)
@@ -587,7 +597,7 @@ class DashScopeMultiAgentFormatter(_DashScopeFormatterBase):
                     accumulated_text.append(f"{msg.name}: {block.text}")
 
                 elif isinstance(block, DataBlock):
-                    formatted_block = self._format_dashscope_data_block(
+                    formatted_block = await self._format_dashscope_data_block(
                         block,
                     )
                     if formatted_block is not None:

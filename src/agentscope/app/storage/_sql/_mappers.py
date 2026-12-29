@@ -24,9 +24,11 @@ its own. They exist to be queried and indexed, never to be read back.
 Both functions are dialect-agnostic — they only touch pydantic and
 plain Python dicts.  All dialect specifics live in :mod:`_storage`.
 """
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, TypeVar
 
+from ._tables import KnowledgeBaseRow
+from .._model._knowledge_base import KnowledgeBaseRecord
 from .._model._base import _RecordBase
 
 if TYPE_CHECKING:
@@ -74,6 +76,10 @@ def _from_record(
             duplication.
     """
     dump = record.model_dump(mode="json")
+    if isinstance(record, KnowledgeBaseRecord):
+        # Dispatch state lives only in the batch table.
+        dump["data"].pop("reindex_id", None)
+        dump["data"].pop("reindex_pending", None)
     for field in _ENVELOPE_FIELDS:
         dump.pop(field, None)
     column_values: dict = {}
@@ -81,6 +87,11 @@ def _from_record(
         value = dump.pop(field, None)
         # A ``DateTime`` column rejects the ISO string ``mode="json"`` dumps.
         original = getattr(record, field, None)
+        if field == "lease_expires_at" and isinstance(original, datetime):
+            if original.tzinfo is not None:
+                original = original.astimezone(timezone.utc).replace(
+                    tzinfo=None,
+                )
         column_values[field] = (
             original if isinstance(original, datetime) else value
         )
@@ -134,4 +145,10 @@ def _to_record(
     if roots and not roots & obj.keys():
         for column in paths:
             obj[column] = getattr(row, column)
-    return record_cls.model_validate(obj)
+    record = record_cls.model_validate(obj)
+    if isinstance(row, KnowledgeBaseRow):
+        assert isinstance(record, KnowledgeBaseRecord)
+        if row.dispatch is not None:
+            record.data.reindex_id = row.dispatch.batch_id
+            record.data.reindex_pending = row.dispatch.pending
+    return record

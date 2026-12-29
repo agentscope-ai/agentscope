@@ -3,10 +3,15 @@
 """Tests for the interactive console cancellation boundary."""
 
 import asyncio
+import os
+import select
+import subprocess
+import sys
 from collections.abc import AsyncGenerator
+from importlib.util import find_spec
 from io import StringIO
 from typing import cast
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 
 from rich.console import Console
@@ -21,6 +26,7 @@ from agentscope.event import (
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     TextBlockDeltaEvent,
+    TextBlockEndEvent,
     TextBlockStartEvent,
     ToolResultEndEvent,
     ToolResultStartEvent,
@@ -190,6 +196,84 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
         self.assertEqual(self.renderer._active_msgs, {})
         self.assertEqual(self.renderer.last_msg.id, "next")
 
+    async def test_failed_stream_flushes_pending_text_once(self) -> None:
+        """Preserve received text even if a stream omits its end events."""
+        buffer = StringIO()
+        renderer = ConsoleRenderer(
+            verbosity="quiet",
+            console=Console(file=buffer),
+        )
+        failure = RuntimeError("stream failed")
+        for continues in (False, True):
+            agent = _EventAgent(
+                [
+                    TextBlockStartEvent(reply_id="r", block_id="a"),
+                    TextBlockDeltaEvent(
+                        reply_id="r",
+                        block_id="a",
+                        delta="New",
+                    ),
+                    TextBlockStartEvent(
+                        reply_id="r",
+                        block_id="b",
+                        continues_text=continues,
+                    ),
+                    TextBlockDeltaEvent(
+                        reply_id="r",
+                        block_id="b",
+                        delta="York",
+                    ),
+                    failure,
+                ],
+            )
+            with self.assertRaises(RuntimeError) as caught:
+                await _run_reply(
+                    cast(Agent, agent),
+                    renderer,
+                    UserMsg(name="user", content="hello"),
+                    self.pending_requests,
+                )
+            self.assertIs(caught.exception, failure)
+            self.assertIsNone(renderer.last_msg)
+            self.assertEqual(renderer._open_text_blocks, {})
+            renderer.reset()
+
+        renderer.render(TextBlockStartEvent(reply_id="r", block_id="a"))
+        renderer.render(
+            TextBlockDeltaEvent(reply_id="r", block_id="a", delta="Next"),
+        )
+        renderer.render(TextBlockEndEvent(reply_id="r", block_id="a"))
+        self.assertEqual(buffer.getvalue(), "New\nYork\nNewYork\nNext\n")
+
+    async def test_failed_flush_preserves_stream_error(self) -> None:
+        """A broken terminal must not replace the stream exception."""
+        failure = RuntimeError("stream failed")
+        agent = _EventAgent(
+            [
+                TextBlockStartEvent(reply_id="r", block_id="a"),
+                TextBlockDeltaEvent(reply_id="r", block_id="a", delta="Hi"),
+                failure,
+            ],
+        )
+        with (
+            patch.object(
+                self.renderer.console,
+                "print",
+                side_effect=[None, BrokenPipeError()],
+            ),
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            await _run_reply(
+                cast(Agent, agent),
+                self.renderer,
+                UserMsg(name="user", content="hello"),
+                self.pending_requests,
+            )
+        self.assertIs(caught.exception, failure)
+        self.assertIsNone(self.renderer.last_msg)
+        self.assertEqual(self.renderer._open_text_blocks, {})
+        self.assertIsNone(self.renderer._line_reply_id)
+
     async def test_external_execution_pause_preserves_reply(self) -> None:
         """External input pauses retain the reply and return the request."""
         pending = RequireExternalExecutionEvent(
@@ -328,3 +412,66 @@ class ConsoleCancellationTest(IsolatedAsyncioTestCase):
         self.assertEqual(member_msg.get_text_content(), "before after")
         self.assertEqual(self.renderer.last_msg.id, "leader")
         self.assertEqual(self.renderer._active_msgs, {})
+
+
+@skipUnless(hasattr(os, "openpty"), "requires a pseudo-terminal")
+class ConsoleReadlineTest(TestCase):
+    """Check terminal input after importing the console."""
+
+    def _enter_line(self, locale_name: str, keys: bytes) -> tuple[bytes, str]:
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+
+        def read_until(marker: bytes) -> bytes:
+            output = b""
+            while marker not in output:
+                self.assertTrue(select.select([master], [], [], 15)[0], output)
+                output += os.read(master, 4096)
+            return output
+
+        script = (
+            "import asyncio, agentscope.console\n"
+            "line = asyncio.run(asyncio.to_thread(input, 'ready> '))\n"
+            "print(ascii(line), 'DONE', sep='\\n', flush=True)"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env={
+                **os.environ,
+                "LC_ALL": locale_name,
+                "PYTHONUTF8": "1",
+                "TERM": "xterm",
+                "INPUTRC": os.devnull,
+            },
+        ) as proc:
+            try:
+                read_until(b"ready> ")
+                os.write(master, keys + b"\r")
+                output = read_until(b"DONE")
+                proc.wait(timeout=15)
+            finally:
+                proc.kill()
+        self.assertEqual(proc.returncode, 0, output)
+        return output, output.splitlines()[-2].decode("ascii")
+
+    @skipUnless(find_spec("readline"), "requires readline")
+    def test_utf8_backspace(self) -> None:
+        """Backspace removes one whole CJK character."""
+        locales = subprocess.check_output(["locale", "-a"]).decode("ascii")
+        for name in locales.splitlines():
+            if name.lower().replace("-", "").endswith("utf8"):
+                _, line = self._enter_line(name, "你好".encode() + b"\x7f")
+                self.assertEqual(line, ascii("你"))
+                return
+        self.skipTest("requires a UTF-8 locale")
+
+    def test_c_locale_echo(self) -> None:
+        """A UTF-8 stdin keeps its original echo in the C locale."""
+        keys = "hello你好".encode()
+        echo, line = self._enter_line("C", keys)
+        self.assertIn(keys, echo)
+        self.assertEqual(line, ascii("hello你好"))

@@ -1,11 +1,23 @@
 import { useQuery } from '@tanstack/react-query';
 
 import { asrModelApi, credentialApi } from '@/api';
-import type { ASRModelCard, CredentialView } from '@/api';
+import type { ASRModelCard, ASRModelConfig, CredentialView } from '@/api';
+import { isOAuth } from '@/api/oauth';
 
 export interface CredentialWithASRModels {
 	credential: CredentialView;
 	models: ASRModelCard[];
+}
+
+export function findASRModelCard(
+	groups: Record<string, CredentialWithASRModels[]>,
+	config: ASRModelConfig | null,
+): ASRModelCard | null {
+	if (!config) return null;
+	const item = groups[config.type]?.find(
+		({ credential }) => credential.id === config.credential_id,
+	);
+	return item?.models.find((model) => model.name === config.model) ?? null;
 }
 
 async function fetchGroups(): Promise<Record<string, CredentialWithASRModels[]>> {
@@ -14,6 +26,7 @@ async function fetchGroups(): Promise<Record<string, CredentialWithASRModels[]>>
 	const credentialsByProvider: Record<string, CredentialView[]> = {};
 
 	for (const credential of credentials) {
+		if (isOAuth(credential.data.type)) continue;
 		const provider = credential.data.type as string | undefined;
 		if (!provider) continue;
 		(credentialsByProvider[provider] ??= []).push(credential);

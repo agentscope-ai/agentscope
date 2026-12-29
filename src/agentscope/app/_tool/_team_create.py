@@ -3,6 +3,7 @@
 from pydantic import Field
 
 from ._team_tool_base import _TeamToolBase
+from .._oauth import OAUTH_TYPES
 from ..storage import TeamData, TeamRecord
 from ...message import TextBlock, ToolResultState
 from ...tool import ToolChunk, ParamsBase
@@ -91,6 +92,17 @@ one team at a time.
                                 "TeamCreate: session "
                                 f"{self._session_id} not found."
                             ),
+                        ),
+                    ],
+                    state=ToolResultState.ERROR,
+                )
+            config = session.config.chat_model_config
+            if config is not None and config.type in OAUTH_TYPES:
+                return ToolChunk(
+                    content=[
+                        TextBlock(
+                            text="TeamCreate: OAuth only supports "
+                            "personal chats. Switch models to create a team.",
                         ),
                     ],
                     state=ToolResultState.ERROR,

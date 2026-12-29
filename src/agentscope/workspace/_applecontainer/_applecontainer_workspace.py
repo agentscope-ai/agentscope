@@ -35,7 +35,6 @@ SDK for the ``container`` CLI:
     with Apple silicon only.
 """
 
-import asyncio
 import json
 import shlex
 
@@ -44,6 +43,7 @@ from ...mcp import MCPClient
 from .._sandboxed_base import SandboxedWorkspaceBase
 from .._utils import UV_VERSION, _GATEWAY_BASE_REQUIREMENTS
 from ._applecontainer_backend import AppleContainerBackend
+from ._cli import run_container_cli
 from ._constants import (
     CONTAINER_WORKDIR,
     DEFAULT_BASE_IMAGE,
@@ -194,29 +194,14 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
         if self._backend is None:
             return
         try:
-            process = await asyncio.create_subprocess_exec(
-                "container",
-                "stop",
-                self._container_name,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await process.communicate()
+            await run_container_cli("stop", self._container_name)
         except Exception as e:
             logger.warning(
                 "AppleContainerWorkspace: stop failed: %s",
                 e,
             )
         try:
-            process = await asyncio.create_subprocess_exec(
-                "container",
-                "rm",
-                "-f",
-                self._container_name,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await process.communicate()
+            await run_container_cli("rm", "-f", self._container_name)
         except Exception as e:
             logger.warning(
                 "AppleContainerWorkspace: rm failed: %s",
@@ -243,23 +228,19 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
                 service is not running.
         """
         try:
-            process = await asyncio.create_subprocess_exec(
-                "container",
+            returncode, stdout, stderr = await run_container_cli(
                 "system",
                 "version",
                 "--format",
                 "json",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await process.communicate()
         except FileNotFoundError as e:
             # The ``container`` binary itself is missing.
             raise RuntimeError(
                 "Apple Container CLI is not installed. Install it "
                 "first: https://github.com/apple/container",
             ) from e
-        if process.returncode != 0:
+        if returncode != 0:
             raise RuntimeError(
                 "Apple Container CLI is not available. "
                 "Ensure it is installed and running: "
@@ -309,17 +290,13 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
         target = self._normalize_image_ref(self.base_image)
 
         # Check if the image is already available locally.
-        process = await asyncio.create_subprocess_exec(
-            "container",
+        returncode, stdout, _ = await run_container_cli(
             "image",
             "list",
             "--format",
             "json",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await process.communicate()
-        if process.returncode == 0:
+        if returncode == 0:
             try:
                 images = json.loads(stdout.decode())
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -340,16 +317,12 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
             "AppleContainerWorkspace: pulling image %r ...",
             self.base_image,
         )
-        process = await asyncio.create_subprocess_exec(
-            "container",
+        returncode, _, stderr = await run_container_cli(
             "image",
             "pull",
             self.base_image,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await process.communicate()
-        if process.returncode != 0:
+        if returncode != 0:
             raise RuntimeError(
                 f"Failed to pull image {self.base_image!r}: "
                 f"{stderr.decode(errors='replace')}",
@@ -368,17 +341,13 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
             `str | None`:
                 The container ID if found, ``None`` otherwise.
         """
-        process = await asyncio.create_subprocess_exec(
-            "container",
+        returncode, stdout, _ = await run_container_cli(
             "list",
             "--all",
             "--format",
             "json",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await process.communicate()
-        if process.returncode != 0:
+        if returncode != 0:
             return None
         try:
             containers = json.loads(stdout.decode())
@@ -392,15 +361,11 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
     async def _start_container_if_stopped(self) -> None:
         """Start the container if it is not already running."""
         # Check if the container is already running.
-        process = await asyncio.create_subprocess_exec(
-            "container",
+        returncode, stdout, _ = await run_container_cli(
             "inspect",
             self._container_name,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await process.communicate()
-        if process.returncode == 0:
+        if returncode == 0:
             try:
                 info = json.loads(stdout.decode())
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -424,15 +389,11 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
             "AppleContainerWorkspace: starting container %r ...",
             self._container_name,
         )
-        process = await asyncio.create_subprocess_exec(
-            "container",
+        returncode, _, stderr = await run_container_cli(
             "start",
             self._container_name,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await process.communicate()
-        if process.returncode != 0:
+        if returncode != 0:
             raise RuntimeError(
                 f"Failed to start container {self._container_name!r}: "
                 f"{stderr.decode(errors='replace')}",
@@ -445,7 +406,6 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
         gateway is managed independently.
         """
         run_cmd: list[str] = [
-            "container",
             "run",
             "-d",
             "--name",
@@ -473,13 +433,8 @@ class AppleContainerWorkspace(SandboxedWorkspaceBase):
             "AppleContainerWorkspace: creating container %r ...",
             self._container_name,
         )
-        process = await asyncio.create_subprocess_exec(
-            *run_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await process.communicate()
-        if process.returncode != 0:
+        returncode, stdout, stderr = await run_container_cli(*run_cmd)
+        if returncode != 0:
             raise RuntimeError(
                 f"Failed to create container {self._container_name!r}: "
                 f"stderr: {stderr.decode(errors='replace')}\n"

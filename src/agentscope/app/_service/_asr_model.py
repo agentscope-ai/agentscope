@@ -4,6 +4,7 @@
 from typing import Type
 
 from fastapi import HTTPException, status
+from pydantic import ValidationError
 
 from ..storage import CredentialRecord
 from ._access import ResourceAccessService
@@ -42,9 +43,9 @@ async def get_asr_model(
     Raises:
         `HTTPException`:
             If the credential has no matching ASR implementation or the model
-            name is not available for it.
+            name is not available for it, or the parameters are invalid.
         `pydantic.ValidationError`:
-            If the provider-specific parameters are invalid.
+            If the stored credential fails validation.
     """
     credential_record = await access.resolve_credential(
         user_id,
@@ -82,9 +83,9 @@ def _build_asr_model(
 
     Raises:
         `HTTPException`:
-            If no implementation advertises the requested model.
+            If the model is unavailable or its parameters are invalid.
         `pydantic.ValidationError`:
-            If the credential or provider-specific parameters are invalid.
+            If the stored credential fails validation.
     """
     credential = CredentialFactory.from_dict(credential_record.data)
     asr_classes = [
@@ -93,9 +94,17 @@ def _build_asr_model(
         if asr_cls.realtime is realtime
     ]
     asr_cls = _resolve_asr_class(asr_classes, model)
-    parsed_parameters = (
-        asr_cls.Parameters(**parameters) if parameters is not None else None
-    )
+    try:
+        parsed_parameters = (
+            asr_cls.Parameters(**parameters)
+            if parameters is not None
+            else None
+        )
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error),
+        ) from error
     return asr_cls(
         credential=credential,
         model=model,

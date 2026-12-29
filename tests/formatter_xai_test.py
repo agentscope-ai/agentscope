@@ -8,6 +8,7 @@ without the real package.  The stub objects support __eq__ and __repr__ so
 full assertListEqual comparisons work.
 """
 import base64
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -760,6 +761,27 @@ class TestXAIFormatter(  # pylint: disable=too-many-public-methods
             ).format([msg]),
         )
 
+    async def test_chat_formatter_uppercase_base64_image_media_type(
+        self,
+    ) -> None:
+        """A mixed-case MIME type is matched case-insensitively."""
+        image_b64 = "ZmFrZSBpbWFnZSBkYXRh"
+        msg = UserMsg(
+            name="user",
+            content=[
+                DataBlock(
+                    source=Base64Source(
+                        data=image_b64,
+                        media_type="IMAGE/PNG",
+                    ),
+                ),
+            ],
+        )
+        self.assertListEqual(
+            [user(image(f"data:image/png;base64,{image_b64}"))],
+            await XAIChatFormatter().format([msg]),
+        )
+
     # -------------------------------------------------------------------
     # XAIMultiAgentFormatter tests
     # -------------------------------------------------------------------
@@ -797,6 +819,31 @@ class TestXAIFormatter(  # pylint: disable=too-many-public-methods
                 ),
             ],
             res,
+        )
+
+    async def test_continued_text_in_chat_and_multiagent_history(self) -> None:
+        """Keep independent paragraphs and join continued words verbatim."""
+        msg = AssistantMsg(
+            "writer",
+            [
+                TextBlock(text="Use"),
+                TextBlock(text="HTTP"),
+                ThinkingBlock(thinking="R"),
+                TextBlock(text="Client", continues_text=True),
+            ],
+        )
+        self.assertEqual(
+            await XAIChatFormatter().format([msg]),
+            [assistant("Use\nHTTPClient")],
+        )
+        self.assertEqual(
+            await XAIMultiAgentFormatter().format([msg]),
+            [
+                user(
+                    self._hist_prompt
+                    + "<history>\nwriter: Use HTTPClient\n</history>",
+                ),
+            ],
         )
 
     async def test_multiagent_hint_only_message_precedes_history(self) -> None:
@@ -1206,3 +1253,26 @@ class TestXAIFormatter(  # pylint: disable=too-many-public-methods
             ],
             res,
         )
+
+    async def test_channel_hint_preserves_sender_name(self) -> None:
+        """Issue #5006: channel HintBlock keeps the sender prefix."""
+        source = json.dumps({"label": "channel", "sublabel": "Dana"})
+        hint_text = "Use the east hall for the meeting."
+        expected = [user(f"Dana: {hint_text}")]
+        for formatter in (XAIChatFormatter(), XAIMultiAgentFormatter()):
+            for hint in (hint_text, [TextBlock(text=hint_text)]):
+                with self.subTest(
+                    formatter=type(formatter).__name__,
+                    hint="str" if isinstance(hint, str) else "blocks",
+                ):
+                    res = await formatter.format(
+                        [
+                            AssistantMsg(
+                                name="assistant",
+                                content=[
+                                    HintBlock(hint=hint, source=source),
+                                ],
+                            ),
+                        ],
+                    )
+                    self.assertListEqual(expected, res)

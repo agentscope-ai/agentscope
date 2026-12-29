@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """The read tool in agentscope."""
+import asyncio
 import base64
+from dataclasses import dataclass, field
 import fnmatch
 import os
 import re
@@ -8,7 +10,7 @@ from typing import Any, List
 
 from pydantic import Field
 
-from .._base import ParamsBase, ToolBase, ToolMiddlewareBase
+from .._base import ParamsBase, ToolMiddlewareBase
 from ...permission import (
     PermissionContext,
     PermissionDecision,
@@ -24,6 +26,7 @@ from ...message import (
 )
 from ...state import AgentState
 from ._backend import BackendBase, _normalize_newlines
+from ._file_permission import _FileTool, suggest_file_pattern
 
 _IMAGE_EXTENSIONS: dict[str, str] = {
     ".png": "image/png",
@@ -49,6 +52,16 @@ _DEFAULT_MODEL_INPUT_TYPES = [
     "image/gif",
     "image/webp",
 ]
+
+
+@dataclass
+class _PendingRead:
+    """A file version and its outcome, held only by concurrent callers."""
+
+    mtime: float
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    result: tuple[list[str], bool] | None = None
+    error: str | None = None
 
 
 class _ReadParams(ParamsBase):
@@ -79,7 +92,7 @@ class _ReadParams(ParamsBase):
     )
 
 
-class Read(ToolBase):
+class Read(_FileTool):
     """The read tool."""
 
     name: str = "Read"
@@ -172,53 +185,21 @@ Usage:
         )
         """The media types the model accepts as input, see ``__init__``."""
         self._backend = backend or LocalBackend()
+        self._pending_reads: dict[
+            tuple[asyncio.AbstractEventLoop, int, str],
+            _PendingRead,
+        ] = {}
 
     async def check_permissions(
         self,
         tool_input: dict[str, Any],
         context: PermissionContext,
     ) -> PermissionDecision:
-        """Check permissions for file reading.
-
-        Read is a read-only tool. In EXPLORE mode the engine already handles
-        the ALLOW via _check_explore_mode, so here we just return PASSTHROUGH
-        to let the engine continue with rule matching.
-        """
+        """Let the engine apply permission rules to this read-only tool."""
         return PermissionDecision(
             behavior=PermissionBehavior.PASSTHROUGH,
             message="File reading is read-only.",
         )
-
-    async def match_rule(
-        self,
-        rule_content: str | None,
-        tool_input: dict[str, Any],
-    ) -> bool:
-        """Check if a permission rule matches the file path.
-
-        Matches rule_content as a glob pattern against the "file_path"
-        parameter using fnmatch. If rule_content is None, matches all
-        invocations (tool-name-level rule).
-
-        Args:
-            rule_content (`str | None`):
-                Glob pattern to match against the file path (e.g., "src/**"),
-                or None to match all invocations
-            tool_input (`dict[str, Any]`):
-                The tool input data containing "file_path" key
-
-        Returns:
-            `bool`:
-                True if the glob pattern matches the file path, False otherwise
-        """
-        # None = tool-name-level rule, matches everything
-        if rule_content is None:
-            return True
-
-        file_path = tool_input.get("file_path", "")
-        if not file_path:
-            return False
-        return fnmatch.fnmatch(file_path, rule_content)
 
     async def generate_suggestions(
         self,
@@ -242,15 +223,10 @@ Usage:
         if not file_path:
             return []
 
-        parent = self._backend.dirname(file_path)
-        # Glob patterns are POSIX-style strings (matched by fnmatch),
-        # not real filesystem paths — do NOT use backend.join_path here.
-        pattern = (parent.rstrip("/\\") + "/**") if parent else "**"
-
         return [
             PermissionRule(
                 tool_name=self.name,
-                rule_content=pattern,
+                rule_content=suggest_file_pattern(self._backend, file_path),
                 behavior=PermissionBehavior.ALLOW,
                 source="suggested",
             ),
@@ -498,6 +474,72 @@ Usage:
             is_last=True,
         )
 
+    async def _read_lines(self, file_path: str) -> tuple[list[str], bool]:
+        """Decode the full file and flag lossy UTF-8 conversion."""
+        raw = await self._backend.read_file(file_path)
+        try:
+            text = raw.decode("utf-8")
+            lossy = False
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+            lossy = True
+        return _normalize_newlines(text).splitlines(keepends=True), lossy
+
+    async def _load_lines(
+        self,
+        file_path: str,
+        state: AgentState | None,
+    ) -> tuple[list[str], bool]:
+        """Share a read even when its lines cannot enter the file cache."""
+        if state is None:
+            return await self._read_lines(file_path)
+
+        cache = state.tool_context
+        key = (asyncio.get_running_loop(), id(cache), file_path)
+        previous = None
+        while True:
+            mtime = await self._backend.stat_mtime(file_path)
+            entry = await cache.get_cache(file_path, mtime=mtime)
+            if entry is not None:
+                return entry.lines, False
+            if mtime is None:
+                return await self._read_lines(file_path)
+
+            # Only reuse a preview after validating the reader's version.
+            if previous is not None and previous.mtime == mtime:
+                if previous.result is not None:
+                    return previous.result
+                if previous.error is not None:
+                    raise RuntimeError(previous.error)
+            else:
+                previous = None
+
+            pending = self._pending_reads.get(key)
+            if pending is None:
+                break
+            await pending.done.wait()
+            previous = pending
+
+        # After failure or cancellation, one waiter retries for the group.
+        # Keep the same outcome for waiters still checking the timestamp.
+        pending = previous or _PendingRead(mtime)
+        pending.done.clear()
+        self._pending_reads[key] = pending
+        try:
+            lines, lossy = await self._read_lines(file_path)
+            # Edit rebuilds the file from this cache and Write takes it as
+            # proof the file was seen. Never cache a lossy decode.
+            if not lossy:
+                await cache.cache_file(file_path, lines, mtime=mtime)
+            pending.result = (lines, lossy)
+            return pending.result
+        except Exception as exc:
+            if previous is not None:
+                pending.error = str(exc)
+            raise
+        finally:
+            self._pending_reads.pop(key).done.set()
+
     async def _read_text_file(
         self,
         file_path: str,
@@ -531,42 +573,7 @@ Usage:
                     is_last=True,
                 )
 
-            # Read file content via backend
-            lines = None
-            if _agent_state is not None:
-                # Take the mtime from the backend that reads the file, so
-                # the cache also works for sandbox-only paths.
-                mtime = await self._backend.stat_mtime(file_path)
-                cache = await _agent_state.tool_context.get_cache(
-                    file_path,
-                    mtime=mtime,
-                )
-                if cache is not None:
-                    lines = cache.lines
-
-            lossy = False
-            if lines is None:
-                raw = await self._backend.read_file(file_path)
-                try:
-                    content_str = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    content_str = raw.decode("utf-8", errors="replace")
-                    lossy = True
-                # Normalize CRLF/CR so cached lines end in "\n" regardless
-                # of the platform the file was written on (Windows text
-                # files use "\r\n").
-                content_str = _normalize_newlines(content_str)
-                lines = content_str.splitlines(keepends=True)
-
-                # Edit rebuilds the whole file from the cache and Write takes
-                # it as proof the file was seen, so a lossy decode must not
-                # populate it.
-                if _agent_state is not None and not lossy:
-                    await _agent_state.tool_context.cache_file(
-                        file_path=file_path,
-                        lines=lines,
-                        mtime=mtime,
-                    )
+            lines, lossy = await self._load_lines(file_path, _agent_state)
 
             # Apply offset and limit (offset is 1-based)
             start_idx = offset - 1

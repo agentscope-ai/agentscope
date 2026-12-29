@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """The interactive console entry for trying an agent in the terminal."""
 import asyncio
+import locale
 import signal
+from contextlib import suppress
 
 from ._renderer import ConsoleRenderer, Verbosity
 from ..agent import Agent
@@ -27,6 +29,13 @@ from ..tool import (
     AskUserMetadata,
     AskUserParams,
 )
+
+# Readline uses the locale encoding to edit multibyte characters.
+if locale.getencoding().lower() in {"utf-8", "utf8"}:
+    try:
+        import readline  # noqa: F401  # pylint: disable=unused-import
+    except ImportError:
+        pass
 
 
 async def _run_reply(
@@ -85,7 +94,9 @@ async def _run_reply(
         except BaseException:
             # Failed streams may omit REPLY_END for several participants.
             pending_requests.clear()
-            renderer.reset()
+            # A broken output stream must not mask the original failure.
+            with suppress(Exception):
+                renderer.reset(flush_pending=True)
             raise
 
     task = asyncio.ensure_future(consume())
@@ -132,6 +143,7 @@ async def _confirm(
         )
         results.append(
             ConfirmResult(
+                request_id=pending.id,
                 confirmed=always or answer in ("y", "yes"),
                 tool_call=tool_call,
                 rules=tool_call.suggested_rules if always else None,

@@ -5,6 +5,7 @@
 # widgets because the public ChatUI composes them internally.
 # pylint: disable=missing-class-docstring,missing-function-docstring
 # pylint: disable=protected-access
+# pylint: disable=too-many-public-methods
 
 import asyncio
 from collections.abc import AsyncGenerator
@@ -420,6 +421,29 @@ class MessagesUITest(unittest.IsolatedAsyncioTestCase):
         diff = "--- a\n+++ b\n@@ -1 +1 @@\n----\n+++counter;\n"
         self.assertEqual(_diff_stats(diff), (1, 1))
 
+    def test_diff_stats_skips_git_file_headers(self) -> None:
+        diff = (
+            "diff --git a/x b/x\n"
+            "index 1234567..89abcde 100644\n"
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(_diff_stats(diff), (1, 1))
+
+    def test_diff_stats_without_file_headers(self) -> None:
+        diff = "@@ -1,2 +1,2 @@\n-old\n--- item\n+++ item\n+new\n"
+        self.assertEqual(_diff_stats(diff), (2, 2))
+        self.assertEqual(_diff_stats("-old\n+new\n"), (1, 1))
+        self.assertEqual(_diff_stats(""), (0, 0))
+
+    def test_diff_stats_counts_changes_across_git_files(self) -> None:
+        diff = (
+            "diff --git a/x b/x\n"
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- item\n+++ item\n"
+            "diff --git a/y b/y\n"
+            "--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(_diff_stats(diff), (2, 2))
+
 
 class ChatUITest(unittest.IsolatedAsyncioTestCase):
     async def test_submission_does_not_append_history(self) -> None:
@@ -759,6 +783,22 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(editor.text, "draft")
             self.assertTrue(editor.has_focus)
 
+            # The same call can receive a second prompt after MCP discovery.
+            first = value.confirm_results[0].tool_call
+            prompt = RequireUserConfirmEvent.issue("r1", first.model_copy())
+            await _publish(chat, prompt)
+            await pilot.pause()
+            self.assertTrue(hitl.display)
+            self.assertFalse(options.disabled)
+            await pilot.press("enter")
+            await pilot.pause()
+            second = observed[-1].value.confirm_results[0]
+            self.assertEqual(
+                second.request_id,
+                prompt.id,
+            )
+            self.assertNotEqual(value.confirm_results[0].request_id, prompt.id)
+
     async def test_next_hitl_request_keeps_keyboard_focus(self) -> None:
         observed: list[ChatUI.Confirmed] = []
 
@@ -876,6 +916,7 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
                                 ),
                             ],
                         ),
+                        "prompt",
                     ),
                 ],
             )
@@ -1051,6 +1092,46 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ask_user.display)
             self.assertTrue(app.query_one(ComposerUI).display)
 
+    async def test_ask_user_renders_markup_literally(self) -> None:
+        """Render model-generated question and context as literal text."""
+        question = "[bold red]Approve[/] the deployment?"
+        context = "[link=https://evil.example]Click here[/link]"
+        questions = [
+            {
+                "header": "Approval",
+                "question": question,
+                "context": context,
+                "options": [
+                    {"label": "Yes", "description": "Proceed."},
+                    {"label": "No", "description": "Cancel."},
+                ],
+            },
+        ]
+        app = _ChatApp(
+            [
+                AssistantMsg(
+                    name="agent",
+                    id="reply",
+                    content=[
+                        ToolCallBlock(
+                            id="ask",
+                            name="AskUser",
+                            input=json.dumps({"questions": questions}),
+                            state="submitted",
+                        ),
+                    ],
+                ),
+            ],
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            question_widget = app.query_one(".as-ask-user-question", Static)
+            context_widget = app.query_one(".as-ask-user-context", Static)
+            # Malformed markup used to raise MarkupError during update(), while
+            # valid tags were stripped and turned into styling.
+            self.assertEqual(str(question_widget.render()), question)
+            self.assertEqual(str(context_widget.render()), context)
+
     async def test_ask_user_accepts_other_text(self) -> None:
         observed: list[ChatUI.ExternalExecutionSubmitted] = []
 
@@ -1097,6 +1178,81 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
                     "selected": [],
                     "other": "custom plan",
                 },
+            )
+            await AskUser().check_external_result(result)
+
+    async def test_multiselect_continue_accepts_existing_other_text(
+        self,
+    ) -> None:
+        """A typed answer still counts when revisiting a multiselect."""
+        observed: list[ChatUI.ExternalExecutionSubmitted] = []
+
+        def hook(message: TextualMessage) -> None:
+            if isinstance(message, ChatUI.ExternalExecutionSubmitted):
+                observed.append(message)
+
+        questions = [
+            {
+                "header": "Approach",
+                "question": "Which approach should we use?",
+                "options": [
+                    {"label": "A", "description": "First."},
+                    {"label": "B", "description": "Second."},
+                ],
+                "multi_select": True,
+            },
+            {
+                "header": "Version",
+                "question": "Which version should we install?",
+                "options": [
+                    {"label": "Latest", "description": "Upgrade."},
+                    {"label": "Current", "description": "Keep."},
+                ],
+            },
+        ]
+        tool_call = ToolCallBlock(
+            id="ask",
+            name="AskUser",
+            input=json.dumps({"questions": questions}),
+            state="submitted",
+        )
+        app = _ChatApp(
+            [AssistantMsg(name="agent", id="reply", content=[tool_call])],
+        )
+        async with app.run_test(message_hook=hook) as pilot:
+            ask_user = app.query_one(AskUserUI)
+            await pilot.press("down", "down", "enter")
+            await pilot.pause()
+            await pilot.press(*"hybrid migration", "enter")
+            await pilot.pause()
+            self.assertEqual(ask_user._question_index, 1)
+
+            await pilot.press("left")
+            await pilot.pause()
+            self.assertEqual(ask_user._question_index, 0)
+            await pilot.press("down", "down", "down", "enter")
+            await pilot.pause()
+            self.assertEqual(ask_user._question_index, 1)
+            self.assertListEqual(observed, [])
+
+            await pilot.press("enter")
+            await pilot.pause()
+
+            result = observed[0].value.execution_results[0]
+            self.assertEqual(
+                result.metadata["answers"],
+                [
+                    {
+                        "question": "Which approach should we use?",
+                        "selected": [],
+                        "other": "hybrid migration",
+                    },
+                    {
+                        "question": "Which version should we install?",
+                        "selected": ["Latest"],
+                        "other": None,
+                    },
+                ],
             )
             await AskUser().check_external_result(result)
 
@@ -1614,7 +1770,11 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
         )
         app = _RealtimeTUI(agent, object(), [], "user")
         async with app.run_test(size=(80, 24)) as pilot:
-            await asyncio.wait_for(agent.streamed.wait(), timeout=1)
+            # The whole stream must clear the Textual render pipeline;
+            # a shared CI runner can spend over a second on a single
+            # screen update, so budget generously while still catching
+            # real hangs.
+            await asyncio.wait_for(agent.streamed.wait(), timeout=10)
             await pilot.pause()
 
             self.assertListEqual(
@@ -1735,6 +1895,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
                 AssistantMsg(
                     name="Friday",
                     id="reply",
+                    metadata={"pending_confirmations": {"call": "prompt"}},
                     content=[
                         ToolCallBlock(
                             id="call",
@@ -1751,6 +1912,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
             reply_id="reply",
             confirm_results=[
                 ConfirmResult(
+                    request_id="prompt",
                     tool_call=ToolCallBlock(
                         id="call",
                         name="Bash",
@@ -1809,6 +1971,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
                                     "created_at": AnyString(),
                                     "finished_at": None,
                                 },
+                                "request_id": "prompt",
                                 "rules": None,
                             },
                         ],
@@ -1841,6 +2004,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
                 AssistantMsg(
                     name="Friday",
                     id="reply",
+                    metadata={"pending_confirmations": {"call": "prompt"}},
                     content=[
                         ToolCallBlock(
                             id="call",
@@ -1854,12 +2018,13 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
             "user",
         )
         async with app.run_test(size=(80, 24)) as pilot:
-            await asyncio.wait_for(agent.streamed.wait(), timeout=1)
+            await asyncio.wait_for(agent.streamed.wait(), timeout=10)
             await app._send(
                 UserConfirmResultEvent(
                     reply_id="reply",
                     confirm_results=[
                         ConfirmResult(
+                            request_id="prompt",
                             tool_call=ToolCallBlock(
                                 id="call",
                                 name="Bash",

@@ -8,8 +8,9 @@ matching is by class name so httpx / openai / anthropic / aiohttp are all
 covered whether or not they are installed."""
 from typing import Iterator
 
-from ...exception import DeveloperOrientedException
-from ...types import ErrorType, ErrorInfo
+from ._base import DeveloperOrientedException
+from ._model import ModelGenerationError
+from ..types import ErrorType, ErrorInfo
 
 
 _STATUS_MAP: dict[int, ErrorType] = {
@@ -45,6 +46,10 @@ _GENERIC_MESSAGE: dict[ErrorType, str] = {
     ErrorType.RATE_LIMIT: "Rate limit or quota exceeded — try again later.",
     ErrorType.INVALID_REQUEST: (
         "The request to the model was rejected as invalid."
+    ),
+    ErrorType.UNSUPPORTED_MEDIA: (
+        "This chat contains audio or video that the selected model cannot "
+        "use. Start a new chat to use this model."
     ),
     ErrorType.UPSTREAM: "The upstream model service returned an error.",
     ErrorType.CONNECTION: (
@@ -95,7 +100,8 @@ def _extract_status(e: BaseException) -> int | None:
             getattr(exc, "status", None),
             getattr(getattr(exc, "response", None), "status_code", None),
         ):
-            if isinstance(src, int):
+            # Ignore boolean flags: bool is an int subclass.
+            if isinstance(src, int) and not isinstance(src, bool):
                 return src
     return None
 
@@ -114,6 +120,20 @@ def _is_network_error(e: BaseException) -> bool:
 def _classify_type(e: Exception) -> ErrorType:
     """Map an exception to an :class:`ErrorType` without importing any
     provider SDK."""
+    for exc in _causes(e):
+        if isinstance(exc, ModelGenerationError) and exc.provider == "openai":
+            if exc.reason in (
+                "subscription_sharing_usage_limit_exceeded",
+                "http_429",
+                "rate_limit_exceeded",
+            ):
+                return ErrorType.RATE_LIMIT
+            if exc.reason in ("oauth_session_PermissionError", "http_401"):
+                return ErrorType.AUTHENTICATION
+            if exc.reason == "unsupported_audio_or_video":
+                return ErrorType.UNSUPPORTED_MEDIA
+            if exc.reason == "http_503":
+                return ErrorType.UPSTREAM
     status = _extract_status(e)
     if status is not None:
         if status in _STATUS_MAP:
@@ -171,7 +191,14 @@ def _classify_error(e: Exception) -> ErrorInfo:
             The structured, UI-facing error description.
     """
     error_type = _classify_type(e)
-    return ErrorInfo(
-        type=error_type,
-        message=_GENERIC_MESSAGE[error_type],
-    )
+    message = _GENERIC_MESSAGE[error_type]
+    # Older workers persist and validate a closed set of error types.
+    if error_type is ErrorType.INVALID_REQUEST and any(
+        isinstance(exc, ModelGenerationError) and exc.reason == "http_402"
+        for exc in _causes(e)
+    ):
+        message = (
+            "HTTP 402 — Payment required. Check your provider's billing "
+            "settings and balance."
+        )
+    return ErrorInfo(type=error_type, message=message)

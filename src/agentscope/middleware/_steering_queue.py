@@ -2,11 +2,21 @@
 """Input sources and receipts for cooperative reply steering."""
 import asyncio
 from abc import ABC, abstractmethod
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import AsyncIterator, Callable, Literal
 
 from .._utils._common import _generate_id
 from ..message import Msg
+
+
+class SteeringAcknowledgementUncertainError(RuntimeError):
+    """An acknowledgement may have committed and must not be rolled back.
+
+    Sources raise this error when they cannot resolve a commit outcome. The
+    middleware retains hints and yields their events before propagating the
+    error. Pending inputs may be delivered again after reply cleanup.
+    """
 
 
 @dataclass(frozen=True)
@@ -26,14 +36,16 @@ class SteeringSource(ABC):
     """Supply reply-scoped inputs without coupling agents to a transport.
 
     Reads must be non-destructive. Acknowledgement removes only the supplied
-    inputs and must raise before committing if it cannot accept the change.
+    inputs. Ordinary failures must guarantee that removal has not committed
+    and cannot commit later. A pending queue snapshot is not such a guarantee;
+    unresolved outcomes must raise SteeringAcknowledgementUncertainError.
     The middleware waits for acknowledgement in a shielded task, including
     when its caller is repeatedly cancelled. Sources must finish committing
     before returning and must not report post-commit cleanup or notification
     failures as acknowledgement failures. Cancellation is propagated only
     after the middleware has resolved whether to retain or roll back hints.
-    Committed hint events are yielded before cancellation is propagated so
-    event consumers can persist the same inputs as the agent context.
+    Committed and uncertain hint events are yielded before an error or
+    cancellation is propagated so consumers can persist the agent context.
     Lifecycle hooks are optional for externally managed sources.
     """
 
@@ -50,6 +62,16 @@ class SteeringSource(ABC):
         reply_id: str,
     ) -> list[SteeringInput]:
         """Read pending inputs for this reply in arrival order."""
+
+    def dispatch_inputs(
+        self,
+        session_id: str,
+        reply_id: str,
+    ) -> AbstractAsyncContextManager[Callable[[], list[SteeringInput]]]:
+        """Provide a live view or hold a producer lock through dispatch."""
+        raise NotImplementedError(
+            "Automatic dispatch requires a stable pending-input view",
+        )
 
     @abstractmethod
     async def acknowledge(
@@ -187,6 +209,25 @@ class SteeringQueue(SteeringSource):
         pending = self._pending.get((session_id, reply_id), {})
         return [item for item, _ in pending.values()]
 
+    @asynccontextmanager
+    async def dispatch_inputs(  # pylint: disable=invalid-overridden-method
+        self,
+        session_id: str,
+        reply_id: str,
+    ) -> AsyncIterator[Callable[[], list[SteeringInput]]]:
+        """Read local input once all asynchronous guards are ready."""
+
+        def current() -> list[SteeringInput]:
+            return [
+                item
+                for item, _ in self._pending.get(
+                    (session_id, reply_id),
+                    {},
+                ).values()
+            ]
+
+        yield current
+
     async def acknowledge(
         self,
         session_id: str,
@@ -195,10 +236,16 @@ class SteeringQueue(SteeringSource):
     ) -> None:
         """Settle the specified inputs after context injection."""
         pending = self._pending.get((session_id, reply_id), {})
-        if any(item.id not in pending for item in inputs):
+        ids = [item.id for item in inputs]
+        # Validate the whole batch before removing anything. A repeated
+        # id would otherwise pass the membership check twice and then
+        # raise on the second pop, leaving the first receipt settled.
+        if len(ids) != len(set(ids)) or any(
+            item_id not in pending for item_id in ids
+        ):
             raise LookupError("The steering inputs are no longer pending.")
-        for item in inputs:
-            _, receipt = pending.pop(item.id)
+        for item_id in ids:
+            _, receipt = pending.pop(item_id)
             receipt._finish("injected")
 
     async def reject(

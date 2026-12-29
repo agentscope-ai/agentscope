@@ -15,6 +15,7 @@ from ._openai import OpenAICredential
 from ._typesafe import TypeSafeCredential
 from ._xai import XAICredential
 from ._volcengine import VolcengineCredential
+from ._zhipu import ZhipuCredential
 from ._base import CredentialBase
 
 
@@ -48,6 +49,7 @@ class CredentialFactory:
         TypeSafeCredential,
         XAICredential,
         VolcengineCredential,
+        ZhipuCredential,
     ]
     _adapter: TypeAdapter[CredentialBase] | None = None
 

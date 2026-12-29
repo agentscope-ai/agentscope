@@ -1363,3 +1363,130 @@ class TestDashScopeFormatter(IsolatedAsyncioTestCase):
             ],
             res,
         )
+
+    async def test_chat_formatter_uppercase_media_types(self) -> None:
+        """Mixed-case MIME types are matched case-insensitively."""
+        fmt = DashScopeChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data=self.image_b64,
+                            media_type="IMAGE/PNG",
+                        ),
+                    ),
+                    DataBlock(
+                        source=Base64Source(
+                            data="YQ==",
+                            media_type="AUDIO/MPEG",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": (
+                                    f"data:image/png;base64,{self.image_b64}"
+                                ),
+                            },
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": "data:;base64,YQ==",
+                                "format": "mp3",
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
+
+class TestDashScopeAudioFormatParameters(IsolatedAsyncioTestCase):
+    """MIME parameters must not leak into DashScope's audio format."""
+
+    async def test_parameterized_audio_strips_media_parameters(self) -> None:
+        """A rate parameter is omitted from the audio format."""
+        fmt = DashScopeChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data="UklGRg==",
+                            media_type="audio/l16 ;rate=24000",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+
+        res = await fmt.format(msgs)
+
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": "data:;base64,UklGRg==",
+                                "format": "l16",
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
+    async def test_parameterized_mpeg_audio_uses_mp3_format(self) -> None:
+        """Parameterized audio/mpeg still maps to DashScope's mp3."""
+        fmt = DashScopeChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data="SUQz",
+                            media_type="audio/mpeg ;rate=44100",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+
+        res = await fmt.format(msgs)
+
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": "data:;base64,SUQz",
+                                "format": "mp3",
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )

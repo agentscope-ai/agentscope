@@ -343,6 +343,44 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_chat_formatter_uppercase_base64_image_media_type(
+        self,
+    ) -> None:
+        """A mixed-case MIME type is matched case-insensitively."""
+        fmt = AnthropicChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data=self.image_b64,
+                            media_type="IMAGE/PNG",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        res = await fmt.format(msgs)
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": self.image_b64,
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
     async def test_chat_formatter_percent_encoded_local_image(self) -> None:
         """Local file:// image paths with spaces and '#' are decoded."""
         image_bytes = b"spaced-name-bytes"
@@ -877,6 +915,23 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_multiagent_formatter_drops_empty_system_message(
+        self,
+    ) -> None:
+        """An empty system prompt must not become an empty text block.
+
+        Anthropic rejects ``{"type": "text", "text": ""}`` with a 400, and
+        the chat formatter already drops such a system message.
+        """
+        fmt = AnthropicMultiAgentFormatter()
+        conversation = [UserMsg(name="user", content="hi")]
+
+        res = await fmt.format(
+            [SystemMsg(name="system", content=""), *conversation],
+        )
+
+        self.assertListEqual(await fmt.format(conversation), res)
+
     async def test_chat_formatter_complex_multi_step(self) -> None:
         """Complex multi-step sequence with interleaved thinking, text,
         tool calls, and tool results."""
@@ -1387,6 +1442,33 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
         # Repaired to a dict rather than crashing.
         self.assertIsInstance(tool_use["input"], dict)
 
+    async def test_tool_call_with_repaired_input(self) -> None:
+        """Preserve repaired arguments in tool-call history."""
+        for raw, content in (
+            (
+                '{"content":{"value":None,"count":3}}',
+                {"value": None, "count": 3},
+            ),
+            (r'{"content":"line\n"', "line\n"),
+            (r'{"content":"line\n",}', "line\n"),
+            (r'{"content":"line\n",', "line\n"),
+            (r'{"content":"line\n","next"', "line\n"),
+            (r'{"content":["line\n"  ', ["line\n"]),
+            (r'{"content":["line\n",', ["line\n"]),
+            (
+                r'{"content":{"text":"line\n","items":[1 2,3]}}',
+                {"text": "line\n", "items": [1, 2, 3]},
+            ),
+        ):
+            with self.subTest(raw=raw):
+                block = ToolCallBlock(id="call_1", name="record", input=raw)
+                msg = AssistantMsg(name="assistant", content=[block])
+                formatted = await AnthropicChatFormatter().format([msg])
+                self.assertDictEqual(
+                    formatted[0]["content"][0]["input"],
+                    {"content": content},
+                )
+
     async def test_empty_text_block_is_dropped(self) -> None:
         """Empty ``TextBlock`` must be skipped, not forwarded.
 
@@ -1426,6 +1508,126 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
                             "input": {"city": "Tokyo"},
                         },
                     ],
+                },
+            ],
+            res,
+        )
+
+    async def test_whitespace_only_text_is_dropped(self) -> None:
+        """Whitespace-only text must be skipped like empty text.
+
+        Anthropic rejects a message whose only text is whitespace with a 400
+        ("text content blocks must contain non-whitespace text"). The message
+        stays in the history, so every later turn would fail as well.
+        """
+        conversation = [
+            UserMsg(name="user", content="hi"),
+            UserMsg(name="user", content="still there?"),
+        ]
+        blank = " \n\n"
+
+        for fmt in (AnthropicChatFormatter(), AnthropicMultiAgentFormatter()):
+            expected = await fmt.format(conversation)
+            for msg in (
+                AssistantMsg(
+                    name="assistant",
+                    content=[HintBlock(hint=blank)],
+                ),
+                AssistantMsg(
+                    name="assistant",
+                    content=[HintBlock(hint=[TextBlock(text=blank)])],
+                ),
+            ):
+                res = await fmt.format([*conversation, msg])
+                self.assertListEqual(expected, res)
+
+            res = await fmt.format(
+                [SystemMsg(name="system", content=blank), *conversation],
+            )
+            self.assertListEqual(expected, res)
+
+        fmt = AnthropicChatFormatter()
+        for msg in (
+            UserMsg(name="user", content=blank),
+            AssistantMsg(name="assistant", content=blank),
+        ):
+            res = await fmt.format([conversation[0], msg, conversation[1]])
+            self.assertListEqual(await fmt.format(conversation), res)
+
+    async def test_blank_channel_hint_text_is_skipped(self) -> None:
+        """Only prefix a sender to a real caption or a media-only hint."""
+        source = '{"label": "channel", "sublabel": "Dana"}'
+        blank = TextBlock(text=" \n")
+        image = DataBlock(
+            source=Base64Source(media_type="image/png", data="YQ=="),
+        )
+        caption = TextBlock(text="  Look\n")
+        fmt = AnthropicChatFormatter()
+        prefixed = TextBlock(text="Dana:   Look\n")
+        for hint, expected in (
+            (blank.text, []),
+            ([blank], []),
+            ([blank, image], [TextBlock(text="Dana: "), image]),
+            ([blank, image, caption], [image, prefixed]),
+        ):
+            with self.subTest(hint=hint):
+                block = HintBlock(hint=hint, source=source)
+                baseline = HintBlock(hint=expected)
+                self.assertEqual(
+                    await fmt.format([AssistantMsg("a", [block])]),
+                    await fmt.format([AssistantMsg("a", [baseline])]),
+                )
+
+    async def test_whitespace_only_tool_output_uses_placeholder(self) -> None:
+        """A whitespace-only tool output becomes the placeholder text."""
+        fmt = AnthropicChatFormatter()
+        for output in (" \n", [TextBlock(text=" \n")]):
+            res = await fmt.format(
+                [
+                    AssistantMsg(
+                        name="assistant",
+                        content=[
+                            ToolResultBlock(
+                                id="call_1",
+                                name="run",
+                                output=output,
+                                state=ToolResultState.SUCCESS,
+                            ),
+                        ],
+                    ),
+                ],
+            )
+            self.assertListEqual(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "call_1",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": "(empty tool output)",
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+                res,
+            )
+
+    async def test_surrounding_whitespace_is_kept(self) -> None:
+        """Text that has other characters is forwarded unchanged."""
+        res = await AnthropicChatFormatter().format(
+            [UserMsg(name="user", content="  indented\n")],
+        )
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "  indented\n"}],
                 },
             ],
             res,
@@ -1563,3 +1765,33 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
             ],
             res,
         )
+
+    async def test_unrepairable_tool_call_input_degrades_to_empty_dict(
+        self,
+    ) -> None:
+        """Truncated mid-key or non-object tool arguments degrade to ``{}``
+        instead of raising ``ToolJSONDecodeError``."""
+        fmt = AnthropicChatFormatter()
+        for bad_input in ('{"city', "[1, 2]", "not json"):
+            with self.subTest(bad_input=bad_input):
+                res = await fmt.format(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                ToolCallBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    input=bad_input,
+                                ),
+                                ToolResultBlock(
+                                    id="call_bad",
+                                    name="lookup",
+                                    output="Error: recorrect JSON",
+                                    state=ToolResultState.ERROR,
+                                ),
+                            ],
+                        ),
+                    ],
+                )
+                self.assertEqual(res[0]["content"][0]["input"], {})

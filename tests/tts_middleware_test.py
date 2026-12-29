@@ -4,9 +4,12 @@ import asyncio
 import base64
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
+
+from utils import MockModel
 
 from agentscope import set_id_factory
+from agentscope.agent import Agent
 from agentscope.event import (
     CustomEvent,
     DataBlockDeltaEvent,
@@ -14,9 +17,18 @@ from agentscope.event import (
     DataBlockStartEvent,
     TextBlockDeltaEvent,
     TextBlockEndEvent,
+    TextBlockStartEvent,
 )
-from agentscope.message import Base64Source, DataBlock
+from agentscope.message import (
+    Base64Source,
+    DataBlock,
+    TextBlock,
+    ThinkingBlock,
+    UserMsg,
+)
 from agentscope.middleware import TTSMiddleware
+from agentscope.middleware._tts_middleware import _SpeechQueue
+from agentscope.model import ChatResponse
 from agentscope.tts import TTSModelBase, TTSResponse
 
 _EXCLUDE = {"id", "created_at", "metadata"}
@@ -46,6 +58,113 @@ def _make_agent_stub(
     agent.name = name
     agent.state.reply_id = reply_id
     return agent
+
+
+class TestTTSBlockBoundaries(IsolatedAsyncioTestCase):
+    """Independent reasoning blocks produce independent speech."""
+
+    def test_leading_whitespace_is_checked_once(self) -> None:
+        """Later deltas must not rescan buffered whitespace."""
+        checked: list[str] = []
+
+        class TrackedText(str):
+            """Record whitespace checks without timing the event loop."""
+
+            def strip(self, chars: str | None = None) -> str:
+                checked.append(self)
+                return super().strip(chars)
+
+        queue = _SpeechQueue()
+        operations = []
+        for block_id, text in (("a", " "), ("a", "\t"), ("b", "Next")):
+            event = TextBlockDeltaEvent.model_construct(
+                reply_id="reply-1",
+                block_id=block_id,
+                delta=TrackedText(text),
+            )
+            operations.extend(queue.operations(event, realtime=True))
+        for block_id in ("b", "a"):
+            end = TextBlockEndEvent(reply_id="reply-1", block_id=block_id)
+            operations.extend(queue.operations(end, realtime=True))
+
+        self.assertEqual(operations, [("Next", True), ("", False)])
+        self.assertEqual(checked, [" ", "\t", "Next"])
+
+    async def test_overlapping_text_blocks(self) -> None:
+        """Speak text in block order even when their deltas interleave."""
+        for realtime in (True, False):
+            for interleaved in (True, False):
+                with self.subTest(realtime=realtime, interleaved=interleaved):
+                    blocks = [
+                        TextBlock(id="a", text="First"),
+                        ThinkingBlock(thinking="R"),
+                        TextBlock(id="b", text="Second"),
+                    ]
+                    if interleaved:
+                        blocks.append(TextBlock(id="a", text="!"))
+                    model = MockModel()
+                    model.set_responses(
+                        [
+                            [
+                                ChatResponse(content=[b], is_last=False)
+                                for b in blocks
+                            ],
+                        ],
+                    )
+                    tts = MagicMock(spec=TTSModelBase)
+                    tts.realtime = realtime
+                    tts.push = AsyncMock(return_value=None)
+                    tts.synthesize = AsyncMock(
+                        return_value=_make_tts_response("AAAA"),
+                    )
+                    agent = Agent(
+                        name="writer",
+                        system_prompt="Write.",
+                        model=model,
+                        middlewares=[TTSMiddleware(tts)],
+                    )
+                    events = [
+                        e
+                        async for e in agent.reply_stream(
+                            UserMsg("user", "Go."),
+                        )
+                    ]
+                    expected = [call.push("First")]
+                    if interleaved:
+                        expected.append(call.push("!"))
+                    expected.extend(
+                        [
+                            call.synthesize(),
+                            call.push("Second"),
+                            call.synthesize(),
+                        ],
+                    )
+                    if not realtime:
+                        first = "First!" if interleaved else "First"
+                        expected = [
+                            call.synthesize(first),
+                            call.synthesize("Second"),
+                        ]
+                    self.assertEqual(
+                        [
+                            c
+                            for c in tts.mock_calls
+                            if c[0] in {"push", "synthesize"}
+                        ],
+                        expected,
+                    )
+                    starts = [
+                        e.block_id
+                        for e in events
+                        if isinstance(e, DataBlockStartEvent)
+                    ]
+                    ends = [
+                        e.block_id
+                        for e in events
+                        if isinstance(e, DataBlockEndEvent)
+                    ]
+                    self.assertEqual(len(set(starts)), 2)
+                    self.assertEqual(ends, starts)
 
 
 class TestTTSMiddlewareNonRealtime(IsolatedAsyncioTestCase):
@@ -437,6 +556,212 @@ class TestTTSMiddlewareRealtime(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_empty_text_block_skips_push_and_synthesize(self) -> None:
+        """An empty realtime text block does not push or call synthesize."""
+        cases = [
+            [
+                TextBlockStartEvent(reply_id="reply-1", block_id="blk-1"),
+                TextBlockEndEvent(reply_id="reply-1", block_id="blk-1"),
+            ],
+            [
+                TextBlockStartEvent(reply_id="reply-1", block_id="blk-1"),
+                TextBlockDeltaEvent(
+                    reply_id="reply-1",
+                    block_id="blk-1",
+                    delta="",
+                ),
+                TextBlockEndEvent(reply_id="reply-1", block_id="blk-1"),
+            ],
+        ]
+        for upstream_events in cases:
+            with self.subTest(event_count=len(upstream_events)):
+                tts = MagicMock(spec=TTSModelBase)
+                tts.realtime = True
+                tts.__aenter__ = AsyncMock(return_value=tts)
+                tts.__aexit__ = AsyncMock(return_value=None)
+                tts.push = AsyncMock(return_value=None)
+                tts.synthesize = AsyncMock(return_value=None)
+
+                async def next_handler(
+                    events: tuple[Any, ...] = tuple(upstream_events),
+                    **_kwargs: Any,
+                ) -> AsyncGenerator:
+                    for evt in events:
+                        yield evt
+
+                emitted = [
+                    evt
+                    async for evt in TTSMiddleware(tts_model=tts).on_reply(
+                        _make_agent_stub(),
+                        {},
+                        next_handler,
+                    )
+                ]
+
+                tts.push.assert_not_called()
+                tts.synthesize.assert_not_called()
+                self.assertEqual(
+                    [_dump(e) for e in emitted],
+                    [_dump(e) for e in upstream_events],
+                )
+
+    async def test_whitespace_only_text_skips_push_and_synthesize(
+        self,
+    ) -> None:
+        """A whitespace-only realtime text block is skipped without TTS."""
+        tts = MagicMock(spec=TTSModelBase)
+        tts.realtime = True
+        tts.__aenter__ = AsyncMock(return_value=tts)
+        tts.__aexit__ = AsyncMock(return_value=None)
+        tts.push = AsyncMock(return_value=None)
+        tts.synthesize = AsyncMock(return_value=None)
+
+        upstream_events = [
+            TextBlockDeltaEvent(
+                reply_id="reply-1",
+                block_id="blk-1",
+                delta="  ",
+            ),
+            TextBlockDeltaEvent(
+                reply_id="reply-1",
+                block_id="blk-1",
+                delta="\n\t",
+            ),
+            TextBlockEndEvent(reply_id="reply-1", block_id="blk-1"),
+        ]
+
+        async def next_handler(**_kwargs: Any) -> AsyncGenerator:
+            for evt in upstream_events:
+                yield evt
+
+        emitted = [
+            evt
+            async for evt in TTSMiddleware(tts_model=tts).on_reply(
+                _make_agent_stub(),
+                {},
+                next_handler,
+            )
+        ]
+
+        tts.push.assert_not_called()
+        tts.synthesize.assert_not_called()
+        self.assertEqual(
+            [_dump(e) for e in emitted],
+            [_dump(e) for e in upstream_events],
+        )
+
+    async def test_leading_whitespace_flushed_with_first_speech(self) -> None:
+        """Leading whitespace waits for speech, then inter-word spaces
+        stream normally."""
+        tts = MagicMock(spec=TTSModelBase)
+        tts.realtime = True
+        tts.__aenter__ = AsyncMock(return_value=tts)
+        tts.__aexit__ = AsyncMock(return_value=None)
+        tts.push = AsyncMock(return_value=None)
+        tts.synthesize = AsyncMock(return_value=_make_tts_response("AUDIO"))
+
+        upstream_events = [
+            TextBlockDeltaEvent(
+                reply_id="reply-1",
+                block_id="blk-1",
+                delta="  ",
+            ),
+            TextBlockDeltaEvent(
+                reply_id="reply-1",
+                block_id="blk-1",
+                delta="Hello",
+            ),
+            TextBlockDeltaEvent(
+                reply_id="reply-1",
+                block_id="blk-1",
+                delta=" ",
+            ),
+            TextBlockDeltaEvent(
+                reply_id="reply-1",
+                block_id="blk-1",
+                delta="world",
+            ),
+            TextBlockEndEvent(reply_id="reply-1", block_id="blk-1"),
+        ]
+
+        async def next_handler(**_kwargs: Any) -> AsyncGenerator:
+            for evt in upstream_events:
+                yield evt
+
+        emitted = [
+            evt
+            async for evt in TTSMiddleware(tts_model=tts).on_reply(
+                _make_agent_stub(),
+                {},
+                next_handler,
+            )
+        ]
+
+        self.assertEqual(
+            tts.push.mock_calls,
+            [call("  Hello"), call(" "), call("world")],
+        )
+        tts.synthesize.assert_called_once_with()
+        data_events = [
+            e
+            for e in emitted
+            if isinstance(
+                e,
+                (DataBlockStartEvent, DataBlockDeltaEvent, DataBlockEndEvent),
+            )
+        ]
+        self.assertEqual(
+            [type(e) for e in data_events],
+            [DataBlockStartEvent, DataBlockDeltaEvent, DataBlockEndEvent],
+        )
+
+    async def test_whitespace_only_block_unblocks_subsequent_block(
+        self,
+    ) -> None:
+        """A whitespace-only head block releases queued later blocks once it
+        ends."""
+        tts = MagicMock(spec=TTSModelBase)
+        tts.realtime = True
+        tts.__aenter__ = AsyncMock(return_value=tts)
+        tts.__aexit__ = AsyncMock(return_value=None)
+        tts.push = AsyncMock(return_value=None)
+        tts.synthesize = AsyncMock(return_value=_make_tts_response("NEXT"))
+
+        upstream_events = [
+            TextBlockDeltaEvent(
+                reply_id="reply-1",
+                block_id="a",
+                delta="   ",
+            ),
+            TextBlockDeltaEvent(
+                reply_id="reply-1",
+                block_id="b",
+                delta="Next",
+            ),
+            TextBlockEndEvent(reply_id="reply-1", block_id="b"),
+            TextBlockEndEvent(reply_id="reply-1", block_id="a"),
+        ]
+
+        async def next_handler(**_kwargs: Any) -> AsyncGenerator:
+            for evt in upstream_events:
+                yield evt
+
+        emitted = [
+            evt
+            async for evt in TTSMiddleware(tts_model=tts).on_reply(
+                _make_agent_stub(),
+                {},
+                next_handler,
+            )
+        ]
+
+        self.assertEqual(tts.push.mock_calls, [call("Next")])
+        tts.synthesize.assert_called_once_with()
+        starts = [e for e in emitted if isinstance(e, DataBlockStartEvent)]
+        ends = [e for e in emitted if isinstance(e, DataBlockEndEvent)]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(ends), 1)
+
 
 class TestTTSFailureIsolation(IsolatedAsyncioTestCase):
     """TTS failures preserve text and never swallow upstream cancellation."""
@@ -496,11 +821,18 @@ class TestTTSFailureIsolation(IsolatedAsyncioTestCase):
                     "__aexit__": ("cleanup", len(self.events)),
                 }[operation]
                 expected = list(self.events)
+                failure_value: dict = {"reply_id": "reply-1", "stage": stage}
+                if stage == "initialization":
+                    failure_value = {
+                        "reply_id": None,
+                        "stage": stage,
+                        "message_ids": [],
+                    }
                 expected.insert(
                     position,
                     CustomEvent(
                         name="tts_error",
-                        value={"reply_id": "reply-1", "stage": stage},
+                        value=failure_value,
                     ),
                 )
                 self.assertEqual(
@@ -510,6 +842,40 @@ class TestTTSFailureIsolation(IsolatedAsyncioTestCase):
                 failing.assert_awaited_once()
                 failing.side_effect = None
                 self.tts.reset_mock()
+
+    async def test_initialization_error_identifies_new_input(self) -> None:
+        """An old state reply ID must not label a new input's TTS failure."""
+        self.tts.__aenter__.side_effect = RuntimeError("provider unavailable")
+        inputs = [UserMsg(name="user", content="voice", id="new-input")]
+        for previous in ("", "previous-reply"):
+            with self.subTest(previous=previous):
+                emitted = [
+                    event
+                    async for event in TTSMiddleware(
+                        self.tts,
+                        continue_on_error=True,
+                    ).on_reply(
+                        _make_agent_stub(reply_id=previous),
+                        {"inputs": inputs},
+                        self._text,
+                    )
+                ]
+                self.assertEqual(
+                    [_dump(event) for event in emitted],
+                    [
+                        _dump(
+                            CustomEvent(
+                                name="tts_error",
+                                value={
+                                    "stage": "initialization",
+                                    "message_ids": ["new-input"],
+                                    "reply_id": None,
+                                },
+                            ),
+                        ),
+                    ]
+                    + [_dump(event) for event in self.events],
+                )
 
     async def test_stream_failure_closes_audio_block_and_continues_text(
         self,

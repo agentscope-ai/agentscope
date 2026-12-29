@@ -18,8 +18,8 @@ import tempfile
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import fakeredis.aioredis
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from utils import AnyString
 
@@ -29,13 +29,11 @@ from agentscope.app._service import ChatService
 from agentscope.app.message_bus import (
     InMemoryMessageBus,
     MessageBusKeys,
-    RedisMessageBus,
 )
 from agentscope.app.storage import (
     AgentData,
     AgentRecord,
     ChatModelConfig,
-    RedisStorage,
     SessionConfig,
     SessionNaming,
     SessionRecord,
@@ -54,47 +52,20 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
         # pylint does not recognise the unittest-native helper.
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
-        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-        class _Storage(RedisStorage):
-            def __init__(self) -> None:
-                """Initialize the storage with no active test client."""
-                super().__init__()
-                self._client = None
-
-            async def __aenter__(self) -> Any:
-                """Attach the shared fake Redis client."""
-                self._client = redis
-                return self
-
-            async def aclose(self) -> None:
-                """Detach the client without closing the shared fake Redis."""
-                self._client = None
-
-        class _Bus(RedisMessageBus):
-            def __init__(self) -> None:
-                """Initialize the bus with no active test client."""
-                super().__init__()
-                self._client = None
-
-            async def __aenter__(self) -> Any:
-                """Attach the shared fake Redis client."""
-                self._client = redis
-                return self
-
-            async def aclose(self) -> None:
-                """Detach the client without closing the shared fake Redis."""
-                self._client = None
-
+        storage, bus = fake_backends(self)
         app = create_app(
-            storage=_Storage(),
-            message_bus=_Bus(),
+            storage=storage,
+            message_bus=bus,
             workspace_manager=LocalWorkspaceManager(workdir),
             enable_index_worker=False,
         )
         self.client = self.enterContext(TestClient(app))
         self.storage = app.state.storage
-        self.agent_id = await self.storage.upsert_agent(
+        # Use the app's event loop for all shared fake Redis operations.
+        self.portal = self.client.portal
+        assert self.portal is not None
+        self.agent_id = self.portal.call(
+            self.storage.upsert_agent,
             "alice",
             AgentRecord(
                 user_id="alice",
@@ -115,7 +86,8 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
 
     async def _config(self, session_id: str) -> dict:
         """Return the stored config of *session_id* as plain JSON."""
-        record = await self.storage.get_session(
+        record = self.portal.call(
+            self.storage.get_session,
             "alice",
             self.agent_id,
             session_id,
@@ -138,6 +110,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
+                "pipeline_voice_config": None,
                 "realtime_model_config": None,
                 "knowledge_config": None,
             },
@@ -160,6 +133,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
+                "pipeline_voice_config": None,
                 "realtime_model_config": None,
                 "knowledge_config": None,
             },
@@ -188,6 +162,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
+                "pipeline_voice_config": None,
                 "realtime_model_config": None,
                 "knowledge_config": None,
             },
@@ -216,6 +191,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
+                "pipeline_voice_config": None,
                 "realtime_model_config": None,
                 "knowledge_config": None,
             },
@@ -243,6 +219,7 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
                 "fallback_chat_model_config": None,
                 "tts_model_config": None,
                 "asr_model_config": None,
+                "pipeline_voice_config": None,
                 "realtime_model_config": None,
                 "knowledge_config": None,
             },
@@ -368,6 +345,7 @@ class AutoNameSessionTest(IsolatedAsyncioTestCase):
                     "fallback_chat_model_config": None,
                     "tts_model_config": None,
                     "asr_model_config": None,
+                    "pipeline_voice_config": None,
                     "realtime_model_config": None,
                     "knowledge_config": None,
                 },
@@ -420,3 +398,19 @@ class AutoNameSessionTest(IsolatedAsyncioTestCase):
 
         self.assertListEqual(self.storage.written_configs, [])
         self.assertListEqual(await self._published(), [])
+
+    async def test_whitespace_only_turn_is_left_for_later(self) -> None:
+        """A turn carrying no real text must not name the session."""
+        await self._name(_Model("a title"), "   \n  ")
+
+        self.assertListEqual(self.storage.written_configs, [])
+        self.assertListEqual(await self._published(), [])
+
+    async def test_fallback_excerpt_is_a_single_line(self) -> None:
+        """The fallback excerpt never leaks newlines into the name."""
+        await self._name(_Model(), "\n  draft the\n v2 notes  \n")
+
+        self.assertListEqual(
+            [(c.name, c.naming.auto) for c in self.storage.written_configs],
+            [("draft the v2 notes", False)],
+        )

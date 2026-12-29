@@ -101,7 +101,13 @@ class QdrantStore(VectorStoreBase):
                 The shared async client instance.
         """
         if self._client is None:
-            from qdrant_client import AsyncQdrantClient
+            try:
+                from qdrant_client import AsyncQdrantClient
+            except ModuleNotFoundError as error:
+                raise ImportError(
+                    "QdrantStore requires qdrant-client. "
+                    'Install it with: pip install "agentscope[vdb-qdrant]"',
+                ) from error
 
             self._client = AsyncQdrantClient(
                 location=self._location,
@@ -142,11 +148,11 @@ class QdrantStore(VectorStoreBase):
             dimensions (`int`):
                 The fixed vector dimensionality for this collection.
         """
-        from qdrant_client import models
-
         client = self.get_client()
         if await client.collection_exists(name):
             return
+        from qdrant_client import models
+
         await client.create_collection(
             collection_name=name,
             vectors_config=models.VectorParams(
@@ -205,11 +211,12 @@ class QdrantStore(VectorStoreBase):
                 :class:`Chunk` and its embedding vector).
         """
 
-        from qdrant_client import models
-
         if not records:
             return
-        await self.get_client().upsert(
+        client = self.get_client()
+        from qdrant_client import models
+
+        await client.upsert(
             collection_name=collection,
             points=[
                 models.PointStruct(
@@ -265,6 +272,22 @@ class QdrantStore(VectorStoreBase):
                 Restrict deletion to records matching every metadata pair
                 in addition to the document ID. ``None`` disables filtering.
         """
+        client = self.get_client()
+        from qdrant_client import models
+
+        await client.delete(
+            collection_name=collection,
+            points_selector=models.FilterSelector(
+                filter=self._document_filter(document_id, metadata_filter),
+            ),
+        )
+
+    def _document_filter(
+        self,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> Any:
+        """Select this document's points within the knowledge base scope."""
         from qdrant_client import models
 
         conditions = [
@@ -276,12 +299,37 @@ class QdrantStore(VectorStoreBase):
         base_filter = self._build_metadata_filter(metadata_filter)
         if base_filter is not None:
             conditions.extend(base_filter.must)
-        await self.get_client().delete(
-            collection_name=collection,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(must=conditions),
-            ),
-        )
+        return models.Filter(must=conditions)
+
+    async def _document_positions(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> list[tuple[int, int]]:
+        """Read scoped chunk positions without fetching vectors."""
+        client = self.get_client()
+
+        scope = self._document_filter(document_id, metadata_filter)
+        positions = []
+        offset = None
+        while True:
+            points, offset = await client.scroll(
+                collection,
+                scroll_filter=scope,
+                limit=256,
+                offset=offset,
+                with_payload=["chunk.chunk_index", "chunk.total_chunks"],
+                with_vectors=False,
+            )
+            for point in points:
+                chunk = point.payload["chunk"]
+                positions.append(
+                    (chunk["chunk_index"], chunk["total_chunks"]),
+                )
+            if offset is None:
+                break
+        return positions
 
     # ------------------------------------------------------------------
     # Search
@@ -306,16 +354,16 @@ class QdrantStore(VectorStoreBase):
             metadata_filter (`dict[str, Any] | None`, optional):
                 If provided, restrict the search to records whose
                 ``chunk.metadata`` matches every ``key == value`` pair
-                in this dict (translated into a Qdrant ``must`` payload
-                filter against ``chunk.metadata.<key>``).
+                in this dict. Each key is a literal top-level metadata
+                name, including names that contain ``.`` or ``[]``.
 
         Returns:
             `list[VectorSearchResult]`:
                 Results ordered by descending similarity score.
         """
+        client = self.get_client()
         from qdrant_client import models
 
-        client = self.get_client()
         collection_info = await client.get_collection(collection)
         vectors = collection_info.config.params.vectors
         if isinstance(vectors, dict):
@@ -372,6 +420,7 @@ class QdrantStore(VectorStoreBase):
             metadata_filter (`dict[str, Any] | None`, optional):
                 If provided, restrict aggregation to records whose
                 ``chunk.metadata`` matches every ``key == value`` pair.
+                Each key is a literal top-level metadata name.
 
         Returns:
             `list[DocumentSummary]`:
@@ -442,16 +491,18 @@ class QdrantStore(VectorStoreBase):
             limit (`int`, defaults to ``30``):
                 Maximum number of chunks to return.
             metadata_filter (`dict[str, Any] | None`, optional):
-                Extra ``chunk.metadata`` equality constraints.
+                Extra ``chunk.metadata`` equality constraints. Each
+                key is a literal top-level metadata name.
 
         Returns:
             `list[Chunk]`:
                 At most ``limit`` chunks, ``chunk_index`` ascending.
         """
-        from qdrant_client import models
-
         if limit <= 0:
             return []
+        client = self.get_client()
+        from qdrant_client import models
+
         conditions = [
             models.FieldCondition(
                 key="document_id",
@@ -466,7 +517,6 @@ class QdrantStore(VectorStoreBase):
         if base_filter is not None:
             conditions.extend(base_filter.must)
 
-        client = self.get_client()
         # Scroll the WHOLE index range (bounded: its width is `limit`)
         # and deduplicate by chunk_index — collections written before
         # deterministic point IDs may hold duplicates from indexing
@@ -493,15 +543,46 @@ class QdrantStore(VectorStoreBase):
         return [by_index[index] for index in sorted(by_index)][:limit]
 
     @staticmethod
+    def _metadata_field_path(key: str) -> str:
+        """Build a Qdrant path for one literal metadata key.
+
+        ``metadata_filter`` is a flat dictionary: each key is a
+        top-level name in ``Chunk.metadata``, not a nested path. The
+        name is one quoted segment (``chunk.metadata."<key>"``) so
+        ``.`` and ``[]`` stay inside that name. Qdrant payload paths
+        have no escape syntax, so a key that contains a quote or a
+        backslash is rejected instead of matching another field.
+
+        Args:
+            key (`str`):
+                A literal top-level metadata key.
+
+        Returns:
+            `str`:
+                The payload path ``chunk.metadata."<key>"``.
+
+        Raises:
+            `ValueError`:
+                If ``key`` contains ``"`` or ``\\``.
+        """
+        if '"' in key or "\\" in key:
+            raise ValueError(
+                "Metadata filter keys cannot contain quotes or "
+                "backslashes.",
+            )
+        return f'chunk.metadata."{key}"'
+
+    @staticmethod
     def _build_metadata_filter(
         metadata_filter: dict[str, Any] | None,
     ) -> Any:
         """Translate a flat ``{key: value}`` filter into a Qdrant filter.
 
-        Each ``key`` is matched against the corresponding nested path
-        ``chunk.metadata.<key>`` written by :meth:`insert`.  Returns
-        ``None`` when ``metadata_filter`` is empty so that callers
-        skip the filter argument entirely.
+        Each key is a literal top-level ``Chunk.metadata`` name. It is
+        quoted as one path segment so characters such as ``.`` are not
+        read as nested fields. Returns ``None`` when
+        ``metadata_filter`` is empty so that callers skip the filter
+        argument entirely.
         A ``None`` value matches an explicitly null field, not a missing key.
 
         Args:
@@ -511,6 +592,11 @@ class QdrantStore(VectorStoreBase):
         Returns:
             `qdrant_client.models.Filter | None`:
                 A Qdrant ``Filter`` object, or ``None``.
+
+        Raises:
+            `ValueError`:
+                If a key contains a quote or a backslash, or a float
+                value is not finite.
         """
         if not metadata_filter:
             return None
@@ -519,7 +605,7 @@ class QdrantStore(VectorStoreBase):
 
         conditions = []
         for key, value in metadata_filter.items():
-            field = f"chunk.metadata.{key}"
+            field = QdrantStore._metadata_field_path(key)
             if value is None:
                 conditions.append(
                     models.IsNullCondition(

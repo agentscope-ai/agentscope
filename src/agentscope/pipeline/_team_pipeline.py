@@ -2,8 +2,10 @@
 """The team pipeline class."""
 import asyncio
 from asyncio import Queue
+from contextlib import aclosing
 from typing import Any, AsyncGenerator
 
+import anyio
 from pydantic import BaseModel, ConfigDict
 
 from .._logging import logger
@@ -78,6 +80,8 @@ class _TeamAssign(ToolBase):
                 },
                 "prompt": {
                     "type": "string",
+                    "minLength": 1,
+                    "pattern": r"\S",
                     "description": (
                         "The complete task for the member. It cannot see "
                         "your context, so include everything it needs."
@@ -102,6 +106,7 @@ class _TeamAssign(ToolBase):
 
 _RESULT_STATES = {
     ReplyFinishedReason.COMPLETED: ToolResultState.SUCCESS,
+    ReplyFinishedReason.LENGTH: ToolResultState.SUCCESS,
     ReplyFinishedReason.EXCEED_MAX_ITERS: ToolResultState.SUCCESS,
     ReplyFinishedReason.INTERRUPTED: ToolResultState.INTERRUPTED,
     ReplyFinishedReason.ERROR: ToolResultState.ERROR,
@@ -177,7 +182,8 @@ class TeamPipeline:
             optional):
                 Messages go to the leader. A confirmation or external
                 result is routed by ``reply_id`` to whichever participant is
-                parked on it. An interrupt aborts every parked participant.
+                parked on it. An interrupt targeting a parked participant
+                aborts the whole team. Stale interrupts are ignored.
 
         Yields:
             `AgentEvent`:
@@ -189,18 +195,35 @@ class TeamPipeline:
             await self.leader.toolkit.add_tool(self._assign_tool)
             self._tool_registered = True
 
+        closing = False
         try:
-            async for evt in self._reply(inputs):
-                yield evt
+            async with aclosing(self._reply(inputs)) as stream:
+                async for evt in stream:
+                    try:
+                        yield evt
+                    except GeneratorExit:
+                        # Closing the delegated stream can itself be cancelled.
+                        closing = True
+                        raise
         except asyncio.CancelledError:
             # A leader parked on assignments misses the cancellation, so
             # interrupt it and the parked members as a user interrupt does
             if self.leader.state.has_awaiting_tool_calls(self.leader.name):
-                async for evt in self.reply_stream(
-                    UserInterruptEvent(reply_id=self.leader.state.reply_id),
-                ):
-                    yield evt
-            if self.leader.react_config.interruption_raise_cancelled_error:
+                async with aclosing(
+                    self.reply_stream(
+                        UserInterruptEvent(
+                            reply_id=self.leader.state.reply_id,
+                        ),
+                    ),
+                ) as stream:
+                    async for evt in stream:
+                        # Drain the interrupt but never yield during aclose().
+                        if not closing:
+                            yield evt
+            if (
+                closing
+                or self.leader.react_config.interruption_raise_cancelled_error
+            ):
                 raise
 
     async def _reply(
@@ -215,11 +238,26 @@ class TeamPipeline:
         """Route the inputs and drive the leader and the members, see
         :meth:`reply_stream`."""
         if isinstance(inputs, UserInterruptEvent):
-            for member in self._parked_members():
-                async for evt in member.agent.reply_stream(
-                    UserInterruptEvent(reply_id=member.agent.state.reply_id),
-                ):
-                    yield evt
+            parked_members = self._parked_members()
+            targets_leader = (
+                inputs.reply_id == self.leader.state.reply_id
+                and self.leader.state.has_awaiting_tool_calls(self.leader.name)
+            )
+            if not targets_leader and not any(
+                member.agent.state.reply_id == inputs.reply_id
+                for member in parked_members
+            ):
+                return
+            for member in parked_members:
+                async with aclosing(
+                    member.agent.reply_stream(
+                        UserInterruptEvent(
+                            reply_id=member.agent.state.reply_id,
+                        ),
+                    ),
+                ) as stream:
+                    async for evt in stream:
+                        yield evt
             inputs = UserInterruptEvent(reply_id=self.leader.state.reply_id)
 
         elif (
@@ -236,14 +274,26 @@ class TeamPipeline:
             member = self._parked_member(inputs.reply_id)
             # Reject invalid events before entering assignment execution;
             # they must not interrupt the team's pending work.
-            # pylint: disable-next=protected-access
-            await member.agent._check_incoming_event(inputs)
-            async for evt in self._run_assignments(
-                self._assigning_calls(member),
-                results,
-                inputs,
-            ):
-                yield evt
+            if isinstance(inputs, ExternalExecutionResultEvent):
+                inputs = member.agent.state.pending_external_results(
+                    member.agent.name,
+                    inputs,
+                )
+                if inputs is None:
+                    return
+                await member.agent.prepare_external_results(inputs)
+            else:
+                # pylint: disable-next=protected-access
+                await member.agent._check_incoming_event(inputs)
+            async with aclosing(
+                self._run_assignments(
+                    self._assigning_calls(member),
+                    results,
+                    inputs,
+                ),
+            ) as stream:
+                async for evt in stream:
+                    yield evt
             if not results:
                 return
             inputs = ExternalExecutionResultEvent(
@@ -251,28 +301,54 @@ class TeamPipeline:
                 execution_results=results,
             )
 
+        elif (
+            isinstance(inputs, ExternalExecutionResultEvent)
+            and inputs.reply_id == self.leader.state.reply_id
+        ):
+            # External callers may resolve the leader's own external tools,
+            # but TeamAssign calls are owned by this pipeline.
+            team_call_ids = {
+                _.id
+                for _ in self.leader.state.get_awaiting_tool_calls(
+                    self.leader.name,
+                )
+                if _.name == _TeamAssign.name
+            }
+            managed = [
+                _.id for _ in inputs.execution_results if _.id in team_call_ids
+            ]
+            if managed:
+                raise ValueError(
+                    "TeamAssign tool calls are managed by TeamPipeline and "
+                    f"cannot be resolved externally: {managed}.",
+                )
+
         while True:
             assignments: list[ToolCallBlock] = []
-            async for evt in self.leader.reply_stream(inputs):
-                # Assignments are executed by the pipeline itself, so their
-                # require events are not the caller's business
-                if isinstance(evt, RequireExternalExecutionEvent) and all(
-                    _.name == _TeamAssign.name for _ in evt.tool_calls
-                ):
-                    assignments.extend(evt.tool_calls)
-                    continue
-                yield evt
-                if isinstance(evt, ReplyEndEvent) and self.reset_members:
-                    for member in self.members.values():
-                        member.agent.state.context.clear()
-                        member.agent.state.summary = ""
+            async with aclosing(self.leader.reply_stream(inputs)) as stream:
+                async for evt in stream:
+                    # Assignments are executed by the pipeline itself, so their
+                    # require events are not the caller's business
+                    if isinstance(evt, RequireExternalExecutionEvent) and all(
+                        _.name == _TeamAssign.name for _ in evt.tool_calls
+                    ):
+                        assignments.extend(evt.tool_calls)
+                        continue
+                    if isinstance(evt, ReplyEndEvent) and self.reset_members:
+                        # Clients may close the stream at ReplyEndEvent.
+                        for member in self.members.values():
+                            self._reset_member(member.agent)
+                    yield evt
 
             if not assignments:
                 return
 
             results = []
-            async for evt in self._run_assignments(assignments, results):
-                yield evt
+            async with aclosing(
+                self._run_assignments(assignments, results),
+            ) as stream:
+                async for evt in stream:
+                    yield evt
 
             # Feed what has finished; with a member parked on HITL the
             # leader stays parked too and the stream ends here
@@ -282,9 +358,19 @@ class TeamPipeline:
             )
             if len(results) < len(assignments):
                 if results:
-                    async for evt in self.leader.reply_stream(inputs):
-                        yield evt
+                    async with aclosing(
+                        self.leader.reply_stream(inputs),
+                    ) as stream:
+                        async for evt in stream:
+                            yield evt
                 return
+
+    def _reset_member(self, agent: Agent) -> None:
+        """Clear the turn and restore permissions owned by the member."""
+        state = agent.state
+        state.context.clear()
+        state.summary = ""
+        state.member_limits.pop(self.leader.state.session_id, None)
 
     async def _run_assignments(
         self,
@@ -312,32 +398,45 @@ class TeamPipeline:
             each final reply into the tool result; once the member parks,
             the rest stay queued until it resumes."""
             member = self.members[name]
+            task = asyncio.current_task()
             for tool_call in calls:
-                async for evt in member.agent.reply_stream(
-                    resumed
-                    if tool_call is tool_calls[0] and resumed
-                    else UserMsg(
-                        name="user",
-                        content=self._parse(tool_call)["prompt"],
+                # A member can consume CancelledError and finish normally.
+                # Do not start another assignment in a cancelled round.
+                if task is not None and task.cancelling():
+                    break
+                member.agent.state.inherit_member_scope(self.leader.state)
+                async with aclosing(
+                    member.agent.reply_stream(
+                        resumed
+                        if tool_call is tool_calls[0] and resumed
+                        else UserMsg(
+                            name="user",
+                            content=self._parse(tool_call)["prompt"],
+                            metadata={"authorization_source": "generated"},
+                        ),
+                        yield_final_msg=True,
                     ),
-                    yield_final_msg=True,
-                ):
-                    if not isinstance(evt, Msg):
-                        await queue.put(evt)
-                    elif evt.finished_reason is not None:
-                        round_results.append(
-                            ToolResultBlock(
-                                id=tool_call.id,
-                                name=_TeamAssign.name,
-                                output=[
-                                    _
-                                    for _ in evt.content
-                                    if isinstance(_, (TextBlock, DataBlock))
-                                ]
-                                or "The member finished without a reply.",
-                                state=_RESULT_STATES[evt.finished_reason],
-                            ),
-                        )
+                ) as stream:
+                    async for evt in stream:
+                        if not isinstance(evt, Msg):
+                            await queue.put(evt)
+                        elif evt.finished_reason is not None:
+                            round_results.append(
+                                ToolResultBlock(
+                                    id=tool_call.id,
+                                    name=_TeamAssign.name,
+                                    output=[
+                                        _
+                                        for _ in evt.content
+                                        if isinstance(
+                                            _,
+                                            (TextBlock, DataBlock),
+                                        )
+                                    ]
+                                    or "The member finished without a reply.",
+                                    state=_RESULT_STATES[evt.finished_reason],
+                                ),
+                            )
                 if self._is_parked(member):
                     break
 
@@ -359,6 +458,22 @@ class TeamPipeline:
                 await queue.put(sentinel)
 
         gather_task = asyncio.create_task(run_all())
+
+        async def stop_assignments() -> asyncio.CancelledError | None:
+            """Cancel the round once and drain it before returning."""
+            if not gather_task.done():
+                gather_task.cancel()
+            completion = asyncio.gather(gather_task, return_exceptions=True)
+            cancellation = None
+            with anyio.CancelScope() as scope:
+                while not completion.done():
+                    try:
+                        await asyncio.shield(completion)
+                    except asyncio.CancelledError as error:
+                        cancellation = error
+                        scope.shield = True
+            return cancellation
+
         try:
             while (evt := await queue.get()) is not sentinel:
                 yield evt
@@ -366,8 +481,7 @@ class TeamPipeline:
         except asyncio.CancelledError:
             # The members close themselves as interrupted in their own tasks,
             # stream what they produced before passing the cancellation on
-            gather_task.cancel()
-            await asyncio.gather(gather_task, return_exceptions=True)
+            await stop_assignments()
             while not queue.empty():
                 if (evt := queue.get_nowait()) is not sentinel:
                     yield evt
@@ -378,12 +492,15 @@ class TeamPipeline:
             # cannot recursively retry or replace the member's exception.
             try:
                 if self.leader.state.has_awaiting_tool_calls(self.leader.name):
-                    async for evt in self._reply(
-                        UserInterruptEvent(
-                            reply_id=self.leader.state.reply_id,
+                    async with aclosing(
+                        self._reply(
+                            UserInterruptEvent(
+                                reply_id=self.leader.state.reply_id,
+                            ),
                         ),
-                    ):
-                        yield evt
+                    ) as stream:
+                        async for evt in stream:
+                            yield evt
             except Exception:
                 logger.warning(
                     "Failed to interrupt the team after a member failure.",
@@ -391,8 +508,9 @@ class TeamPipeline:
                 )
             raise
         finally:
-            gather_task.cancel()
-            await asyncio.gather(gather_task, return_exceptions=True)
+            cancellation = await stop_assignments()
+            if cancellation is not None:
+                raise cancellation
         # Results land in the leader's context in the order it called
         order = {_.id: i for i, _ in enumerate(tool_calls)}
         results.extend(sorted(round_results, key=lambda _: order[_.id]))
