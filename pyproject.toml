@@ -32,6 +32,7 @@ dependencies = [
     "httpx2>=2.5.0",
     "numpy",
     "openai",
+    "packaging",
     "python-datauri",
     "opentelemetry-api>=1.39.0",
     "opentelemetry-sdk>=1.39.0",
