@@ -187,11 +187,7 @@ class K8sBackend(BackendBase):
                         else:
                             break
 
-                # Only the channel-3 frame carries a verdict. A stream cut
-                # by a connection error ends on a non-data frame without one,
-                # and ``ExecResult.exit_code`` documents ``-1`` for exactly
-                # that, so returning the ``0`` this loop started from reads a
-                # half-run command back to the caller as a success.
+                # Without a channel-3 status, the exit code is unknown.
                 if not status_seen:
                     exit_code = -1
 
@@ -213,6 +209,16 @@ class K8sBackend(BackendBase):
             )
 
     # ── file I/O (tar-stream, mirroring DockerBackend) ─────────────
+
+    async def file_exists(self, path: str) -> bool:
+        """Check whether a path exists, raising if the check fails."""
+        result = await self.exec_shell(["test", "-e", path])
+        if result.exit_code not in (0, 1):
+            raise RuntimeError(
+                f"Cannot determine whether {path!r} exists in the Pod "
+                f"(exit code {result.exit_code}).",
+            )
+        return result.ok()
 
     async def read_file(self, path: str) -> bytes:
         """Read a file from the Pod via tar stream extraction.
