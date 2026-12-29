@@ -50,6 +50,10 @@ class OpenAIASRModel(ASRModelBase):
             base_url=credential.base_url,
         )
 
+    async def close(self) -> None:
+        """Close the underlying asynchronous HTTP client."""
+        await self.client.close()
+
     @staticmethod
     def get_provider_exceptions() -> tuple[Type[Exception], ...]:
         """Expose SDK failures without changing exceptions for callers."""

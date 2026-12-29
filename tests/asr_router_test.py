@@ -96,6 +96,7 @@ class ASRRouterTest(TestCase):
     def test_transcribes_multipart_audio(self) -> None:
         """Pass uploaded bytes and filename to the resolved ASR model."""
         model = SimpleNamespace(
+            close=AsyncMock(),
             transcribe=AsyncMock(
                 return_value=ASRResponse(
                     content=TextBlock(text="hello from audio"),
@@ -156,23 +157,28 @@ class ASRRouterTest(TestCase):
     def test_openai_provider_failures(self) -> None:
         """Keep selected upstream statuses and hide SDK diagnostics."""
         upstream = AsyncMock()
-        sdk = openai.AsyncOpenAI(
-            api_key="test",
-            max_retries=0,
-            http_client=httpx.AsyncClient(
-                transport=httpx.MockTransport(upstream),
-            ),
-        )
-        self.addCleanup(self.client.portal.call, sdk.close)
-        with patch("openai.AsyncClient", return_value=sdk):
-            model = OpenAIASRModel(OpenAICredential(api_key="test"))
+
+        def post_transcription() -> httpx.Response:
+            sdk = openai.AsyncOpenAI(
+                api_key="test",
+                max_retries=0,
+                http_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(upstream),
+                ),
+            )
+            with patch("openai.AsyncClient", return_value=sdk):
+                model = OpenAIASRModel(OpenAICredential(api_key="test"))
+            response = self._post_transcription(model)
+            self.assertTrue(sdk.is_closed())
+            return response
+
         for code in (401, 403, 404, 429, 400, 503):
             with self.subTest(status=code):
                 upstream.return_value = httpx.Response(
                     code,
                     json={"error": {"message": "private diagnostic"}},
                 )
-                response = self._post_transcription(model)
+                response = post_transcription()
                 expected = 502 if code in (400, 503) else code
                 self.assertEqual(response.status_code, expected)
                 self.assertNotIn("private diagnostic", response.text)
@@ -180,7 +186,7 @@ class ASRRouterTest(TestCase):
         for error in (httpx.ConnectError, httpx.ReadTimeout):
             with self.subTest(error=error):
                 upstream.side_effect = error("private diagnostic")
-                response = self._post_transcription(model)
+                response = post_transcription()
                 self.assertEqual(response.status_code, 502)
                 self.assertEqual(
                     response.json(),
@@ -207,7 +213,7 @@ class ASRRouterTest(TestCase):
                     headers={"Content-Type": content_type},
                     content=body,
                 )
-                response = self._post_transcription(model)
+                response = post_transcription()
                 self.assertEqual(response.status_code, 502)
                 self.assertEqual(
                     response.json(),
@@ -247,6 +253,7 @@ class ASRRouterTest(TestCase):
         """Preserve errors for models without a provider exception hook."""
         model = SimpleNamespace(
             model="asr-1",
+            close=AsyncMock(),
             transcribe=AsyncMock(
                 side_effect=ValueError(
                     "Unsupported audio file format: .aiff",
