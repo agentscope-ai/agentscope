@@ -972,6 +972,30 @@ class ToolResultCompressionTest(  # pylint: disable=too-many-public-methods
             },
         )
 
+    async def test_dense_tail_keeps_fitting_summary(self) -> None:
+        """A numeric export must not push a short summary out of context."""
+        summary = "All checks passed. " * 12 + "Ship the order.\n"
+        text = summary + "1,2,3\n" * 1000
+        result = ToolResultBlock(id="report", name="report", output=text)
+        kept, rest = await self.agent._split_tool_result_for_compression(
+            result,
+        )
+        assert rest is not None
+        (head,) = kept.output
+        (tail,) = rest.output
+        self.assertTrue(head.text.startswith(summary))
+        self.assertEqual(head.text + tail.text, text)
+
+        async def count(prefix: str) -> int:
+            return await self.mock_model.count_tokens(
+                [AssistantMsg(self.agent.name, prefix)],
+                None,
+            )
+
+        limit = self.agent.context_config.tool_result_limit
+        self.assertLessEqual(await count(head.text), limit)
+        self.assertGreater(await count(head.text + tail.text[0]), limit)
+
     async def test_multibyte_prefix_stays_within_counted_limit(
         self,
     ) -> None:
