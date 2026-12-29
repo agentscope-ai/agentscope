@@ -261,10 +261,14 @@ class AskUserUI(Vertical):
         assert self._params is not None
         question = self._question
         steps.update(self._steps_text())
-        question_widget.update(question.question)
+        # Model-generated strings are supplied verbatim: Static.update(str)
+        # parses Textual markup, so a plain str would both apply styling and
+        # raise MarkupError on malformed tags. Wrapping in Rich Text keeps
+        # markup characters literal, matching the other widgets in this form.
+        question_widget.update(Text(question.question))
         context_widget.display = bool(question.context)
         if question.context:
-            context_widget.update(question.context)
+            context_widget.update(Text(question.context))
 
         choices = [
             Option("", id=f"option:{index}")
