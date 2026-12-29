@@ -7,7 +7,11 @@ from typing import Literal, List, overload, Sequence, Self, TYPE_CHECKING, Any
 from pydantic import BaseModel, Field, model_validator
 
 from .._utils._audio import _finalize_streaming_wav
-from .._utils._common import _generate_id, _generate_timestamp
+from .._utils._common import (
+    _generate_id,
+    _generate_timestamp,
+    _merge_base64_chunks,
+)
 from ._block import (
     TextBlock,
     ThinkingBlock,
@@ -597,11 +601,10 @@ class Msg(BaseModel):
                         src,
                         Base64Source,
                     ):
-                        existing = base64.b64decode(merge_target.source.data)
-                        incoming = base64.b64decode(src.data)
-                        merge_target.source.data = base64.b64encode(
-                            existing + incoming,
-                        ).decode("ascii")
+                        merge_target.source.data = _merge_base64_chunks(
+                            merge_target.source.data,
+                            src.data,
+                        )
                         merge_target.source.media_type = (
                             src.media_type or merge_target.source.media_type
                         )

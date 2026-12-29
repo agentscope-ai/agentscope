@@ -234,15 +234,20 @@ def _remaining_tool_output(
                 and old.source.media_type == new.source.media_type
             ):
                 # Same-ID fragments can have independent Base64 padding.
-                seen = base64.b64decode(old.source.data, validate=True)
-                full = base64.b64decode(new.source.data, validate=True)
-                if full.startswith(seen):
-                    if len(full) > len(seen):
-                        new.source.data = base64.b64encode(
-                            full[len(seen) :],
-                        ).decode("ascii")
-                        remaining.append(new)
-                    continue
+                try:
+                    seen = base64.b64decode(old.source.data, validate=True)
+                    full = base64.b64decode(new.source.data, validate=True)
+                except ValueError:
+                    # Unmatched raw data cannot be compared as decoded bytes.
+                    pass
+                else:
+                    if full.startswith(seen):
+                        if len(full) > len(seen):
+                            new.source.data = base64.b64encode(
+                                full[len(seen) :],
+                            ).decode("ascii")
+                            remaining.append(new)
+                        continue
         raise ValueError(
             f"Replayed output for {result.id} must be a prefix of "
             "the external execution result.",

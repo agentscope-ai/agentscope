@@ -39,6 +39,7 @@ from agentscope.message import (
 from agentscope.event import (
     ExternalExecutionResultEvent,
     RequireExternalExecutionEvent,
+    ReplyEndEvent,
     ToolResultDataDeltaEvent,
     ToolResultEndEvent,
     ToolResultTextDeltaEvent,
@@ -1978,9 +1979,13 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         self.agent.state.context[-1] = consumer.model_copy(deep=True)
 
         conflict = receipt.model_copy(deep=True)
-        conflict.execution_results[0].output[0].source.data = "Yw=="
-        with self.assertRaisesRegex(ValueError, "prefix"):
-            await self.agent.reply(conflict)
+        for data in ("Yw==", "Y!g==", "é"):
+            with self.subTest(data=data):
+                conflict.execution_results[0].output[0].source.data = data
+                with self.assertRaisesRegex(ValueError, "must be a prefix"):
+                    await self.agent.prepare_external_results(conflict)
+                with self.assertRaisesRegex(ValueError, "must be a prefix"):
+                    await self.agent.reply(conflict)
 
         deltas = []
         async for event in self.agent.reply_stream(receipt):
@@ -1993,6 +1998,74 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             [(r.state, [b.source.data for b in r.output]) for r in replayed],
             [(ToolResultState.SUCCESS, ["YWI="])],
         )
+
+    async def test_reject_conflicting_raw_base64_receipt(self) -> None:
+        """Reject conflicting receipts without losing replayed raw data."""
+        consumer = await self._park_external_call()
+        result = ToolResultBlock(
+            id=self.tool_call_id_1,
+            name=self.concurrent_tool_name,
+            output=[
+                DataBlock(
+                    id="image",
+                    source=Base64Source(data=data, media_type="image/png"),
+                )
+                for data in ("YQ==", "Y!g==")
+            ],
+            state=ToolResultState.SUCCESS,
+        )
+        receipt = ExternalExecutionResultEvent(
+            reply_id=consumer.id,
+            execution_results=[result],
+        )
+        stream = self.agent.reply_stream(receipt)
+        deltas = []
+        async for event in stream:
+            consumer.append_event(event)
+            if isinstance(event, ToolResultDataDeltaEvent):
+                deltas.append(event.data)
+                if len(deltas) == 2:
+                    break
+        await stream.aclose()
+        self.assertEqual(deltas, ["YQ==", "Y!g=="])
+        stored = consumer.get_content_blocks("tool_result")[0]
+        self.assertEqual(stored.output[0].source.data, "YQ==Y!g==")
+        self.assertEqual(stored.state, ToolResultState.RUNNING)
+        self.agent.state.context[-1] = consumer.model_copy(deep=True)
+        parked = consumer.model_copy(deep=True)
+
+        for data in ("eHl6", "YWI=", "YWJj"):
+            conflict = receipt.model_copy(deep=True)
+            conflict.execution_results[0].output = [
+                DataBlock(
+                    id="image",
+                    source=Base64Source(data=data, media_type="image/png"),
+                ),
+            ]
+            with self.subTest(data=data, entry="prepare"):
+                with self.assertRaisesRegex(ValueError, "must be a prefix"):
+                    await self.agent.prepare_external_results(conflict)
+                current = self.agent.state.get_reply_message(self.agent.name)
+                self.assertEqual(current.content, parked.content)
+                self.assertEqual(current.metadata, parked.metadata)
+            with self.subTest(data=data, entry="stream"):
+                with self.assertRaisesRegex(ValueError, "must be a prefix"):
+                    async for event in self.agent.reply_stream(conflict):
+                        # Failure may end the reply, but not the tool result.
+                        self.assertIsInstance(event, ReplyEndEvent)
+                        self.assertEqual(event.finished_reason, "error")
+                current = self.agent.state.get_reply_message(self.agent.name)
+                self.assertEqual(current.content, parked.content)
+                self.assertEqual(current.metadata, parked.metadata)
+
+        # The original receipt still matches exactly, with no repeated data.
+        await self.agent.prepare_external_results(receipt)
+        async for event in self.agent.reply_stream(receipt):
+            self.assertNotIsInstance(event, ToolResultDataDeltaEvent)
+            consumer.append_event(event)
+        replayed = consumer.get_content_blocks("tool_result")[0]
+        self.assertEqual(replayed.output[0].source.data, "YQ==Y!g==")
+        self.assertEqual(replayed.state, ToolResultState.SUCCESS)
 
     async def test_resume_with_started_local_call(self) -> None:
         """Close a lost local execution without running it a second time."""

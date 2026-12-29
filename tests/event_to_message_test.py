@@ -64,6 +64,7 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    Base64Source,
     DataBlock,
     HintBlock,
     Msg,
@@ -72,6 +73,7 @@ from agentscope.message import (
     ToolResultState,
 )
 from agentscope.model import FinishedReason
+from agentscope.tool import ToolChunk, ToolResponse
 
 # ---------------------------------------------------------------------------
 # Fixed IDs used throughout – hard-coded so ground-truth dicts are readable.
@@ -1342,6 +1344,42 @@ class ToolResultDataDeltaMergeTest(TestCase):
                 },
             ],
         )
+
+    def test_base64_replay_matches_tool_response(self) -> None:
+        """Replay merges valid bytes and keeps invalid tool data verbatim."""
+        for first, second, expected in (
+            ("YQ==", "Yg==", "YWI="),
+            ("not-base64", "more!", "not-base64more!"),
+            ("YQ==", "Y!g==", "YQ==Y!g=="),
+        ):
+            with self.subTest(first=first, second=second):
+                msg = AssistantMsg(name="assistant", content=[])
+                live = ToolResponse()
+                msg.append_event(
+                    ToolResultStartEvent(
+                        reply_id=msg.id,
+                        tool_call_id=live.id,
+                        tool_call_name="audio",
+                    ),
+                )
+                for data in (first, second):
+                    block = DataBlock(
+                        id="audio-1",
+                        source=Base64Source(data=data, media_type="audio/wav"),
+                    )
+                    live.append_chunk(ToolChunk(content=[block]))
+                    msg.append_event(
+                        ToolResultDataDeltaEvent(
+                            reply_id=msg.id,
+                            tool_call_id=live.id,
+                            block_id=block.id,
+                            data=data,
+                            media_type="audio/wav",
+                            created_at=block.created_at,
+                        ),
+                    )
+                self.assertEqual(live.content[0].source.data, expected)
+                self.assertEqual(msg.content[0].output, live.content)
 
     def test_different_block_ids_stay_separate(self) -> None:
         """Different block ids still produce separate DataBlocks."""
