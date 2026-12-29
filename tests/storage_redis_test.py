@@ -519,7 +519,9 @@ class TestSession(IsolatedAsyncioTestCase):
             await self.storage._client.set(key, record.model_dump_json())
 
 
-class TestMessage(IsolatedAsyncioTestCase):
+class TestMessage(  # pylint: disable=too-many-public-methods
+    IsolatedAsyncioTestCase,
+):
     """Tests for message persistence: upsert_message, get_message and
     list_messages."""
 
@@ -870,6 +872,70 @@ class TestMessage(IsolatedAsyncioTestCase):
         )
         self.assertFalse(has_more)
         self.assertListEqual(page, [])
+
+    async def _list_before_m4_after_deletions(
+        self,
+        delete_ids: list[str],
+    ) -> tuple[list[str], bool]:
+        """Page before ``m4`` while another writer deletes messages.
+
+        Each deletion happens after the cursor index is resolved but
+        before the page is read, mirroring a concurrent worker.
+        """
+        self.storage = make_storage()
+        for i in range(7):
+            await self.storage.upsert_message(
+                self.user_id,
+                self.session_id,
+                UserMsg(name="alice", content=f"msg-{i}", id=f"m{i}"),
+            )
+        writer = make_storage()
+        writer._client = self.storage._client
+        find = self.storage._find_message_index
+        pending = list(delete_ids)
+
+        async def locate_then_delete(*args: Any, **kwargs: Any) -> Any:
+            index = await find(*args, **kwargs)
+            if pending:
+                await writer.delete_message(
+                    self.user_id,
+                    self.session_id,
+                    pending.pop(0),
+                )
+            return index
+
+        with patch.object(
+            self.storage,
+            "_find_message_index",
+            locate_then_delete,
+        ):
+            page, has_more = await self.storage.list_messages(
+                self.user_id,
+                self.session_id,
+                limit=3,
+                before="m4",
+            )
+        return [message.id for message in page], has_more
+
+    async def test_list_messages_cursor_after_concurrent_deletion(
+        self,
+    ) -> None:
+        """A deletion before the cursor must not shift the page onto it."""
+        page, has_more = await self._list_before_m4_after_deletions(["m0"])
+        self.assertListEqual(page, ["m1", "m2", "m3"])
+        self.assertFalse(has_more)
+
+        # Successive deletions keep shifting the cursor; relocate it.
+        page, has_more = await self._list_before_m4_after_deletions(
+            ["m0", "m1"],
+        )
+        self.assertListEqual(page, ["m2", "m3"])
+        self.assertFalse(has_more)
+
+        # Deleting the cursor itself keeps unknown-cursor behavior.
+        page, has_more = await self._list_before_m4_after_deletions(["m4"])
+        self.assertListEqual(page, [])
+        self.assertFalse(has_more)
 
     async def test_find_message_index_across_chunks(self) -> None:
         """_find_message_index locates messages beyond the first chunk."""
