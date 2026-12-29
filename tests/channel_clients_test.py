@@ -169,6 +169,11 @@ class _Storage:
         self.calls += 1
         return self.record
 
+    async def get_credential(self, user_id: str, credential_id: str) -> None:
+        """Return no stored credential for the OAuth guard."""
+        _ = user_id, credential_id
+        return None
+
     async def upsert_channel(
         self,
         record: ChannelRecord,
@@ -179,6 +184,34 @@ class _Storage:
             record.model_dump_json(),
         )
         return record.id
+
+
+_CHAT_MODEL = {
+    "type": "deepseek",
+    "credential_id": "cred-1",
+    "model": "deepseek-chat",
+    "parameters": {},
+}
+
+
+class _ChatAccess:
+    """Resolve the one credential a channel model config may name."""
+
+    async def resolve_credential(
+        self,
+        user_id: str,
+        credential_id: str,
+    ) -> SimpleNamespace:
+        """Resolve ``cred-1`` to a chat credential, or answer 404."""
+        _ = user_id
+        if credential_id != "cred-1":
+            raise HTTPException(
+                404,
+                f"Credential {credential_id!r} not found.",
+            )
+        return SimpleNamespace(
+            data={"type": "deepseek_credential", "api_key": "test"},
+        )
 
 
 def _record(bot_id: str = "bot-1", enabled: bool = True) -> ChannelRecord:
@@ -797,6 +830,7 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
         bus = InMemoryMessageBus()
         self.registry = ChannelTypeRegistry([_FakeChannel])
         self.service = ChannelService(self.storage, bus, self.registry)
+        self.access = _ChatAccess()
         self.write = self.enterContext(
             patch.object(
                 self.storage,
@@ -849,7 +883,7 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
             UpdateChannelRequest.model_validate(
                 {
                     "session": {
-                        "chat_model_config": {"type": "new"},
+                        "chat_model_config": _CHAT_MODEL,
                         **settings,
                     },
                 },
@@ -857,6 +891,7 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
             storage=self.storage,
             service=self.service,
             registry=self.registry,
+            access=self.access,
             user_id=self.record.user_id,
         )
         self.assertEqual(self.storage.record.session, response.session)
@@ -880,7 +915,7 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
             with self.subTest(change=change):
                 expected = {
                     **self.storage.record.session.model_dump(mode="json"),
-                    "chat_model_config": {"type": "new"},
+                    "chat_model_config": _CHAT_MODEL,
                     **change,
                 }
                 updated = await self._patch_session(**change)
@@ -921,6 +956,7 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
                 storage=self.storage,
                 service=self.service,
                 registry=self.registry,
+                access=self.access,
                 user_id=self.record.user_id,
             )
         self.assertEqual(caught.exception.status_code, 422)

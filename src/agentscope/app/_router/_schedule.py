@@ -23,7 +23,11 @@ from ._schema import (
     UpdateScheduleRequest,
 )
 from ._schema._schedule import ListedSchedule
-from .._service import ResourceAccessService, SessionService
+from .._service import (
+    ResourceAccessService,
+    SessionService,
+    validate_chat_model_config,
+)
 from ..message_bus import MessageBus, MessageBusKeys
 from ..storage import (
     StorageBase,
@@ -98,13 +102,15 @@ async def create_schedule(
     Raises:
         `HTTPException`: 404 if the specified agent or the credential
             referenced by ``chat_model_config`` is not visible to the
-            caller; 422 if the cron expression, timezone or activation
-            window is invalid.
+            caller; 400 if the credential does not support the selected
+            model class or its parameters are invalid; 422 if the cron
+            expression, timezone or activation window is invalid.
     """
-    # Visibility checks — raise 404 when neither owned nor shared. The
-    # schedule fires under the owner's user_id, so re-validating the
-    # credential here surfaces the error at creation time rather than
-    # silently at the first (possibly much later) scheduled run.
+    # Visibility and configuration checks: raise 404 when neither owned
+    # nor shared, 400 when the model settings cannot be used. The
+    # schedule fires under the owner's user_id, so validating here
+    # surfaces the error at creation time rather than silently at the
+    # first (possibly much later) scheduled run.
     await access.resolve_agent(user_id, body.agent_id)
     credential = await access.get_resource(
         user_id,
@@ -115,6 +121,7 @@ async def create_schedule(
         credential is not None and credential.data.get("type") == OAUTH
     ):
         raise failure("oauth_requires_interactive_chat", 422)
+    await validate_chat_model_config(user_id, body.chat_model_config, access)
 
     record = ScheduleRecord(
         user_id=user_id,

@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timedelta
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -54,7 +55,12 @@ from agentscope.tool import Write
 
 
 class _Access:
-    """Allow all resources used by the route under test."""
+    """Resolve the credential the schedule route validates."""
+
+    credential: dict = {
+        "type": "deepseek_credential",
+        "api_key": "test",
+    }
 
     async def resolve_agent(self, user_id: str, agent_id: str) -> None:
         """Accept the requested agent."""
@@ -65,7 +71,21 @@ class _Access:
         kind: object,
         resource_id: str,
     ) -> None:
-        """Accept the requested credential."""
+        """Accept the known credential, or answer 404."""
+        _ = user_id, kind
+        if resource_id != "credential-1":
+            raise HTTPException(404, "Credential not found.")
+
+    async def resolve_credential(
+        self,
+        user_id: str,
+        credential_id: str,
+    ) -> SimpleNamespace:
+        """Resolve the known credential, or answer 404."""
+        _ = user_id
+        if credential_id != "credential-1":
+            raise HTTPException(404, "Credential not found.")
+        return SimpleNamespace(data=self.credential)
 
 
 class _Storage:
@@ -1119,6 +1139,45 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
                         else PermissionBehavior.ALLOW,
                     ),
                 )
+
+    async def test_create_rejects_unusable_chat_model_config(self) -> None:
+        """Invalid adapter, parameters or credential fail before persisting."""
+        cases: list[tuple[dict, dict, int]] = [
+            ({"model_class": "openai_chat"}, {}, 400),
+            ({"parameters": {"max_continuations": -1}}, {}, 400),
+            ({"parameters": {"temperature": 99}}, {}, 400),
+            (
+                {},
+                {"type": "typesafe_credential", "api_key": "test"},
+                400,
+            ),
+            ({"credential_id": "missing"}, {}, 404),
+        ]
+        for overrides, credential, expected in cases:
+            with self.subTest(overrides=overrides, expected=expected):
+                storage = _Storage()
+                scheduler = _Scheduler()
+                request = _request("0 9 * * *")
+                config = request.chat_model_config.model_copy(
+                    update=overrides,
+                )
+                request = request.model_copy(
+                    update={"chat_model_config": config},
+                )
+                access = _Access()
+                if credential:
+                    access.credential = credential
+                with self.assertRaises(HTTPException) as ctx:
+                    await create_schedule(
+                        request,
+                        user_id="user-1",
+                        storage=storage,
+                        access=access,
+                        scheduler=scheduler,
+                    )
+                self.assertEqual(ctx.exception.status_code, expected)
+                self.assertEqual(storage.upserted, [])
+                self.assertEqual(scheduler.notified, [])
 
     async def test_create_valid_schedule_persists_and_notifies(self) -> None:
         """The rejections below only mean something if this passes."""
