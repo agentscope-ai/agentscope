@@ -19,6 +19,7 @@ import { toast } from 'sonner';
 import { ChatViewport } from './ChatViewport';
 import { SessionSearch } from './SessionSearch';
 import type { SessionRecord, SessionSourceKind } from '@/api';
+import { getBaseUrl, getUserId } from '@/api/client';
 import { AgentDialog } from '@/components/dialog/AgentDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
 import { EditAgentDialog } from '@/components/dialog/EditAgentDialog';
@@ -88,9 +89,15 @@ const SOURCE_ICON: Record<SessionSourceKind, LucideIcon> = {
 	team: Users,
 };
 
-/** localStorage keys holding the last (agent, session) the user viewed. */
-const LAST_AGENT_KEY = 'chat_last_agent';
-const LAST_SESSION_KEY = 'chat_last_session';
+// Bind the original keys before a visit to /setup can change the profile.
+// The agent and session lists below still decide which IDs can be reopened.
+const profile = JSON.stringify([getBaseUrl(), getUserId()]);
+if (localStorage.getItem('chat_last_agent') && !localStorage.getItem('chat_last_profile')) {
+	localStorage.setItem('chat_last_profile', profile);
+}
+const suffix = localStorage.getItem('chat_last_profile') === profile ? '' : `:${profile}`;
+const LAST_AGENT_KEY = `chat_last_agent${suffix}`;
+const LAST_SESSION_KEY = `chat_last_session${suffix}`;
 
 const ChatPageInner = () => {
 	const navigate = useNavigate();
@@ -182,10 +189,10 @@ const ChatPageInner = () => {
 	// from another page, or from a new tab — reopens it instead of
 	// making them pick the same pair again.
 	useEffect(() => {
-		if (!urlAgentId || !urlSessionId) return;
-		localStorage.setItem(LAST_AGENT_KEY, urlAgentId);
-		localStorage.setItem(LAST_SESSION_KEY, urlSessionId);
-	}, [urlAgentId, urlSessionId]);
+		if (!selectedAgent?.id || !currentView?.session.id) return;
+		localStorage.setItem(LAST_AGENT_KEY, selectedAgent.id);
+		localStorage.setItem(LAST_SESSION_KEY, currentView.session.id);
+	}, [selectedAgent?.id, currentView?.session.id]);
 
 	// Redirect: URL is missing an agent → reopen the last one viewed,
 	// falling back to the first, and rewrite the URL in-place (replace
@@ -227,6 +234,9 @@ const ChatPageInner = () => {
 		const seedConfig = currentView?.session.config ?? sessions[0]?.session.config;
 		const res = await createSession({
 			agent_id: urlAgentId,
+			// Keep an intentionally empty chat empty across subsequent new chats.
+			inherit_chat_model:
+				!!seedConfig?.chat_model_config || seedConfig?.auto_select_chat_model === false,
 			...(seedConfig?.chat_model_config
 				? { chat_model_config: seedConfig.chat_model_config }
 				: {}),

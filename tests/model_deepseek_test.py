@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from utils import AnyString
 
 from agentscope.agent import Agent
+from agentscope.exception import ModelGenerationError
 from agentscope.message import TextBlock, ToolCallBlock, ThinkingBlock, UserMsg
 from agentscope.model import DeepSeekChatModel
 from agentscope.credential import DeepSeekCredential
@@ -63,6 +64,7 @@ def _mock_completion(
         msg.tool_calls = tc_mocks
 
     choice = MagicMock()
+    choice.index = 0
     choice.message = msg
     choice.finish_reason = "tool_calls" if tool_calls else "stop"
 
@@ -493,6 +495,35 @@ class TestDeepSeekStream(IsolatedAsyncioTestCase):
         self.model = _make_model(stream=True)
         self.mock_client = MagicMock()
         self.model.client = self.mock_client
+
+    async def test_stream_interruption_preserves_reason(self) -> None:
+        """Report an explicit interruption before a later success frame."""
+        for reason in ("aborted", "insufficient_system_resource"):
+            with self.subTest(reason=reason):
+                chunks = [
+                    _make_stream_chunk(delta_text="partial"),
+                    _make_stream_chunk(finish_reason=reason),
+                    _make_stream_chunk(finish_reason="stop"),
+                ]
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=_MockAsyncStream(chunks),
+                )
+                stream = await self.model([])
+                first = await anext(stream)
+                self.assertFalse(first.is_last)
+                with self.assertRaises(ModelGenerationError) as caught:
+                    await anext(stream)
+                self.assertEqual(
+                    vars(caught.exception),
+                    {
+                        "provider": "deepseek",
+                        "reason": reason,
+                        "request_id": "deepseek-1",
+                        "partial_output": True,
+                        "retryable": reason == "insufficient_system_resource",
+                        "fallback_allowed": True,
+                    },
+                )
 
     async def test_stream_text_response(
         self,

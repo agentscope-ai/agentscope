@@ -9,15 +9,19 @@ from zoneinfo import ZoneInfoNotFoundError
 from typing import Literal, Self, TYPE_CHECKING
 
 from ....message import HintBlock
-from ....permission import PermissionContext
 from ....state import AgentState
 from ....tool import ToolBase
 from ...._logging import logger
 from ...._utils._common import _generate_id
 from ._tools import ScheduleCreate, ScheduleDelete, ScheduleList, ScheduleView
 from ...message_bus import MessageBus, MessageBusKeys
+from ..._oauth import OAUTH
 from ...workspace_manager import WorkspaceManagerBase
-from ..._bus_ops import deliver_to_inbox
+from ..._bus_ops import (
+    SCHEDULE_POLICY_ID,
+    SCHEDULE_TRIGGER_ID,
+    deliver_to_inbox,
+)
 from ...storage import (
     StorageBase,
     ScheduleRecord,
@@ -147,6 +151,12 @@ class SchedulerManager:
 
         Returns:
             `Self`: This manager instance.
+
+        Raises:
+            `Exception`:
+                The subscription's error if it fails before it is live,
+                or `RuntimeError` if it ends cleanly before then.
+                Started tasks are cleaned up, as on a cancelled startup.
         """
         if not self._enabled:
             logger.info(
@@ -161,15 +171,42 @@ class SchedulerManager:
         # notification published in between would otherwise be lost, and
         # the schedule behind it would wait for the periodic pass.
         ready = asyncio.Event()
+        listener = asyncio.create_task(
+            self._listen(ready),
+            name="schedule-lifecycle",
+        )
         self._tasks = [
-            asyncio.create_task(
-                self._listen(ready),
-                name="schedule-lifecycle",
-            ),
+            listener,
             asyncio.create_task(self._periodic(), name="schedule-reconcile"),
         ]
-        await ready.wait()
-        await self.reconcile()
+        ready_waiter = asyncio.create_task(ready.wait())
+        try:
+            await asyncio.wait(
+                {listener, ready_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            ready_waiter.cancel()
+            await asyncio.gather(ready_waiter, return_exceptions=True)
+            if not ready.is_set():
+                # The listener stopped before it was live: surface its own
+                # error, or fail cleanly when it ends without one.
+                await listener
+                raise RuntimeError(
+                    "Schedule lifecycle subscription ended before it was "
+                    "ready.",
+                )
+            await self.reconcile()
+        except BaseException:
+            # __aexit__ does not run when __aenter__ raises or is
+            # cancelled, so stop everything started here.
+            tasks = [ready_waiter, *self._tasks]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._tasks.clear()
+            if self._scheduler.running:
+                self._scheduler.shutdown()
+            raise
         logger.info("SchedulerManager APScheduler started")
         return self
 
@@ -182,7 +219,9 @@ class SchedulerManager:
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        self._scheduler.shutdown()
+        self._tasks.clear()
+        if self._scheduler.running:
+            self._scheduler.shutdown()
         logger.info("SchedulerManager APScheduler shut down")
 
     # ------------------------------------------------------------------
@@ -198,11 +237,10 @@ class SchedulerManager:
 
         The returned coroutine:
 
-        1. Skips execution when the schedule is disabled.
+        1. Skips disabled, deleted or superseded schedules.
         2. Resolves or creates the target session (stateful reuses a fixed
            session; non-stateful creates a fresh one on every fire).
-        3. Calls :class:`~agentscope.app._service._chat.ChatService` and
-           drains the response stream (fire-and-forget).
+        3. Queues the task and its original policy and trigger identities.
         4. Catches and logs all exceptions to prevent APScheduler from
            removing the job on failure.
 
@@ -220,22 +258,38 @@ class SchedulerManager:
         message_bus = self._message_bus
         workspace_manager = self._workspace_manager
 
-        async def _trigger() -> None:
-            logger.info(
-                "[Schedule:%s(%s)] Trigger fired",
-                record.id,
-                record.data.name,
-            )
+        policy_id = record.policy_id()
+        trigger_id = record.trigger_id()
 
-            if not record.data.enabled:
-                logger.info(
-                    "[Schedule:%s(%s)] Skipped — schedule disabled",
+        async def _trigger() -> None:
+            try:
+                await _fire(record)
+            except Exception:
+                logger.exception(
+                    "[Schedule:%s(%s)] Trigger failed",
                     record.id,
                     record.data.name,
                 )
-                return
 
-            try:
+        async def _fire(registered: ScheduleRecord) -> None:
+            # Serialize validation and delivery with PATCH and deletion.
+            async with message_bus.acquire_lock(
+                MessageBusKeys.schedule_lock(registered.id),
+            ):
+                record = await storage.get_schedule(
+                    registered.user_id,
+                    registered.id,
+                )
+                if (
+                    record is None
+                    or not record.data.enabled
+                    or record.agent_id != registered.agent_id
+                    or record.trigger_id() != trigger_id
+                    or record.policy_id() != policy_id
+                ):
+                    logger.info("Skipped stale schedule %s", registered.id)
+                    return
+
                 if record.data.stateful:
                     stateful_session_id = f"{record.id}_stateful"
                     logger.info(
@@ -258,9 +312,7 @@ class SchedulerManager:
                             record.data.name,
                         )
                         state = AgentState()
-                        state.permission_context = PermissionContext(
-                            mode=record.data.permission_mode,
-                        )
+                        record.apply_to_session(state, new_session=True)
                         session_config = SessionConfig(
                             workspace_id=(
                                 await workspace_manager.assign_workspace_id(
@@ -295,9 +347,7 @@ class SchedulerManager:
                         record.data.name,
                     )
                     state = AgentState()
-                    state.permission_context = PermissionContext(
-                        mode=record.data.permission_mode,
-                    )
+                    record.apply_to_session(state, new_session=True)
                     session = await storage.upsert_session(
                         user_id=record.user_id,
                         agent_id=record.agent_id,
@@ -346,7 +396,11 @@ class SchedulerManager:
                     user_id=record.user_id,
                     session_id=session.id,
                     agent_id=record.agent_id,
-                    payload=hint.model_dump(mode="json"),
+                    payload={
+                        **hint.model_dump(mode="json"),
+                        SCHEDULE_POLICY_ID: policy_id,
+                        SCHEDULE_TRIGGER_ID: trigger_id,
+                    },
                 )
 
                 logger.info(
@@ -354,13 +408,6 @@ class SchedulerManager:
                     record.id,
                     record.data.name,
                     session.id,
-                )
-
-            except Exception:
-                logger.exception(
-                    "[Schedule:%s(%s)] Trigger failed",
-                    record.id,
-                    record.data.name,
                 )
 
         return _trigger
@@ -397,11 +444,14 @@ class SchedulerManager:
 
         Raises:
             `ValueError`:
-                The cron expression, the timezone, or the activation
-                window is invalid.
+                The model cannot run unattended, or the cron expression,
+                timezone or activation window is invalid.
         """
         from apscheduler.triggers.cron import CronTrigger
         from apscheduler.triggers.combining import OrTrigger
+
+        if record.data.chat_model_config.type == OAUTH:
+            raise ValueError("ChatGPT OAuth cannot run scheduled tasks.")
 
         fields = record.data.cron_expression.split()
         if len(fields) != 5:
@@ -566,7 +616,24 @@ class SchedulerManager:
             except asyncio.CancelledError:  # pylint: disable=try-except-raise
                 raise
             except Exception:  # pylint: disable=broad-except
+                if not ready.is_set():
+                    # Nothing has subscribed successfully yet, so there is
+                    # no working listener to retry: fail startup instead
+                    # of leaving it waiting on a signal that never comes.
+                    raise
                 logger.warning("schedule lifecycle subscription lost")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+            else:
+                # The subscription ended without raising. Before it was
+                # ever ready that is a failed startup; afterwards reconnect
+                # with backoff rather than spinning on a closed stream.
+                if not ready.is_set():
+                    raise RuntimeError(
+                        "Schedule lifecycle subscription ended before it "
+                        "was ready.",
+                    )
+                logger.warning("schedule lifecycle subscription closed")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
 
@@ -651,7 +718,7 @@ class SchedulerManager:
         self,
         user_id: str,
         agent_id: str,
-        chat_model_config: ChatModelConfig,
+        chat_model_config: ChatModelConfig | None,
     ) -> list[ToolBase]:
         """Return the agent-facing tools provided by the scheduler manager.
 
@@ -660,24 +727,16 @@ class SchedulerManager:
                 The authenticated user who owns the schedules.
             agent_id (`str`):
                 The agent that will be run by newly created schedules.
-            chat_model_config (`ChatModelConfig`):
-                Model configuration inherited from the current session and
-                stored on new :class:`~...ScheduleRecord` objects.
+            chat_model_config (`ChatModelConfig | None`):
+                Model inherited by new schedules. Pass ``None`` to manage
+                existing schedules only.
 
         Returns:
             `list[ToolBase]`:
-                The four schedule tools: :class:`ScheduleCreate`,
-                :class:`ScheduleView`, :class:`ScheduleDelete`, and
-                :class:`ScheduleList`.
+                Schedule management tools, including creation only when
+                the model can run unattended.
         """
-        return [
-            ScheduleCreate(
-                user_id=user_id,
-                agent_id=agent_id,
-                chat_model_config=chat_model_config,
-                storage=self._storage,
-                scheduler_manager=self,
-            ),
+        tools: list[ToolBase] = [
             ScheduleView(
                 user_id=user_id,
                 scheduler=self._scheduler,
@@ -696,3 +755,15 @@ class SchedulerManager:
                 storage=self._storage,
             ),
         ]
+        if chat_model_config is not None and chat_model_config.type != OAUTH:
+            tools.insert(
+                0,
+                ScheduleCreate(
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    chat_model_config=chat_model_config,
+                    storage=self._storage,
+                    scheduler_manager=self,
+                ),
+            )
+        return tools

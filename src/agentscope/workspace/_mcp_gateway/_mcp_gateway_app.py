@@ -34,16 +34,20 @@ gateway does not need).
 
 import argparse
 import asyncio
+import hashlib
+import json
 import itertools
 import re
 import secrets
 from typing import Any
 
 import anyio
+import mcp.types
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from agentscope.mcp import MCPClient
+from agentscope.tool import MCPTool
 
 
 class _State:
@@ -85,12 +89,17 @@ async def _build_client(
     return client
 
 
-def _build_app(
+def _build_app(  # pylint: disable=too-many-statements
     state: _State,
     auth_token: str | None = None,
     instance_nonce: str | None = None,
 ) -> FastAPI:
     """Build the FastAPI app with all routes wired against ``state``."""
+    if not callable(MCPTool.__dict__.get("bind_for_dispatch")):
+        raise RuntimeError(
+            "Gateway requires MCPTool bound dispatch. Rebuild the sandbox "
+            "with the matching AgentScope runtime.",
+        )
     app = FastAPI(title="agentscope-workspace-mcp-gateway")
     # Give registrations from older hosts identities in one gateway namespace.
     gateway_owner = secrets.token_hex(16)
@@ -118,6 +127,16 @@ def _build_app(
                 "MCP registration changed. Refresh tools.",
             )
         return client
+
+    def _scope(agent_id: str, session_id: str, name: str) -> str:
+        client = _lookup(agent_id, session_id, name)
+        nonce = state.registration_ids[agent_id, session_id, name]
+        # pylint: disable-next=protected-access
+        return f"{nonce}.{client._runtime_headers_generation}"
+
+    def _binding(scope: str, definition: mcp.types.Tool) -> str:
+        raw = json.dumps(definition.model_dump(mode="json"), sort_keys=True)
+        return f"{scope}.{hashlib.sha256(raw.encode()).hexdigest()}"
 
     def registration_key(value: str) -> tuple[str, int]:
         if not re.fullmatch(r"[0-9a-f]{32}-[0-9]+:[1-9][0-9]{0,19}", value):
@@ -151,9 +170,11 @@ def _build_app(
 
     @app.get("/health", response_model=None)
     async def _health() -> Any:
+        # The standalone script advertises its own wire protocol.
+        payload = {"status": "ok", "protocol_version": 1}
         if instance_nonce is not None:
-            return {"status": "ok", "instance_nonce": instance_nonce}
-        return PlainTextResponse("ok")
+            payload["instance_nonce"] = instance_nonce
+        return payload
 
     @app.get("/mcps")
     async def _list_mcps(
@@ -290,16 +311,66 @@ def _build_app(
         name: str,
         agent_id: str = "",
         session_id: str = "",
+        with_bindings: bool = False,
         include_disabled: bool = False,
         registration_id: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> Any:
         client = _lookup(agent_id, session_id, name, registration_id)
+        scope = _scope(agent_id, session_id, name) if with_bindings else None
         list_all = getattr(client, "list_all_raw_tools", None)
         if include_disabled and list_all is not None:
             raw = await list_all()
         else:
             raw = await client.list_raw_tools()
-        return [t.model_dump(mode="json") for t in raw]
+        tools = [t.model_dump(mode="json") for t in raw]
+        if scope is None:
+            return tools
+        if scope != _scope(agent_id, session_id, name):
+            raise HTTPException(409, "MCP target changed during lookup")
+        return {
+            "tools": tools,
+            "bindings": {t.name: _binding(scope, t) for t in raw},
+        }
+
+    @app.post("/mcps/{name}/approved-tools")
+    @app.post("/mcps/{name}/approved-tools/{tool}")
+    async def _call_approved_tool(
+        name: str,
+        request: Request,
+        tool: str | None = None,
+        registration_id: str | None = None,
+        agent_id: str = "",
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        body = await request.json()
+        if tool is None:
+            tool = body.get("tool")
+        if not isinstance(tool, str):
+            raise HTTPException(422, "Missing tool name.")
+        expected = body.get("binding")
+        client = _lookup(agent_id, session_id, name, registration_id)
+        scope = _scope(agent_id, session_id, name)
+        if not isinstance(expected, str) or not expected.startswith(
+            f"{scope}.",
+        ):
+            raise HTTPException(409, "The approved MCP registration changed")
+        # Refresh even when an upstream does not notify on catalog changes.
+        list_all = getattr(client, "list_all_raw_tools", client.list_raw_tools)
+        raw = await list_all()
+        if not any(t.name == tool for t in raw):
+            raise HTTPException(409, "The approved MCP tool is unavailable")
+        resolved = await client.get_tool(tool)
+        if (
+            scope != _scope(agent_id, session_id, name)
+            # Compare the descriptor of the instance we are about to invoke.
+            # pylint: disable-next=protected-access
+            or expected != _binding(scope, resolved._tool)
+        ):
+            raise HTTPException(409, "The approved MCP target changed")
+        resolved.stream_progress = False
+        bound = resolved.bind_for_dispatch()
+        chunk = await bound(**(body.get("arguments") or {}))
+        return {"chunk": chunk.model_dump(mode="json")}
 
     @app.get("/mcps/{name}/tool-catalog")
     async def _tool_catalog(
@@ -307,7 +378,8 @@ def _build_app(
         agent_id: str = "",
         session_id: str = "",
         registration_id: str | None = None,
-    ) -> list[dict[str, Any]]:
+        with_bindings: bool = False,
+    ) -> Any:
         client = _lookup(agent_id, session_id, name, registration_id)
         list_all = getattr(client, "list_all_raw_tools", None)
         if list_all is None:
@@ -316,7 +388,14 @@ def _build_app(
                 "Update the sandbox AgentScope package and restart the "
                 "gateway to list disabled tools.",
             )
-        return [t.model_dump(mode="json") for t in await list_all()]
+        return await _list_tools(
+            name,
+            agent_id,
+            session_id,
+            with_bindings=with_bindings,
+            include_disabled=True,
+            registration_id=registration_id,
+        )
 
     @app.post("/mcps/{name}/tools")
     async def _call_tool_by_name(
