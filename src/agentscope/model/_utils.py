@@ -11,6 +11,7 @@ from ._model_response import ChatResponse, FinishedReason
 from ._model_usage import ChatUsage
 from .._logging import logger
 from .._utils._audio import _finalize_streaming_wav
+from .._utils._common import _normalize_media_type
 from ..exception import ModelGenerationError
 from ..message import (
     Base64Source,
@@ -247,7 +248,7 @@ class _AccBase64Source(Base64Source):
     def build(self) -> Base64Source:
         """Join the raw bytes and base64-encode them once."""
         data = b"".join(self.data)
-        if self.media_type == "audio/wav":
+        if _normalize_media_type(self.media_type) == "audio/wav":
             # The stream began with the placeholder WAV header; now that
             # the buffer is complete, declare its real chunk sizes.
             data = _finalize_streaming_wav(data)
@@ -283,13 +284,14 @@ class _AccDataBlock(DataBlock):
         if (
             isinstance(self.source, _AccBase64Source)
             and isinstance(source, Base64Source)
-            and source.media_type == self.source.media_type
+            and _normalize_media_type(source.media_type)
+            == _normalize_media_type(self.source.media_type)
         ):
             self.source.append(source)
 
-        elif isinstance(source, Base64Source) and source.media_type.startswith(
-            "audio/",
-        ):
+        elif isinstance(source, Base64Source) and _normalize_media_type(
+            source.media_type,
+        ).startswith("audio/"):
             # A new audio stream starts here, either because this is the
             # first delta or because the media type changed mid-stream.
             self.source = _AccBase64Source(

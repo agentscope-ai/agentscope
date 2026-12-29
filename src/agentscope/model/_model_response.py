@@ -6,7 +6,11 @@ from enum import StrEnum
 from typing import Any, Literal, Self, List
 
 from ._model_usage import ChatUsage
-from .._utils._common import _generate_id, _generate_timestamp
+from .._utils._common import (
+    _generate_id,
+    _generate_timestamp,
+    _normalize_media_type,
+)
 from .._utils._mixin import DictMixin
 from ..message import (
     TextBlock,
@@ -254,7 +258,8 @@ class ChatResponse(DictMixin):
                 isinstance(block, DataBlock)
                 and block.id == block_id
                 and isinstance(block.source, Base64Source)
-                and block.source.media_type == media_type
+                and _normalize_media_type(block.source.media_type)
+                == _normalize_media_type(media_type)
             ):
                 old_bytes = (
                     base64.b64decode(block.source.data)
@@ -320,13 +325,17 @@ class ChatResponse(DictMixin):
                     if not (
                         isinstance(block.source, Base64Source)
                         and isinstance(delta_block.source, Base64Source)
-                        and block.source.media_type
-                        == delta_block.source.media_type
+                        and _normalize_media_type(block.source.media_type)
+                        == _normalize_media_type(
+                            delta_block.source.media_type,
+                        )
                     ):
                         # Source shape / media type mismatch: replace the
                         # whole block to avoid mixing incompatible data.
                         block.source = delta_block.source
-                    elif block.source.media_type.startswith("audio/"):
+                    elif _normalize_media_type(
+                        block.source.media_type,
+                    ).startswith("audio/"):
                         old_bytes = (
                             base64.b64decode(block.source.data)
                             if block.source.data
