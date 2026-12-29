@@ -47,7 +47,7 @@ from abc import ABC, abstractmethod
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
-from stat import S_IMODE
+from stat import S_IMODE, S_ISDIR
 from types import ModuleType
 from typing import Any, AsyncIterator
 from uuid import uuid4
@@ -1270,8 +1270,128 @@ class LocalBackend(BackendBase):
         async with aiofiles.open(path, mode="rb") as f:
             return await f.read()
 
+    @staticmethod
+    def _create_staging_file(
+        parent: str,
+        *,
+        private: bool,
+    ) -> tuple[int, str]:
+        """Create a unique staging file in *parent*.
+
+        Args:
+            parent (`str`):
+                Existing parent directory for the staging file.
+            private (`bool`):
+                When ``True``, create the staging file with mode ``0o600``.
+                When ``False``, create it with ``0o666`` masked by the
+                process ``umask`` so new files match standard ``open("wb")``
+                permissions.
+
+        Returns:
+            `tuple[int, str]`:
+                An open writable file descriptor and the staging file path.
+        """
+        if private:
+            return tempfile.mkstemp(dir=parent, prefix=".tmp-")
+
+        flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        )
+        for _ in range(tempfile.TMP_MAX):
+            temporary = os.path.join(parent, f".tmp-{uuid4().hex}")
+            try:
+                return os.open(temporary, flags, 0o666), temporary
+            except FileExistsError:
+                continue
+        raise FileExistsError("No usable temporary file name found")
+
+    async def _write_staged(
+        self,
+        path: str,
+        payload: bytes | AsyncIterator[bytes],
+        *,
+        private: bool,
+        strict_ownership: bool,
+    ) -> None:
+        """Write *payload* to a staging file and atomically replace *path*.
+
+        Args:
+            path (`str`):
+                Destination path on the local filesystem.
+            payload (`bytes | AsyncIterator[bytes]`):
+                Complete byte payload or async iterator of chunks to write.
+            private (`bool`):
+                Whether new files should be created with ``0o600`` mode.
+            strict_ownership (`bool`):
+                Whether failing to preserve an existing file's owner via
+                ``os.fchown`` should raise ``PermissionError``.
+        """
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
+        try:
+            existing = os.stat(path)
+        except FileNotFoundError:
+            existing = None
+
+        fd, temporary = self._create_staging_file(
+            parent,
+            private=private or existing is not None,
+        )
+        fd_owned = True
+        try:
+            async with aiofiles.open(fd, "wb") as file:
+                fd_owned = False
+                if isinstance(payload, (bytes, bytearray, memoryview)):
+                    await file.write(payload)
+                else:
+                    async for chunk in payload:
+                        await file.write(chunk)
+                try:
+                    target = os.stat(path)
+                except FileNotFoundError:
+                    target = None
+                if (
+                    target is not None
+                    and not S_ISDIR(target.st_mode)
+                    and os.name == "posix"
+                ):
+                    await file.flush()
+                    source = os.fstat(fd)
+                    owner = (target.st_uid, target.st_gid)
+                    if (source.st_uid, source.st_gid) != owner:
+                        try:
+                            os.fchown(fd, *owner)
+                        except PermissionError:
+                            if strict_ownership:
+                                raise
+                    os.fchmod(fd, S_IMODE(target.st_mode))
+            if (
+                target is not None
+                and not S_ISDIR(target.st_mode)
+                and os.name != "posix"
+            ):
+                os.chmod(temporary, S_IMODE(target.st_mode))
+            os.replace(temporary, path)
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+
     async def write_file(self, path: str, data: bytes) -> None:
-        """Write *data* to a local file, creating parent dirs.
+        """Write *data* to a local file atomically, creating parent dirs.
+
+        Stages *data* in a temporary file inside the destination directory
+        and replaces *path* only after the write completes, so a failed or
+        cancelled write preserves any existing file and leaves no partial
+        file at a new path.
 
         Args:
             path (`str`):
@@ -1279,14 +1399,18 @@ class LocalBackend(BackendBase):
             data (`bytes`):
                 The raw bytes to write.
         """
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        async with aiofiles.open(path, mode="wb") as f:
-            await f.write(data)
+        await self._write_staged(
+            path,
+            data,
+            private=False,
+            strict_ownership=False,
+        )
 
     async def write_file_atomic(self, path: str, data: bytes) -> None:
         """Atomically replace a local file on Windows, Linux, or macOS.
+
+        New files are created with ``0o600`` permissions and existing file
+        ownership and mode bits are strictly preserved.
 
         Args:
             path (`str`):
@@ -1294,38 +1418,24 @@ class LocalBackend(BackendBase):
             data (`bytes`):
                 The complete replacement contents.
         """
-        parent = os.path.dirname(path) or "."
-        os.makedirs(parent, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(dir=parent, prefix=".tmp-")
-        try:
-            async with aiofiles.open(fd, "wb") as file:
-                await file.write(data)
-                try:
-                    target = os.stat(path)
-                except FileNotFoundError:
-                    target = None
-                if target is not None and os.name == "posix":
-                    await file.flush()
-                    source = os.fstat(fd)
-                    owner = (target.st_uid, target.st_gid)
-                    if (source.st_uid, source.st_gid) != owner:
-                        os.fchown(fd, *owner)
-                    os.fchmod(fd, S_IMODE(target.st_mode))
-            if target is not None and os.name != "posix":
-                os.chmod(temporary, S_IMODE(target.st_mode))
-            os.replace(temporary, path)
-        finally:
-            try:
-                os.remove(temporary)
-            except OSError:
-                pass
+        await self._write_staged(
+            path,
+            data,
+            private=True,
+            strict_ownership=True,
+        )
 
     async def write_stream(
         self,
         path: str,
         stream: AsyncIterator[bytes],
     ) -> None:
-        """Write a byte stream to a local file, chunk by chunk.
+        """Write a byte stream to a local file atomically, chunk by chunk.
+
+        Stages incoming chunks in a temporary file inside the destination
+        directory and replaces *path* only after the stream completes, so a
+        failing or cancelled stream preserves any existing file and leaves
+        no partial file at a new path.
 
         Args:
             path (`str`):
@@ -1333,12 +1443,12 @@ class LocalBackend(BackendBase):
             stream (`AsyncIterator[bytes]`):
                 The chunks to write, in order.
         """
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        async with aiofiles.open(path, mode="wb") as f:
-            async for chunk in stream:
-                await f.write(chunk)
+        await self._write_staged(
+            path,
+            stream,
+            private=False,
+            strict_ownership=False,
+        )
 
     async def read_stream(
         self,
