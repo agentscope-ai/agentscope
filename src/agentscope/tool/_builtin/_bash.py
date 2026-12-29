@@ -26,6 +26,39 @@ from ._backend import (
     _truncate_output,
 )
 
+_CWD_MARKER = "__AGENTSCOPE_CWD__"
+"""Marker prefixing the captured working directory on stderr."""
+
+
+def _wrap_command_for_cwd_capture(command: str) -> str:
+    """Wrap a POSIX shell command so its final working directory is
+    reported on stderr, letting the tool persist ``cd`` between calls
+    as its description promises. The command's exit code is preserved.
+    A command that replaces or exits the shell (``exec``/``exit``)
+    simply reports nothing, leaving the directory unchanged."""
+    return (
+        "{\n"
+        + command
+        + "\n}\n"
+        + "__agentscope_ec=$?\n"
+        + "printf '\\n"
+        + _CWD_MARKER
+        + "%s\\n' \"$PWD\" >&2\n"
+        + "exit $__agentscope_ec"
+    )
+
+
+def _extract_captured_cwd(stderr: str) -> tuple[str, str | None]:
+    """Strip the trailing cwd marker from stderr, returning the cleaned
+    stderr and the captured directory (``None`` when absent)."""
+    match = re.search(
+        r"\n" + _CWD_MARKER + r"([^\n]*)\n$",
+        stderr,
+    )
+    if match is None:
+        return stderr, None
+    return stderr[: match.start()], match.group(1) or None
+
 
 class Bash(ToolBase):
     """The bash tool."""
@@ -756,8 +789,17 @@ easier to review tool calls and give permission.
             # the native shell of the *backend's* environment (not the
             # host's): ``cmd.exe`` on Windows, ``/bin/sh`` on POSIX, so
             # a Windows host driving a Linux sandbox still works.
+            capture_cwd = self._backend.os_name != "nt" and bool(
+                command.strip(),
+            )
             if self._backend.os_name == "nt":
                 shell_command = ["cmd", "/c", command]
+            elif capture_cwd:
+                shell_command = [
+                    "/bin/sh",
+                    "-c",
+                    _wrap_command_for_cwd_capture(command),
+                ]
             else:
                 shell_command = ["/bin/sh", "-c", command]
             result = await self._backend.exec_shell(
@@ -775,6 +817,14 @@ easier to review tool calls and give permission.
                 "utf-8",
                 errors="replace",
             ).replace("\r\n", "\n")
+            if capture_cwd:
+                stderr, captured_cwd = _extract_captured_cwd(stderr)
+                if captured_cwd is not None and self._backend.isabs(
+                    captured_cwd,
+                ):
+                    # Persist `cd` for the next call, as the tool
+                    # description promises.
+                    self._cwd = captured_cwd
 
             # Check for timeout (backend returns exit_code=-1,
             # stderr=b"timed out")
