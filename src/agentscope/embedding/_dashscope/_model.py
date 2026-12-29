@@ -522,8 +522,9 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             {k: v for k, v in api_kwargs.items() if k != "api_key"},
         )
 
-        # Explicit Qwen3 fusion produces one vector per SDK request.
-        fused = (
+        # One-Peace always fuses a request, while Qwen3 opts in.
+        one_peace = self.model == "multimodal-embedding-one-peace-v1"
+        fused = one_peace or (
             self.model == "qwen3-vl-embedding"
             and kwargs.get("enable_fusion") is True
         )
@@ -552,7 +553,9 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         if res.status_code != 200:
             raise _embedding_error("multimodal", res)
 
-        rows = res.output["embeddings"]
+        rows = res.output.get("embeddings") or []
+        if one_peace and not rows and res.output.get("embedding"):
+            rows = [{"embedding": res.output["embedding"]}]
         if len(rows) != expected_count:
             raise ValueError(
                 f"Expected {expected_count} multimodal embeddings, "
