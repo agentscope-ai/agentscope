@@ -39,6 +39,34 @@ def _extend_with_default(validator_class: Any) -> Any:
 _DefaultFillingValidator = _extend_with_default(Draft202012Validator)
 
 
+def _restore_structured_field_names(
+    value: Any,
+    aliases: dict[str, str],
+    path: str = "",
+) -> Any:
+    """Rename aliased keys in validated tool input to Python field names."""
+    if not aliases:
+        return value
+    if isinstance(value, list):
+        return [
+            _restore_structured_field_names(item, aliases, f"{path}[]")
+            for item in value
+        ]
+    if not isinstance(value, dict):
+        return value
+    restored = {}
+    for key, item in value.items():
+        child_path = f"{path}.{key}" if path else key
+        target = aliases.get(child_path)
+        out_key = target.rsplit(".", 1)[-1] if target else key
+        restored[out_key] = _restore_structured_field_names(
+            item,
+            aliases,
+            child_path,
+        )
+    return restored
+
+
 class _GenerateStructuredOutput(ToolBase):
     """The builtin tool used to generate structured output."""
 
@@ -153,7 +181,12 @@ structured output is sent to the user.
                     ],
                     state=ToolResultState.ERROR,
                 )
-            _agent_state.reply_context.structured_output = kwargs
+            _agent_state.reply_context.structured_output = (
+                _restore_structured_field_names(
+                    kwargs,
+                    _agent_state.reply_context.structured_field_aliases,
+                )
+            )
 
         return ToolChunk(
             content=[
