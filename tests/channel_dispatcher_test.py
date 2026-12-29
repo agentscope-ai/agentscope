@@ -467,3 +467,125 @@ class TestChannelShutdown(IsolatedAsyncioTestCase):
         with self.assertRaises(ListenerFailure):
             await self.dispatcher.reconcile()
         self.assertFalse(self.dispatcher._instances)
+
+    async def test_direct_shutdown_task_cancellation_propagates(
+        self,
+    ) -> None:
+        """Distinguish a task's own cancel from a cancelled dependency."""
+        second = self.record.model_copy(update={"id": "ch-2"})
+        second_listening = asyncio.Event()
+        second_channel = MagicMock(status=ChannelStatus())
+
+        async def listen_second(_callback: Any) -> None:
+            second_listening.set()
+            await asyncio.Event().wait()
+
+        second_channel.start_listening = listen_second
+        self.storage.list_all_channels.return_value = [self.record, second]
+        self.dispatcher._types.create_channel.side_effect = lambda **kwargs: (
+            self.channel
+            if kwargs["channel_id"] == self.record.id
+            else second_channel
+        )
+        await self.dispatcher.reconcile()
+        await asyncio.wait_for(self.listening.wait(), 5)
+        await asyncio.wait_for(second_listening.wait(), 5)
+        self.release_cleanup.set()
+        stopper = asyncio.create_task(self.dispatcher._shutdown())
+        try:
+            await asyncio.wait_for(self.withdrawal_started.wait(), 5)
+            stopper.cancel()
+            await asyncio.sleep(0)
+            self.release_withdrawal.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(stopper, 5)
+            self.assertEqual(self.bus.registry_del.await_count, 1)
+            self.assertEqual(len(self.dispatcher._instances), 1)
+        finally:
+            await self._release_and_join(stopper)
+            for cid in list(self.dispatcher._instances):
+                await self.dispatcher._stop(cid)
+
+    async def test_direct_drain_task_cancellation_propagates(self) -> None:
+        """A directly cancelled drain cannot start another bus operation."""
+        await self.dispatcher.reconcile()
+        await asyncio.wait_for(self.listening.wait(), 5)
+        self.storage.list_all_channels.return_value = []
+        stopper = asyncio.create_task(self.dispatcher.reconcile())
+        try:
+            await asyncio.wait_for(self.cleanup_started.wait(), 5)
+            drain = next(
+                task
+                for task in asyncio.all_tasks()
+                if task.get_coro().__qualname__.endswith(
+                    "._stop.<locals>.drain",
+                )
+            )
+            drain.cancel()
+            self.release_cleanup.set()
+            self.release_withdrawal.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(stopper, 5)
+            self.bus.registry_del.assert_not_awaited()
+        finally:
+            await self._release_and_join(stopper)
+
+
+class TestChannelGlobalCancellation(IsolatedAsyncioTestCase):
+    """Exercise the real asyncio.run() task cancellation sweep."""
+
+    async def test_runner_global_cancellation_starts_no_new_withdrawal(
+        self,
+    ) -> None:
+        """Run another event loop without leaving live cleanup operations."""
+        deleted = []
+
+        async def start() -> None:
+            storage = AsyncMock()
+            storage.list_all_channels.return_value = [_make_record()]
+            bus = AsyncMock()
+            registry = MagicMock()
+            listening = asyncio.Event()
+            cleanup = asyncio.Event()
+
+            async def listen(_callback: Any) -> None:
+                listening.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleanup.set()
+                    await asyncio.Event().wait()
+
+            async def subscribe(_key: str) -> AsyncIterator[dict]:
+                await asyncio.Event().wait()
+                yield {}
+
+            async def withdraw(*args: Any) -> None:
+                deleted.append(args)
+
+            bus.subscribe = subscribe
+            bus.registry_del.side_effect = withdraw
+            registry.create_channel.return_value = MagicMock(
+                start_listening=listen,
+                status=ChannelStatus(),
+            )
+            dispatcher = ChannelLifecycleDispatcher(
+                storage,
+                bus,
+                registry,
+                MagicMock(),
+            )
+
+            async def owner() -> None:
+                async with dispatcher.lifespan():
+                    await listening.wait()
+
+            owner_task = asyncio.create_task(owner())
+            await asyncio.wait_for(cleanup.wait(), 5)
+            await asyncio.sleep(0)
+            self.assertFalse(owner_task.done())
+            self.assertFalse(deleted)
+            # asyncio.run cancels the live owner and cleanup workers.
+
+        await asyncio.to_thread(asyncio.run, start())
+        self.assertFalse(deleted)
