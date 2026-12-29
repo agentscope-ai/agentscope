@@ -1735,26 +1735,42 @@ class RedisStorage(StorageBase):
             )
 
         key = self._message_key(user_id, session_id)
-        total = await self._client.llen(key)
-
-        if total == 0:
-            return [], False
 
         if before is None:
-            end = total - 1
-        else:
-            idx = await self._find_message_index(key, before)
-            if idx is None:
+            total = await self._client.llen(key)
+            if total == 0:
                 return [], False
-            end = idx - 1
+            end = total - 1
+            start = max(end - limit + 1, 0)
+            raw_list = await self._client.lrange(key, start, end)
+            has_more = start > 0
+            return (
+                [Msg.model_validate_json(raw) for raw in raw_list],
+                has_more,
+            )
 
-        start = max(end - limit + 1, 0)
-        if end < 0:
-            return [], False
-
-        raw_list = await self._client.lrange(key, start, end)
-        has_more = start > 0
-        return [Msg.model_validate_json(raw) for raw in raw_list], has_more
+        while True:
+            idx = await self._find_message_index(key, before)
+            if idx is None or idx == 0:
+                return [], False
+            # Include the cursor (and one older message, to detect
+            # has_more) in the same LRANGE as the page. Deleting an
+            # earlier message between locating the cursor and reading
+            # the page shifts the cursor left; verifying it is still
+            # the last entry catches that shift instead of returning
+            # the cursor itself, and relocating retries from its new
+            # position. A deleted cursor is not found on retry, which
+            # preserves the unknown-cursor result above.
+            start = max(idx - limit - 1, 0)
+            raw_list = await self._client.lrange(key, start, idx)
+            messages = [Msg.model_validate_json(raw) for raw in raw_list]
+            if not messages or messages[-1].id != before:
+                continue
+            page = messages[:-1]
+            has_more = len(page) > limit
+            if has_more:
+                page = page[-limit:] if limit > 0 else []
+            return page, has_more
 
     async def iter_message_pages(
         self,
