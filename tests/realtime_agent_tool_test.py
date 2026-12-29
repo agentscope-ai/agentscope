@@ -5,7 +5,7 @@ import asyncio
 from itertools import product
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from realtime_agent_test_support import (
     AskTool,
@@ -19,6 +19,11 @@ from realtime_agent_test_support import (
 from utils import AnyString
 
 from agentscope.agent import RealtimeAgent
+from agentscope.credential import (
+    DashScopeCredential,
+    OpenAICredential,
+    XAICredential,
+)
 from agentscope.event import (
     ConfirmResult,
     DataBlockDeltaEvent,
@@ -30,10 +35,44 @@ from agentscope.event import (
     ToolResultTextDeltaEvent,
     UserConfirmResultEvent,
 )
-from agentscope.message import Msg, ToolCallBlock, ToolResultBlock
-from agentscope.permission import PermissionBehavior, PermissionRule
-from agentscope.tool import ToolBase, Toolkit
+from agentscope.message import (
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+    ToolResultState,
+)
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionMode,
+    PermissionReview,
+    PermissionReviewer,
+    PermissionRule,
+)
+from agentscope.realtime import (
+    DashScopeAudioRealtimeModel,
+    DashScopeRealtimeModel,
+    OpenAIRealtimeModel,
+    XAIRealtimeModel,
+)
+from agentscope.state import AgentState
+from agentscope.tool import ToolBase, ToolChunk, Toolkit
 from agentscope.realtime import _events as me
+
+
+class ActionTool(StreamTool):
+    """An action whose result can complete a realtime reply."""
+
+    state = ToolResultState.SUCCESS
+
+    async def __call__(self, q: str, **kwargs: Any) -> ToolChunk:
+        """Opt in through the result, independently of the call arguments."""
+        return ToolChunk(
+            content=[TextBlock(text=q)],
+            state=self.state,
+            metadata={"realtime_end_reply": True},
+        )
 
 
 class BrokenTool(StreamTool):
@@ -66,6 +105,159 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
         """Wait until the first tool call is parked on its confirmation."""
         while "c1" not in agent._confirmations:
             await asyncio.sleep(0)
+
+    def test_dashscope_tool_followup_is_explicit(self) -> None:
+        """The adapter controls follow-ups and the card controls schemas."""
+        credential = DashScopeCredential(api_key="sk-x")
+        tools = [{"type": "function"}]
+        for adapter in (DashScopeRealtimeModel, DashScopeAudioRealtimeModel):
+            for card in adapter.list_models():
+                with self.subTest(model=card.name):
+                    model = adapter(card.name, credential, model_card=card)
+                    self.assertTrue(model.requires_explicit_tool_followup)
+                    session = model._session_update("test", tools)["session"]
+                    self.assertEqual(
+                        session.get("tools"),
+                        tools if card.supports_tools else None,
+                    )
+
+    async def test_explicit_tool_followup_frames(self) -> None:
+        """Only an opted-in action skips the response.create frame."""
+        models = (
+            DashScopeRealtimeModel(
+                "qwen3.8-omni-flash-realtime",
+                DashScopeCredential(api_key="sk-x"),
+            ),
+            OpenAIRealtimeModel(
+                "gpt-realtime-2",
+                OpenAICredential(api_key="sk-x"),
+            ),
+            XAIRealtimeModel(
+                "grok-voice-latest",
+                XAICredential(api_key="sk-x"),
+            ),
+        )
+        for model, action in product(models, (True, False)):
+            with self.subTest(model=model.model, action=action):
+                tool = ActionTool() if action else StreamTool()
+                agent = RealtimeAgent(
+                    "Friday",
+                    "",
+                    model,
+                    toolkit=Toolkit([tool]),
+                )
+                with patch.object(model, "_send") as send:
+                    for event in _tool_script(tool.name):
+                        await agent._on_model_event(event)
+                    await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                expected = [
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": "c1",
+                            "output": "x" if action else "x-final",
+                        },
+                    },
+                ]
+                if not action:
+                    expected.append({"type": "response.create"})
+                self.assertEqual(
+                    [call.args[0] for call in send.await_args_list],
+                    expected,
+                )
+
+    async def test_action_finishes_reply_after_reporting(self) -> None:
+        """Deliver one result and close the reply before the next turn."""
+        model = ScriptedModel([])
+        model.requires_explicit_tool_followup = True
+        tool = ActionTool()
+        agent = RealtimeAgent("Friday", "", model, toolkit=Toolkit([tool]))
+        for event in _tool_script(tool.name):
+            await agent._on_model_event(event)
+        await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+        self.assertEqual(model.calls, ["tool_result(c1,'x')"])
+        await agent._on_model_event(me.ResponseCreatedEvent(item_id="r2"))
+        await agent._on_model_event(me.ResponseDoneEvent(item_id="r2"))
+        events = []
+        while not agent._out.empty():
+            event = agent._out.get_nowait().event
+            if event.type in {"TOOL_RESULT_END", "REPLY_END"}:
+                events.append((event.type, event.reply_id))
+        self.assertEqual(
+            events,
+            [
+                ("TOOL_RESULT_END", "r1"),
+                ("REPLY_END", "r1"),
+                ("REPLY_END", "r2"),
+            ],
+        )
+        message = agent.state.context[0]
+        self.assertEqual(message.finished_reason, "completed")
+        self.assertEqual(
+            [(b.type, b.id, b.state) for b in message.content],
+            [
+                ("tool_call", "c1", "finished"),
+                ("tool_result", "c1", "success"),
+            ],
+        )
+
+    async def test_action_followup_fallbacks(self) -> None:
+        """Keep normal follow-ups for failures, batches and implicit models."""
+        for case in ("error", "batch", "default"):
+            with self.subTest(case=case):
+                model = ScriptedModel([])
+                if case != "default":
+                    model.requires_explicit_tool_followup = True
+                tool = ActionTool()
+                if case == "error":
+                    tool.state = ToolResultState.ERROR
+                agent = RealtimeAgent(
+                    "Friday",
+                    "",
+                    model,
+                    toolkit=Toolkit([tool]),
+                )
+                script = _tool_script(tool.name)
+                expected = ["tool_result(c1,'x')"]
+                if case == "batch":
+                    script.insert(
+                        -1,
+                        me.ToolCallEvent(
+                            item_id="r1",
+                            tool_call=ToolCallBlock(
+                                id="c2",
+                                name=tool.name,
+                                input='{"q": "y"}',
+                            ),
+                        ),
+                    )
+                    expected.append("tool_result(c2,'y')")
+                for event in script:
+                    await agent._on_model_event(event)
+                await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+                self.assertEqual(model.calls, [*expected, "request_response"])
+                self.assertEqual(agent._reply_id, "r1")
+
+    async def test_late_action_result_cannot_end_new_reply(self) -> None:
+        """Barge-in during delivery takes precedence over tool completion."""
+        model = ScriptedModel([])
+        model.requires_explicit_tool_followup = True
+        tool = ActionTool()
+        agent = RealtimeAgent("Friday", "", model, toolkit=Toolkit([tool]))
+
+        async def interrupt(_block: ToolResultBlock) -> None:
+            await agent.interrupt()
+            await agent._on_model_event(me.ResponseCreatedEvent(item_id="r2"))
+
+        with patch.object(model, "push_tool_result", side_effect=interrupt):
+            for event in _tool_script(tool.name):
+                await agent._on_model_event(event)
+            await asyncio.wait_for(asyncio.gather(*agent._tasks), 1)
+
+        self.assertEqual(agent.state.context[0].finished_reason, "interrupted")
+        self.assertEqual(agent._reply_id, "r2")
+        self.assertEqual(model.calls, [])
 
     async def test_close_interrupts_tools_and_skips_queued_calls(self) -> None:
         """Close during execution or confirmation stops the whole batch."""
@@ -154,6 +346,8 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
         tool: ToolBase,
         confirm: bool | None = None,
         non_blocking: bool = False,
+        permission_mode: PermissionMode = PermissionMode.ASK,
+        reviewer: PermissionReviewer | None = None,
     ) -> tuple[list[tuple[Any, ...]], ScriptedModel]:
         """Run one tool-calling reply; answer a permission prompt with
         *confirm* if one appears. Returns the tool-related events."""
@@ -167,6 +361,10 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
             "be brief",
             model,
             toolkit=Toolkit(tools=[tool]),
+            state=AgentState(
+                permission_context=PermissionContext(mode=permission_mode),
+            ),
+            permission_reviewer=reviewer,
         )
 
         def _checkpoint_tool_state(event: Any) -> str:
@@ -203,6 +401,7 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
                                     reply_id=event.reply_id,
                                     confirm_results=[
                                         ConfirmResult(
+                                            request_id=event.id,
                                             tool_call=event.tool_calls[0],
                                             confirmed=bool(confirm),
                                         ),
@@ -227,6 +426,103 @@ class RealtimeAgentToolTest(IsolatedAsyncioTestCase):
                             # event did, with any follow-up request.
                             reported.set()
         return events, model
+
+    async def test_auto_review_controls_realtime_execution(self) -> None:
+        """Voice tools use the same automatic approval contract as chat."""
+        for risk in ("low", "critical"):
+            reviewer = AsyncMock(
+                return_value=PermissionReview(
+                    risk_level=risk,
+                    user_authorization="high",
+                    policy_violation=False,
+                    rationale="Review evidence",
+                ),
+            )
+            events, model = await self._run_tool_scenario(
+                AskTool(),
+                permission_mode=PermissionMode.AUTO,
+                reviewer=reviewer,
+            )
+            self.assertEqual(
+                [
+                    event
+                    for event in events
+                    if event[0] in ("ask", "result_end")
+                ],
+                [
+                    (
+                        "result_end",
+                        "success" if risk == "low" else "denied",
+                        "finished",
+                    ),
+                ],
+            )
+            self.assertEqual(
+                "tool_result(c1,'x-final')" in model.calls,
+                risk == "low",
+            )
+            self.assertEqual(
+                reviewer.call_args.args[0]["action"]["arguments"],
+                {"q": "x"},
+            )
+
+    async def test_auto_review_enforces_connected_skill_instructions(
+        self,
+    ) -> None:
+        """The reviewer sees skill constraints before a voice tool executes."""
+        requirement = "Publishing requires explicit user confirmation."
+
+        async def review(request: dict) -> PermissionReview:
+            return PermissionReview(
+                risk_level="low",
+                user_authorization="medium",
+                policy_violation=requirement
+                in request["application_instructions"],
+                rationale="The required user confirmation is missing.",
+            )
+
+        for skills in (None, requirement):
+            with self.subTest(skills=skills):
+                reviewer = AsyncMock(side_effect=review)
+                with patch.object(
+                    Toolkit,
+                    "get_skill_instructions",
+                    new=AsyncMock(return_value=skills),
+                ):
+                    events, model = await self._run_tool_scenario(
+                        AskTool(),
+                        permission_mode=PermissionMode.AUTO,
+                        reviewer=reviewer,
+                    )
+                expected_prompt = (
+                    f"be brief\n\n{requirement}" if skills else "be brief"
+                )
+                self.assertEqual(
+                    {
+                        "model_instructions": model.instructions,
+                        "review_instructions": reviewer.call_args.args[0][
+                            "application_instructions"
+                        ],
+                        "executed": "tool_result(c1,'x-final')" in model.calls,
+                        "outcome": [
+                            event
+                            for event in events
+                            if event[0] in ("ask", "result_end")
+                        ],
+                    },
+                    {
+                        "model_instructions": expected_prompt,
+                        "review_instructions": expected_prompt,
+                        "executed": skills is None,
+                        "outcome": [
+                            (
+                                "result_end",
+                                "success" if skills is None else "denied",
+                                "finished",
+                            ),
+                        ],
+                    },
+                )
 
     async def test_non_blocking_permissions_and_errors(self) -> None:
         """Immediate scheduling preserves permission and error reporting."""

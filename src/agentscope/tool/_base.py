@@ -1,16 +1,31 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=unused-argument
 """The tool protocol in agentscope."""
+import asyncio
+import hashlib
 import inspect
+import json
+import marshal
 import os
+import uuid
 from abc import abstractmethod, ABC
-from pathlib import Path
-from typing import AsyncGenerator, Any, Callable, List, TYPE_CHECKING
+from contextvars import ContextVar
+from copy import deepcopy
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
+from typing import (
+    Awaitable,
+    AsyncGenerator,
+    Any,
+    Callable,
+    List,
+    TYPE_CHECKING,
+)
 
 import jsonschema
 
 from pydantic import BaseModel
 
+from .._logging import logger
 from ..message import ToolResultState
 from ._constants import DEFAULT_DANGEROUS_FILES, DEFAULT_DANGEROUS_DIRECTORIES
 from ..permission import (
@@ -19,11 +34,32 @@ from ..permission import (
     PermissionRule,
     PermissionBehavior,
 )
+from ..permission._decision import _WorkspaceEditGrant
 from ._response import ToolChunk
 from ._utils import _remove_title_field
 
 if TYPE_CHECKING:
     from ..message import ToolResultBlock
+    from ._builtin._backend import BackendBase
+
+
+# A legacy __call__ may delegate to super() after its middleware has run.
+_legacy_body: ContextVar[tuple | None] = ContextVar(
+    "legacy_tool_body",
+    default=None,
+)
+
+
+def _implementation_identity(func: Callable) -> tuple:
+    """Include the implementation even for two functions with one name."""
+    if not inspect.isroutine(func):
+        func = type(func).__call__
+    code = getattr(func, "__code__", None)
+    return (
+        getattr(func, "__module__", None),
+        getattr(func, "__qualname__", None),
+        hashlib.sha256(marshal.dumps(code, 2)).hexdigest() if code else None,
+    )
 
 
 def _windows_name(
@@ -121,7 +157,10 @@ async def _run_tool_middlewares(
     """Run the middleware chain with a per-call terminal handler."""
     # Subclasses may omit super().__init__().
     middlewares = getattr(tool, "_middlewares", [])
-    if not middlewares:
+    active = _legacy_body.get()
+    if not middlewares or (
+        active and active[0] is tool and active[1] is asyncio.current_task()
+    ):
         result = handler(**kwargs)
         return await result if inspect.isawaitable(result) else result
 
@@ -198,6 +237,8 @@ class ToolBase(ABC):
     """The name of the MCP server this tool belongs to, which is required if
     this tool is an MCP tool."""
 
+    _confirmation_binding: str | None = None
+
     # Class attributes for dangerous path checking
     dangerous_files: list[str] = DEFAULT_DANGEROUS_FILES
     """List of dangerous files that should be protected from auto-editing."""
@@ -219,6 +260,57 @@ class ToolBase(ABC):
         self._middlewares: List["ToolMiddlewareBase"] = (
             middlewares if middlewares is not None else []
         )
+
+    def approval_identity(self) -> tuple:
+        """Identify this concrete tool for the duration of one approval."""
+        return (id(self),)
+
+    def bind_for_dispatch(self) -> "ToolBase":
+        """Return the execution target for this approved invocation."""
+        return self
+
+    def confirmation_identity(self) -> str:
+        """Fingerprint the approved definition across checkpoint restores."""
+        scope = repr(self._confirmation_scope())
+        return hashlib.sha256(scope.encode()).hexdigest()
+
+    def _confirmation_scope(self) -> tuple:
+        """Include the exposed contract and the local dispatch code.
+
+        Tools with configurable execution targets should extend this scope.
+        Opaque MCP transports can reuse approval only on the same instance.
+        """
+        if not self.is_mcp:
+            return (
+                type(self).__module__,
+                type(self).__qualname__,
+                self.name,
+                self.description,
+                json.dumps(self.input_schema, sort_keys=True),
+                self.is_external_tool,
+                self.is_state_injected,
+                self.is_read_only,
+                _implementation_identity(self.__call__),
+                _implementation_identity(self.call),
+            )
+        return self._instance_binding(), self.approval_identity()
+
+    def _instance_binding(self) -> str:
+        """Limit approvals of opaque bindings to this tool instance."""
+        if self._confirmation_binding is None:
+            self._confirmation_binding = uuid.uuid4().hex
+        return self._confirmation_binding
+
+    def _validate_model_input(self, kwargs: dict) -> None:
+        """Reject reserved arguments before middleware can supply them."""
+
+    def _dispatch_inputs(self, kwargs: dict) -> tuple[dict, dict]:
+        """Separate public inputs from Python-only middleware bindings."""
+        return kwargs, {}
+
+    def _checked_argument(self, key: str, value: Any, original: Any) -> Any:
+        """Reject Python values without a declared JSON conversion."""
+        raise ValueError("Invalid public tool arguments")
 
     async def _call_from_json(self, kwargs: dict[str, Any]) -> Any:
         """Dispatch toolkit inputs through the existing tool entry point."""
@@ -284,7 +376,160 @@ class ToolBase(ABC):
                 f"{type(self).__name__} must be called with keyword arguments "
                 f"only, but got {len(args)} positional argument(s).",
             )
-        return await _run_tool_middlewares(self, self.call, kwargs)
+        # ``getattr`` with a default so the no-middleware path keeps working
+        # even if a subclass overrides ``__init__`` without calling
+        # ``super().__init__()``.
+        middlewares = getattr(self, "_middlewares", [])
+        active = _legacy_body.get()
+        if not middlewares or (
+            active
+            and active[0] is self
+            and active[1] is asyncio.current_task()
+        ):
+            if inspect.isasyncgenfunction(self.call):
+                return self.call(**kwargs)
+            return await self.call(**kwargs)
+
+        return self._run_middlewares(kwargs, middlewares)
+
+    def _run_middlewares(
+        self,
+        kwargs: dict,
+        middlewares: list[ToolMiddlewareBase],
+        prepare: Callable[
+            [dict, bool],
+            Awaitable[tuple[dict | None, "ToolBase | None"]],
+        ]
+        | None = None,
+    ) -> AsyncGenerator[ToolChunk, None]:
+        """Run the tool chain and prepare its final arguments at the leaf."""
+
+        attempted = False
+
+        # Keep the private cursor separate from tool arguments named "index".
+        async def execute_chain(
+            index: int = 0,
+            /,
+            **chain_kwargs: Any,
+        ) -> AsyncGenerator[ToolChunk, None]:
+            """Execute the tool middleware chain."""
+            nonlocal attempted
+            if index >= len(middlewares):
+                # Innermost layer: run the tool's own ``call``. ``call`` is
+                # always async but comes in two shapes — an async generator
+                # function (e.g. ``Bash``) or a coroutine returning a single
+                # ``ToolChunk`` / an async generator (e.g. ``FunctionTool``).
+                # Normalize both into a single stream so middlewares never have
+                # to distinguish them.
+                target = self
+                if prepare is not None:
+                    if attempted:
+                        raise RuntimeError("Tool already dispatched")
+                    attempted = True
+                    prepared, target = await prepare(chain_kwargs, False)
+                    if prepared is None or target is None:
+                        return
+                    # Only a failure before any output permits a retry.
+                    emitted = False
+                    try:
+                        # pylint: disable-next=protected-access
+                        stream = target._legacy_chunks(prepared)
+                        async for chunk in stream:
+                            emitted = True
+                            yield chunk
+                    except Exception:
+                        attempted = emitted
+                        raise
+                elif inspect.isasyncgenfunction(target.call):
+                    async for chunk in target.call(**chain_kwargs):
+                        yield chunk
+                else:
+                    result = await target.call(**chain_kwargs)
+                    if isinstance(result, AsyncGenerator):
+                        async for chunk in result:
+                            yield chunk
+                    else:
+                        yield result
+            else:
+                mw = middlewares[index]
+                input_kwargs = dict(chain_kwargs)
+                forwarded = False
+                pending: list[ToolChunk] = []
+                if prepare is not None:
+                    # Freeze this layer's key before middleware can mutate
+                    # nested arguments. Preserve the injected state reference.
+                    state = (
+                        input_kwargs.get("_agent_state")
+                        if self.is_state_injected
+                        else None
+                    )
+                    _, injected = self._dispatch_inputs(chain_kwargs)
+                    memo = {id(value): value for value in injected.values()}
+                    memo[id(state)] = state
+                    cache_input = deepcopy(chain_kwargs, memo)
+
+                async def next_handler(
+                    **kw: Any,
+                ) -> AsyncGenerator[ToolChunk, None]:
+                    nonlocal forwarded
+                    forwarded = True
+                    async for chunk in execute_chain(index + 1, **kw):
+                        yield chunk
+
+                async for chunk in mw.on_tool_call(
+                    tool=self,
+                    input_kwargs=input_kwargs,
+                    next_handler=next_handler,
+                ):
+                    if prepare is not None and not forwarded:
+                        pending.append(chunk)
+                        continue
+                    for early in pending:
+                        yield early
+                    pending.clear()
+                    yield chunk
+
+                if prepare is not None and not forwarded:
+                    prepared, target = await prepare(cache_input, True)
+                    if prepared is None:
+                        return
+                    if target is None:
+                        pending.clear()
+                        async for chunk in execute_chain(index, **prepared):
+                            yield chunk
+                        return
+                for early in pending:
+                    yield early
+
+        return execute_chain(**kwargs)
+
+    async def _legacy_chunks(self, arguments: dict) -> AsyncGenerator:
+        """Run a legacy override once, including calls through super()."""
+        owner = (self, asyncio.current_task())
+        token = _legacy_body.set(owner)
+        try:
+            result = await self._call_from_json(arguments)
+        finally:
+            _legacy_body.reset(token)
+        if isinstance(result, ToolChunk):
+            yield result
+            return
+        # Keep the marker local to advancing the legacy implementation.
+        # Consumers and middleware handling a yielded chunk run outside it.
+        while True:
+            token = _legacy_body.set(owner)
+            try:
+                if inspect.isasyncgen(result):
+                    chunk = await anext(result)
+                elif inspect.isgenerator(result):
+                    chunk = next(result)
+                else:
+                    raise TypeError("Expected tool chunks from legacy tool")
+            except (StopIteration, StopAsyncIteration):
+                return
+            finally:
+                _legacy_body.reset(token)
+            yield chunk
 
     @abstractmethod
     async def check_permissions(
@@ -426,6 +671,93 @@ class ToolBase(ABC):
             ),
         ]
 
+    async def _check_file_permissions(
+        self,
+        file_path: str | None,
+        context: PermissionContext,
+        backend: "BackendBase",
+        action: str,
+    ) -> PermissionDecision:
+        """Check Edit and Write against the filesystem used for I/O."""
+        if not file_path:
+            return PermissionDecision(
+                behavior=PermissionBehavior.PASSTHROUGH,
+                message="No file path provided",
+            )
+
+        try:
+            path = await backend.expanduser(file_path)
+            roots: dict[str | None, str] = {}
+            if context.allow_workspace_edits or not backend.isabs(path):
+                cwd = await backend.getcwd()
+                if not backend.isabs(cwd):
+                    raise ValueError("Invalid backend working directory")
+                # Preserve path components until backend symlink resolution.
+                if not backend.isabs(path):
+                    path = backend.join_path(cwd, path)
+                if context.allow_workspace_edits:
+                    roots[None] = cwd
+            if roots:
+                for directory in tuple(context.working_directories):
+                    root = await backend.expanduser(directory)
+                    if backend.isabs(root) and root != roots[None]:
+                        roots[directory] = root
+            target, *resolved_roots = await backend.realpaths(
+                [path, *roots.values()],
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            # Backend SDKs have distinct transport errors. Cancellation
+            # propagates because asyncio.CancelledError is a BaseException.
+            # Exception messages and tracebacks can contain private paths.
+            code = exc.errno if isinstance(exc, OSError) else None
+            logger.debug(
+                "Workspace path resolution failed "
+                "tool=%s backend=%s error=%s errno=%s",
+                self.name,
+                type(backend).__name__,
+                type(exc).__name__,
+                code if isinstance(code, int) else None,
+            )
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=f"Could not verify {self.name} path {file_path}",
+                decision_reason="Workspace path resolution failed",
+                bypass_immune=True,
+            )
+
+        path_type = (
+            PureWindowsPath if backend.os_name == "nt" else PurePosixPath
+        )
+        if self._is_sensitive_target(path_type(target), path):
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=f"Permission required: {self.name} operation on "
+                f"sensitive file {file_path}",
+                decision_reason="Safety check: dangerous file or directory",
+                bypass_immune=True,
+            )
+
+        matching = tuple(
+            key
+            for key, root in zip(roots, resolved_roots, strict=True)
+            if backend.is_within(target, root)
+        )
+        if matching:
+            grant = _WorkspaceEditGrant(
+                behavior=PermissionBehavior.ALLOW,
+                roots=matching,
+                message=f"Permission granted for {action} {file_path} "
+                "(in working directory)",
+                decision_reason="File is in working directory and not "
+                "a dangerous path",
+            )
+            if grant.is_current(context):
+                return grant
+        return PermissionDecision(
+            behavior=PermissionBehavior.PASSTHROUGH,
+            message="",
+        )
+
     def _path_in_allowed_working_path(
         self,
         file_path: str,
@@ -434,15 +766,14 @@ class ToolBase(ABC):
     ) -> bool:
         """Check if a file path is within any allowed working directory.
 
-        A "working directory" is the process's current directory plus any
-        entries in :attr:`PermissionContext.working_directories`. Paths
+        A "working directory" is ``base_dir`` (defaulting to the process's
+        current directory) plus any entries in
+        :attr:`PermissionContext.working_directories`. Paths
         are compared via :func:`os.path.realpath` so that aliases like
         macOS's ``/tmp`` → ``/private/tmp`` and symlinked working
         directories compare equal on both sides.
 
-        Used by tools that conditionally auto-allow file operations in
-        :attr:`PermissionMode.ACCEPT_EDITS` (e.g. Write, Edit, and the
-        filesystem-command branch of Bash).
+        Used by Bash for filesystem commands with workspace edit grants.
 
         Args:
             file_path (`str`):
@@ -450,9 +781,9 @@ class ToolBase(ABC):
             context (`PermissionContext`):
                 The permission context containing the working directories.
             base_dir (`str | None`, optional):
-                Directory a relative ``file_path`` is resolved against.
-                Defaults to the process's current directory, which is
-                what in-process tools such as Write and Edit use.
+                Directory used as the tool's working directory and as the
+                base for resolving a relative ``file_path``. Defaults to the
+                process's current directory when omitted.
 
         Returns:
             `bool`:
@@ -534,13 +865,23 @@ class ToolBase(ABC):
             expanded_path = os.path.join(base_dir, expanded_path)
         abs_path = os.path.realpath(expanded_path)
 
-        # Split path into segments
-        path_parts = Path(abs_path).parts
-        filename = os.path.basename(abs_path)
+        return self._is_sensitive_target(PurePath(abs_path), expanded_path)
+
+    def _is_sensitive_target(
+        self,
+        path: PurePath,
+        expanded_path: str,
+    ) -> bool:
+        """Match an already resolved path using its filesystem's syntax."""
+        path_parts = path.parts
+        filename = path.name
         dangerous_files = self.dangerous_files
         dangerous_directories = self.dangerous_directories
         backend = getattr(self, "_backend", None)
-        if os.name == "nt" and getattr(backend, "os_name", "nt") == "nt":
+        if (
+            isinstance(path, PureWindowsPath)
+            and getattr(backend, "os_name", "nt") == "nt"
+        ):
             # Missing names may retain aliases after realpath(). Preserve
             # the anchor and distinguish directory segments from the leaf.
             literal = expanded_path.startswith("\\\\?\\")

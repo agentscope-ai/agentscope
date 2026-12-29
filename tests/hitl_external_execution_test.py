@@ -37,6 +37,7 @@ from agentscope.event import (
     ExternalExecutionResultEvent,
     RequireExternalExecutionEvent,
     ToolResultDataDeltaEvent,
+    ToolResultEndEvent,
     ToolResultTextDeltaEvent,
     UserInterruptEvent,
 )
@@ -163,6 +164,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             },
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -239,6 +241,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         self,
         id: str,
         result: str,
+        request_id: str,
         state: str = "success",
     ) -> list[dict]:
         """Helper method to get the expected tool result events."""
@@ -250,6 +253,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             },
             {
                 "type": "TOOL_RESULT_END",
+                "external_request_id": request_id,
                 "tool_call_id": id,
                 "state": state,
             },
@@ -330,6 +334,84 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_external_replay_keeps_normalized_input(self) -> None:
+        """Replaying the external execution stream keeps repaired input."""
+        self.agent.toolkit = Toolkit(
+            tools=[MockExternalSequentialTool()],
+        )
+        malformed_input = "{'input': 'test1'}"
+        self.model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id=self.tool_call_id_1,
+                                name=self.sequential_tool_name,
+                                input=malformed_input,
+                            ),
+                        ],
+                        is_last=False,
+                        usage=None,
+                    ),
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id=self.tool_call_id_1,
+                                name=self.sequential_tool_name,
+                                input=malformed_input,
+                            ),
+                        ],
+                        is_last=True,
+                        usage=None,
+                    ),
+                ],
+            ],
+        )
+
+        events = []
+        async for event in self.agent.reply_stream(
+            UserMsg(name="user", content=self.user_input_text),
+        ):
+            events.append(event)
+
+        replayed = Msg(
+            id=self.agent.state.reply_id,
+            name="Friday",
+            role="assistant",
+            content=[],
+        )
+        submitted = []
+        for event in events:
+            replayed.append_event(event)
+            if isinstance(event, RequireExternalExecutionEvent):
+                submitted.extend(event.tool_calls)
+
+        stored = self.agent.state.context[-1].get_content_blocks("tool_call")
+        replayed_calls = list(replayed.get_content_blocks("tool_call"))
+        expected_call = {
+            "type": "tool_call",
+            "id": self.tool_call_id_1,
+            "name": self.sequential_tool_name,
+            "input": self.tool_input_1,
+            "state": "submitted",
+            "suggested_rules": [],
+            "created_at": AnyString(),
+            "finished_at": None,
+        }
+        self.assertEqual(
+            {
+                "stored": [call.model_dump() for call in stored],
+                "submitted": [call.model_dump() for call in submitted],
+                "replayed": [call.model_dump() for call in replayed_calls],
+            },
+            {
+                "stored": [expected_call],
+                "submitted": [expected_call],
+                "replayed": [{**expected_call, "finished_at": AnyString()}],
+            },
+        )
+
     async def test_single_external_execution(self) -> None:
         """Test single external execution tool call.
 
@@ -382,6 +464,12 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             UserMsg(name="user", content=self.user_input_text),
         ):
             events.append(event.model_dump())
+            if isinstance(event, RequireExternalExecutionEvent):
+                approvals = self.agent.state.reply_context.tool_approvals
+                self.assertEqual(
+                    {k: v.external_request_id for k, v in approvals.items()},
+                    {self.tool_call_id_1: event.id},
+                )
 
         # Verify events
         session_id = self.agent.state.session_id
@@ -402,6 +490,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             ),
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -466,6 +555,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
 
         # Create external execution result event
         external_result_event = ExternalExecutionResultEvent(
+            id="answer-1",
             reply_id=reply_id,
             execution_results=[
                 ToolResultBlock(
@@ -491,6 +581,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             *self._get_tool_result_events(
                 self.tool_call_id_1,
                 self.sequential_result_1,
+                external_result_event.id,
             ),
             *self.final_text_events,
             {
@@ -525,6 +616,11 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 "error": None,
             },
             {
+                "metadata": {
+                    "external_result_receipts": {
+                        self.tool_call_id_1: "answer-1",
+                    },
+                },
                 "content": [
                     {
                         "type": "tool_call",
@@ -663,6 +759,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             tool_call_2_events[2],
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -734,6 +831,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
 
         # Create external execution result event
         external_result_event = ExternalExecutionResultEvent(
+            id="answer-1",
             reply_id=reply_id,
             execution_results=[
                 ToolResultBlock(
@@ -771,6 +869,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             *self._get_tool_result_events(
                 self.tool_call_id_1,
                 self.sequential_result_1,
+                external_result_event.id,
             ),
             *self._get_require_external_execution_events(
                 reply_id,
@@ -786,6 +885,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
 
         # Given the external execution result of the second tool call
         external_result_event = ExternalExecutionResultEvent(
+            id="answer-2",
             reply_id=reply_id,
             execution_results=[
                 ToolResultBlock(
@@ -810,6 +910,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             *self._get_tool_result_events(
                 self.tool_call_id_2,
                 self.sequential_result_2,
+                external_result_event.id,
                 state="error",
             ),
             *self.final_text_events,
@@ -846,6 +947,12 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 "error": None,
             },
             {
+                "metadata": {
+                    "external_result_receipts": {
+                        self.tool_call_id_1: "answer-1",
+                        self.tool_call_id_2: "answer-2",
+                    },
+                },
                 "content": [
                     {
                         "type": "tool_call",
@@ -1011,6 +1118,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             tool_call_2_events[2],
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1088,6 +1196,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
 
         # Create external execution result event
         external_result_event = ExternalExecutionResultEvent(
+            id="answer-1",
             reply_id=reply_id,
             execution_results=[
                 ToolResultBlock(
@@ -1112,6 +1221,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             *self._get_tool_result_events(
                 self.tool_call_id_1,
                 self.concurrent_result_1,
+                external_result_event.id,
             ),
         ]
 
@@ -1120,8 +1230,31 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             [{**basic_dict, **_} for _ in expected_concurrent],
         )
 
+        snapshot = self.agent.state.model_dump()
+        self.assertEqual(
+            [
+                evt
+                async for evt in self.agent.reply_stream(
+                    external_result_event,
+                )
+            ],
+            [],
+        )
+        self.assertEqual(self.agent.state.model_dump(), snapshot)
+        first_result = external_result_event.execution_results[0]
+
+        unknown = first_result.model_copy(update={"id": "unknown"})
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            await self.agent.reply(
+                external_result_event.model_copy(
+                    update={"execution_results": [first_result, unknown]},
+                ),
+            )
+        self.assertEqual(self.agent.state.model_dump(), snapshot)
+
         # The second tool call result
         external_result_event = ExternalExecutionResultEvent(
+            id="answer-2",
             reply_id=reply_id,
             execution_results=[
                 ToolResultBlock(
@@ -1135,6 +1268,11 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             ],
         )
 
+        external_result_event.execution_results.insert(0, first_result)
+        external_result_event.execution_results.append(
+            external_result_event.execution_results[-1],
+        )
+
         events = []
         async for event in self.agent.reply_stream(
             inputs=external_result_event,
@@ -1145,6 +1283,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             *self._get_tool_result_events(
                 self.tool_call_id_2,
                 self.concurrent_result_2,
+                external_result_event.id,
             ),
             *self.final_text_events,
             {
@@ -1180,6 +1319,12 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 "error": None,
             },
             {
+                "metadata": {
+                    "external_result_receipts": {
+                        self.tool_call_id_1: "answer-1",
+                        self.tool_call_id_2: "answer-2",
+                    },
+                },
                 "content": [
                     {
                         "type": "tool_call",
@@ -1343,6 +1488,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             tool_call_2_events[2],
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1415,6 +1561,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         self.assertListEqual(context_dicts, expected_context)
 
         external_result_event = ExternalExecutionResultEvent(
+            id="answer-1",
             reply_id=reply_id,
             execution_results=[
                 ToolResultBlock(
@@ -1446,10 +1593,12 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             *self._get_tool_result_events(
                 self.tool_call_id_1,
                 self.concurrent_result_1,
+                external_result_event.id,
             ),
             *self._get_tool_result_events(
                 self.tool_call_id_2,
                 self.concurrent_result_2,
+                external_result_event.id,
             ),
             *self.final_text_events,
             {
@@ -1483,6 +1632,12 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 "error": None,
             },
             {
+                "metadata": {
+                    "external_result_receipts": {
+                        self.tool_call_id_1: "answer-1",
+                        self.tool_call_id_2: "answer-1",
+                    },
+                },
                 "content": [
                     {
                         "type": "tool_call",
@@ -1590,6 +1745,7 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
         self.agent.react_config.max_iters = 1
         await self._park_external_call()
         state = self.agent.state
+        parked = state.context[-1]
         result = await self.agent.reply(
             ExternalExecutionResultEvent(
                 reply_id=state.reply_id,
@@ -1607,8 +1763,9 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
                 result.finished_reason,
                 state.cur_iter,
                 state.get_unfinished_tool_calls(self.agent.name),
+                [b.state for b in parked.get_content_blocks("tool_result")],
             ),
-            ("exceed_max_iters", 2, []),
+            ("exceed_max_iters", 2, [], [ToolResultState.SUCCESS]),
         )
 
     async def test_running_then_terminal_results(self) -> None:
@@ -1660,13 +1817,52 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             [call.id],
         )
 
-    async def test_replay_rejected_external_result_and_retry(self) -> None:
-        """Keep the streamed call open until its receipt is accepted."""
+    async def test_replay_interrupted_external_result(self) -> None:
+        """External metadata cannot withdraw an already dispatched call."""
         reply = await self._park_external_call()
         call = reply.get_content_blocks("tool_call")[0]
-        tool = await self.agent.toolkit.get_tool(call.name)
-        assert tool is not None
-        tool.metadata_schema = {"required": ["status"]}
+        metadata = {
+            "interrupted_tool_call": {"id": call.id},
+            "content_filter": True,
+        }
+        result = ToolResultBlock(
+            id=call.id,
+            name=call.name,
+            output="cancelled",
+            state=ToolResultState.INTERRUPTED,
+            metadata=metadata,
+        )
+        receipt = ExternalExecutionResultEvent(
+            reply_id=reply.id,
+            execution_results=[result],
+        )
+        reply.append_event(receipt)
+        async for event in self.agent.reply_stream(receipt):
+            reply.append_event(event)
+        self.assertEqual(reply.get_content_blocks("tool_call"), [call])
+        self.assertEqual(call.state, "finished")
+        self.assertEqual(
+            [
+                (b.id, b.state, b.metadata)
+                for b in reply.get_content_blocks("tool_result")
+            ],
+            [(call.id, "interrupted", metadata)],
+        )
+        self.assertEqual(
+            reply.metadata["external_result_receipts"],
+            {call.id: receipt.id},
+        )
+
+    async def test_replay_rejected_external_result_and_retry(self) -> None:
+        """Keep the streamed call open until its receipt is accepted."""
+        # The agent snapshots the result schema when it dispatches the call.
+        with patch.object(
+            MockExternalConcurrentTool,
+            "metadata_schema",
+            {"required": ["status"]},
+        ):
+            reply = await self._park_external_call()
+        call = reply.get_content_blocks("tool_call")[0]
         result = ToolResultBlock(
             id=call.id,
             name=call.name,
@@ -1723,16 +1919,26 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
             execution_results=[result],
         )
         with self.assertRaisesRegex(ValueError, "prefix"):
+            await self.agent.prepare_external_results(receipt)
+        with self.assertRaisesRegex(ValueError, "prefix"):
             await self.agent.reply(receipt)
         self.assertEqual(reply.content, consumer.content)
 
         result.output = "abcdef"
+        await self.agent.prepare_external_results(receipt)
         deltas = []
+        receipts = []
         async for event in self.agent.reply_stream(receipt):
             if isinstance(event, ToolResultTextDeltaEvent):
                 deltas.append(event.delta)
+            if isinstance(event, ToolResultEndEvent):
+                receipts.append(event.external_request_id)
             consumer.append_event(event)
-        self.assertEqual(deltas, ["def"])
+        self.assertEqual((deltas, receipts), (["def"], [receipt.id]))
+        self.assertEqual(
+            reply.metadata["external_result_receipts"],
+            {result.id: receipt.id},
+        )
         self.assertEqual(reply.get_content_blocks("tool_result"), [result])
         replayed = consumer.get_content_blocks("tool_result")
         self.assertEqual(

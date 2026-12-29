@@ -24,15 +24,18 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from asyncio import sleep
 from time import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain, islice
-from typing import AsyncGenerator, Iterator, TYPE_CHECKING, Literal
+from typing import AsyncGenerator, Iterator, TYPE_CHECKING, Literal, TypeVar
 
 from .._logging import logger
 from ..event import CustomEvent
+from ..message import HintBlock
 from ..middleware import SteeringAcknowledgementUncertainError
+from ._oauth import OAUTH, check_oauth_input
 from .message_bus._base import MessageBus
 from .message_bus._keys import MessageBusKeys
 from ._chat_input_store import (
@@ -79,8 +82,35 @@ class ChatQueueBusyError(RuntimeError):
     """Raised when a short queue mutation lock cannot be acquired."""
 
 
+class BufferedMediaUnavailableError(RuntimeError):
+    """The selected attachments expired or were consumed by another turn."""
+
+
+class ChannelDeliveryUncertainError(RuntimeError):
+    """A legacy bus could not confirm delivery of a buffered message."""
+
+
 class ChatSteeringUnavailableError(RuntimeError):
     """Raised when a queued turn cannot steer the requested active reply."""
+
+
+@asynccontextmanager
+async def session_execution(
+    bus: MessageBus,
+    session_id: str,
+) -> AsyncGenerator[None, None]:
+    """Serialize session state access and expose only execution as live."""
+    async with (
+        bus.acquire_lock(
+            MessageBusKeys.session_lock(session_id),
+            ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+        ),
+        bus.acquire_lock(
+            MessageBusKeys.session_execution_lock(session_id),
+            ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+        ),
+    ):
+        yield
 
 
 @asynccontextmanager
@@ -369,6 +399,68 @@ async def nudge_chat_inputs(
         logger.exception("Failed to nudge queued inputs for %s.", session_id)
 
 
+_CommitResult = TypeVar("_CommitResult")
+
+
+async def finish_cancelled_wait(
+    task: asyncio.Task[_CommitResult],
+) -> _CommitResult:
+    """Finish an owned commit before the caller propagates cancellation."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def _push_input(
+    bus: MessageBus,
+    key: str,
+    payload: dict,
+    buffered_media: tuple[str, list[str]] | None,
+) -> None:
+    """Publish only after admission, while holding the media queue lock."""
+    if buffered_media is None:
+        await bus.queue_push(key, payload)
+        return
+
+    if type(bus).queue_push_consuming is MessageBus.queue_push_consuming:
+        # Legacy buses only support at-most-once delivery. Drain first so
+        # a lost push response cannot attach the same media to another turn.
+        source, entry_ids = buffered_media
+
+        async def deliver() -> bool:
+            entries = await bus.queue_drain(source, max_count=len(entry_ids))
+            if [entry_id for entry_id, _ in entries] != entry_ids:
+                return False
+            await bus.queue_push(key, payload)
+            return True
+
+        task = asyncio.create_task(deliver())
+        try:
+            accepted = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await finish_cancelled_wait(task)
+            raise
+        except Exception as exc:
+            raise ChannelDeliveryUncertainError(
+                "Delivery could not be confirmed. Check the conversation "
+                "before resending your message and attachments.",
+            ) from exc
+    else:
+        accepted = await bus.queue_push_consuming(
+            key,
+            payload,
+            *buffered_media,
+        )
+    if not accepted:
+        raise BufferedMediaUnavailableError(
+            "The selected attachments are no longer available. "
+            "Please resend them with your message.",
+        )
+
+
 async def create_chat_submission(
     bus: "MessageBus",
     user_id: str,
@@ -413,8 +505,11 @@ async def enqueue_chat_input(
     *,
     client_external_tools: list[ClientExternalToolDefinition] | None = None,
     client_builtin_tools: list[ClientBuiltinToolName] | None = None,
+    buffered_media: tuple[str, list[str]] | None = None,
+    channel_requester_id: str = "",
     pipeline_tts_config: TTSModelConfig | None = None,
     pipeline_chat_config: ChatModelSnapshot | None = None,
+    queued_chat_config: ChatModelSnapshot | None = None,
     client_request_id: str | None = None,
     submission_id: str | None = None,
 ) -> dict:
@@ -442,10 +537,17 @@ async def enqueue_chat_input(
             Client tool definitions scoped to this queued turn.
         client_builtin_tools:
             Native external tool names supported by this turn's client.
+        buffered_media:
+            Channel media queue and the transport entry IDs to consume.
+        channel_requester_id:
+            Platform sender verified by the channel gateway.
         pipeline_tts_config:
             Server-resolved speech configuration for a pipeline voice turn.
         pipeline_chat_config:
             Server-resolved language models for the same turn.
+        queued_chat_config:
+            Models selected at submission for turns crossing the OAuth
+            boundary before dispatch.
         client_request_id:
             Correlates the start notification with the submitting request.
         submission_id:
@@ -477,6 +579,8 @@ async def enqueue_chat_input(
         "input": serialized,
         "state": "queued",
     }
+    if channel_requester_id:
+        item["channel_requester_id"] = channel_requester_id
     if client_external_tools:
         item["client_external_tools"] = [
             tool.model_dump(mode="json") for tool in client_external_tools
@@ -491,6 +595,8 @@ async def enqueue_chat_input(
         item["pipeline_tts_config"] = pipeline_tts_config.model_dump(
             mode="json",
         )
+    if queued_chat_config is not None:
+        item["queued_chat_config"] = queued_chat_config.model_dump(mode="json")
     if pipeline_chat_config is not None:
         item["pipeline_chat_config"] = pipeline_chat_config.model_dump(
             mode="json",
@@ -556,10 +662,16 @@ async def enqueue_chat_input(
             item["input_ref"],
             json.dumps(serialized),
         )
-        await bus.queue_push(
-            MessageBusKeys.chat_inputs(session_id),
-            queue_entry(item),
-        )
+        try:
+            await _push_input(
+                bus,
+                MessageBusKeys.chat_inputs(session_id),
+                queue_entry(item),
+                buffered_media,
+            )
+        except BufferedMediaUnavailableError:
+            await discard_input(bus, item)
+            raise
         try:
             await _publish_chat_queue_changed(bus, session_id)
         except Exception:
@@ -776,6 +888,15 @@ async def register_active_chat_reply(
         )
 
 
+def _is_oauth_input(item: dict) -> bool:
+    """Older queues stored the subscription snapshot under a separate key."""
+    queued = item.get("queued_chat_config") or {}
+    return (
+        item.get("oauth_chat_config") is not None
+        or queued.get("primary", {}).get("type") == OAUTH
+    )
+
+
 async def steer_chat_input(
     bus: "MessageBus",
     user_id: str,
@@ -849,6 +970,10 @@ async def steer_chat_input(
             raise ChatSteeringUnavailableError(
                 "Pipeline voice inputs must execute as separate turns.",
             )
+        if _is_oauth_input(item):
+            raise ChatSteeringUnavailableError(
+                "ChatGPT plan inputs must execute as separate turns.",
+            )
         target_reply_id = item.get("target_reply_id")
         if item_state == "steering":
             if target_reply_id != reply_id:
@@ -894,13 +1019,22 @@ async def list_steering_chat_inputs(
         MessageBusKeys.chat_input_mutation_lock(session_id),
         ttl_secs=MessageBusKeys.CHAT_INPUT_MUTATION_TTL_SECS,
     ):
-        payloads = await _read_chat_input_payloads(bus, session_id)
-        return [
-            _public_chat_input(payload)
-            for payload in payloads
-            if payload.get("state", "queued") == "steering"
-            and payload.get("target_reply_id") == reply_id
-        ]
+        return await read_locked_steering_inputs(bus, session_id, reply_id)
+
+
+async def read_locked_steering_inputs(
+    bus: "MessageBus",
+    session_id: str,
+    reply_id: str,
+) -> list[dict]:
+    """Read reply reservations while holding the chat-input mutation lock."""
+    payloads = await _read_chat_input_payloads(bus, session_id)
+    return [
+        _public_chat_input(payload)
+        for payload in payloads
+        if payload.get("state", "queued") == "steering"
+        and payload.get("target_reply_id") == reply_id
+    ]
 
 
 async def acknowledge_steering_chat_inputs(
@@ -1055,7 +1189,7 @@ async def fail_steering_chat_input(
 async def finish_active_chat_reply(
     bus: "MessageBus",
     session_id: str,
-    reply_id: str,
+    reply_id: str | None,
 ) -> list[str]:
     """Clear an active reply and restore its unconsumed steering items.
 
@@ -1064,8 +1198,9 @@ async def finish_active_chat_reply(
             Application message bus.
         session_id (`str`):
             Session whose run is finishing.
-        reply_id (`str`):
-            Reply whose active registry entry should be cleared.
+        reply_id (`str | None`):
+            Reply to clear. A new session lock holder can pass ``None``
+            to retire a stale target before a non-steerable run.
 
     Returns:
         `list[str]`:
@@ -1075,10 +1210,11 @@ async def finish_active_chat_reply(
         MessageBusKeys.chat_input_mutation_lock(session_id),
         ttl_secs=MessageBusKeys.CHAT_INPUT_MUTATION_TTL_SECS,
     ):
-        active_replies = await bus.registry_getall(
+        active = await bus.registry_get(
             MessageBusKeys.chat_active_reply_registry(),
+            session_id,
         )
-        if active_replies.get(session_id) != reply_id:
+        if active is None or (reply_id is not None and active != reply_id):
             return []
         await bus.registry_del(
             MessageBusKeys.chat_active_reply_registry(),
@@ -1089,7 +1225,7 @@ async def finish_active_chat_reply(
         for payload in payloads:
             if (
                 payload.get("state", "queued") == "steering"
-                and payload.get("target_reply_id") == reply_id
+                and payload.get("target_reply_id") == active
             ):
                 payload["state"] = "queued"
                 payload.pop("target_reply_id", None)
@@ -1154,6 +1290,8 @@ async def update_chat_input(
             raise LookupError(
                 f"Queued message '{item_id}' is currently steering.",
             )
+        if _is_oauth_input(item):
+            check_oauth_input(inputs)
         previous = dict(item)
         if (
             item.get("submission_id")
@@ -1180,6 +1318,7 @@ async def update_chat_input(
             agent_id,
         ):
             raise LookupError(f"Queued message '{item_id}' was cancelled.")
+        item.pop("channel_requester_id", None)
         item["input"] = serialized
         item["state"] = "queued"
         item.pop("target_reply_id", None)
@@ -1659,6 +1798,8 @@ def _public_chat_input(payload: dict) -> dict:
         "created_at": payload["created_at"],
         "input": payload["input"],
         "state": payload.get("state", "queued"),
+        "steerable": payload.get("pipeline_tts_config") is None
+        and not _is_oauth_input(payload),
         "error": payload.get("error"),
     }
 
@@ -1740,6 +1881,12 @@ async def _notify_chat_queue_changed(
 # it never spawns a run that has nothing to do.
 
 
+# Server-owned provenance, written only by the channel input adapter.
+CHANNEL_USER_INBOX_SOURCE = "_channel_user_session"
+SCHEDULE_POLICY_ID = "_schedule_policy_id"
+SCHEDULE_TRIGGER_ID = "_schedule_trigger_id"
+
+
 async def deliver_to_inbox(
     bus: "MessageBus",
     *,
@@ -1748,6 +1895,7 @@ async def deliver_to_inbox(
     agent_id: str,
     payload: dict,
     session_generation: str | None = None,
+    push_started: asyncio.Event | None = None,
 ) -> None:
     """Push a payload to a session inbox and wake the session if no run
     is currently consuming it.
@@ -1766,11 +1914,20 @@ async def deliver_to_inbox(
             :class:`~agentscope.message.HintBlock`.
         session_generation:
             Bind the wake to the session that produced this payload.
+        push_started:
+            Signal before the first write. A failed push may already have
+            committed, so callers must not replay delivery after this point.
     """
+    payload = dict(payload)
+    payload.pop(CHANNEL_USER_INBOX_SOURCE, None)
+    if "source_role" in payload:
+        payload["source_role"] = None
     async with bus.acquire_lock(
         MessageBusKeys.inbox_lock(session_id),
         ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
     ):
+        if push_started is not None:
+            push_started.set()
         await bus.queue_push(MessageBusKeys.inbox(session_id), payload)
         consumer = await bus.registry_get(
             MessageBusKeys.inbox_consumer(session_id),
@@ -1787,12 +1944,40 @@ async def deliver_to_inbox(
         )
 
 
+async def deliver_channel_input(
+    bus: "MessageBus",
+    *,
+    session_id: str,
+    hint: HintBlock,
+    buffered_media: tuple[str, list[str]] | None = None,
+) -> bool:
+    """Queue trusted user input only if a run still owns its consumption."""
+    async with bus.acquire_lock(
+        MessageBusKeys.inbox_lock(session_id),
+        ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+    ):
+        if not await bus.registry_exists(
+            MessageBusKeys.inbox_consumer(session_id),
+            MessageBusKeys.INBOX_CONSUMER_FIELD,
+        ):
+            return False
+        await _push_input(
+            bus,
+            MessageBusKeys.inbox(session_id),
+            {
+                **hint.model_dump(mode="json"),
+                CHANNEL_USER_INBOX_SOURCE: session_id,
+            },
+            buffered_media,
+        )
+        return True
+
+
 async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
     """Mark this run as the consumer of ``session_id``'s inbox.
 
-    Call once per run, as early as possible — any producer that pushes
-    after this point relies on this run draining the entry rather than
-    enqueueing its own wake-up.
+    This registers a marker without renewal. Active chat runs use
+    :func:`inbox_consumer_lease` instead.
 
     The flag carries the same lease as a chat run, so a process that
     dies mid-run stops suppressing wake-ups once the lease expires.
@@ -1811,9 +1996,144 @@ async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
     )
 
 
+async def _renew_inbox_consumer(
+    bus: MessageBus,
+    namespace: str,
+    token: str,
+    ttl_secs: int,
+    stop: asyncio.Event,
+) -> None:
+    """Renew the marker only while this run still owns it.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        namespace (`str`):
+            The session's inbox consumer registry key.
+        token (`str`):
+            The value registered by this run.
+        ttl_secs (`int`):
+            The marker's lease duration in seconds.
+        stop (`asyncio.Event`):
+            Stop even if an in-flight renewal consumes cancellation.
+    """
+    interval = delay = ttl_secs / 2
+    while not stop.is_set():
+        await sleep(delay)
+        try:
+            renewed = await bus.registry_set_if(
+                namespace,
+                MessageBusKeys.INBOX_CONSUMER_FIELD,
+                token,
+                expected=token,
+                ttl_secs=ttl_secs,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to renew inbox consumer %s",
+                namespace,
+                exc_info=True,
+            )
+            # Another half-TTL wait could miss the last expiry.
+            delay = min(5.0, ttl_secs / 6)
+        else:
+            if not renewed:
+                return
+            delay = interval
+
+
+@asynccontextmanager
+async def inbox_consumer_lease(
+    bus: MessageBus,
+    *,
+    user_id: str,
+    session_id: str,
+    agent_id: str,
+    session_generation: str | None = None,
+) -> AsyncGenerator[None, None]:
+    """Renew a run's inbox marker while its session lock is held.
+
+    The caller handles the normal inbox hand-off after stopping renewal.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        user_id (`str`):
+            The owning user id.
+        session_id (`str`):
+            The session whose inbox this run consumes.
+        agent_id (`str`):
+            The agent that owns the session.
+        session_generation (`str | None`):
+            Identity of the session instance for a recovery wake.
+
+    Yields:
+        `None`:
+            Control once the marker is registered and renewal is scheduled.
+    """
+    namespace = MessageBusKeys.inbox_consumer(session_id)
+    field = MessageBusKeys.INBOX_CONSUMER_FIELD
+    token = uuid.uuid4().hex
+    ttl_secs = MessageBusKeys.SESSION_RUN_TTL_SECS
+    try:
+        await bus.registry_set(namespace, field, token, ttl_secs=ttl_secs)
+    except (asyncio.CancelledError, Exception):
+        # The write may have committed without acknowledgement. Only hand
+        # off our own marker, under the same lock that producers take.
+        async def _recover_registration() -> None:
+            async with bus.acquire_lock(
+                MessageBusKeys.inbox_lock(session_id),
+                ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+            ):
+                pending = await bus.queue_read(
+                    MessageBusKeys.inbox(session_id),
+                    max_count=1,
+                )
+                deleted = await bus.registry_del_if(
+                    namespace,
+                    field,
+                    expected=token,
+                )
+            if deleted and pending:
+                await enqueue_run_trigger(
+                    bus,
+                    user_id=user_id,
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    session_generation=session_generation,
+                )
+
+        # A repeated Stop must not interrupt the handoff before the wake.
+        try:
+            await finish_cancelled_wait(
+                asyncio.create_task(_recover_registration()),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to hand off inbox %s after registration failed",
+                session_id,
+                exc_info=True,
+            )
+        raise
+
+    stop = asyncio.Event()
+    heartbeat = asyncio.create_task(
+        _renew_inbox_consumer(bus, namespace, token, ttl_secs, stop),
+        name=f"inbox-consumer-heartbeat:{session_id}",
+    )
+    try:
+        yield
+    finally:
+        stop.set()
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+
+
 async def has_pending_inbox_or_release(
     bus: "MessageBus",
     session_id: str,
+    *,
+    keep_consuming: bool = True,
 ) -> bool:
     """Report whether the inbox still holds anything, releasing the
     consumer registration when it does not.
@@ -1836,6 +2156,9 @@ async def has_pending_inbox_or_release(
             The application message bus.
         session_id (`str`):
             The session being consumed.
+        keep_consuming (`bool`):
+            Keep the registration when work remains. False for a run
+            that is exiting even with pending input.
 
     Returns:
         `bool`:
@@ -1853,16 +2176,15 @@ async def has_pending_inbox_or_release(
                 break
             payloads.extend(payload for _entry_id, payload in batch)
 
-        if not payloads:
+        if not payloads or not keep_consuming:
             await bus.registry_del(
                 MessageBusKeys.inbox_consumer(session_id),
                 MessageBusKeys.INBOX_CONSUMER_FIELD,
             )
-            return False
 
         for payload in payloads:
             await bus.queue_push(inbox, payload)
-        return True
+        return bool(payloads)
 
 
 async def abandon_inbox_consumer(
@@ -1893,14 +2215,12 @@ async def abandon_inbox_consumer(
         session_generation:
             Generation of the run handing back the inbox.
     """
-    pending = await has_pending_inbox_or_release(bus, session_id)
-    if not pending:
+    if not await has_pending_inbox_or_release(
+        bus,
+        session_id,
+        keep_consuming=False,
+    ):
         return
-
-    await bus.registry_del(
-        MessageBusKeys.inbox_consumer(session_id),
-        MessageBusKeys.INBOX_CONSUMER_FIELD,
-    )
     await enqueue_run_trigger(
         bus,
         user_id=user_id,

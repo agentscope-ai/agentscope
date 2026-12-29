@@ -6,10 +6,12 @@ whichever one parked, and spends the attempt budget. Step state decides
 advancement; an interrupted final reply stops the current dispatch even
 when the agent consumed the task cancellation rather than raising it.
 """
+from contextlib import ExitStack
 from itertools import zip_longest
 from typing import AsyncGenerator
 
-from ._schema import SOP
+from ._schema import SOP, SOPStep
+from ..state import AgentState
 from ._state import SOPPhase, SOPRunState
 from ..event import (
     AgentEvent,
@@ -132,17 +134,29 @@ class SOPEngine:
                         "attempt": len(record.verifications) + 1,
                     },
                 )
-                async for event in step.reply_stream(
-                    inputs if resuming else record.given,
-                    record,
-                ):
-                    if (
-                        isinstance(event, Msg)
-                        and event.finished_reason
-                        == ReplyFinishedReason.INTERRUPTED
+                with ExitStack() as scopes:
+                    if isinstance(step, SOPStep):
+                        source = AgentState(context=self.state.inputs)
+                        for actor in (step.executor, step.verifier):
+                            actor_state = getattr(actor, "state", None)
+                            if isinstance(actor_state, AgentState):
+                                scopes.enter_context(
+                                    actor_state.assignment_scope(
+                                        source,
+                                        f"sop:{self.state.id}",
+                                    ),
+                                )
+                    async for event in step.reply_stream(
+                        inputs if resuming else record.given,
+                        record,
                     ):
-                        interrupting = True
-                    yield event
+                        if (
+                            isinstance(event, Msg)
+                            and event.finished_reason
+                            == ReplyFinishedReason.INTERRUPTED
+                        ):
+                            interrupting = True
+                        yield event
                 if (
                     not interrupting
                     and record.phase in (SOPPhase.PENDING, SOPPhase.RUNNING)
@@ -188,5 +202,6 @@ class SOPEngine:
                     *(self.state.steps[index - 1].submission or []),
                     TextBlock(text="</handover>"),
                 ],
+                metadata={"authorization_source": "generated"},
             ),
         ]

@@ -65,6 +65,9 @@ export function ChannelDetailPanel({
 	const typeName = type?.display_name ?? channel.channel_type;
 	const name = channel.name?.trim() || typeName;
 	const model = channel.session.chat_model_config?.model;
+	const { permission_mode, read_only, allow_workspace_edits, interactive } = channel.session;
+	const modeKey =
+		permission_mode === 'ask' && interactive === false ? 'ask-unattended' : permission_mode;
 
 	React.useEffect(() => {
 		setSessions([]);
@@ -86,7 +89,19 @@ export function ChannelDetailPanel({
 	const configRows: { label: string; value: React.ReactNode }[] = [
 		{ label: t('channel.create.channelType'), value: text(typeName) },
 		...(model ? [{ label: t('common.model'), value: text(model) }] : []),
-		{ label: t('channel.create.permissionMode'), value: text(channel.session.permission_mode) },
+		{
+			label: t('channel.create.permissionMode'),
+			value: t(`permission-mode.${modeKey}`),
+		},
+		{ label: t('permission-mode.read-only'), value: bool(read_only ?? false) },
+		{
+			label: t('permission-mode.workspace-edits'),
+			value:
+				read_only && allow_workspace_edits
+					? t('permission-mode.workspace-edits-paused')
+					: bool(allow_workspace_edits ?? false),
+		},
+		{ label: t('permission-mode.interactive'), value: bool(interactive ?? true) },
 	];
 	// Platform options (show tool/thinking, only_at_reply, …) from the schema.
 	const cfgProps =

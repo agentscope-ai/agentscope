@@ -61,7 +61,11 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
         )
         self.client = self.enterContext(TestClient(app))
         self.storage = app.state.storage
-        self.agent_id = await self.storage.upsert_agent(
+        # Use the app's event loop for all shared fake Redis operations.
+        self.portal = self.client.portal
+        assert self.portal is not None
+        self.agent_id = self.portal.call(
+            self.storage.upsert_agent,
             "alice",
             AgentRecord(
                 user_id="alice",
@@ -82,7 +86,8 @@ class SessionNameOwnershipTest(IsolatedAsyncioTestCase):
 
     async def _config(self, session_id: str) -> dict:
         """Return the stored config of *session_id* as plain JSON."""
-        record = await self.storage.get_session(
+        record = self.portal.call(
+            self.storage.get_session,
             "alice",
             self.agent_id,
             session_id,
