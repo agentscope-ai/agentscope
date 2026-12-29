@@ -12,7 +12,7 @@ from functools import lru_cache, partial, update_wrapper
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal
 from unittest import IsolatedAsyncioTestCase, TestCase
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, Field
 from utils import AnyString
 
 from agentscope.tool import FunctionTool
@@ -194,6 +194,27 @@ def state_injected_tool(
 class UnderscoreParametersTest(IsolatedAsyncioTestCase):
     """Keep underscore-prefixed tool parameters in generated schemas."""
 
+    async def test_agent_state_parameter_is_preserved_when_not_injected(
+        self,
+    ) -> None:
+        """Only remove ``_agent_state`` when the toolkit injects it."""
+
+        def inspect_state(_agent_state: str) -> str:
+            return _agent_state
+
+        tool = FunctionTool(inspect_state)
+
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"_agent_state": {"type": "string"}},
+                "required": ["_agent_state"],
+            },
+        )
+        result = await tool.call(_agent_state="visible")
+        self.assertEqual(result.content[0].text, "visible")
+
     async def test_underscore_parameter(self) -> None:
         """Preserve parameter metadata and call with the original name."""
 
@@ -310,6 +331,139 @@ class UnderscoreParametersTest(IsolatedAsyncioTestCase):
                         "default": [],
                     },
                 },
+            },
+        )
+
+
+class BaseModelParameterNamesTest(IsolatedAsyncioTestCase):
+    """Keep tool parameter names that collide with BaseModel members."""
+
+    async def test_schema_keyword_binds_to_aliased_parameter(self) -> None:
+        """Call a required parameter using the generated schema key."""
+
+        def read_dump(
+            model_dump: Annotated[str, Field(alias="payload")],
+        ) -> str:
+            return model_dump
+
+        tool = FunctionTool(read_dump)
+        (key,) = tool.input_schema["properties"]
+        result = await tool.call(**{key: "abc"})
+        self.assertEqual(result.content[0].text, "abc")
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"model_dump": {"type": "string"}},
+                "required": ["model_dump"],
+            },
+        )
+
+    async def test_schema_keyword_binds_despite_extra_kwargs(self) -> None:
+        """An extra keyword collector must not swallow the supplied value."""
+
+        def capture(
+            json: Annotated[str, Field(alias="payload")] = "",
+            **kwargs: str,
+        ) -> str:
+            return json
+
+        tool = FunctionTool(capture)
+        (key,) = tool.input_schema["properties"]
+        result = await tool.call(**{key: "abc"})
+        self.assertEqual(result.content[0].text, "abc")
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {"json": {"type": "string", "default": ""}},
+            },
+        )
+
+    def test_validation_aliases_and_constraints(self) -> None:
+        """Keep callable parameter names and annotated constraints."""
+
+        def inspect_dump(
+            model_dump: Annotated[str, Field(min_length=1)],
+            json: Annotated[str, Field(validation_alias="payload")],
+            schema: Annotated[
+                str,
+                Field(validation_alias=AliasChoices("spec", "legacy")),
+            ],
+            model_validate: Annotated[
+                str,
+                Field(validation_alias=AliasPath("nested", "value")),
+            ],
+        ) -> None:
+            pass
+
+        self.assertEqual(
+            FunctionTool(inspect_dump).input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "model_dump": {"type": "string", "minLength": 1},
+                    "json": {"type": "string"},
+                    "schema": {"type": "string"},
+                    "model_validate": {"type": "string"},
+                },
+                "required": [
+                    "model_dump",
+                    "json",
+                    "schema",
+                    "model_validate",
+                ],
+            },
+        )
+
+    async def test_model_dump_parameter(self) -> None:
+        """Preserve the original keyword without overwriting other fields."""
+
+        def read_dump(model_dump: str, argmodel_dump: int = 2) -> str:
+            """Repeat serialized text.
+
+            Args:
+                model_dump: The serialized text.
+                argmodel_dump: The number of repetitions.
+            """
+            return model_dump * argmodel_dump
+
+        tool = FunctionTool(read_dump)
+        self.assertEqual(
+            tool.input_schema,
+            {
+                "type": "object",
+                "properties": {
+                    "model_dump": {
+                        "type": "string",
+                        "description": "The serialized text.",
+                    },
+                    "argmodel_dump": {
+                        "type": "integer",
+                        "description": "The number of repetitions.",
+                        "default": 2,
+                    },
+                },
+                "required": ["model_dump"],
+            },
+        )
+        result = await tool.call(model_dump="ab", argmodel_dump=3)
+        self.assertEqual(
+            result.model_dump(),
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "ababab",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+                "state": "running",
+                "is_last": True,
+                "metadata": {},
+                "id": AnyString(),
             },
         )
 

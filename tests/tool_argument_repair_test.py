@@ -12,6 +12,7 @@ from utils import AnyString, MockModel
 from agentscope._utils._common import _json_loads_with_repair
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.exception import ToolJSONDecodeError
+from agentscope.formatter._formatter_base import _parse_tool_call_dict
 from agentscope.message import TextBlock, ToolCallBlock, UserMsg
 from agentscope.model import ChatResponse
 from agentscope.permission import (
@@ -90,6 +91,63 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
         self.assertDictEqual(
             _json_loads_with_repair('{"count": "42"}'),
             {"count": "42"},
+        )
+
+    def test_reject_bare_values_that_absorb_separators(self) -> None:
+        """Reject a separator captured as part of an unquoted value."""
+        for raw in (
+            '{"enabled": tru, "count": 3}',
+            '{"unit": celsius, "count": 3}',
+            '{"a": {"b": nul}}',
+        ):
+            for schema in (None, {"type": "object"}):
+                with self.subTest(raw=raw, schema=schema):
+                    with self.assertRaises(ToolJSONDecodeError):
+                        _json_loads_with_repair(raw, schema)
+
+    def test_reference_errors_fall_back_to_repair(self) -> None:
+        """A failed reference parse must not interrupt argument repair."""
+        loads = json.loads
+
+        def parse(text: str) -> Any:
+            if text == '{"value": "celsius"}':
+                raise error
+            return loads(text)
+
+        with patch("json.loads", side_effect=parse):
+            for error in (ValueError, RecursionError):
+                with self.subTest(error=error):
+                    self.assertDictEqual(
+                        _json_loads_with_repair('{"value": celsius}'),
+                        {"value": "celsius"},
+                    )
+
+    def test_keep_faithful_repairs(self) -> None:
+        """Allow quoted punctuation, truncation and schema coercion."""
+        cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                '{"quoted":"tru, ","items":[tru,2]}',
+                {"quoted": "tru, ", "items": ["tru", 2]},
+            ),
+            ('{"enabled": False, "n": 3}', {"enabled": False, "n": 3}),
+            ('{"value": None, "count": 3}', {"value": None, "count": 3}),
+            ('{"value": "None", "count": 3}', {"value": "None", "count": 3}),
+            ('{"value": tru', {"value": "tru"}),
+            ('{"a": 1, "b": [1, 2', {"a": 1, "b": [1, 2]}),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertDictEqual(_json_loads_with_repair(raw), expected)
+
+        self.assertDictEqual(
+            _json_loads_with_repair(
+                '{"count": "7", "unit": celsius}',
+                {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                },
+            ),
+            {"count": 7, "unit": "celsius"},
         )
 
     def test_keep_unrepairable_arguments(self) -> None:
@@ -226,7 +284,7 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
 
     def test_reject_invalid_arguments(self) -> None:
         """Test the arguments that cannot be loaded into a valid dict."""
-        for json_str in ['"hello"', "[1, 2]"]:
+        for json_str in ['"hello"', "[1, 2]", '{"a": 1}{"b": 2}']:
             with self.subTest(json_str=json_str):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(json_str)
@@ -251,9 +309,126 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(json_str)
 
+    def test_formatter_falls_back_for_excessively_nested_arguments(
+        self,
+    ) -> None:
+        """Keep the formatter fallback when JSON exceeds decoder capacity."""
+        raw = '{"value":' * 50_000 + "0" + "}" * 50_000
+        self.assertDictEqual(_parse_tool_call_dict(raw), {})
+
+    def test_reject_excessively_nested_arguments(self) -> None:
+        """Report decoder recursion failures as bounded tool errors."""
+        for raw in (
+            '{"value":' * 50_000 + "0" + "}" * 50_000,
+            '{"value":' + "[" * 50_000 + "0" + "]" * 50_000 + "}",
+        ):
+            for schema in (None, {"type": "object"}):
+                with self.subTest(schema=schema):
+                    with self.assertRaises(ToolJSONDecodeError) as caught:
+                        _json_loads_with_repair(raw, schema)
+                    self.assertIn("RecursionError", str(caught.exception))
+                    self.assertIn("[TRUNCATE]", str(caught.exception))
+                    self.assertNotIn(raw, str(caught.exception))
+
+        self.assertDictEqual(
+            _json_loads_with_repair('{"value":{"items":[1,2]}}'),
+            {"value": {"items": [1, 2]}},
+        )
+
 
 class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
     """Unittest for repairing the arguments within an agent reply."""
+
+    async def test_excessively_nested_arguments_do_not_dispatch(self) -> None:
+        """Reject deep inputs and continue through repeated tool failures."""
+        raw = '{"value":' * 50_000 + "0" + "}" * 50_000
+        tool = _RecordTool({"type": "object"})
+        model = MockModel(context_size=1_000_000)
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id=f"call_{index}",
+                            name="record",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=True,
+                )
+                for index in range(3)
+            ]
+            + [ChatResponse(content=[TextBlock(text="Done")], is_last=True)],
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="Record the value.",
+            model=model,
+            toolkit=Toolkit(tools=[tool]),
+        )
+
+        await agent.reply(UserMsg(name="user", content="Record"))
+
+        results = agent.state.context[-1].get_content_blocks("tool_result")
+        self.assertEqual(len(results), 3)
+        for result in results:
+            self.assertEqual(result.state, "error")
+            self.assertIn("RecursionError", str(result.output))
+            self.assertIn("[TRUNCATE]", str(result.output))
+        self.assertListEqual(tool.permission_inputs, [])
+        self.assertListEqual(tool.executed, [])
+        self.assertEqual(model.cnt, 4)
+
+    async def test_syntax_errors_do_not_dispatch_partial_values(self) -> None:
+        """Validate or repair the whole input before dispatching the tool."""
+        cases: list[tuple[str, dict[str, Any], list[Any]]] = [
+            ('{"value":{"b":nul}}', {"type": "object"}, []),
+            ('{"value":truee}', {"type": "boolean"}, []),
+            ('{"value":None}', {"type": "null"}, [None]),
+            ('{"value":[1 2, 3]}', {"type": "array"}, [[1, 2, 3]]),
+            (
+                r'{"value":{"content":"line\n","items":[1 2,3]}}',
+                {"type": "object"},
+                [{"content": "line\n", "items": [1, 2, 3]}],
+            ),
+            (r'{"value":"line\n",}', {"type": "string"}, ["line\n"]),
+        ]
+        for raw, schema, expected in cases:
+            with self.subTest(raw=raw):
+                tool = _RecordTool(schema)
+                call = ToolCallBlock(id="call_0", name="record", input=raw)
+                model = MockModel()
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="Done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    name="Friday",
+                    system_prompt="Record the value.",
+                    model=model,
+                    toolkit=Toolkit(tools=[tool]),
+                    injection_config=InjectionConfig(
+                        inject_runtime_state=False,
+                    ),
+                )
+                await agent.reply(UserMsg(name="user", content="Record"))
+                result = agent.state.context[-1].get_content_blocks(
+                    "tool_result",
+                )[0]
+                self.assertEqual(
+                    result.state,
+                    "success" if expected else "error",
+                )
+                self.assertListEqual(tool.executed, expected)
+                self.assertListEqual(
+                    tool.permission_inputs,
+                    [{"value": value} for value in expected] * 2,
+                )
 
     async def test_repaired_arguments_reach_permission_and_execution(
         self,
@@ -288,7 +463,8 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
 
         await agent.reply(UserMsg(name="user", content="Record 42"))
 
-        self.assertListEqual(tool.permission_inputs, [{"value": 42}])
+        # Both the initial check and the dispatch check see the repair.
+        self.assertListEqual(tool.permission_inputs, [{"value": 42}] * 2)
         self.assertListEqual(tool.executed, [42])
         self.assertEqual(tool_call.input, '{"value": "42"}')
         self.assertListEqual(

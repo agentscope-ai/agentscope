@@ -77,6 +77,10 @@ class K8sBackend(BackendBase):
         self._container_name = container_name
         self._workdir = workdir
 
+    async def getcwd(self) -> str:
+        """Return the same default directory used by Pod exec."""
+        return self._workdir
+
     # ── exec ───────────────────────────────────────────────────────
 
     async def exec_shell(

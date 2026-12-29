@@ -72,6 +72,16 @@ class EmbeddingModelBaseTest(TestCase):
                 ):
                     _RecordingEmbedding(batch_size)
 
+    def test_max_retries_must_be_non_negative(self) -> None:
+        """Reject retry budgets that would skip the initial provider call."""
+        for max_retries in (-1, -2):
+            with self.subTest(max_retries=max_retries):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "max_retries must be non-negative",
+                ):
+                    _LocalEmbedding(max_retries=max_retries)
+
     def test_merge_single_batch_preserves_cache_source(self) -> None:
         """Preserve the complete response for a single cached batch."""
         response = _resp("cache", 1.0)
@@ -247,6 +257,22 @@ class _LocalEmbedding(EmbeddingModelBase[str]):
 class EmbeddingBatchLifecycleTest(IsolatedAsyncioTestCase):
     """A failed call must finish its cooperative batch tasks."""
 
+    async def test_retry_budget_counts_additional_attempts(self) -> None:
+        """A zero budget still attempts the request once."""
+        for max_retries in (0, 1, 2):
+            with self.subTest(max_retries=max_retries):
+                model = _LocalEmbedding(max_retries=max_retries)
+                error = _RetryableError("failed")
+                with patch.object(
+                    model,
+                    "_call_api",
+                    side_effect=error,
+                ) as request:
+                    with self.assertRaises(_RetryableError) as caught:
+                        await model(["input"])
+                self.assertIs(caught.exception, error)
+                self.assertEqual(request.await_count, max_retries + 1)
+
     async def test_batch_failure_waits_for_sibling_cleanup(self) -> None:
         """Join async cleanup and preserve the original provider error."""
         for retryable in (False, True):
@@ -294,11 +320,17 @@ class EmbeddingBatchLifecycleTest(IsolatedAsyncioTestCase):
                     ):
                         call = asyncio.create_task(model(inputs))
                         try:
-                            await asyncio.wait_for(cleaning.wait(), 1)
+                            # Generous budgets: on loaded CI runners the
+                            # failure fan-out + sibling cleanup join can take
+                            # longer than a 1s wall-clock budget, which makes
+                            # these coordination waits flaky. Widening the
+                            # budgets preserves the assertions (a stuck
+                            # cleanup still fails, just later).
+                            await asyncio.wait_for(cleaning.wait(), 10)
                             self.assertFalse(call.done())
                             release.set()
                             with self.assertRaises(type(error)) as caught:
-                                await asyncio.wait_for(call, 1)
+                                await asyncio.wait_for(call, 10)
                             self.assertIs(caught.exception, error)
                             self.assertTrue(finished.is_set())
                             self.assertEqual(attempts, 2 if retryable else 1)

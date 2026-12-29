@@ -236,8 +236,10 @@ class TestAppleContainerWorkspaceManager(IsolatedAsyncioTestCase):
         # Different session → different id.
         self.assertNotEqual(id1, id2)
 
-    async def test_failed_initialize_closes_the_container(self) -> None:
-        """A workspace whose ``initialize`` fails is closed exactly once."""
+    async def test_failed_initialize_closes_workspace_and_allows_retry(
+        self,
+    ) -> None:
+        """Close the failed workspace once and cache only the retry."""
         _FakeWorkspace.initialize_error = RuntimeError("container failed")
         manager = AppleContainerWorkspaceManager()
 
@@ -245,10 +247,18 @@ class TestAppleContainerWorkspaceManager(IsolatedAsyncioTestCase):
             await manager.get_workspace("u1", "a1", "s1", "ws-id")
 
         self.assertEqual(len(_FakeWorkspace.created), 1)
-        workspace = _FakeWorkspace.created[0]
-        self.assertEqual(workspace.close_calls, 1)
-        self.assertTrue(workspace.closed)
+        failed = _FakeWorkspace.created[0]
+        self.assertEqual(failed.close_calls, 1)
+        self.assertTrue(failed.closed)
         self.assertEqual(manager._cache, {})
+
+        _FakeWorkspace.initialize_error = None
+        workspace = await manager.get_workspace("u1", "a1", "s1", "ws-id")
+
+        self.assertEqual(len(_FakeWorkspace.created), 2)
+        self.assertIs(manager._cache["ws-id"][0], workspace)
+        self.assertEqual(failed.close_calls, 1)
+        self.assertEqual(_FakeWorkspace.created[1].close_calls, 0)
 
     async def test_dispose_error_does_not_mask_initialize_error(self) -> None:
         """Cleanup failures are swallowed; the original error wins."""
@@ -261,18 +271,3 @@ class TestAppleContainerWorkspaceManager(IsolatedAsyncioTestCase):
 
         self.assertEqual(_FakeWorkspace.created[0].close_calls, 1)
         self.assertEqual(manager._cache, {})
-
-    async def test_retry_after_failure_recreates_the_workspace(self) -> None:
-        """Nothing is cached on failure, so the next call builds anew."""
-        _FakeWorkspace.initialize_error = RuntimeError("container failed")
-        manager = AppleContainerWorkspaceManager()
-        with self.assertRaisesRegex(RuntimeError, "container failed"):
-            await manager.get_workspace("u1", "a1", "s1", "ws-id")
-
-        _FakeWorkspace.initialize_error = None
-        workspace = await manager.get_workspace("u1", "a1", "s1", "ws-id")
-
-        self.assertEqual(len(_FakeWorkspace.created), 2)
-        self.assertIs(manager._cache["ws-id"][0], workspace)
-        self.assertEqual(_FakeWorkspace.created[0].close_calls, 1)
-        self.assertEqual(_FakeWorkspace.created[1].close_calls, 0)

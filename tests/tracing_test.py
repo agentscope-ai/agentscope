@@ -2,15 +2,19 @@
 """Unit tests for the tracing module using an in-memory OTel exporter."""
 import asyncio
 import json
+import os
 import sys
-from typing import Any
+from itertools import product
+from typing import Any, AsyncGenerator, Callable
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+import httpx
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import StatusCode
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.sampling import Decision, Sampler, SamplingResult
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -23,15 +27,19 @@ from agentscope.credential import (
     MiniMaxCredential,
     OpenAICredential,
     VolcengineCredential,
+    ZhipuCredential,
 )
 from agentscope.event import (
     ConfirmResult,
     ExternalExecutionResultEvent,
+    ModelCallEndEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
 )
 from agentscope.message import (
+    AssistantMsg,
+    HintBlock,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
@@ -41,6 +49,7 @@ from agentscope.message import (
 from agentscope.middleware._tracing import _trace
 from agentscope.middleware._tracing._attributes import SpanAttributes
 from agentscope.middleware._tracing._extractor import (
+    _get_agent_messages,
     _get_provider_name,
     _get_llm_request_attributes,
     _get_llm_response_attributes,
@@ -52,7 +61,9 @@ from agentscope.model import (
     FinishedReason,
     MiniMaxChatModel,
     OpenAIChatModel,
+    OpenAIResponseModel,
     VolcengineChatModel,
+    ZhipuChatModel,
 )
 from agentscope.permission import (
     PermissionContext,
@@ -60,7 +71,7 @@ from agentscope.permission import (
     PermissionBehavior,
 )
 from agentscope.tool import Toolkit, ToolBase, ToolChunk, ToolResponse
-from agentscope.middleware import TracingMiddleware
+from agentscope.middleware import MiddlewareBase, TracingMiddleware
 
 
 # ---------------------------------------------------------------------------
@@ -93,9 +104,12 @@ class WeatherTool(ToolBase):
             message="always allowed",
         )
 
-    async def execute(self, city: str) -> str:
+    async def call(self, city: str) -> ToolChunk:
         """Stub weather tool for tracing tests."""
-        return f"{city}: sunny, 25°C."
+        return ToolChunk(
+            content=[TextBlock(text=f"{city}: sunny, 25°C.")],
+            state=ToolResultState.SUCCESS,
+        )
 
 
 class HitlWeatherTool(ToolBase):
@@ -192,6 +206,122 @@ class TracingSerializationTest(TestCase):
 class TracingExtractorTest(TestCase):
     """Tests for tracing attribute extraction helpers."""
 
+    def test_messages_split_mixed_tool_history_in_order(self) -> None:
+        """Tool results must not be attributed to the assistant."""
+        first_call = ToolCallBlock(id="call-1", name="lookup", input="{}")
+        second_call = ToolCallBlock(id="call-2", name="lookup", input="{}")
+        assistant = AssistantMsg(
+            name="test-agent",
+            content=[
+                TextBlock(text="I'll look those up."),
+                first_call,
+                second_call,
+                ToolResultBlock(id="call-2", name="lookup", output="second"),
+                ToolResultBlock(id="call-1", name="lookup", output="first"),
+                TextBlock(text="Done."),
+            ],
+        )
+        messages = _get_agent_messages(assistant)
+        self.assertEqual(
+            [message["role"] for message in messages],
+            ["assistant", "tool", "assistant"],
+        )
+        self.assertEqual(set(messages[1]), {"role", "parts"})
+        self.assertEqual(
+            [part["id"] for part in messages[0]["parts"][1:]],
+            ["call-1", "call-2"],
+        )
+        self.assertEqual(
+            messages[1]["parts"],
+            [
+                {
+                    "type": "tool_call_response",
+                    "id": "call-2",
+                    "response": "second",
+                },
+                {
+                    "type": "tool_call_response",
+                    "id": "call-1",
+                    "response": "first",
+                },
+            ],
+        )
+        self.assertEqual(
+            messages[2]["parts"],
+            [{"type": "text", "content": "Done."}],
+        )
+        self.assertEqual(len(assistant.get_content_blocks()), 6)
+        self.assertEqual(assistant.role, "assistant")
+
+    def test_hint_separates_tool_results(self) -> None:
+        """A hint ends a tool message without exposing the hint itself."""
+        assistant = AssistantMsg(
+            name="test-agent",
+            content=[
+                ToolResultBlock(id="call-1", name="lookup", output="first"),
+                HintBlock(hint="Check another source."),
+                ToolResultBlock(id="call-2", name="lookup", output="second"),
+            ],
+        )
+        self.assertEqual(
+            _get_agent_messages(assistant),
+            [
+                {
+                    "role": "tool",
+                    "parts": [
+                        {
+                            "type": "tool_call_response",
+                            "id": call_id,
+                            "response": response,
+                        },
+                    ],
+                }
+                for call_id, response in (
+                    ("call-1", "first"),
+                    ("call-2", "second"),
+                )
+            ],
+        )
+
+    def test_messages_skip_empty_assistant_placeholder(self) -> None:
+        """An in-progress placeholder is not a message in the trace."""
+        messages = _get_agent_messages(
+            [
+                AssistantMsg(name="test-agent", content=[]),
+                AssistantMsg(name="test-agent", content=""),
+                UserMsg(name="user", content="Hello."),
+            ],
+        )
+        self.assertEqual([message["role"] for message in messages], ["user"])
+
+    def test_empty_model_output_does_not_create_a_message(self) -> None:
+        """An interrupted response without content only has metadata."""
+        response = ChatResponse(
+            content=[TextBlock(text="")],
+            is_last=True,
+            finished_reason=FinishedReason.INTERRUPTED,
+        )
+        attrs = _get_llm_response_attributes(response)
+        self.assertNotIn(SpanAttributes.GEN_AI_OUTPUT_MESSAGES, attrs)
+        self.assertEqual(
+            attrs[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
+            '["interrupted"]',
+        )
+        self.assertNotIn(
+            SpanAttributes.GEN_AI_OUTPUT_MESSAGES,
+            _get_llm_response_attributes(None),
+        )
+
+    def test_partial_tool_output_has_no_finish_reason(self) -> None:
+        """A tool delta is not evidence that the model stopped to call it."""
+        response = _make_tool_call_response("partial-call", "Nanjing")
+        response.is_last = False
+        attrs = _get_llm_response_attributes(response)
+        self.assertNotIn(SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS, attrs)
+        output = json.loads(attrs[SpanAttributes.GEN_AI_OUTPUT_MESSAGES])
+        self.assertNotIn("finish_reason", output[0])
+        self.assertEqual(output[0]["parts"][0]["id"], "partial-call")
+
     def test_volcengine_provider_name_from_model_class(self) -> None:
         """Volcengine models should use the Volcengine provider name."""
         model = VolcengineChatModel(
@@ -212,6 +342,69 @@ class TracingExtractorTest(TestCase):
 
         self.assertEqual(_get_provider_name(model), "minimax")
 
+    @patch.dict(os.environ, OPENAI_BASE_URL="https://api.deepseek.com/v1")
+    def test_openai_endpoint_provider(self) -> None:
+        """Resolve providers using the same endpoint precedence as the SDK."""
+
+        class CustomChatModel(OpenAIChatModel):
+            """A compatible adapter with an explicit provider."""
+
+            _provider = "custom"
+
+        for adapter in (OpenAIChatModel, OpenAIResponseModel, CustomChatModel):
+            for url, host, provider in (
+                (None, "api.deepseek.com", "deepseek"),
+                ("https://api.minimax.io/v1", "api.minimax.io", "minimax"),
+            ):
+                with self.subTest(adapter=adapter.__name__, url=url):
+                    model = adapter(
+                        credential=OpenAICredential(
+                            api_key="test",
+                            base_url=url,
+                        ),
+                        model="test",
+                    )
+                    expected = (
+                        "custom" if adapter is CustomChatModel else provider
+                    )
+                    self.assertEqual(
+                        (
+                            model.client.base_url.host,
+                            _get_provider_name(model),
+                        ),
+                        (host, expected),
+                    )
+
+    def test_minimax_provider_name_from_openai_base_url(self) -> None:
+        """MiniMax OpenAI-compatible endpoints map to MiniMax with host
+        boundaries."""
+        cases = [
+            ("https://api.minimax.io/v1", "minimax"),
+            ("https://minimax.io/v1", "minimax"),
+            ("https://API.MINIMAX.IO:443/v1", "minimax"),
+            ("https://minimax.io.example.org/v1", "openai"),
+            ("https://notminimax.io/v1", "openai"),
+            ("https://example.org/minimax.io/v1", "openai"),
+            ("https://minimax.io@example.org/v1", "openai"),
+            ("https://api.minimax.cn/v1", "minimax"),
+            ("https://minimax.cn/v1", "minimax"),
+            ("https://notminimax.cn/v1", "openai"),
+            ("https://api.minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com/v1", "minimax"),
+            ("https://minimaxi.com.example.org/v1", "openai"),
+            ("https://notminimaxi.com/v1", "openai"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                model = OpenAIChatModel(
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url=base_url,
+                    ),
+                    model="MiniMax-M2.7",
+                )
+                self.assertEqual(_get_provider_name(model), expected)
+
     def test_volcengine_provider_name_from_openai_base_url(self) -> None:
         """Ark's OpenAI-compatible endpoint should map to Volcengine."""
         model = OpenAIChatModel(
@@ -223,6 +416,46 @@ class TracingExtractorTest(TestCase):
         )
 
         self.assertEqual(_get_provider_name(model), "volcengine")
+
+    def test_zhipu_provider_name_from_model_class(self) -> None:
+        """Zhipu models should use the Zhipu provider name."""
+        model = ZhipuChatModel(
+            credential=ZhipuCredential(api_key="test"),
+            model="glm-5.3",
+        )
+
+        self.assertEqual(_get_provider_name(model), "zhipu")
+
+    def test_zhipu_provider_name_from_openai_base_url(self) -> None:
+        """BigModel and Z.ai endpoints map to Zhipu with host boundaries."""
+        cases = [
+            ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
+            ("https://open.bigmodel.cn/api/coding/paas/v4", "zhipu"),
+            ("https://bigmodel.cn/api/paas/v4", "zhipu"),
+            ("https://OPEN.BIGMODEL.CN/api/paas/v4", "zhipu"),
+            ("https://bigmodel.cn.example.org/v1", "openai"),
+            ("https://notbigmodel.cn/v1", "openai"),
+            ("https://example.org/bigmodel.cn/v1", "openai"),
+            ("https://bigmodel.cn@example.org/v1", "openai"),
+            ("https://api.z.ai/api/paas/v4/", "zhipu"),
+            ("https://api.z.ai/api/coding/paas/v4", "zhipu"),
+            ("https://z.ai/api/paas/v4", "zhipu"),
+            ("https://API.Z.AI:443/api/paas/v4", "zhipu"),
+            ("https://api.z.ai.example.org/v1", "openai"),
+            ("https://notz.ai/v1", "openai"),
+            ("https://example.org/api.z.ai/v1", "openai"),
+            ("https://api.z.ai@example.org/v1", "openai"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                model = OpenAIChatModel(
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url=base_url,
+                    ),
+                    model="glm-5.3",
+                )
+                self.assertEqual(_get_provider_name(model), expected)
 
     def test_llm_request_top_p_zero_is_not_dropped(self) -> None:
         """``p=0`` (greedy decoding) is a valid value and must reach the
@@ -258,25 +491,22 @@ class TracingExtractorTest(TestCase):
         self,
     ) -> None:
         """LLM response tracing should preserve ChatResponse finish reason."""
-        response = ChatResponse(
-            content=[TextBlock(text="partial answer")],
-            is_last=True,
-            finished_reason=FinishedReason.INTERRUPTED,
-        )
-
-        attributes = _get_llm_response_attributes(response)
-        output_messages = json.loads(
-            attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES],
-        )
-
-        self.assertEqual(
-            attributes[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
-            '["interrupted"]',
-        )
-        self.assertEqual(
-            output_messages[0]["finish_reason"],
-            "interrupted",
-        )
+        for reason in (FinishedReason.INTERRUPTED, FinishedReason.LENGTH):
+            with self.subTest(reason=reason):
+                response = _make_tool_call_response("partial-call", "Nanjing")
+                response.finished_reason = reason
+                attributes = _get_llm_response_attributes(response)
+                output_messages = json.loads(
+                    attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES],
+                )
+                self.assertEqual(
+                    attributes[SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS],
+                    json.dumps([reason.value]),
+                )
+                self.assertEqual(
+                    output_messages[0]["finish_reason"],
+                    reason.value,
+                )
 
 
 def _make_tool_call_response(tool_id: str, city: str) -> ChatResponse:
@@ -482,6 +712,100 @@ class TracingTest(IsolatedAsyncioTestCase):
     # Tests: chat (LLM) span
     # -----------------------------------------------------------------------
 
+    def test_exported_finish_reasons_without_content(self) -> None:
+        """The SDK must retain the finish reason even without a message."""
+        tracer = otel_trace.get_tracer(__name__)
+        for reason in (
+            FinishedReason.INTERRUPTED,
+            FinishedReason.LENGTH,
+            FinishedReason.CONTENT_FILTER,
+        ):
+            with self.subTest(reason=reason):
+                response = ChatResponse(
+                    content=[],
+                    is_last=True,
+                    finished_reason=reason,
+                    id="empty",
+                )
+                with tracer.start_as_current_span("chat") as span:
+                    span.set_attributes(_get_llm_response_attributes(response))
+                exported = self.exporter.get_finished_spans()[-1]
+                self.assertEqual(
+                    dict(exported.attributes),
+                    {
+                        "gen_ai.response.id": "empty",
+                        "gen_ai.response.finish_reasons": json.dumps(
+                            [reason.value],
+                        ),
+                    },
+                )
+
+    async def test_chat_span_attributes_link_tool_result(self) -> None:
+        """Each tool round appends messages without rewriting earlier ones."""
+        self.agent.injection_config = InjectionConfig(
+            inject_runtime_state=False,
+        )
+        self.model.set_responses(
+            [
+                _make_tool_call_response("weather-1", "Nanjing"),
+                _make_tool_call_response("weather-2", "Wuhan"),
+                _make_text_response("Both results."),
+            ],
+        )
+        await self.agent.reply(UserMsg(name="user", content="Weather?"))
+        chats = sorted(
+            self._spans_by_name("chat "),
+            key=lambda span: span.start_time,
+        )
+        tools = {
+            span.attributes["gen_ai.tool.call.id"]: span
+            for span in self._spans_by_name("execute_tool ")
+        }
+        self.assertEqual(set(tools), {"weather-1", "weather-2"})
+        self.assertEqual(
+            [
+                span.attributes["gen_ai.response.finish_reasons"]
+                for span in chats
+            ],
+            ['["stop"]'] * 3,
+        )
+        history = [
+            json.loads(span.attributes["gen_ai.input.messages"])
+            for span in chats
+        ]
+        for i, call_id in enumerate(("weather-1", "weather-2")):
+            with self.subTest(call_id=call_id):
+                tool = tools[call_id]
+                call = json.loads(
+                    chats[i].attributes["gen_ai.output.messages"],
+                )[0]
+                self.assertEqual(call["finish_reason"], "stop")
+                self.assertEqual(call["parts"][0]["id"], call_id)
+                self.assertEqual(
+                    json.loads(
+                        tool.attributes["gen_ai.tool.call.result"],
+                    )["state"],
+                    "success",
+                )
+                self.assertEqual(history[i + 1][: len(history[i])], history[i])
+                assistant, result = history[i + 1][len(history[i]) :]
+                self.assertEqual(
+                    assistant,
+                    {
+                        "role": "assistant",
+                        "parts": call["parts"],
+                        "name": "test-agent",
+                        "finish_reason": "stop",
+                    },
+                )
+                self.assertEqual(result["role"], "tool")
+                self.assertEqual(result["parts"][0]["id"], call_id)
+                self.assertEqual(chats[i].parent.span_id, tool.parent.span_id)
+                self.assertEqual(
+                    chats[i + 1].parent.span_id,
+                    tool.parent.span_id,
+                )
+
     async def test_chat_span_has_model_and_provider(self) -> None:
         """chat span must carry gen_ai.request.model and
         gen_ai.provider.name."""
@@ -504,6 +828,432 @@ class TracingTest(IsolatedAsyncioTestCase):
             "chat",
             "chat span gen_ai.operation.name should equal chat",
         )
+
+    async def test_overridden_chat_span(self) -> None:
+        """Use the wire alias and report the provider's version separately."""
+        sent = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            sent.append(body["model"])
+            stream = body["stream"]
+            message_key = "delta" if stream else "message"
+            data = {
+                "id": "resp",
+                "model": "actual-v1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        message_key: {
+                            "role": "assistant",
+                            "content": "ok",
+                        },
+                    },
+                ],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+            }
+            if stream:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n",
+                )
+            return httpx.Response(200, json=data)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ) as client:
+            for stream in (False, True):
+                self.exporter.clear()
+                model = OpenAIChatModel(
+                    model="configured",
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url="https://api.deepseek.com/v1",
+                    ),
+                    client_kwargs={"http_client": client},
+                    extra_body={"model": "actual"},
+                    stream=stream,
+                )
+                request_attrs = _get_llm_request_attributes(
+                    model,
+                    {"model": "alias", "extra_body": {"model": "per-call"}},
+                )
+                self.assertEqual(
+                    request_attrs["gen_ai.request.model"],
+                    "per-call",
+                )
+                agent = Agent(
+                    name="test",
+                    system_prompt="",
+                    model=model,
+                    middlewares=[TracingMiddleware()],
+                )
+                await agent.reply(UserMsg("u", "hello"))
+                (span,) = self._spans_by_name("chat")
+                attrs = span.attributes
+                self.assertEqual(
+                    (
+                        sent[-1],
+                        span.name,
+                        attrs.get("gen_ai.request.model"),
+                        attrs.get("gen_ai.response.model"),
+                        attrs.get("gen_ai.provider.name"),
+                        attrs.get("gen_ai.usage.input_tokens"),
+                        attrs.get("gen_ai.usage.output_tokens"),
+                    ),
+                    (
+                        "actual",
+                        "chat actual",
+                        "actual",
+                        "actual-v1",
+                        "deepseek",
+                        11,
+                        7,
+                    ),
+                )
+                # A router can also select a different compatible endpoint.
+                self.exporter.clear()
+                original = OpenAIResponseModel(
+                    model="original",
+                    credential=OpenAICredential(
+                        api_key="test",
+                        base_url="https://api.minimax.io/v1",
+                    ),
+                )
+                self.assertEqual(_get_provider_name(original), "minimax")
+
+                async def route(
+                    target: OpenAIChatModel = model,
+                    **_kwargs: Any,
+                ) -> Any:
+                    return await target([])
+
+                result = await TracingMiddleware().on_model_call(
+                    agent,
+                    {"current_model": original},
+                    route,
+                )
+                if stream:
+                    async for _ in result:
+                        pass
+                (span,) = self._spans_by_name("chat")
+                self.assertEqual(
+                    span.attributes.get("gen_ai.provider.name"),
+                    "deepseek",
+                )
+
+    async def test_chat_head_sampling(self) -> None:
+        """The SDK sampler must see the model before the call starts."""
+
+        class SelectModel(Sampler):
+            """Only keep requests to the selected model."""
+
+            def should_sample(  # pylint: disable=unused-argument
+                self,
+                parent_context: Any,
+                trace_id: int,
+                name: str,
+                kind: Any = None,
+                attributes: Any = None,
+                links: Any = None,
+                trace_state: Any = None,
+            ) -> SamplingResult:
+                """Filter requests by their initial model and provider."""
+                attrs = attributes or {}
+                if (
+                    attrs.get("gen_ai.request.model") == "selected"
+                    and attrs.get("gen_ai.provider.name") == "unknown"
+                ):
+                    return SamplingResult(Decision.RECORD_AND_SAMPLE)
+                return SamplingResult(Decision.DROP)
+
+            def get_description(self) -> str:
+                """Describe this sampler to the SDK."""
+                return "SelectModel"
+
+        provider = TracerProvider(sampler=SelectModel())
+        self.addCleanup(provider.shutdown)
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        with patch.object(
+            _trace,
+            "_get_tracer",
+            return_value=provider.get_tracer("test"),
+        ):
+            for stream in (False, True):
+                exporter.clear()
+                for name in ("skipped", "selected"):
+                    self.model.model = name
+                    response = _make_text_response("ok")
+                    self.model.set_responses(
+                        [[response]] if stream else [response],
+                    )
+                    await self.agent.reply(UserMsg("u", "hi"))
+                self.assertEqual(
+                    [
+                        (s.name, s.attributes.get("gen_ai.request.model"))
+                        for s in exporter.get_finished_spans()
+                    ],
+                    [("chat selected", "selected")],
+                )
+
+    async def test_routed_chat_span(self) -> None:
+        """Attribute usage independently of alias and middleware order."""
+        original = OpenAIChatModel(
+            model="original",
+            credential=OpenAICredential(
+                api_key="test",
+                base_url="https://api.openai.com/v1",
+            ),
+        )
+        self.addAsyncCleanup(original.client.close)
+        routed = MockModel()
+
+        class Route(MiddlewareBase):
+            """Route the call through the agent's middleware chain."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable,
+            ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+                """Select the target even if its alias is unchanged."""
+                return await next_handler(current_model=routed)
+
+        response = _make_text_response("ok")
+        response.response_model = "routed-v1"
+        for name, provider, expected in (
+            ("routed", "anthropic", "anthropic"),
+            ("custom-route", None, "unknown"),
+            ("original", None, "unknown"),
+            ("original", "anthropic", "anthropic"),
+        ):
+            response.provider = provider
+            routed.model = name
+            for stream, trace_first in product((False, True), repeat=2):
+                with self.subTest(
+                    name=name,
+                    provider=provider,
+                    stream=stream,
+                    trace_first=trace_first,
+                ):
+                    self.exporter.clear()
+                    routed.set_responses(
+                        [[response]] if stream else [response],
+                    )
+                    chain = [TracingMiddleware(), Route()]
+                    if not trace_first:
+                        chain.reverse()
+                    agent = Agent(
+                        name="test",
+                        system_prompt="",
+                        model=original,
+                        middlewares=chain,
+                    )
+                    await agent.reply(UserMsg("u", "hi"))
+                    self.assertEqual(routed.cnt, 1)
+                    (span,) = self._spans_by_name("chat")
+                    attrs = span.attributes
+                    self.assertEqual(
+                        (
+                            span.name,
+                            attrs.get("gen_ai.request.model"),
+                            attrs.get("gen_ai.response.model"),
+                            attrs.get("gen_ai.provider.name"),
+                            attrs.get("gen_ai.usage.input_tokens"),
+                        ),
+                        (f"chat {name}", name, "routed-v1", expected, 15),
+                    )
+
+    async def _chat_outcome(
+        self,
+        agent: Agent,
+    ) -> tuple[ModelCallEndEvent, ReadableSpan]:
+        """Collect the single end event and corresponding chat span."""
+        self.exporter.clear()
+        (end,) = [
+            event
+            async for event in agent.reply_stream(UserMsg("u", "hi"))
+            if isinstance(event, ModelCallEndEvent)
+        ]
+        (span,) = self._spans_by_name("chat")
+        self.assertEqual(
+            (
+                span.attributes.get("gen_ai.usage.input_tokens"),
+                span.attributes.get("gen_ai.usage.output_tokens"),
+            ),
+            (end.input_tokens, end.output_tokens),
+        )
+        return end, span
+
+    async def test_unknown_response_model_name(self) -> None:
+        """A cached response need not identify its requested alias."""
+
+        class Cache(MiddlewareBase):
+            """Serve a cached result without invoking the configured model."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable,
+            ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+                """Return the same metadata in both response modes."""
+                response = _make_text_response("cached")
+                response.provider = "anthropic"
+                response.response_model = "claude-v1"
+
+                async def chunks() -> AsyncGenerator[ChatResponse, None]:
+                    yield response
+
+                if input_kwargs["current_model"].stream:
+                    return chunks()
+                return response
+
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                agent = Agent(
+                    name="test",
+                    system_prompt="",
+                    model=MockModel(model="primary", stream=stream),
+                    middlewares=[TracingMiddleware(), Cache()],
+                )
+                end, span = await self._chat_outcome(agent)
+                attrs = span.attributes
+                self.assertEqual(
+                    (
+                        end.model_name,
+                        end.input_tokens,
+                        end.output_tokens,
+                        span.name,
+                        attrs.get("gen_ai.request.model"),
+                        attrs.get("gen_ai.provider.name"),
+                        attrs.get("gen_ai.response.model"),
+                    ),
+                    (
+                        None,
+                        15,
+                        8,
+                        "chat unknown",
+                        "unknown",
+                        "anthropic",
+                        "claude-v1",
+                    ),
+                )
+
+    async def test_empty_continuation_attribution(self) -> None:
+        """An empty continuation can change how the reply ended."""
+        self.model.max_continuations = 1
+        for stream, reason in product((False, True), FinishedReason):
+            with self.subTest(stream=stream, reason=reason):
+                first = ChatResponse(
+                    [TextBlock(text="A")],
+                    not stream,
+                    finished_reason=FinishedReason.LENGTH,
+                    model_name="A",
+                    provider="first",
+                    response_model="a-v1",
+                    usage=ChatUsage(11, 7, 0.1),
+                )
+                second = ChatResponse(
+                    [],
+                    True,
+                    finished_reason=reason,
+                    model_name="B",
+                    provider="second",
+                )
+                self.model.set_responses(
+                    [[first], [second]] if stream else [first, second],
+                )
+                end, span = await self._chat_outcome(self.agent)
+                attrs = span.attributes
+                self.assertEqual(
+                    (
+                        end.finished_reason,
+                        end.model_name,
+                        end.input_tokens,
+                        end.output_tokens,
+                        span.name,
+                        attrs.get("gen_ai.request.model"),
+                        attrs.get("gen_ai.provider.name"),
+                        attrs.get("gen_ai.response.model"),
+                    ),
+                    (reason, "A", 11, 7, "chat A", "A", "first", "a-v1"),
+                )
+
+    async def test_continuation_usage_attribution(self) -> None:
+        """Do not charge a single model for a mixed logical call."""
+        for stream, usage_only in product((False, True), repeat=2):
+            for name, provider, revision, expected in (
+                ("A", "first", "a-v1", "A"),
+                ("B", "second", "b-v1", None),
+                ("A", "second", "a-v1", None),
+                ("B", "first", "b-v1", None),
+                ("A", "first", "a-v2", None),
+            ):
+                with self.subTest(
+                    stream=stream,
+                    name=name,
+                    provider=provider,
+                    revision=revision,
+                    usage_only=usage_only,
+                ):
+                    first = ChatResponse(
+                        [TextBlock(text="A")],
+                        not stream,
+                        finished_reason=FinishedReason.LENGTH,
+                        model_name="A",
+                        provider="first",
+                        response_model="a-v1",
+                        usage=ChatUsage(
+                            100,
+                            20,
+                            0.1,
+                            cache_creation_input_tokens=3,
+                            cache_input_tokens=4,
+                        ),
+                    )
+                    second = ChatResponse(
+                        [] if usage_only else [TextBlock(text="B")],
+                        not stream,
+                        model_name=name,
+                        provider=provider,
+                        response_model=revision,
+                        usage=ChatUsage(10, 2, 0.1, 1, 2),
+                    )
+                    self.model.max_continuations = 1
+                    self.model.set_responses(
+                        [[first], [second]] if stream else [first, second],
+                    )
+                    end, span = await self._chat_outcome(self.agent)
+                    attrs = span.attributes
+                    self.assertEqual(
+                        (
+                            end.model_name,
+                            end.input_tokens,
+                            end.output_tokens,
+                            end.cache_creation_input_tokens,
+                            end.cache_input_tokens,
+                            span.name,
+                            attrs.get("gen_ai.request.model"),
+                            attrs.get("gen_ai.response.model"),
+                            attrs.get("gen_ai.provider.name"),
+                        ),
+                        (
+                            expected,
+                            110,
+                            22,
+                            4,
+                            6,
+                            "chat A" if expected else "chat",
+                            expected or "mixed",
+                            revision if expected else None,
+                            "first" if provider == "first" else "mixed",
+                        ),
+                    )
 
     async def test_chat_span_has_input_messages(self) -> None:
         """Chat spans carry messages observed at the tracing middleware
@@ -726,6 +1476,7 @@ class TracingTest(IsolatedAsyncioTestCase):
             reply_id=require_confirm_event.reply_id,
             confirm_results=[
                 ConfirmResult(
+                    request_id=require_confirm_event.id,
                     confirmed=True,
                     tool_call=require_confirm_event.tool_calls[0],
                 ),
@@ -787,6 +1538,7 @@ class TracingTest(IsolatedAsyncioTestCase):
             reply_id=require_confirm_event.reply_id,
             confirm_results=[
                 ConfirmResult(
+                    request_id=require_confirm_event.id,
                     confirmed=True,
                     tool_call=require_confirm_event.tool_calls[0],
                 ),
@@ -1319,7 +2071,12 @@ class TracingTest(IsolatedAsyncioTestCase):
             ),
         )
         await self._cancel_started_task(task, started)
-        self._assert_cancelled_span("chat")
+        span = self._assert_cancelled_span("chat")
+        self.assertEqual(
+            span.attributes.get("gen_ai.request.model"),
+            self.model.model,
+        )
+        self.assertNotIn("gen_ai.response.model", span.attributes)
 
     async def test_real_exception_still_marks_span_error(self) -> None:
         """Reply and model streams report failures after the first chunk."""
@@ -1334,7 +2091,9 @@ class TracingTest(IsolatedAsyncioTestCase):
             return stream(UserMsg(name="user", content="partial"))
 
         async def model_handler(**_kwargs: Any) -> Any:
-            return stream(_make_text_response("partial"))
+            response = _make_text_response("partial")
+            response.provider = "anthropic"
+            return stream(response)
 
         reply = middleware.on_reply(
             self.agent,
@@ -1355,6 +2114,11 @@ class TracingTest(IsolatedAsyncioTestCase):
                 spans = self._spans_by_name(name)
                 self.assertEqual(len(spans), 1)
                 self.assertEqual(spans[0].status.status_code, StatusCode.ERROR)
+                if name == "chat":
+                    self.assertEqual(
+                        spans[0].attributes.get("gen_ai.provider.name"),
+                        "anthropic",
+                    )
                 self.assertEqual(
                     [event.name for event in spans[0].events],
                     ["exception"],

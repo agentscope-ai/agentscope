@@ -1,0 +1,31 @@
+# Source: https://help.aliyun.cn/zh/model-studio/qwen4-35b-a3b
+name: qwen4-35b-a3b
+label: Qwen4-35B-A3B
+status: active
+release_date: 2026-12-04
+
+input_types:
+  - text/plain
+  - application/x-thinking
+  - image/bmp
+  - image/jpeg
+  - image/png
+  - image/tiff
+  - image/webp
+  - image/heic
+  - video/mp4
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+context_size: 1000000
+output_size: 262144
+
+parameter_overrides:
+  max_tokens:
+    description: >-
+      Maximum tokens for thinking and the final answer combined.
+      Non-thinking mode supports at most 131072 tokens.
+  thinking_budget:
+    maximum: 262144

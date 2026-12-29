@@ -713,11 +713,20 @@ class ChatInputQueue:
                     queued_session_id,
                     started_event.model_dump(mode="json"),
                 )
+                # Earlier queues stored only the OAuth snapshot.
+                queued_config = payload.get(
+                    "queued_chat_config",
+                    payload.get("oauth_chat_config"),
+                )
                 await self._chat_service.run(
                     user_id=queued_user_id,
                     session_id=queued_session_id,
                     agent_id=queued_agent_id,
                     input_msg=queued_input,
+                    channel_requester_id=payload.get(
+                        "channel_requester_id",
+                        "",
+                    ),
                     queue_item_id=queue_item_id,
                     input_persisted=True,
                     client_external_tools=client_external_tools or None,
@@ -725,6 +734,15 @@ class ChatInputQueue:
                     **(
                         {"submission_id": payload["submission_id"]}
                         if payload.get("submission_id")
+                        else {}
+                    ),
+                    **(
+                        {
+                            "queued_chat_config": (
+                                ChatModelSnapshot.model_validate(queued_config)
+                            ),
+                        }
+                        if queued_config is not None
                         else {}
                     ),
                     **(
@@ -946,7 +964,10 @@ class ChatInputQueue:
                     payload["user_id"],
                     payload["agent_id"],
                 )
-                if submission is not None:
+                if submission is not None and submission.get("state") not in (
+                    "cancelled",
+                    "finished",
+                ):
                     submission["state"] = "claimed"
                     await self._bus.registry_set(
                         MessageBusKeys.chat_submissions(session_id),
