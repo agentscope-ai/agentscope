@@ -697,7 +697,7 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
 
         final = {"delta": {}, "index": 0, "finish_reason": "error"}
         for code, expected, check in (
-            (402, "payment_required", None),
+            (402, "invalid_request", None),
             (429, "rate_limit", None),
             (502, "upstream", None),
             (401, "authentication", httpx.Response(200)),
@@ -811,8 +811,16 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual(failure.exception.reason, f"http_{code}")
                 if code == 402:
                     self.assertEqual(
-                        _classify_error(failure.exception).type,
-                        "payment_required",
+                        _classify_error(failure.exception).model_dump(
+                            mode="json",
+                        ),
+                        {
+                            "type": "invalid_request",
+                            "message": (
+                                "HTTP 402 — Payment required. Check your "
+                                "provider's billing settings and balance."
+                            ),
+                        },
                     )
                 self.assertEqual(
                     (await self.hf.status())["signed_in"],

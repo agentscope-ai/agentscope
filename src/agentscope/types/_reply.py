@@ -25,8 +25,6 @@ class ErrorType(StrEnum):
 
     AUTHENTICATION = "authentication"
     """401 — credential missing or wrong."""
-    PAYMENT_REQUIRED = "payment_required"
-    """402 — the provider requires payment or additional credits."""
     PERMISSION = "permission"
     """403 — authenticated but not allowed."""
     RATE_LIMIT = "rate_limit"
