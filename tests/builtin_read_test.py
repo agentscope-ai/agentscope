@@ -400,6 +400,13 @@ class ReadToolTest(IsolatedAsyncioTestCase):
         suggestion_contents = [s.rule_content for s in suggestions]
         self.assertIn("/tmp/project/src/**", suggestion_contents)
 
+        data = {"file_path": "/tmp/project/src/sub/../main.py"}
+        (rule,) = await self.read_tool.generate_suggestions(data)
+        self.assertEqual([rule], suggestions)
+        self.assertTrue(
+            await self.read_tool.match_rule(rule.rule_content, data),
+        )
+
         # A file with no parent directory must not suggest a catch-all:
         # ``**`` and ``/**`` both match every path on the machine.
         for file_path in ("/test.py", "result.md"):

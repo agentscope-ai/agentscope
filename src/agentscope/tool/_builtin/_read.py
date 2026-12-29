@@ -4,7 +4,6 @@ import asyncio
 import base64
 from dataclasses import dataclass, field
 import fnmatch
-import glob
 import os
 import re
 from typing import Any, List
@@ -27,6 +26,7 @@ from ...message import (
 )
 from ...state import AgentState
 from ._backend import BackendBase, _normalize_newlines
+from ._file_permission import matches_file_rule, suggest_file_pattern
 
 _IMAGE_EXTENSIONS: dict[str, str] = {
     ".png": "image/png",
@@ -230,7 +230,7 @@ Usage:
         file_path = tool_input.get("file_path", "")
         if not file_path:
             return False
-        return fnmatch.fnmatch(file_path, rule_content)
+        return matches_file_rule(self._backend, file_path, rule_content)
 
     async def generate_suggestions(
         self,
@@ -254,21 +254,10 @@ Usage:
         if not file_path:
             return []
 
-        parent = self._backend.dirname(file_path)
-        # Glob patterns are POSIX-style strings (matched by fnmatch),
-        # not real filesystem paths — do NOT use backend.join_path here.
-        # ``parent`` is a literal path, so its fnmatch metacharacters must be
-        # escaped, otherwise the suggested rule matches sibling directories.
-        stem = glob.escape(parent).rstrip("/\\")
-        # A file at the filesystem root (or given by a bare relative name)
-        # has no directory component left. ``**`` would match every path in
-        # the repository, so suggest the file itself instead.
-        pattern = f"{stem}/**" if stem else glob.escape(file_path)
-
         return [
             PermissionRule(
                 tool_name=self.name,
-                rule_content=pattern,
+                rule_content=suggest_file_pattern(self._backend, file_path),
                 behavior=PermissionBehavior.ALLOW,
                 source="suggested",
             ),
