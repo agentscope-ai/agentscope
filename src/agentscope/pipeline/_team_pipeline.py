@@ -387,7 +387,12 @@ class TeamPipeline:
             each final reply into the tool result; once the member parks,
             the rest stay queued until it resumes."""
             member = self.members[name]
+            task = asyncio.current_task()
             for tool_call in calls:
+                # A member can consume CancelledError and finish normally.
+                # Do not start another assignment in a cancelled round.
+                if task is not None and task.cancelling():
+                    break
                 member.agent.state.inherit_member_scope(self.leader.state)
                 async with aclosing(
                     member.agent.reply_stream(

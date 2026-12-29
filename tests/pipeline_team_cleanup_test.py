@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Regression coverage for failed concurrent team assignment rounds."""
 import asyncio
+from contextlib import aclosing
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -73,6 +74,43 @@ class RepeatedCancellationTool(SlowTool):
 
 class TeamCleanupTest(IsolatedAsyncioTestCase):
     """A failing member must not leave sibling tool executions alive."""
+
+    async def test_close_skips_queued_assignments(self) -> None:
+        """Close the active assignment without starting the next one."""
+        tool = CleanupTool()
+        member = _agent("worker", [tool])
+        member.model.set_responses(
+            [_tool_call("slow", "{}", "slow_tool"), _text("second")],
+        )
+        leader = _agent("leader")
+        assignments = ChatResponse(
+            content=[
+                ToolCallBlock(
+                    id=task,
+                    name="TeamAssign",
+                    input=f'{{"member":"worker","prompt":"{task}"}}',
+                )
+                for task in ("first", "second")
+            ],
+            is_last=True,
+            usage=None,
+        )
+        leader.model.set_responses([[assignments]])
+        pipeline = TeamPipeline(
+            leader,
+            [TeamMember(agent=member, description="worker")],
+        )
+
+        stream = pipeline.reply_stream(UserMsg(name="user", content="go"))
+        async with asyncio.timeout(5), aclosing(stream):
+            async for evt in stream:
+                if isinstance(evt, ReplyStartEvent) and evt.name == "worker":
+                    await tool.started.wait()
+                    break
+            else:
+                self.fail("The worker did not start")
+
+        self.assertEqual((tool.stopped.is_set(), member.model.cnt), (True, 1))
 
     async def test_repeated_cancellation_joins_member_cleanup(self) -> None:
         """A second cancellation must not interrupt a member's cleanup."""
