@@ -1,0 +1,28 @@
+# Source: https://platform.minimax.io/docs/api-reference/text-anthropic-api
+name: MiniMax-M4-Highspeed
+label: MiniMax M4 Highspeed
+status: active
+
+input_types:
+  - text/plain
+  - application/x-thinking
+  - image/jpeg
+  - image/png
+  - image/gif
+  - image/webp
+  - video/mp4
+  - video/x-msvideo
+  - video/quicktime
+  - video/x-matroska
+
+output_types:
+  - text/plain
+  - application/x-thinking
+
+context_size: 1000000
+# https://platform.minimax.io/docs/guides/text-models-matrix
+output_size: 262144
+
+parameter_overrides:
+  thinking_enable:
+    hidden: true

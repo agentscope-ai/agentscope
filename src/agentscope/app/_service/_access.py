@@ -13,6 +13,7 @@ from pydantic import (
     model_validator,
 )
 
+from ._oauth import OAUTH, OAuthService, failure
 from ..access import (
     ResourceAccessPolicyBase,
     ResourceKind,
@@ -114,6 +115,18 @@ class KnowledgeBaseView(BaseModel):
             "Chunker configuration pinned at creation. ``None`` for "
             "legacy records created before per-KB chunker support."
         ),
+    )
+    editable_chunker_parameters: dict | None = Field(
+        default=None,
+        description="Saved inputs keyed for the chunker's parameter form.",
+    )
+    reindex_id: str | None = Field(
+        default=None,
+        description="Latest chunker-change batch for this knowledge base.",
+    )
+    reindex_pending: bool = Field(
+        default=False,
+        description="Whether dispatch of this rebuild batch is unfinished.",
     )
     created_at: datetime = Field(description="Creation timestamp.")
     updated_at: datetime = Field(description="Last-update timestamp.")
@@ -223,6 +236,7 @@ class ResourceAccessService:
         """
         self._storage = storage
         self._policy = policy
+        self.oauth: OAuthService | None = None
 
     # ------------------------------------------------------------------
     # list_resource
@@ -295,16 +309,8 @@ class ResourceAccessService:
             key = (ref.owner_id, ref.resource_id)
             if key in seen:
                 continue
-            record = await self._get_owned(
-                resource_kind,
-                ref.owner_id,
-                ref.resource_id,
-            )
+            record = await self._get_shared(ref)
             if record is None:
-                continue
-            # Team workers are not shareable; owner reads still see them
-            # via ``resolve_agent`` (used by ChatService).
-            if isinstance(record, AgentRecord) and record.source == "team":
                 continue
             views.append(
                 self._build_view(
@@ -389,14 +395,8 @@ class ResourceAccessService:
             resource_kind,
             resource_id,
         ):
-            record = await self._get_owned(
-                resource_kind,
-                ref.owner_id,
-                ref.resource_id,
-            )
+            record = await self._get_shared(ref)
             if record is None:
-                continue
-            if isinstance(record, AgentRecord) and record.source == "team":
                 continue
             return self._build_view(
                 record,
@@ -423,6 +423,9 @@ class ResourceAccessService:
         """
         record = await self._storage.get_credential(viewer_id, credential_id)
         if record is not None:
+            # Only OAuthService can lease an interactive registration.
+            if record.data.get("type") == OAUTH:
+                raise failure("oauth_requires_interactive_chat", 422)
             return record
 
         for ref in await self._resolve_refs(
@@ -430,10 +433,7 @@ class ResourceAccessService:
             ResourceKind.CREDENTIAL,
             credential_id,
         ):
-            record = await self._storage.get_credential(
-                ref.owner_id,
-                ref.resource_id,
-            )
+            record = await self._get_shared(ref)
             if record is not None:
                 return record
         raise self._not_found(ResourceKind.CREDENTIAL, credential_id)
@@ -545,14 +545,8 @@ class ResourceAccessService:
             return viewer_id, own
 
         for ref in await self._resolve_refs(viewer_id, kind, resource_id):
-            record = await self._get_owned(
-                kind,
-                ref.owner_id,
-                ref.resource_id,
-            )
+            record = await self._get_shared(ref)
             if record is None:
-                continue
-            if isinstance(record, AgentRecord) and record.source == "team":
                 continue
             if ref.permission != ResourcePermission.EDIT:
                 raise HTTPException(
@@ -568,6 +562,22 @@ class ResourceAccessService:
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
+
+    async def _get_shared(self, ref: ResourceRef) -> Any:
+        """Keep private registrations and team workers out of policy grants."""
+        record = await self._get_owned(
+            ref.kind,
+            ref.owner_id,
+            ref.resource_id,
+        )
+        if (
+            isinstance(record, CredentialRecord)
+            and record.data.get("type") == OAUTH
+        ):
+            return None
+        if isinstance(record, AgentRecord) and record.source == "team":
+            return None
+        return record
 
     async def _get_owned(
         self,
@@ -596,7 +606,7 @@ class ResourceAccessService:
         """
         if isinstance(record, CredentialRecord):
             payload = record.model_dump()
-            if record.user_id != viewer_id:
+            if record.user_id != viewer_id or record.data.get("type") == OAUTH:
                 payload["data"] = {
                     k: payload["data"][k]
                     for k in ("type", "name")

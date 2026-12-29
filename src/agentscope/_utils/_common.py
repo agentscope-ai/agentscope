@@ -95,6 +95,12 @@ def _normalize_local_path(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
 
 
+def _normalize_media_type(media_type: str) -> str:
+    """Lowercase the MIME type and subtype, preserving parameter values."""
+    mime, separator, parameters = media_type.partition(";")
+    return mime.lower() + separator + parameters
+
+
 def _has_dropped_keys(original: Any, repaired: Any) -> bool:
     """Whether any dict in ``repaired`` lost a key it has in ``original``."""
     if isinstance(original, dict) and isinstance(repaired, dict):
@@ -192,11 +198,12 @@ def _json_loads_with_repair(
                 )
             else:
                 return parsed
-    except json.JSONDecodeError as e:
-        reference = _bare_value_reference(e)
+    except (json.JSONDecodeError, RecursionError) as e:
+        if isinstance(e, json.JSONDecodeError):
+            reference = _bare_value_reference(e)
         error_message = (
             f"Error: When decoding your tool arguments from JSON format "
-            f"to a Python dictionary, a JSONDecodeError was raised with "
+            f"to a Python dictionary, a {type(e).__name__} was raised with "
             f"message: {str(e)}."
         )
 

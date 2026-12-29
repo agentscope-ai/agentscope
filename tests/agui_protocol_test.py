@@ -153,6 +153,66 @@ class AGUIProtocolStreamTest(IsolatedAsyncioTestCase):
         self.assertEqual(data["threadId"], "sess_1")
         self.assertEqual(data["runId"], "reply_1")
 
+    async def test_payload_with_unicode_separators_is_converted(self) -> None:
+        """Test payloads holding U+2028/U+2029/U+0085 stay one data line."""
+        for separator in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(separator=hex(ord(separator))):
+                event = TextBlockDeltaEvent(
+                    reply_id="reply_1",
+                    block_id="block_1",
+                    delta=f"before{separator}after",
+                )
+                frame = (
+                    "data: "
+                    + json.dumps(
+                        event.model_dump(mode="json"),
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
+                )
+
+                body = await _collect_stream(self.mw, [frame])
+                self.assertTrue(body.startswith("data: "))
+
+                data = json.loads(body.removeprefix("data: ").strip())
+                self.assertEqual(data["type"], "TEXT_MESSAGE_CONTENT")
+                self.assertEqual(data["delta"], f"before{separator}after")
+
+    async def test_fastapi_sse_with_unicode_separator_is_converted(
+        self,
+    ) -> None:
+        """Test the middleware stack converts payloads holding U+2028."""
+        app = FastAPI()
+        app.add_middleware(AGUIProtocolMiddleware)
+
+        @app.get("/sessions/sess_1/stream")
+        async def stream() -> StreamingResponse:
+            event = TextBlockDeltaEvent(
+                reply_id="reply_1",
+                block_id="block_1",
+                delta="line one\u2028line two",
+            )
+
+            async def gen() -> AsyncGenerator[str, None]:
+                yield (
+                    "data: "
+                    + json.dumps(
+                        event.model_dump(mode="json"),
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
+                )
+
+            return StreamingResponse(gen(), media_type="text/event-stream")
+
+        client = TestClient(app)
+        with client.stream("GET", "/sessions/sess_1/stream") as response:
+            body = "".join(response.iter_text())
+
+        data = json.loads(body.removeprefix("data: ").strip())
+        self.assertEqual(data["type"], "TEXT_MESSAGE_CONTENT")
+        self.assertEqual(data["delta"], "line one\u2028line two")
+
     async def test_fastapi_sse_response_is_converted(self) -> None:
         """Test middleware converts a real FastAPI SSE response."""
         app = FastAPI()

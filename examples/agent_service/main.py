@@ -2,12 +2,16 @@
 """The example script to start the agent service."""
 import os
 import sys
+import warnings
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 
 import uvicorn
 from fastapi.middleware import Middleware
 from fastapi.middleware.cors import CORSMiddleware
 
-from agentscope.app import create_app, SubAgentTemplate
+from agentscope.agent import Agent
+from agentscope.app import create_app, OpenAIOAuthConfig, SubAgentTemplate
 from agentscope.app.channel import (
     DingTalkChannel,
     DiscordChannel,
@@ -18,6 +22,7 @@ from agentscope.app.message_bus import InMemoryMessageBus
 from agentscope.app.rag.knowledge_base_manager import CollectionPerKbManager
 from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
+from agentscope.credential import OpenAIOAuthCredential
 from agentscope.mcp import MCPClient, StdioMCPConfig, HttpMCPConfig
 from agentscope.middleware import AgenticMemoryMiddleware, MiddlewareBase
 from agentscope.permission import PermissionContext, PermissionMode
@@ -60,6 +65,25 @@ storage = RedisStorage(
 vector_store = QdrantStore(location=":memory:")
 
 
+class ServiceMemory(AgenticMemoryMiddleware):
+    """Keep the memory index without spending a second ChatGPT request."""
+
+    async def on_reply(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Callable[..., AsyncGenerator],
+    ) -> AsyncGenerator:
+        """Use the actual model selected for this queued turn."""
+        if isinstance(agent.model.credential, OpenAIOAuthCredential):
+            stream = next_handler(**input_kwargs)
+        else:
+            stream = super().on_reply(agent, input_kwargs, next_handler)
+        async with aclosing(stream):
+            async for event in stream:
+                yield event
+
+
 async def longterm_memory_factory(
     user_id: str,
     agent_id: str,
@@ -70,14 +94,48 @@ async def longterm_memory_factory(
     workspace so it is reachable through whichever backend is bound."""
     del user_id, agent_id, session_id
     return [
-        AgenticMemoryMiddleware(
+        ServiceMemory(
             workdir=workspace.workdir,
             backend=workspace.get_backend(),
         ),
     ]
 
 
+def oauth_config(mode: str | None) -> OpenAIOAuthConfig | None:
+    """Default to local profiles when the sign-in extra is installed."""
+    if mode == "disabled":
+        return None
+    if mode == "manual_callback":
+        return OpenAIOAuthConfig(
+            mode=mode,
+            user_id=os.environ["AGENTSCOPE_OPENAI_OAUTH_OWNER"],
+            origin=os.environ["AGENTSCOPE_OPENAI_OAUTH_ORIGIN"],
+            gateway_secret=os.environ["AGENTSCOPE_GATEWAY_SECRET"],
+        )
+    if mode not in (None, "local_browser"):
+        raise ValueError("Invalid AGENTSCOPE_OPENAI_OAUTH_MODE.")
+    config = OpenAIOAuthConfig(
+        mode="local_browser",
+        user_id=None,
+        origin=os.getenv(
+            "AGENTSCOPE_OPENAI_OAUTH_ORIGIN",
+            "http://localhost:5173",
+        ),
+    )
+    if not OpenAIOAuthCredential.is_available():
+        message = "Install agentscope[model-openai-oauth] for ChatGPT sign-in."
+        if mode is not None:
+            raise ImportError(message)
+        warnings.warn(message, stacklevel=2)
+        return None
+    return config
+
+
+oauth_mode = os.getenv("AGENTSCOPE_OPENAI_OAUTH_MODE")
+oauth = oauth_config(oauth_mode)
+
 app = create_app(
+    openai_oauth=oauth,
     storage=storage,
     message_bus=InMemoryMessageBus(),
     # -- To use a Redis-backed message bus instead (recommended for
@@ -95,7 +153,7 @@ app = create_app(
             "workspaces",
         ),
         # The default MCP servers that will be added into the workspace
-        default_mcps=default_mcps,
+        default_mcps=[] if oauth_mode == "manual_callback" else default_mcps,
     ),
     # Knowledge base feature — backed by an in-memory Qdrant store. The
     # CollectionPerKbManager allocates one collection per knowledge base,
@@ -104,8 +162,8 @@ app = create_app(
         storage=storage,
         vector_store=vector_store,
     ),
-    # Chunker classes users can pick from when creating a knowledge base;
-    # the chosen type and parameters are pinned on the knowledge base.
+    enable_chunker_updates=True,
+    # Chunkers available when creating or editing a knowledge base.
     knowledge_chunkers=[
         ApproxTokenChunker,
         RecursiveTokenChunker,
@@ -151,7 +209,8 @@ the other team members. Any other output you produce is invisible to them, \
 so anything you want them to see MUST be sent through `TeamSay`.""",
             permission_context=PermissionContext(
                 # Read-only
-                mode=PermissionMode.EXPLORE,
+                mode=PermissionMode.ASK,
+                read_only=True,
             ),
         ),
     ],
@@ -161,7 +220,7 @@ so anything you want them to see MUST be sent through `TeamSay`.""",
     extra_middlewares=[
         Middleware(
             CORSMiddleware,
-            allow_origins=["*"],
+            allow_origins=[oauth.origin] if oauth else ["*"],
             allow_methods=["*"],
             allow_headers=["*"],
         ),
@@ -177,10 +236,11 @@ so anything you want them to see MUST be sent through `TeamSay`.""",
 if __name__ == "__main__":
     # Start the service
     uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
+        app if oauth else "main:app",
+        host="0.0.0.0" if oauth_mode == "disabled" else "127.0.0.1",
+        proxy_headers=oauth_mode == "disabled",
         port=8000,
         # Hot reload forces a SelectorEventLoop on Windows, which cannot
         # spawn the subprocesses that the builtin tools rely on
-        reload=sys.platform != "win32",
+        reload=oauth is None and sys.platform != "win32",
     )

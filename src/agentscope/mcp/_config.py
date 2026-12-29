@@ -70,9 +70,10 @@ class HttpMCPConfig(BaseModel):
     timeout: float | None = Field(
         title="Timeout",
         description=(
-            "The HTTP request timeout in seconds. For stateful Streamable "
-            "HTTP, this also bounds session termination from start to finish. "
-            "Termination defaults to 30 seconds without a finite timeout."
+            "The HTTP request timeout in seconds. This also bounds stateful "
+            "Streamable HTTP session termination and cancelled stateless "
+            "discovery cleanup. Cleanup defaults to 30 seconds without a "
+            "finite timeout."
         ),
         default=DEFAULT_HTTP_TIMEOUT,
         gt=0,

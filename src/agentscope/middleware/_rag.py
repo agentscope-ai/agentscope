@@ -31,6 +31,7 @@ service, to the knowledge-base manager) that constructs the
 """
 import asyncio
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from string import Formatter
 from typing import (
@@ -62,6 +63,7 @@ from ..message import (
     ToolResultState,
 )
 from ..permission import PermissionBehavior, PermissionDecision
+from ..rag._knowledge import _read_existing
 from ..tool import ParamsBase, ToolBase, ToolChunk
 
 if TYPE_CHECKING:
@@ -153,6 +155,7 @@ class _SearchKnowledgeTool(ToolBase):
         rerank_model: "ChatModelBase | None" = None,
         rerank_candidate_k: int | None = None,
         rerank_prompt: str = _DEFAULT_RERANK_PROMPT,
+        existing_collections_only: bool = False,
     ) -> None:
         """Initialize the search tool.
 
@@ -173,11 +176,14 @@ class _SearchKnowledgeTool(ToolBase):
             rerank_prompt (`str`, defaults to \
             ``_DEFAULT_RERANK_PROMPT``):
                 The instruction part of the reranker prompt.
+            existing_collections_only (`bool`):
+                Query hosted collections without creating them on read.
         """
         # ``ToolBase`` expects a list of *tool* middlewares; this tool
         # has none of its own (the owning ``RAGMiddleware`` is an
         # *agent* middleware, not a tool one).
         super().__init__()
+        self._existing_only = existing_collections_only
         self._knowledge_bases = knowledge_bases
         self._top_k = top_k
         self._score_threshold = score_threshold
@@ -319,6 +325,7 @@ class _SearchKnowledgeTool(ToolBase):
                 rerank_model=self._rerank_model,
                 rerank_candidate_k=self._rerank_candidate_k,
                 rerank_prompt=self._rerank_prompt,
+                existing_collections_only=self._existing_only,
             )
         except Exception as e:  # pylint: disable=broad-except
             logger.exception("search_knowledge failed.")
@@ -356,6 +363,7 @@ async def _search_across(
     rerank_model: "ChatModelBase | None" = None,
     rerank_candidate_k: int | None = None,
     rerank_prompt: str = _DEFAULT_RERANK_PROMPT,
+    existing_collections_only: bool = False,
 ) -> list["VectorSearchResult"]:
     """Search every knowledge base concurrently and merge the results.
 
@@ -423,11 +431,17 @@ async def _search_across(
     ) -> list["VectorSearchResult"] | Exception:
         """Turn a per-KB failure into a value so the others still merge."""
         try:
-            return await kb.search(
-                queries=queries_list,
-                top_k=rerank_candidate_k,
-                score_threshold=score_threshold,
+            scope = (
+                _read_existing(kb)
+                if existing_collections_only
+                else nullcontext()
             )
+            with scope:
+                return await kb.search(
+                    queries=queries_list,
+                    top_k=rerank_candidate_k,
+                    score_threshold=score_threshold,
+                )
         except Exception as error:
             return error
 
@@ -580,9 +594,9 @@ def _format_results(
 ) -> list[TextBlock | DataBlock]:
     """Render search results as a numbered, cited list of blocks.
 
-    Every result becomes a numbered source citation, including the page or
-    slide number when available, followed by its chunk content (text inlined,
-    multimodal blocks kept as standalone
+    Every result becomes a numbered source citation, including the page,
+    slide, or worksheet when available, followed by its chunk content
+    (text inlined, multimodal blocks kept as standalone
     :class:`DataBlock` entries).  Adjacent text fragments are merged
     into a single :class:`TextBlock` so downstream consumers see one
     contiguous text block instead of many small ones.
@@ -605,6 +619,10 @@ def _format_results(
             if type(number) is int and number > 0:
                 source = f"{source}, {location}: {number}"
                 break
+        else:
+            sheet = result.chunk.metadata.get("sheet")
+            if isinstance(sheet, str) and sheet.strip():
+                source = f"{source}, sheet: {sheet}"
         prefix = f"[{index}] (source: {source})\n"
         block = deepcopy(result.chunk.content)
         if isinstance(block, TextBlock):
@@ -899,6 +917,7 @@ class RAGMiddleware(MiddlewareBase):
         knowledge_bases: list["KnowledgeBase"],
         parameters: "RAGMiddleware.Parameters | None" = None,
         rerank_model: "ChatModelBase | None" = None,
+        existing_collections_only: bool = False,
     ) -> None:
         """Initialize the RAG middleware.
 
@@ -913,16 +932,16 @@ class RAGMiddleware(MiddlewareBase):
                 Optional chat model that picks the final ``top_k``
                 chunks out of the ``rerank_candidate_k`` retrieved ones.
                 Best-effort: when it fails, the vector order is kept.
+            existing_collections_only (`bool`):
+                Query hosted collections without creating them on read.
         """
+        self._existing_only = existing_collections_only
         self._knowledge_bases = knowledge_bases
         self._parameters = parameters or RAGMiddleware.Parameters()
         self._rerank_model = rerank_model
-        # Static-mode reply scratchpad: populated by ``on_reply`` and
-        # consumed by ``on_reasoning`` so the auto-search can use the
-        # original reply inputs (which are no longer in
-        # ``agent.state.context`` by the time ``on_reasoning`` runs in
-        # a tool-call loop).  Cleared in ``on_reply``'s finally.
-        self._cached_inputs: list[TextBlock | DataBlock] | None = None
+        # Cache the original inputs per agent so concurrent replies on
+        # different agents cannot overwrite each other's queries.
+        self._cached_inputs: dict[int, list[TextBlock | DataBlock]] = {}
 
     # ------------------------------------------------------------------
     # Agentic mode — expose the search tool
@@ -945,6 +964,7 @@ class RAGMiddleware(MiddlewareBase):
                     rerank_model=self._rerank_model,
                     rerank_candidate_k=self._parameters.rerank_candidate_k,
                     rerank_prompt=self._parameters.rerank_prompt,
+                    existing_collections_only=self._existing_only,
                 ),
             ]
         return []
@@ -964,13 +984,12 @@ class RAGMiddleware(MiddlewareBase):
         ``on_reasoning`` runs *after* the agent has potentially
         consumed the inputs and started its own reply, so it cannot
         recover them from ``agent.state.context`` reliably.  This
-        method captures them on entry and clears the cache when the
-        reply finishes.
+        method caches the inputs per agent and removes the agent's
+        entry when the reply finishes.
 
         Args:
             agent (`Agent`):
-                The executing agent.  Unused, but part of the
-                middleware contract.
+                The executing agent whose reply inputs are cached.
             input_kwargs (`dict`):
                 Reply input kwargs (``inputs``, plus any extras);
                 forwarded unchanged.
@@ -982,6 +1001,7 @@ class RAGMiddleware(MiddlewareBase):
                 Whatever ``next_handler`` yields.
         """
         inputs = input_kwargs.get("inputs")
+        agent_key = id(agent)
 
         msgs: list[Msg] | None = None
         if isinstance(inputs, Msg):
@@ -1014,13 +1034,13 @@ class RAGMiddleware(MiddlewareBase):
                     first_text.text = f"{msg.name}: {first_text.text}"
                 blocks.extend(content)
 
-            self._cached_inputs = blocks
+            self._cached_inputs[agent_key] = blocks
 
         try:
             async for evt in next_handler(**input_kwargs):
                 yield evt
         finally:
-            self._cached_inputs = None
+            self._cached_inputs.pop(agent_key, None)
 
     async def on_reasoning(
         self,
@@ -1058,17 +1078,18 @@ class RAGMiddleware(MiddlewareBase):
                 from downstream.
         """
         hint: HintBlock | None = None
+        cached_inputs = self._cached_inputs.get(id(agent))
 
         try:
             if (
                 self._parameters.mode == "static"
                 and agent.state.cur_iter == 0
-                and self._cached_inputs
+                and cached_inputs
             ):
                 try:
                     results = await _search_across(
                         self._knowledge_bases,
-                        self._cached_inputs,
+                        cached_inputs,
                         top_k=self._parameters.top_k,
                         score_threshold=self._parameters.score_threshold,
                         rerank_model=self._rerank_model,
@@ -1076,6 +1097,7 @@ class RAGMiddleware(MiddlewareBase):
                             self._parameters.rerank_candidate_k
                         ),
                         rerank_prompt=self._parameters.rerank_prompt,
+                        existing_collections_only=self._existing_only,
                     )
                 except Exception:  # pylint: disable=broad-except
                     logger.exception(

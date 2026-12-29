@@ -41,6 +41,7 @@ from ...tool import (
 from ...workspace import WorkspaceBase
 from ..access import ResourceKind
 from ._access import ResourceAccessService
+from .._oauth import OAUTH
 
 
 async def get_toolkit(
@@ -58,6 +59,7 @@ async def get_toolkit(
     resource_access_service: ResourceAccessService,
     extra_factory: AgentToolFactory | None = None,
     sub_agent_templates: dict[str, SubAgentTemplate] | None = None,
+    oauth_turn: bool = False,
     team_role: Literal["leader", "worker"] | None = None,
     channel_tools: list[ToolBase] | None = None,
     client_external_tools: list[ClientExternalToolDefinition] | None = None,
@@ -75,11 +77,9 @@ async def get_toolkit(
        :meth:`BackgroundTaskManager.list_tools`)
     4. Schedule control (:class:`ScheduleCreate` / :class:`ScheduleView`
        / :class:`ScheduleDelete` / :class:`ScheduleList`, from
-       :meth:`SchedulerManager.list_tools`). Only attached when the
-       session has a model configured (Schedule tools need a model to
-       fire new chats with).
-    5. Team tools — by caller-resolved ``team_role``: a worker gets only
-       ``TeamSay``; anyone else gets the full leader-side toolset.
+       :meth:`SchedulerManager.list_tools`). OAuth turns can manage
+       existing schedules but cannot create them.
+    5. Team tools for non-OAuth turns, based on the caller's team role.
     6. Caller-supplied extras (``extra_factory``)
     7. Channel platform tools — the caller resolves them (once, shared
        with the system-prompt attachment) and passes ``channel_tools``.
@@ -135,6 +135,9 @@ optional):
             Passed to the ``AgentCreate`` tool so it can route to
             the appropriate template when a ``subagent_type`` is
             specified by the leader agent.
+        oauth_turn (`bool`, optional):
+            Whether the selected reply uses OAuth, even if the session
+            configuration changed while the reply was queued.
         team_role (`Literal["leader", "worker"] | None`, optional):
             The session's team role, resolved once by the caller.
             ``None`` means not in any team.
@@ -169,18 +172,19 @@ optional):
         session_id=session_record.id,
     )
 
-    # Schedule control. Requires a model config on this session because
-    # ``ScheduleCreate`` records it into new ``ScheduleRecord`` instances.
-    if session_record.config.chat_model_config is not None:
-        # Add schedule tools as a tool group
+    config = session_record.config.chat_model_config
+    oauth_turn = oauth_turn or (config is not None and config.type == OAUTH)
+    if config is not None or oauth_turn:
         tool_groups.append(
             ToolGroup(
                 name="schedule_tools",
                 description=(
-                    """Tools for managing cron schedules. A cron schedule is \
-a recurring task that fires at a specified time — at that point, a new \
-session is created and an agent will be invoked to complete the given task \
-autonomously.
+                    "List, inspect or delete existing cron schedules."
+                    if oauth_turn
+                    else """Tools for managing cron schedules. A cron \
+schedule is a recurring task that fires at a specified time — at that \
+point, a new session is created and an agent will be invoked to complete \
+the given task autonomously.
 
 ## When to Use This Tool Group
 - When you need to create a new cron schedule that triggers at a specific \
@@ -191,13 +195,12 @@ time or interval"
                 tools=await scheduler_manager.list_tools(
                     user_id=user_id,
                     agent_id=agent_record.id,
-                    chat_model_config=session_record.config.chat_model_config,
+                    chat_model_config=None if oauth_turn else config,
                 ),
             ),
         )
 
-    # Team tools by caller-resolved role; non-team sessions get the
-    # leader set (each leader tool rechecks its precondition at call time).
+    # OAuth sessions cannot become team leaders or workers.
     team_tool_kwargs: dict[str, Any] = {
         "storage": storage,
         "message_bus": message_bus,
@@ -206,9 +209,9 @@ time or interval"
         "session_id": session_record.id,
         "agent_id": agent_record.id,
     }
-    if team_role == "worker":
+    if not oauth_turn and team_role == "worker":
         tools.append(TeamSay(**team_tool_kwargs, role="worker"))
-    else:
+    elif not oauth_turn:
         tools += [
             TeamCreate(**team_tool_kwargs),
             AgentCreate(

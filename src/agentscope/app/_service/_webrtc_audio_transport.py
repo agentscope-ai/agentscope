@@ -47,11 +47,9 @@ class WebRTCAudioTrack(MediaStreamTrack):
         super().__init__()
         self._source_sample_rate = source_sample_rate
         self._on_item_started = on_item_started
-        self._resampler = AudioResampler(
-            format="s16",
-            layout="mono",
-            rate=_WEBRTC_SAMPLE_RATE,
-        )
+        self._resampler: AudioResampler
+        self._resampler_item_id: str | None
+        self._reset_resampler()
         self._chunks: deque[tuple[str, bytearray]] = deque()
         self._started_item_id = ""
         self._pts = 0
@@ -68,6 +66,25 @@ class WebRTCAudioTrack(MediaStreamTrack):
             layout="mono",
         )
         frame.sample_rate = self._source_sample_rate
+        previous = self._resampler_item_id
+        if previous is not None and previous != item_id:
+            # PyAV can buffer the tail or even an entire short item.
+            # Never replay that tail once the item has drained.
+            if self._chunks or previous != self._started_item_id:
+                self._resample(None, previous)
+            self._reset_resampler()
+        self._resampler_item_id = item_id
+        self._resample(frame, item_id)
+
+    def _resample(self, frame: AVAudioFrame | None, item_id: str) -> None:
+        """Queue converted samples for one item.
+
+        Args:
+            frame (`AVAudioFrame | None`):
+                Input PCM frame, or ``None`` to flush delayed samples.
+            item_id (`str`):
+                ID of the item that owns the samples, including its tail.
+        """
         for converted in self._resampler.resample(frame):
             data = converted.to_ndarray().astype("<i2", copy=False).tobytes()
             if data:
@@ -76,12 +93,17 @@ class WebRTCAudioTrack(MediaStreamTrack):
     def clear(self) -> int:
         """Discard queued audio and return the next silent track time."""
         self._chunks.clear()
+        self._reset_resampler()
+        return self._pts * 1_000 // _WEBRTC_SAMPLE_RATE
+
+    def _reset_resampler(self) -> None:
+        """Start with no buffered samples or associated item."""
+        self._resampler_item_id = None
         self._resampler = AudioResampler(
             format="s16",
             layout="mono",
             rate=_WEBRTC_SAMPLE_RATE,
         )
-        return self._pts * 1_000 // _WEBRTC_SAMPLE_RATE
 
     async def recv(self) -> AVAudioFrame:
         """Return one paced 20 ms frame, using silence while idle."""

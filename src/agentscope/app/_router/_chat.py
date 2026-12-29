@@ -46,7 +46,9 @@ from .._service import (
     SubagentHitlProjector,
 )
 from ..message_bus import MessageBus, MessageBusKeys
-from ..storage import SessionRecord, StorageBase
+from ..storage import ChatModelSnapshot, SessionRecord, StorageBase
+from .._service._model import check_oauth, check_oauth_history
+from .._oauth import OAUTH, check_oauth_input, failure
 from .._bus_ops import (
     ChatSubmissionConflictError,
     cancel_chat_submission,
@@ -63,6 +65,7 @@ from .._bus_ops import (
     update_chat_input,
 )
 from ...event import UserConfirmResultEvent, ExternalExecutionResultEvent
+from ...event._event import MissingConfirmationIdError
 from ...message import Msg
 
 chat_router = APIRouter(
@@ -543,8 +546,8 @@ async def chat(
 
     Raises:
         `HTTPException`:
-            HTTP 404 if an ordinary-message session is not owned by the
-            caller; HTTP 409 for a conflicting direct ``None`` continuation;
+            HTTP 404 if a message or continuation targets a missing or
+            unowned session; HTTP 409 for a conflicting continuation;
             HTTP 429 when a queue quota is full; or HTTP 503 when queue
             mutation is temporarily busy.
     """
@@ -570,10 +573,59 @@ async def chat(
             SessionProjection(message_bus),
             request.session_id,
             request.input.reply_id,
+            request.input,
         )
+        if target is None:
+            session = await storage.get_session(
+                user_id,
+                run_agent_id,
+                run_session_id,
+            )
+            if (
+                session
+                and session.team_id
+                and (session.state.reply_id != request.input.reply_id)
+            ):
+                projector = SubagentHitlProjector(storage)
+                cards = await projector.snapshot(
+                    user_id,
+                    session,
+                    [],
+                    message_bus,
+                )
+                target = projector.match(
+                    cards,
+                    request.input.reply_id,
+                    request.input,
+                )
         if target is not None:
             run_session_id = target["worker_session_id"]
             run_agent_id = target["worker_agent_id"]
+
+        if isinstance(request.input, UserConfirmResultEvent) and any(
+            result.request_id is None
+            for result in request.input.confirm_results
+        ):
+            # A client can receive a card before its parked state is saved.
+            try:
+                async with message_bus.acquire_lock_bounded(
+                    MessageBusKeys.session_lock(run_session_id),
+                ):
+                    session = await storage.get_session(
+                        user_id,
+                        run_agent_id,
+                        run_session_id,
+                    )
+                    if session is not None:
+                        session.state.confirmation_status(None, request.input)
+            except MissingConfirmationIdError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except TimeoutError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Session is busy. Retry with the confirmation "
+                    "card's RequireUserConfirmEvent.id as request_id.",
+                ) from exc
 
         await enqueue_run_trigger(
             message_bus,
@@ -600,9 +652,26 @@ async def chat(
         try:
             chat_config = None
             tts_config = None
+            queued_config = None
             if request.mode == "pipeline_voice":
                 chat_config, tts_config = await chat_service.pipeline_snapshot(
                     session,
+                )
+            elif primary := session.config.chat_model_config:
+                fallback = session.config.fallback_chat_model_config
+                if primary.type == OAUTH:
+                    check_oauth_input(request.input)
+                    check_oauth_history(session.state.context)
+                    check_oauth(primary, fallback)
+                    if session.config.tts_model_config:
+                        raise failure("oauth_text_only", 422)
+                    await chat_service.check_oauth_connection(
+                        user_id,
+                        primary.credential_id,
+                    )
+                queued_config = ChatModelSnapshot(
+                    primary=primary,
+                    fallback=fallback,
                 )
             item = await enqueue_chat_input(
                 message_bus,
@@ -622,6 +691,7 @@ async def chat(
                     if request.client_request_id is not None
                     else None
                 ),
+                queued_chat_config=queued_config,
                 pipeline_chat_config=chat_config,
                 pipeline_tts_config=tts_config,
             )
@@ -646,12 +716,19 @@ async def chat(
     # ------------------------------------------------------------------
     # ``None`` continuation — retain the direct legacy path.
     # ------------------------------------------------------------------
+    session = await _ensure_session(
+        storage,
+        user_id,
+        request.agent_id,
+        request.session_id,
+    )
     try:
         task = chat_run_registry.spawn(
             chat_service.run(
                 user_id=user_id,
                 session_id=request.session_id,
                 agent_id=request.agent_id,
+                session_generation=session.generation,
                 input_msg=request.input,
                 client_external_tools=request.client_external_tools,
                 client_builtin_tools=request.client_builtin_tools,

@@ -73,6 +73,33 @@ class OllamaEmbeddingCallTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_retry_on_transient_error(self) -> None:
+        """Retry connection failures after the Ollama SDK translates them."""
+        respond = Mock(
+            side_effect=[
+                httpx.ConnectError("connection refused"),
+                httpx.Response(200, json={"embeddings": [[0.1, 0.2]]}),
+            ],
+        )
+        client = ollama.AsyncClient(
+            host="http://offline.invalid:11434",
+            transport=httpx.MockTransport(respond),
+            trust_env=False,
+        )
+        self.addAsyncCleanup(client._client.aclose)
+        with patch("ollama.AsyncClient", return_value=client):
+            model = OllamaEmbeddingModel(
+                credential=_cred(),
+                model="nomic-embed-text",
+                dimensions=2,
+                retry_delay=0.0,
+            )
+
+        result = await model(["hello"])
+
+        self.assertEqual(result.embeddings, [[0.1, 0.2]])
+        self.assertEqual(respond.call_count, 2)
+
     async def test_configured_parameters_reach_sdk_and_cache(self) -> None:
         """Send configured options while allowing per-call overrides."""
         captured: list[dict] = []

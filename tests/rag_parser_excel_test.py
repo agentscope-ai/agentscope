@@ -5,20 +5,28 @@ import json
 import os
 import warnings
 import zipfile
-from pathlib import Path
+from itertools import product
 from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
+from typing import Any
 
+from markdown_it import MarkdownIt
 from rag_parser_test_support.fixtures import (
     _PNG_PIXEL,
     _PNG_PIXEL_B64,
+    _make_xls_native_values,
     _make_xlsx_simple,
 )
 from utils import AnyString
 
+from agentscope.message import TextBlock
 from agentscope.rag import ExcelParser
-from agentscope.rag._parser._excel import _restore_native_excel_values
+from agentscope.rag._parser._excel import (
+    _fill_merged_cells,
+    _restore_native_excel_values,
+    _sheet_is_visible,
+)
 
 
 class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
@@ -66,12 +74,11 @@ class ExcelParserValueIdentityTest(IsolatedAsyncioTestCase):
 
     async def test_binary_xls_preserves_native_cell_values(self) -> None:
         """Both sheets contain BIFF error cells, blanks and mixed 0/1/bools."""
-        fixture = Path(__file__).with_name("fixtures") / "native-values.xls"
         sections = await ExcelParser(
             table_format="json",
             separate_sheet=True,
             include_sheet_names=False,
-        ).parse(fixture.read_bytes(), fixture.name)
+        ).parse(_make_xls_native_values(), "native-values.xls")
         self.assertEqual(len(sections), 2)
         for section, leading_values in zip(
             sections,
@@ -349,12 +356,16 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
         )
 
     async def test_markdown_table_escapes_special_cells(self) -> None:
-        """Pipes and line breaks do not corrupt Markdown table rows."""
+        """Escape table text while preserving inline code."""
         xlsx_bytes = _make_xlsx_simple(
             {
                 "S1": [
                     ["A|B", r"Path \| label"],
                     ["1|2", "Line 1\nLine 2"],
+                    ["Line 1<br>Line 2", "A &lt; B"],
+                    ["A<br>B & `A<br>B`", "`x < y && z` & `R&D`"],
+                    ["``a ` b & c`` < d", "`unpaired <br> &lt;"],
+                    ["`A\nB`\nC", r"`a\b | c`"],
                 ],
             },
         )
@@ -367,6 +378,11 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
                     r"| A\|B | Path \\\| label |",
                     "| --- | --- |",
                     r"| 1\|2 | Line 1<br>Line 2 |",
+                    "| Line 1&lt;br&gt;Line 2 | A &amp;lt; B |",
+                    "| A&lt;br&gt;B &amp; `A<br>B` | "
+                    "`x < y && z` &amp; `R&D` |",
+                    "| ``a ` b & c`` &lt; d | `unpaired &lt;br&gt; &amp;lt; |",
+                    r"| `A B`<br>C | `a\b \| c` |",
                 ],
             )
             + "\n"
@@ -386,6 +402,18 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
                     "metadata": {},
                 },
             ],
+        )
+
+        markdown = sections[0].content.text
+        tokens = MarkdownIt().enable("table").parse(markdown)
+        self.assertEqual(
+            [
+                child.content
+                for token in tokens
+                for child in token.children or []
+                if child.type == "code_inline"
+            ],
+            ["A<br>B", "x < y && z", "R&D", "a ` b & c", "A B", r"a\b | c"],
         )
 
     async def test_single_sheet_json(self) -> None:
@@ -810,6 +838,441 @@ class ExcelParserTest(IsolatedAsyncioTestCase):
         """Unknown ``table_format`` raises :class:`ValueError`."""
         with self.assertRaises(ValueError):
             ExcelParser(table_format="csv")  # type: ignore[arg-type]
+
+
+class ExcelParserVisibleSheetsTest(IsolatedAsyncioTestCase):
+    """Regression coverage for the ``visible_sheets_only`` option."""
+
+    @staticmethod
+    def _workbook_bytes() -> bytes:
+        """Build a workbook with hidden sheets between visible ones."""
+        from openpyxl import Workbook
+        from openpyxl.drawing.image import Image
+
+        book = Workbook()
+        report = book.active
+        report.title = "Report"
+        report.append(["visible-marker"])
+
+        inputs = book.create_sheet("Inputs")
+        inputs.append(["hidden-marker"])
+        inputs.sheet_state = "hidden"
+
+        summary = book.create_sheet("Summary")
+        summary.append(["second-visible-marker"])
+
+        calc = book.create_sheet("Calc")
+        calc.append(["very-hidden-marker"])
+        calc.sheet_state = "veryHidden"
+
+        hidden_images = book.create_sheet("HiddenImages")
+        hidden_images.sheet_state = "hidden"
+        hidden_images.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A1")
+
+        payload = io.BytesIO()
+        book.save(payload)
+        book.close()
+        return payload.getvalue()
+
+    async def test_default_indexes_every_sheet(self) -> None:
+        """Without the option, hidden sheets keep their existing place."""
+        for table_format in ("markdown", "json"):
+            with self.subTest(table_format=table_format):
+                sections = await ExcelParser(
+                    table_format=table_format,
+                    separate_sheet=True,
+                    include_image=True,
+                ).parse(self._workbook_bytes(), "book.xlsx")
+                self.assertEqual(
+                    [section.metadata.get("sheet") for section in sections],
+                    ["Report", "Inputs", "Summary", "Calc", "HiddenImages"],
+                )
+                text = "\n".join(
+                    section.content.text
+                    for section in sections
+                    if isinstance(section.content, TextBlock)
+                )
+                for marker in (
+                    "visible-marker",
+                    "hidden-marker",
+                    "second-visible-marker",
+                    "very-hidden-marker",
+                ):
+                    self.assertIn(marker, text)
+
+    async def test_visible_sheets_only_skips_hidden_sheets(self) -> None:
+        """Hidden and very hidden sheets drop their text and images."""
+        for table_format in ("markdown", "json"):
+            with self.subTest(table_format=table_format):
+                sections = await ExcelParser(
+                    table_format=table_format,
+                    separate_sheet=True,
+                    include_image=True,
+                    visible_sheets_only=True,
+                ).parse(self._workbook_bytes(), "book.xlsx")
+                self.assertEqual(
+                    [section.metadata.get("sheet") for section in sections],
+                    ["Report", "Summary"],
+                )
+                text = "\n".join(section.content.text for section in sections)
+                self.assertIn("Sheet: Report", text)
+                self.assertIn("Sheet: Summary", text)
+                self.assertIn("visible-marker", text)
+                self.assertIn("second-visible-marker", text)
+                self.assertEqual(
+                    [
+                        section.content
+                        for section in sections
+                        if not isinstance(section.content, TextBlock)
+                    ],
+                    [],
+                )
+                self.assertNotIn(
+                    "hidden",
+                    "\n".join(section.content.text for section in sections),
+                )
+
+    async def test_missing_hidden_image_keeps_visible_image(self) -> None:
+        """Missing hidden images cannot affect visible images or merges."""
+        from openpyxl import Workbook
+        from openpyxl.drawing.image import Image
+
+        expected: list[dict[str, Any]] = [
+            {
+                "content": {
+                    "type": "text",
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                "source": "report.xlsx",
+                "metadata": {"sheet": "Report"},
+            },
+            {
+                "content": {
+                    "type": "data",
+                    "id": AnyString(),
+                    "source": {
+                        "type": "base64",
+                        "data": _PNG_PIXEL_B64,
+                        "media_type": "image/png",
+                    },
+                    "name": "report.xlsx",
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                "source": "report.xlsx",
+                "metadata": {
+                    "sheet": "Report",
+                    "media_type": "image/png",
+                },
+            },
+        ]
+
+        for state in ("hidden", "veryHidden"):
+            book = Workbook()
+            report = book.active
+            report.title = "Report"
+            report.append(["Total"])
+            report.merge_cells("A1:B1")
+            report.append(["Q1", "Q2"])
+            report.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A3")
+            hidden = book.create_sheet("Inputs")
+            hidden.sheet_state = state
+            hidden.add_image(Image(io.BytesIO(_PNG_PIXEL)), "A1")
+            original = io.BytesIO()
+            book.save(original)
+            book.close()
+
+            damaged = io.BytesIO()
+            with zipfile.ZipFile(original) as source:
+                missing = "xl/media/image2.png"
+                self.assertIn(missing, source.namelist())
+                with zipfile.ZipFile(damaged, "w") as target:
+                    for name in source.namelist():
+                        if name != missing:
+                            target.writestr(name, source.read(name))
+
+            for split, fill, images in product((False, True), repeat=3):
+                with self.subTest(
+                    state=state,
+                    separate_sheet=split,
+                    fill_merged_cells=fill,
+                    include_image=images,
+                ):
+                    sections = await ExcelParser(
+                        include_image=images,
+                        visible_sheets_only=True,
+                        fill_merged_cells=fill,
+                        separate_sheet=split,
+                    ).parse(damaged.getvalue(), "report.xlsx")
+                    label = "Total" if fill else ""
+                    expected[0]["content"]["text"] = (
+                        f"Sheet: Report\n| Total | {label} |\n"
+                        "| --- | --- |\n| Q1 | Q2 |\n"
+                    )
+                    expected[0]["metadata"] = (
+                        {"sheet": "Report"} if split else {}
+                    )
+                    self.assertEqual(
+                        [s.model_dump() for s in sections],
+                        expected if images else expected[:1],
+                    )
+
+    async def test_visible_sheets_only_merges_visible_sheets(self) -> None:
+        """Merged mode concatenates the visible sheets only."""
+        sections = await ExcelParser(
+            visible_sheets_only=True,
+        ).parse(self._workbook_bytes(), "book.xlsx")
+        self.assertEqual(len(sections), 1)
+        self.assertEqual(sections[0].metadata, {})
+        self.assertIn("visible-marker", sections[0].content.text)
+        self.assertIn("second-visible-marker", sections[0].content.text)
+        self.assertNotIn("hidden-marker", sections[0].content.text)
+        self.assertNotIn("very-hidden-marker", sections[0].content.text)
+
+    def test_sheet_visibility_follows_the_excel_engine(self) -> None:
+        """openpyxl states and xlrd codes map to the same answer."""
+
+        class _OpenpyxlBook(dict):
+            """Minimal stand-in for an openpyxl workbook."""
+
+            sheetnames = ["Visible", "Hidden", "VeryHidden"]
+
+        book = _OpenpyxlBook(
+            Visible=SimpleNamespace(sheet_state="visible"),
+            Hidden=SimpleNamespace(sheet_state="hidden"),
+            VeryHidden=SimpleNamespace(sheet_state="veryHidden"),
+        )
+        excel_file = SimpleNamespace(book=book)
+        self.assertTrue(_sheet_is_visible(excel_file, "Visible"))
+        self.assertFalse(_sheet_is_visible(excel_file, "Hidden"))
+        self.assertFalse(_sheet_is_visible(excel_file, "VeryHidden"))
+
+        for visibility, expected in ((0, True), (1, False), (2, False)):
+            xlrd_file = SimpleNamespace(
+                book=SimpleNamespace(
+                    sheet_by_name=lambda _name, v=visibility: SimpleNamespace(
+                        visibility=v,
+                    ),
+                ),
+            )
+            self.assertEqual(
+                _sheet_is_visible(xlrd_file, "Sheet"),
+                expected,
+            )
+
+    def test_unknown_visibility_keeps_the_sheet(self) -> None:
+        """A missing or unreadable visibility never drops content."""
+        self.assertTrue(
+            _sheet_is_visible(SimpleNamespace(book=None), "Sheet"),
+        )
+        self.assertTrue(_sheet_is_visible(SimpleNamespace(), "Sheet"))
+
+        def _raise(_name: str) -> None:
+            raise KeyError(_name)
+
+        self.assertTrue(
+            _sheet_is_visible(
+                SimpleNamespace(
+                    book=SimpleNamespace(sheet_by_name=_raise),
+                ),
+                "Sheet",
+            ),
+        )
+
+
+class ExcelParserMergedCellsTest(IsolatedAsyncioTestCase):
+    """Regression coverage for merged cell ranges."""
+
+    @staticmethod
+    def _make_xlsx() -> bytes:
+        """Merge a header, a label and a total, horizontally and
+        vertically; the total range extends into an unused column."""
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Data"
+        sheet["A1"] = "Region"
+        sheet.merge_cells("A1:C1")
+        sheet["D1"] = "Total"
+        sheet.merge_cells("D1:E1")
+        rows = (
+            ("North", "Q1", "Q2", 10),
+            ("South", "Q1", "Q2", 20),
+            ("West", "Q1", "Q2", 5),
+            (None, "Q1", "Q2", 7),
+        )
+        for row_index, values in enumerate(rows, start=2):
+            for col_index, value in enumerate(values):
+                if value is not None:
+                    sheet.cell(
+                        row=row_index,
+                        column=col_index + 1,
+                        value=value,
+                    )
+        sheet.merge_cells("A4:A5")
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+        return buffer.getvalue()
+
+    @staticmethod
+    def _make_xls() -> bytes:
+        """Build a binary workbook with the same in-range merges."""
+        import xlwt
+
+        book = xlwt.Workbook()
+        sheet = book.add_sheet("Data")
+        sheet.write_merge(0, 0, 0, 2, "Region")
+        sheet.write(0, 3, "Total")
+        for row, values in enumerate(
+            (("North", "Q1", "Q2", 10), ("South", "Q1", "Q2", 20)),
+            start=1,
+        ):
+            for col, value in enumerate(values):
+                sheet.write(row, col, value)
+        sheet.write_merge(3, 4, 0, 0, "West")
+        for row, total in ((3, 5), (4, 7)):
+            sheet.write(row, 1, "Q1")
+            sheet.write(row, 2, "Q2")
+            sheet.write(row, 3, total)
+        buffer = io.BytesIO()
+        book.save(buffer)
+        return buffer.getvalue()
+
+    async def _text(
+        self,
+        data: bytes,
+        filename: str,
+        **kwargs: Any,
+    ) -> str:
+        """Parse ``data`` and return the text of its single section."""
+        parser = ExcelParser(
+            separate_sheet=True,
+            include_sheet_names=False,
+            **kwargs,
+        )
+        sections = await parser.parse(data, filename)
+        self.assertEqual(len(sections), 1)
+        return sections[0].content.text
+
+    async def test_merged_cells_stay_empty_by_default(self) -> None:
+        """Without the option only the anchor cell keeps the value."""
+        self.assertEqual(
+            await self._text(self._make_xlsx(), "merged.xlsx"),
+            "| Region |  |  | Total |\n"
+            "| --- | --- | --- | --- |\n"
+            "| North | Q1 | Q2 | 10 |\n"
+            "| South | Q1 | Q2 | 20 |\n"
+            "| West | Q1 | Q2 | 5 |\n"
+            "|  | Q1 | Q2 | 7 |\n",
+        )
+
+    async def test_fill_merged_cells_repeats_values_in_xlsx(self) -> None:
+        """Horizontal and vertical ranges are filled and clipped."""
+        self.assertEqual(
+            await self._text(
+                self._make_xlsx(),
+                "merged.xlsx",
+                fill_merged_cells=True,
+            ),
+            "| Region | Region | Region | Total |\n"
+            "| --- | --- | --- | --- |\n"
+            "| North | Q1 | Q2 | 10 |\n"
+            "| South | Q1 | Q2 | 20 |\n"
+            "| West | Q1 | Q2 | 5 |\n"
+            "| West | Q1 | Q2 | 7 |\n",
+        )
+
+    async def test_fill_merged_cells_keeps_coordinates_in_json(self) -> None:
+        """Filled cells keep their worksheet coordinates."""
+        text = await self._text(
+            self._make_xlsx(),
+            "merged.xlsx",
+            fill_merged_cells=True,
+            table_format="json",
+            include_cell_coordinates=True,
+        )
+        rows = [
+            json.loads(line)
+            for line in text.splitlines()
+            if line.startswith("{")
+        ]
+        self.assertEqual(
+            rows[0],
+            {"A1": "Region", "B1": "Region", "C1": "Region", "D1": "Total"},
+        )
+        self.assertEqual(
+            rows[4],
+            {"A5": "West", "B5": "Q1", "C5": "Q2", "D5": "7"},
+        )
+
+    async def test_fill_merged_cells_repeats_values_in_xls(self) -> None:
+        """Binary workbooks read their ranges through xlrd."""
+        default = await self._text(self._make_xls(), "merged.xls")
+        self.assertIn("| Region |  |  | Total |", default)
+        self.assertIn("|  | Q1 | Q2 | 7 |", default)
+
+        with self.assertNoLogs("as", level="WARNING"):
+            text = await self._text(
+                self._make_xls(),
+                "merged.xls",
+                fill_merged_cells=True,
+            )
+        self.assertEqual(
+            text,
+            "| Region | Region | Region | Total |\n"
+            "| --- | --- | --- | --- |\n"
+            "| North | Q1 | Q2 | 10 |\n"
+            "| South | Q1 | Q2 | 20 |\n"
+            "| West | Q1 | Q2 | 5 |\n"
+            "| West | Q1 | Q2 | 7 |\n",
+        )
+
+    async def test_fill_merged_cells_with_images_and_visible_sheets(
+        self,
+    ) -> None:
+        """Read visible images and merged ranges from the read-only book."""
+        from openpyxl import Workbook
+        from openpyxl.drawing.image import Image as XLImage
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Data"
+        sheet["A1"] = "Region"
+        sheet.merge_cells("A1:C1")
+        sheet["A2"], sheet["B2"], sheet["C2"] = "North", "Q1", "Q2"
+        sheet.add_image(XLImage(io.BytesIO(_PNG_PIXEL)), "E2")
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+
+        sections = await ExcelParser(
+            include_image=True,
+            visible_sheets_only=True,
+            fill_merged_cells=True,
+            separate_sheet=True,
+            include_sheet_names=False,
+        ).parse(buffer.getvalue(), "merged.xlsx")
+
+        self.assertEqual(
+            [type(section.content).__name__ for section in sections],
+            ["TextBlock", "DataBlock"],
+        )
+        self.assertIn(
+            "| Region | Region | Region |\n",
+            sections[0].content.text,
+        )
+
+    def test_fill_without_merged_ranges_keeps_data(self) -> None:
+        """Worksheets without range information leave the data alone."""
+        import pandas as pd
+
+        df = pd.DataFrame([["a", "b"]], dtype=object)
+        _fill_merged_cells(df, SimpleNamespace(), SimpleNamespace())
+        self.assertEqual(df.values.tolist(), [["a", "b"]])
 
 
 class ExcelParserPandasCompatibilityTest(IsolatedAsyncioTestCase):
