@@ -2,6 +2,8 @@
 """The Ollama formatter module."""
 import asyncio
 from abc import ABC
+from itertools import groupby
+from operator import itemgetter
 from typing import Any
 
 from pydantic import Field
@@ -129,7 +131,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
-        # Position of each tool call, used to order its result below.
+        # Results can arrive in later messages of the same batch.
         tool_call_order: dict[str, int] = {}
         for msg in msgs:
             content_parts = []
@@ -200,10 +202,6 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     pass
 
                 elif isinstance(block, ToolCallBlock):
-                    tool_call_order.setdefault(
-                        block.id,
-                        len(tool_call_order),
-                    )
                     formatted_call = self._format_tool_call_message(
                         msg.role,
                         content_parts,
@@ -222,8 +220,11 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                             formatted_call,
                         )
                     else:
+                        # Older Ollama histories reuse IDs across batches.
+                        tool_call_order.clear()
                         tool_call_msg = formatted_call
                         messages.append(tool_call_msg)
+                    tool_call_order.setdefault(block.id, len(tool_call_order))
                     content_parts = []
                     images = []
 
@@ -256,8 +257,11 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                             "role": "tool",
                             "tool_name": block.name,
                             "content": textual_output,
-                            # Internal tag, removed before returning.
-                            "_tool_result_id": block.id,
+                            # Capture the position before the next batch.
+                            "_tool_order": tool_call_order.get(
+                                block.id,
+                                len(tool_call_order),
+                            ),
                         },
                     )
 
@@ -305,12 +309,11 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     msg_ollama["images"] = images
                 messages.append(msg_ollama)
 
-        return self._order_tool_results(messages, tool_call_order)
+        return self._order_tool_results(messages)
 
     @staticmethod
     def _order_tool_results(
         messages: list[dict],
-        tool_call_order: dict[str, int],
     ) -> list[dict]:
         """Order tool results to match their tool calls.
 
@@ -323,31 +326,13 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         relative order after the known ones.
         """
         ordered: list[dict] = []
-        index = 0
-        while index < len(messages):
-            if messages[index].get("role") != "tool":
-                ordered.append(messages[index])
-                index += 1
+        for role, group in groupby(messages, key=itemgetter("role")):
+            if role != "tool":
+                ordered.extend(group)
                 continue
-            end = index
-            while end < len(messages) and messages[end]["role"] == "tool":
-                end += 1
-            run = messages[index:end]
-
-            def order_key(message: dict) -> int:
-                result_id = message.get("_tool_result_id")
-                if isinstance(result_id, str):
-                    return tool_call_order.get(
-                        result_id,
-                        len(tool_call_order),
-                    )
-                return len(tool_call_order)
-
-            run.sort(key=order_key)
-            for message in run:
-                message.pop("_tool_result_id", None)
-            ordered.extend(run)
-            index = end
+            for message in sorted(group, key=itemgetter("_tool_order")):
+                del message["_tool_order"]
+                ordered.append(message)
         return ordered
 
     def _format_tool_call_message(

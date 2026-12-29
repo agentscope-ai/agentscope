@@ -419,6 +419,81 @@ class TestOllamaFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+        first, second, maple, oak = msgs[0].content
+        split = [
+            AssistantMsg("assistant", [first, second]),
+            AssistantMsg("assistant", [maple]),
+            AssistantMsg("assistant", [oak]),
+        ]
+        for formatter in (fmt, OllamaMultiAgentFormatter()):
+            with self.subTest(formatter=type(formatter).__name__):
+                self.assertEqual(await formatter.format(split), res)
+
+    async def test_tool_result_order_with_reused_ids(self) -> None:
+        """Old Ollama histories reuse position-based IDs across turns."""
+        first = [
+            ToolCallBlock(id="0_other", name="other", input="{}"),
+            ToolCallBlock(id="1_lookup", name="lookup", input="{}"),
+            ToolResultBlock(
+                id="1_lookup",
+                name="lookup",
+                output="prior",
+                state=ToolResultState.SUCCESS,
+            ),
+            ToolResultBlock(
+                id="0_other",
+                name="other",
+                output="x",
+                state=ToolResultState.SUCCESS,
+            ),
+        ]
+        second = [
+            ToolCallBlock(id="0_lookup", name="lookup", input='{"n": 1}'),
+            ToolCallBlock(id="1_lookup", name="lookup", input='{"n": 2}'),
+            ToolResultBlock(
+                id="0_lookup",
+                name="lookup",
+                output="20",
+                state=ToolResultState.SUCCESS,
+            ),
+            ToolResultBlock(
+                id="1_lookup",
+                name="lookup",
+                output="45",
+                state=ToolResultState.SUCCESS,
+            ),
+        ]
+        expected = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "other", "arguments": {}}},
+                    {"function": {"name": "lookup", "arguments": {}}},
+                ],
+            },
+            {"role": "tool", "tool_name": "other", "content": "x"},
+            {"role": "tool", "tool_name": "lookup", "content": "prior"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "lookup", "arguments": {"n": 1}}},
+                    {"function": {"name": "lookup", "arguments": {"n": 2}}},
+                ],
+            },
+            {"role": "tool", "tool_name": "lookup", "content": "20"},
+            {"role": "tool", "tool_name": "lookup", "content": "45"},
+        ]
+        for groups in ([first, second], [first + second]):
+            msgs = [AssistantMsg("assistant", blocks) for blocks in groups]
+            for fmt in (OllamaChatFormatter(), OllamaMultiAgentFormatter()):
+                with self.subTest(
+                    formatter=type(fmt).__name__,
+                    messages=len(msgs),
+                ):
+                    self.assertEqual(await fmt.format(msgs), expected)
+
     async def test_chat_formatter_content_between_parallel_tool_calls(
         self,
     ) -> None:
