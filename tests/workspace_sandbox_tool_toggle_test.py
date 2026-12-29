@@ -42,7 +42,7 @@ class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
         self.enterContext(
             patch.object(
                 MCPClient,
-                "_discover_tools",
+                "list_all_raw_tools",
                 AsyncMock(return_value=[Tool(name="read", inputSchema={})]),
             ),
         )
@@ -89,6 +89,14 @@ class _SandboxGatewayTestCase(IsolatedAsyncioTestCase):
         )
         self.scope = {"agent_id": "agent", "session_id": "session"}
 
+    async def toggle(self, name: str) -> httpx.Response:
+        """Disable the requested MCP's read tool in the current session."""
+        return await self.host.patch(
+            f"/workspace/mcp/{name}/tools",
+            params=self.scope,
+            json={"tool_name": "read", "enabled": False},
+        )
+
 
 class _HeldLock:
     """Stand-in for a transport lock that another task keeps held.
@@ -108,14 +116,6 @@ class _HeldLock:
 
 class SandboxToolToggleTest(_SandboxGatewayTestCase):
     """Only loading the session's list may register a cold sandbox MCP."""
-
-    async def toggle(self, name: str) -> httpx.Response:
-        """Disable the requested MCP's read tool in the current session."""
-        return await self.host.patch(
-            f"/workspace/mcp/{name}/tools",
-            params=self.scope,
-            json={"tool_name": "read", "enabled": False},
-        )
 
     async def test_cold_patch_then_refresh_and_retry(self) -> None:
         """A cold PATCH has no gateway traffic; GET makes a retry possible."""
@@ -539,7 +539,7 @@ class SandboxToolToggleTest(_SandboxGatewayTestCase):
         """An empty discovery belongs only to the original registration."""
         route = "/workspace/mcp/files"
         management = {**self.scope, "include_disabled": "true"}
-        with patch.object(MCPClient, "_discover_tools", return_value=[]):
+        with patch.object(MCPClient, "list_all_raw_tools", return_value=[]):
             response = await self.host.get(
                 "/workspace/mcp",
                 params=management,
@@ -694,7 +694,7 @@ class SandboxToolToggleTest(_SandboxGatewayTestCase):
         self.enterContext(
             patch.object(
                 MCPClient,
-                "_discover_tools",
+                "list_all_raw_tools",
                 AsyncMock(return_value=[Tool(name=name, inputSchema={})]),
             ),
         )
@@ -813,7 +813,13 @@ class SandboxCatalogRegistrationTest(_SandboxGatewayTestCase):
             annotations=ToolAnnotations(readOnlyHint=False),
         )
         discover = AsyncMock(return_value=[old])
-        self.enterContext(patch.object(MCPClient, "_discover_tools", discover))
+        self.enterContext(
+            patch.object(
+                MCPClient,
+                "list_all_raw_tools",
+                discover,
+            ),
+        )
         (proxy,) = await self.workspace.list_mcps(**self.scope)
         (listed,) = await gateway.list_mcps(**self.scope)
 
@@ -960,7 +966,13 @@ class SandboxCatalogConsistencyTest(_SandboxGatewayTestCase):
                 Tool(name="write", inputSchema={}),
             ],
         )
-        self.enterContext(patch.object(MCPClient, "_discover_tools", discover))
+        self.enterContext(
+            patch.object(
+                MCPClient,
+                "list_all_raw_tools",
+                discover,
+            ),
+        )
         (proxy,) = await ws.list_mcps(**self.scope)
         agent_tools = await proxy.list_tools()
         self.assertEqual(
@@ -1060,6 +1072,7 @@ class SandboxCatalogConsistencyTest(_SandboxGatewayTestCase):
         (proxy,) = await ws.list_mcps(**self.scope)
         await ws.set_mcp_tool_enabled("files", "write", True, **self.scope)
         legacy = Mock(spec=["list_raw_tools"])
+        legacy._runtime_headers_generation = 0
         legacy.list_raw_tools = AsyncMock(
             return_value=[Tool(name="read", inputSchema={})],
         )
@@ -1127,3 +1140,92 @@ class SandboxCatalogConsistencyTest(_SandboxGatewayTestCase):
         self.assertIsNone(ws.get_mcp_catalog("files", **self.scope))
         self.assertEqual(ws._mcp_catalogs, {})
         self.assertTrue(proxy.enabled)
+
+
+class SandboxClosedProxyReconnectTest(_SandboxGatewayTestCase):
+    """Closed gateway proxies must reject cached lookups and reconnect."""
+
+    async def _assert_refresh_required(self, proxy: MCPClient) -> None:
+        """Reject a closed proxy without contacting the gateway."""
+        key = (self.scope["agent_id"], self.scope["session_id"])
+        self.assertIs(self.workspace._mcp_instances[key]["files"], proxy)
+        self.assertEqual(
+            (proxy.is_connected, proxy.registration_pending),
+            (False, False),
+        )
+
+        self.calls.clear()
+        message = "Refresh the MCP list and retry."
+        cold = await self.toggle("files")
+        with self.assertRaisesRegex(RuntimeError, message):
+            await self.workspace.get_mcp_client(
+                "files",
+                **self.scope,
+                connect_if_missing=False,
+            )
+        self.assertEqual((cold.status_code, self.calls), (503, []))
+        self.assertIn(message, cold.json()["detail"])
+
+    async def test_closed_stateless_proxy_requires_refresh_and_reconnects(
+        self,
+    ) -> None:
+        """Refresh restores headers but never revives old tool handles."""
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+        self.assertTrue(proxy.is_connected)
+        old_tool = await proxy.get_tool("read")
+        headers = {"X-Token": "abc"}
+        await proxy.set_runtime_headers(headers.copy())
+        await proxy.close(ignore_errors=False)
+        await self._assert_refresh_required(proxy)
+
+        listed = await self.host.get(
+            "/workspace/mcp",
+            params={**self.scope, "include_disabled": "true"},
+        )
+        self.assertEqual(listed.status_code, 200)
+        (row,) = listed.json()
+        self.assertEqual((row["is_healthy"], row["error"]), (True, None))
+        self.assertEqual([tool["raw_name"] for tool in row["tools"]], ["read"])
+        self.assertTrue(proxy.is_connected)
+        self.assertTrue(proxy.requires_connection)
+        self.assertEqual(self.calls.count(("POST", "/mcps")), 1)
+        key = (self.scope["agent_id"], self.scope["session_id"])
+        live = self.gateway_state.clients[key]["files"]
+        self.assertEqual(proxy._runtime_headers, headers)
+        self.assertEqual(live._runtime_headers, headers)
+
+        with self.assertRaisesRegex(RuntimeError, "registration"):
+            await old_tool()
+        self.assertEqual((await self.toggle("files")).status_code, 204)
+
+    async def test_closed_stateless_proxy_reconnects_via_list_and_get_client(
+        self,
+    ) -> None:
+        """Both workspace lookups re-register the same stateless proxy."""
+        (proxy,) = await self.workspace.list_mcps(**self.scope)
+        await proxy.close(ignore_errors=False)
+        (listed,) = await self.workspace.list_mcps(**self.scope)
+        self.assertIs(listed, proxy)
+        self.assertTrue(proxy.is_connected)
+        self.assertEqual(
+            [tool.name for tool in await proxy.list_raw_tools()],
+            ["read"],
+        )
+
+        await proxy.close(ignore_errors=False)
+        client = await self.workspace.get_mcp_client("files", **self.scope)
+        self.assertIs(client, proxy)
+        self.assertTrue(proxy.is_connected)
+
+    async def test_closed_stateful_proxy_requires_refresh_and_reconnects(
+        self,
+    ) -> None:
+        """A closed stateful proxy also requires a list refresh."""
+        self.workspace.default_mcps[0].is_stateful = True
+        with patch.object(MCPClient, "connect", AsyncMock()):
+            (proxy,) = await self.workspace.list_mcps(**self.scope)
+            await proxy.close(ignore_errors=False)
+            await self._assert_refresh_required(proxy)
+            (listed,) = await self.workspace.list_mcps(**self.scope)
+            self.assertIs(listed, proxy)
+            self.assertTrue(proxy.is_connected)

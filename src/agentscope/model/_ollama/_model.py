@@ -5,13 +5,15 @@ import json
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _response_model
 from ...credential import OllamaCredential
+from ...exception import ModelGenerationError
 from ...formatter import FormatterBase, OllamaChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -23,10 +25,28 @@ else:
     OllamaChatResponse = Any
 
 
+def _ollama_finish_reason(response: OllamaChatResponse) -> FinishedReason:
+    """Require done=true. Older servers may omit done_reason."""
+    reason = getattr(response, "done_reason", None)
+    if getattr(response, "done", False) is True:
+        if reason in (None, "stop"):
+            return FinishedReason.COMPLETED
+        if reason == "length":
+            return FinishedReason.LENGTH
+    raise ModelGenerationError(
+        f"Ollama returned no valid completion: {reason}.",
+        provider="ollama",
+        reason=reason,
+        request_id=getattr(response, "id", None),
+    )
+
+
 class OllamaChatModel(ChatModelBase):
     """The Ollama chat model."""
 
-    class Parameters(BaseModel):
+    _provider = "ollama"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the Ollama chat model."""
 
         max_tokens: int | None = Field(
@@ -142,6 +162,11 @@ class OllamaChatModel(ChatModelBase):
             httpx.ReadTimeout,
             httpx.RemoteProtocolError,
         )
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after top-level overrides."""
+        model = kwargs.get("model")
+        return model if isinstance(model, str) else self.model
 
     async def _call_api(
         self,
@@ -275,12 +300,15 @@ class OllamaChatModel(ChatModelBase):
                     continue
                 finished = getattr(chunk, "done", False) is True
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk),
                     content=[],
                     is_last=False,
                     id=response_id,
                 )
 
-                if getattr(chunk, "done_reason", None) == "length":
+                if finished:
+                    delta_res.finished_reason = _ollama_finish_reason(chunk)
+                elif getattr(chunk, "done_reason", None) == "length":
                     delta_res.finished_reason = FinishedReason.LENGTH
                 msg = chunk.message
 
@@ -349,6 +377,7 @@ class OllamaChatModel(ChatModelBase):
             `ChatResponse`:
                 A single ``ChatResponse`` with ``is_last=True``.
         """
+        reason = _ollama_finish_reason(response)
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
         message_thinking = getattr(response.message, "thinking", None)
@@ -381,12 +410,9 @@ class OllamaChatModel(ChatModelBase):
             )
 
         return ChatResponse(
+            response_model=_response_model(response),
             id=getattr(response, "id", None) or _generate_id(),
-            finished_reason=(
-                FinishedReason.LENGTH
-                if getattr(response, "done_reason", None) == "length"
-                else FinishedReason.COMPLETED
-            ),
+            finished_reason=reason,
             content=content_blocks,
             is_last=True,
             usage=usage,

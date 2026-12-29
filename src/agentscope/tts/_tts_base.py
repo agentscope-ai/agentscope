@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from ._tts_response import TTSResponse
 from .._logging import logger
@@ -33,6 +33,8 @@ class TTSModelBase(ABC):
     class Parameters(BaseModel):
         """Base parameter schema for TTS models. Subclasses should override
         this with provider-specific parameters."""
+
+        model_config = ConfigDict(extra="forbid")
 
     credential: CredentialBase
     """The credential used to authenticate against the TTS provider."""

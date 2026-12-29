@@ -16,7 +16,7 @@ from .._asr_response import ASRResponse
 class OpenAIASRModel(ASRModelBase):
     """Batch speech recognition using OpenAI's Audio Transcriptions API."""
 
-    class Parameters(BaseModel):
+    class Parameters(ASRModelBase.Parameters):
         """Options supported by OpenAI transcription models."""
 
         language: str | None = Field(

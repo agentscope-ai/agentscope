@@ -15,7 +15,7 @@ Coverage
 * UserConfirmResultEvent (confirmed=False) → FINISHED state
 * ToolResultBlock text output : start / text-delta (×2) / end (SUCCESS)
 * RequireExternalExecutionEvent → SUBMITTED state
-* ExternalExecutionResultEvent  → ToolResultBlock appended directly
+* ExternalExecutionResultEvent  → ToolResultBlock appended, call finished
 * ToolResultBlock data output   : base-64 delta + URL delta / end (ERROR)
 * ModelCallEndEvent (×2) → usage initialized then accumulated
 * ReplyEndEvent → finished_at stamped
@@ -24,6 +24,7 @@ Coverage
 """
 import base64
 import io
+import pickle
 import wave
 from typing import Any
 from unittest import TestCase
@@ -217,13 +218,14 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             finished_at: str | None = None,
             finished_reason: str | None = None,
             usage: dict | None = None,
+            metadata: dict | None = None,
         ) -> dict:
             """Return the expected model_dump() of self.msg."""
             return {
                 "name": "TestAgent",
                 "role": "assistant",
                 "id": _REPLY_ID,
-                "metadata": {},
+                "metadata": metadata or {},
                 "created_at": _created_at,
                 "finished_at": finished_at,
                 "finished_reason": finished_reason,
@@ -426,9 +428,9 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             name="search",
             input='{"q": "hi"}',
         )
-        ev_require_confirm = RequireUserConfirmEvent(
-            reply_id=_REPLY_ID,
-            tool_calls=[_tc_allow_block],
+        ev_require_confirm = RequireUserConfirmEvent.issue(
+            _REPLY_ID,
+            _tc_allow_block,
         )
         gt_require_confirm = _base(
             _s4_prefix
@@ -441,27 +443,43 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
                     AnyString(),
                 ),
             ],
+            metadata={
+                "pending_confirmations": {_TC_ALLOW: ev_require_confirm.id},
+            },
+        )
+
+        # A misdirected external receipt must leave approval pending.
+        ev_result_before_approval = ExternalExecutionResultEvent(
+            reply_id=_REPLY_ID,
+            execution_results=[
+                ToolResultBlock(
+                    id=_TC_ALLOW,
+                    name="search",
+                    output="unexpected",
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
         )
 
         # UserConfirmResultEvent (confirmed=True)  → state: asking → allowed
         ev_user_confirmed = UserConfirmResultEvent(
             reply_id=_REPLY_ID,
             confirm_results=[
-                ConfirmResult(confirmed=True, tool_call=_tc_allow_block),
-            ],
-        )
-        gt_user_confirmed = _base(
-            _s4_prefix
-            + [
-                _tcb(
-                    _TC_ALLOW,
-                    "search",
-                    '{"q": "hi"}',
-                    "allowed",
-                    AnyString(),
+                ConfirmResult(
+                    request_id=ev_require_confirm.id,
+                    confirmed=True,
+                    tool_call=_tc_allow_block,
                 ),
             ],
         )
+        confirmed_call = _tcb(
+            _TC_ALLOW,
+            "search",
+            '{"q": "hi"}',
+            "allowed",
+            AnyString(),
+        )
+        gt_user_confirmed = _base(_s4_prefix + [confirmed_call])
 
         # ToolResult for _TC_ALLOW – text output
         ev_result_start = ToolResultStartEvent(
@@ -469,9 +487,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             tool_call_id=_TC_ALLOW,
             tool_call_name="search",
         )
-        _s4b_prefix = _s4_prefix + [
-            _tcb(_TC_ALLOW, "search", '{"q": "hi"}', "allowed", AnyString()),
-        ]
+        _s4b_prefix = _s4_prefix + [confirmed_call]
         gt_result_start = _base(
             _s4b_prefix + [_trb(_TC_ALLOW, "search", [], "running")],
         )
@@ -600,19 +616,37 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
         )
 
         _tc_deny_block = ToolCallBlock(id=_TC_DENY, name="delete", input="")
-        ev_require_confirm_deny = RequireUserConfirmEvent(
-            reply_id=_REPLY_ID,
-            tool_calls=[_tc_deny_block],
+        ev_require_confirm_deny = RequireUserConfirmEvent.issue(
+            _REPLY_ID,
+            _tc_deny_block,
         )
         gt_require_confirm_deny = _base(
-            _s5_prefix + [_tcb(_TC_DENY, "delete", "", "asking", AnyString())],
+            _s5_prefix
+            + [
+                _tcb(
+                    _TC_DENY,
+                    "delete",
+                    "",
+                    "asking",
+                    AnyString(),
+                ),
+            ],
+            metadata={
+                "pending_confirmations": {
+                    _TC_DENY: ev_require_confirm_deny.id,
+                },
+            },
         )
 
         # UserConfirmResultEvent (confirmed=False)  → state: asking → finished
         ev_user_denied = UserConfirmResultEvent(
             reply_id=_REPLY_ID,
             confirm_results=[
-                ConfirmResult(confirmed=False, tool_call=_tc_deny_block),
+                ConfirmResult(
+                    request_id=ev_require_confirm_deny.id,
+                    confirmed=False,
+                    tool_call=_tc_deny_block,
+                ),
             ],
         )
         gt_user_denied = _base(
@@ -667,7 +701,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             execution_results=[_ext_result_block],
         )
         _s6b_prefix = _s6_prefix + [
-            _tcb(_TC_EXT, "run_code", "", "submitted", AnyString()),
+            _tcb(_TC_EXT, "run_code", "", "finished", AnyString()),
         ]
         gt_ext_result = _base(
             _s6b_prefix
@@ -901,6 +935,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             ev_tc_allow_delta2,
             ev_tc_allow_end,
             ev_require_confirm,
+            ev_result_before_approval,
             ev_user_confirmed,
             ev_result_start,
             ev_result_text1,
@@ -951,6 +986,7 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
             gt_tc_allow_delta2,
             gt_tc_allow_end,
             gt_require_confirm,
+            gt_require_confirm,  # The external receipt is ignored.
             gt_user_confirmed,
             gt_result_start,
             gt_result_text1,
@@ -1095,6 +1131,83 @@ class EventToMessageTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """No teardown needed."""
+
+
+class ThinkingBlockReplayTest(TestCase):
+    """Restore adapter metadata without changing the thinking event schema."""
+
+    def test_legacy_delta_pickle(self) -> None:
+        """Old deltas still replay without adding null metadata."""
+        delta = ThinkingBlockDeltaEvent(
+            reply_id=_REPLY_ID,
+            block_id=_B_THINK,
+            delta="Check order",
+        )
+        self.assertEqual(
+            set(delta.model_dump()),
+            {
+                "id",
+                "created_at",
+                "metadata",
+                "type",
+                "reply_id",
+                "block_id",
+                "delta",
+            },
+        )
+        msg = AssistantMsg("assistant", [], id=_REPLY_ID)
+        msg.append_event(
+            ThinkingBlockStartEvent(reply_id=_REPLY_ID, block_id=_B_THINK),
+        )
+        msg.append_event(pickle.loads(pickle.dumps(delta)))
+        self.assertEqual(
+            [block.model_dump() for block in msg.content],
+            [_thb(_B_THINK, "Check order")],
+        )
+
+    def test_reasoning_item_json_roundtrip(self) -> None:
+        """Late metadata must not replace text or block attributes."""
+        raw = {"id": "rs_1", "type": "reasoning", "summary": []}
+        start = ThinkingBlockStartEvent(reply_id=_REPLY_ID, block_id=_B_THINK)
+        end = ModelCallEndEvent(
+            reply_id=_REPLY_ID,
+            input_tokens=1,
+            output_tokens=1,
+            metadata={
+                "agentscope.thinking_replay": {
+                    _B_THINK: {
+                        "id": "unrelated",
+                        "thinking": "unrelated",
+                        "finished_at": "unrelated",
+                        "reasoning_item_id": "rs_1",
+                        "reasoning_item_raw": raw,
+                    },
+                },
+            },
+        )
+        msg = AssistantMsg("assistant", [], id=_REPLY_ID)
+        msg.append_event(start)
+        msg.append_event(
+            ThinkingBlockDeltaEvent(
+                reply_id=_REPLY_ID,
+                block_id=_B_THINK,
+                delta="Check order",
+            ),
+        )
+        msg.append_event(
+            ModelCallEndEvent.model_validate_json(end.model_dump_json()),
+        )
+        self.assertEqual(
+            [block.model_dump() for block in msg.content],
+            [
+                {
+                    **_thb(_B_THINK, "Check order"),
+                    "created_at": start.created_at,
+                    "reasoning_item_id": "rs_1",
+                    "reasoning_item_raw": raw,
+                },
+            ],
+        )
 
 
 class DataBlockReplayTest(TestCase):

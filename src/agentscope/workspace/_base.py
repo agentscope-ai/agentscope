@@ -166,20 +166,97 @@ _EQUIP_PARTITION_SHIM = (
     "print('equipped')\n"
 )
 
+_SAFE_TAR_EXTRACT_HELPER = (
+    "def check_in_dst(path, dst_real):\n"
+    "    target = os.path.realpath(path)\n"
+    "    if not (target == dst_real"
+    " or target.startswith(dst_real + os.sep)):\n"
+    "        raise Exception('unsafe archive member: ' + path)\n"
+    "def norm_parts(raw):\n"
+    "    if (os.path.isabs(raw) or raw.startswith(('/', '\\\\'))"
+    " or os.path.splitdrive(raw)[0]):\n"
+    "        raise Exception('unsafe archive path: ' + raw)\n"
+    "    text = raw.replace(os.sep, '/') if os.sep != '/' else raw\n"
+    "    return [p for p in text.split('/') if p and p != '.']\n"
+    "def resolve_path(raw, base, syms, follow_last=True, hops=0):\n"
+    "    if hops > 40:\n"
+    "        raise Exception('symlink loop in archive: ' + raw)\n"
+    "    cur = list(base)\n"
+    "    queue = norm_parts(raw)\n"
+    "    while queue:\n"
+    "        seg = queue.pop(0)\n"
+    "        if seg == '..':\n"
+    "            if not cur:\n"
+    "                raise Exception('unsafe archive path: ' + raw)\n"
+    "            cur.pop()\n"
+    "            continue\n"
+    "        cur.append(seg)\n"
+    "        key = tuple(cur)\n"
+    "        if key in syms and (queue or follow_last):\n"
+    "            target = resolve_path(\n"
+    "                syms[key].linkname, cur[:-1], syms, True, hops + 1\n"
+    "            )\n"
+    "            cur = list(target)\n"
+    "    return tuple(cur)\n"
+    "def extract_tar_safely(ar, dst, dst_real, members):\n"
+    "    syms = {}\n"
+    "    paths = set()\n"
+    # data_filter normalizes '..' before following directory symlinks.
+    # Preserve the resolved member relative to the link type's own base.
+    "    def preserve_target(m, base):\n"
+    "        target = resolve_path(m.linkname, base, syms)\n"
+    "        normalized = os.path.normpath(m.linkname)\n"
+    "        if normalized == m.linkname or resolve_path(\n"
+    "            normalized, base, syms\n"
+    "        ) == target:\n"
+    "            return target\n"
+    "        if target not in paths:\n"
+    "            raise Exception('unresolved archive link: ' + m.name)\n"
+    "        m.linkname = os.path.relpath(\n"
+    "            os.path.join(dst_real, *target),\n"
+    "            os.path.join(dst_real, *base),\n"
+    "        ).replace(os.sep, '/')\n"
+    "        return target\n"
+    "    for m in members:\n"
+    "        if not (m.isfile() or m.isdir() or m.issym() or m.islnk()):\n"
+    "            raise Exception('unsafe archive member: ' + m.name)\n"
+    "        m_key = resolve_path(m.name, (), syms, False)\n"
+    "        if not m_key and not m.isdir():\n"
+    "            raise Exception('unsafe archive member: ' + m.name)\n"
+    "        check_in_dst(os.path.join(dst, *m_key) if m_key else dst,"
+    " dst_real)\n"
+    "        if m.issym():\n"
+    "            resolve_path(m.linkname, m_key[:-1], syms, True)\n"
+    "            syms[m_key] = m\n"
+    "        else:\n"
+    "            if m.islnk():\n"
+    "                t_key = preserve_target(m, ())\n"
+    "                if not t_key:\n"
+    "                    raise Exception('unsafe archive member: ' + m.name)\n"
+    "                check_in_dst(os.path.join(dst, *t_key), dst_real)\n"
+    "            syms.pop(m_key, None)\n"
+    "        paths.add(m_key)\n"
+    # Unlike hardlinks, symlinks can refer to later members.
+    "    for s_key, m in syms.items():\n"
+    "        preserve_target(m, s_key[:-1])\n"
+    # Older tarfile versions pass linkname verbatim to CreateSymbolicLinkW.
+    "        m.linkname = m.linkname.replace('/', os.sep)\n"
+    "    if hasattr(tarfile, 'data_filter'):\n"
+    "        ar.extractall(dst, members, filter='data')\n"
+    "    else:\n"
+    "        ar.extractall(dst, members)\n"
+)
+
 _EXTRACT_TAR_SHIM = (
     "import tarfile, sys, os\n"
-    "src, dst = sys.argv[1], sys.argv[2]\n"
+    + _SAFE_TAR_EXTRACT_HELPER
+    + "src, dst = sys.argv[1], sys.argv[2]\n"
     "os.makedirs(dst, exist_ok=True)\n"
     "dst_real = os.path.realpath(dst)\n"
     "tf = tarfile.open(src)\n"
     "try:\n"
     "    members = tf.getmembers()\n"
-    "    for m in members:\n"
-    "        target = os.path.realpath(os.path.join(dst, m.name))\n"
-    "        if not (target == dst_real"
-    " or target.startswith(dst_real + os.sep)):\n"
-    "            raise Exception('unsafe tar member: ' + m.name)\n"
-    "    tf.extractall(dst, members=members)\n"
+    "    extract_tar_safely(tf, dst, dst_real, members)\n"
     "finally:\n"
     "    tf.close()\n"
     "os.unlink(src)\n"
@@ -190,35 +267,30 @@ _EXTRACT_TAR_SHIM = (
 #: isolated environment. Argv: src, dst, format, max extracted bytes.
 _EXTRACT_ARCHIVE_SHIM = (
     "import os, sys, tarfile, zipfile\n"
-    "src, dst, fmt, limit = sys.argv[1:5]\n"
+    + _SAFE_TAR_EXTRACT_HELPER
+    + "src, dst, fmt, limit = sys.argv[1:5]\n"
     "limit = int(limit)\n"
     "os.makedirs(dst, exist_ok=True)\n"
     "dst_real = os.path.realpath(dst)\n"
-    "def check(name):\n"
-    "    target = os.path.realpath(os.path.join(dst, name))\n"
-    "    if not (target == dst_real"
-    " or target.startswith(dst_real + os.sep)):\n"
-    "        raise Exception('unsafe archive member: ' + name)\n"
     "if fmt == 'zip':\n"
     "    ar = zipfile.ZipFile(src)\n"
     "    members = ar.infolist()\n"
     "    total = sum(m.file_size for m in members)\n"
-    "    names = [m.filename for m in members]\n"
     "else:\n"
     "    ar = tarfile.open(src)\n"
     "    members = ar.getmembers()\n"
     "    total = sum(m.size for m in members)\n"
-    "    names = [m.name for m in members]\n"
-    "    for m in members:\n"
-    "        if m.issym() or m.islnk():\n"
-    "            check(os.path.join(os.path.dirname(m.name), m.linkname))\n"
     "try:\n"
     "    if total > limit:\n"
     "        raise Exception('archive expands to %d bytes, limit is %d'\n"
     "                        % (total, limit))\n"
-    "    for name in names:\n"
-    "        check(name)\n"
-    "    ar.extractall(dst, members)\n"
+    "    if fmt == 'zip':\n"
+    "        for m in members:\n"
+    "            norm_parts(m.filename)\n"
+    "            check_in_dst(os.path.join(dst, m.filename), dst_real)\n"
+    "        ar.extractall(dst, members)\n"
+    "    else:\n"
+    "        extract_tar_safely(ar, dst, dst_real, members)\n"
     "finally:\n"
     "    ar.close()\n"
     "os.unlink(src)\n"
@@ -892,7 +964,14 @@ class WorkspaceBase:
                     )
                 if not connect_if_missing:
                     cached = self._mcp_instances.get(scope, {}).get(name)
-                    if cached is None or cached.registration_pending:
+                    if (
+                        cached is None
+                        or cached.registration_pending
+                        or (
+                            cached.requires_connection
+                            and not cached.is_connected
+                        )
+                    ):
                         raise RuntimeError(
                             f"MCP {name!r} is not loaded in this session. "
                             "Refresh the MCP list and retry.",
@@ -933,7 +1012,7 @@ class WorkspaceBase:
         if (
             live is not None
             and not pending
-            and (not live.is_stateful or live.is_connected)
+            and (not live.requires_connection or live.is_connected)
         ):
             return live
         try:
@@ -975,7 +1054,7 @@ class WorkspaceBase:
         """Create an independent client for the requesting session."""
         del agent_id, session_id  # Only gateway-backed clients need the IDs.
         client = MCPClient.model_validate(spec.model_dump(mode="json"))
-        if client.is_stateful:
+        if client.requires_connection:
             await client.connect()
         return client
 
@@ -1564,6 +1643,9 @@ class WorkspaceBase:
                         ).validate_python(m["last_tool_catalog"])
                     except ValidationError:
                         continue
+                    # Stored display names may predate MCP tool aliases.
+                    for tool in catalog:
+                        tool.name = spec.get_model_tool_name(tool.raw_name)
                     self._mcp_catalogs.setdefault(
                         (agent_id, session_id),
                         {},

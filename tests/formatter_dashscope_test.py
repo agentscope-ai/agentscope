@@ -1412,3 +1412,81 @@ class TestDashScopeFormatter(IsolatedAsyncioTestCase):
             ],
             res,
         )
+
+
+class TestDashScopeAudioFormatParameters(IsolatedAsyncioTestCase):
+    """MIME parameters must not leak into DashScope's audio format."""
+
+    async def test_parameterized_audio_strips_media_parameters(self) -> None:
+        """A rate parameter is omitted from the audio format."""
+        fmt = DashScopeChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data="UklGRg==",
+                            media_type="audio/l16 ;rate=24000",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+
+        res = await fmt.format(msgs)
+
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": "data:;base64,UklGRg==",
+                                "format": "l16",
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )
+
+    async def test_parameterized_mpeg_audio_uses_mp3_format(self) -> None:
+        """Parameterized audio/mpeg still maps to DashScope's mp3."""
+        fmt = DashScopeChatFormatter()
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[
+                    DataBlock(
+                        source=Base64Source(
+                            data="SUQz",
+                            media_type="audio/mpeg ;rate=44100",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+
+        res = await fmt.format(msgs)
+
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": "data:;base64,SUQz",
+                                "format": "mp3",
+                            },
+                        },
+                    ],
+                },
+            ],
+            res,
+        )

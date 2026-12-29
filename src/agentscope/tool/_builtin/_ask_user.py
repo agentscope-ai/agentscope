@@ -80,8 +80,9 @@ class _Question(BaseModel):
         description=(
             "The available choices for this question. Must have 2-4 options. "
             "Each option should be a distinct, mutually exclusive choice "
-            "(unless multi_select is enabled). There should be no 'Other' "
-            "option — that will be provided automatically."
+            "(unless multi_select is enabled). Do not include 'Other' "
+            "(ignoring case and surrounding whitespace) — it is provided "
+            "automatically."
         ),
     )
 
@@ -98,6 +99,12 @@ class _Question(BaseModel):
     def _validate_options(self) -> "_Question":
         """Reject ambiguous or unsupported option combinations."""
         labels = [option.label for option in self.options]
+        if any(label.strip().casefold() == "other" for label in labels):
+            raise ValueError(
+                "'Other' is reserved for free-text input and is added "
+                "automatically. Omit it regardless of case or surrounding "
+                "whitespace.",
+            )
         if len(labels) != len(set(labels)):
             raise ValueError("option labels must be unique within a question")
         if self.multi_select and any(

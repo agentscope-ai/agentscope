@@ -25,7 +25,7 @@ bus/wakeup infrastructure, which works correctly across processes.
 import asyncio
 import json
 import time
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from copy import deepcopy
 from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
@@ -39,6 +39,7 @@ from ...message import (
     ToolResultState,
 )
 from ...agent import Agent
+from ...agent._tool_dispatch import wait_for_tool_dispatch
 from ..message_bus import MessageBus, MessageBusKeys
 from .._bus_ops import deliver_to_inbox
 from ..._logging import logger
@@ -50,7 +51,65 @@ if TYPE_CHECKING:
 # Sentinel object used to signal end-of-stream in the drain queue.
 _QUEUE_SENTINEL = object()
 
+# Keep slow cleanup alive without holding the interrupted reply open.
+_CANCEL_GRACE_SECS = 1.0
+_CANCELLING_TASKS: set[asyncio.Task] = set()
+
 _SUMMARY_MAX_LEN = 128
+
+
+async def _collect_foreground(
+    task: asyncio.Task[ToolResponse | None],
+    queue: asyncio.Queue,
+    timeout_secs: float,
+) -> list[ToolChunk | ToolResponse] | None:
+    """Collect foreground output, returning None only on offload timeout."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_secs
+    items: list[ToolChunk | ToolResponse] = []
+    while loop.time() < deadline:
+        try:
+            # On Python 3.11 wait_for can lose cancellation when its
+            # inner task finishes on the same loop turn.
+            async with asyncio.timeout_at(deadline):
+                item = await queue.get()
+        except asyncio.TimeoutError:
+            return None
+        except asyncio.CancelledError:
+            task.cancel()
+            try:
+                await asyncio.wait([task], timeout=_CANCEL_GRACE_SECS)
+            finally:
+                # A second interrupt can also cut cleanup short.
+                if not task.done():
+                    _CANCELLING_TASKS.add(task)
+                    task.add_done_callback(_CANCELLING_TASKS.discard)
+
+            if not task.done() or task.cancelled():
+                raise
+            response = task.result()
+            if (
+                response is None
+                or response.state != ToolResultState.INTERRUPTED
+            ):
+                raise
+
+            # Preserve chunks queued before and during cancellation.
+            while not queue.empty():
+                item = queue.get_nowait()
+                if isinstance(item, (ToolChunk, ToolResponse)):
+                    items.append(item)
+            return items
+
+        if item is _QUEUE_SENTINEL:
+            return items
+        if isinstance(item, BaseException):
+            task.cancel()
+            raise item
+        items.append(item)
+        if isinstance(item, ToolResponse):
+            return items
+    return None
 
 
 def _make_summary(tool_name: str, raw_input: str | None) -> str:
@@ -237,6 +296,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         - A synthetic :class:`~agentscope.tool.ToolResponse` notifying
           the agent of the background task id is yielded instead.
 
+        Interrupting the reply requests cancellation of the foreground
+        task. Forward the toolkit's ``INTERRUPTED`` result if it arrives
+        within the cleanup grace period, otherwise propagate cancellation.
+
         .. note::
             Tools with ``is_state_injected=True`` or ``is_external_tool=True``
             bypass this logic and are always executed synchronously.
@@ -274,10 +337,30 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 yield item
             return
 
+        async with AsyncExitStack() as foreground:
+            stream = self._offload(
+                agent,
+                input_kwargs,
+                next_handler,
+                foreground,
+            )
+            async with aclosing(stream):
+                async for item in stream:
+                    yield item
+
+    async def _offload(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Callable[..., AsyncGenerator],
+        foreground: AsyncExitStack,
+    ) -> AsyncGenerator:
+        """Keep the foreground responsible until registration succeeds."""
+        tool_call = input_kwargs["tool_call"]
         # ----------------------------------------------------------------
         # Wrap next_handler in a Task, draining output into a Queue
         # ----------------------------------------------------------------
-        queue: asyncio.Queue | None = asyncio.Queue()
+        queue: asyncio.Queue | None
 
         async def _drain_to_queue() -> ToolResponse | None:
             """Drain output and return the terminal tool outcome."""
@@ -302,58 +385,38 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                     queue.put_nowait(_QUEUE_SENTINEL)
             return response
 
+        queue = asyncio.Queue()
         execution_started_at = time.time()
         drain_task: asyncio.Task = asyncio.create_task(_drain_to_queue())
+
+        async def cancel_and_join() -> None:
+            # Slow cleanup already outlived the foreground grace period.
+            if drain_task in _CANCELLING_TASKS:
+                return
+            drain_task.cancel()
+            await asyncio.gather(drain_task, return_exceptions=True)
+
+        foreground.push_async_callback(cancel_and_join)
+        await wait_for_tool_dispatch(drain_task)
 
         # ----------------------------------------------------------------
         # Consume items until the deadline or normal completion
         # ----------------------------------------------------------------
-        loop = asyncio.get_event_loop()
-        deadline = loop.time() + self._timeout_secs
-        pre_collected: list = []
-        completed = False
+        try:
+            items = await _collect_foreground(
+                drain_task,
+                queue,
+                self._timeout_secs,
+            )
+        finally:
+            # Offloaded tools and slow cancellation cleanup have no queue
+            # consumer. Drop the queue before yielding or propagating.
+            queue = None
 
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
-
-            try:
-                item = await asyncio.wait_for(
-                    queue.get(),
-                    timeout=remaining,
-                )
-            except asyncio.TimeoutError:
-                break
-
-            if item is _QUEUE_SENTINEL:
-                completed = True
-                break
-
-            if isinstance(item, BaseException):
-                drain_task.cancel()
-                raise item
-
-            pre_collected.append(item)
-
-            # ToolResponse is always the terminal item from _acting_impl
-            if isinstance(item, ToolResponse):
-                completed = True
-                break
-
-        if completed:
-            for item in pre_collected:
+        if items is not None:
+            for item in items:
                 yield item
-            drain_task.cancel()
             return
-
-        # The deliverer awaits the final response directly. Drop the queue
-        # and foreground references before yielding: nobody consumes further
-        # stream events, and a bounded queue here would deadlock the producer.
-        # No await separates this transition from the producer's queue check.
-        queue = None
-        pre_collected.clear()
-        item = None
 
         # ----------------------------------------------------------------
         # Timeout path: register drain_task, spawn deliverer, yield synthetic
@@ -481,11 +544,14 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 summary=_make_summary(tool_name, tool_call.input),
                 execution_started_at=execution_started_at,
             )
-            notification_id = task_id
-        finally:
-            # Deliver completed results even if registration fails or is
-            # cancelled. The drain task retains any result produced earlier.
-            asyncio.create_task(_deliver_when_done())
+        except BaseException:
+            # A tool may already have finished while registration was pending.
+            if drain_task.done():
+                asyncio.create_task(_deliver_when_done())
+            raise
+        notification_id = task_id
+        foreground.pop_all()
+        asyncio.create_task(_deliver_when_done())
 
         logger.info(
             "Synthetic ToolResponse yielded for offloaded tool '%s': "

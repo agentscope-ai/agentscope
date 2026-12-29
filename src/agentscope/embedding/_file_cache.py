@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from typing import Any, List
+from uuid import uuid4
 
 from ._cache_base import EmbeddingCacheBase
 from .._logging import logger
@@ -85,6 +86,7 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         filename = self._get_filename(identifier)
         path_file = os.path.join(self.cache_dir, filename)
 
+        mode = None
         if os.path.exists(path_file):
             if not os.path.isfile(path_file):
                 raise RuntimeError(
@@ -93,10 +95,30 @@ class FileEmbeddingCache(EmbeddingCacheBase):
 
             if not overwrite:
                 return
+            if os.name == "posix":
+                mode = os.stat(path_file).st_mode & 0o777
 
         import numpy as np
 
-        np.save(path_file, embeddings)
+        # Let umask govern new entries and keep replacements private
+        # until the original permissions are restored.
+        temp_path = os.path.join(self.cache_dir, ".embedding-" + uuid4().hex)
+        fd = os.open(
+            temp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o666 if mode is None else 0o600,
+        )
+        try:
+            with os.fdopen(fd, "wb") as temp_file:
+                np.save(temp_file, embeddings)
+                if mode is not None:
+                    os.fchmod(fd, mode)
+            os.replace(temp_path, path_file)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                os.remove(temp_path)
+
         await self._maintain_cache_dir(path_file)
 
     async def retrieve(
@@ -139,10 +161,12 @@ class FileEmbeddingCache(EmbeddingCacheBase):
             raise FileNotFoundError(f"File {path_file} does not exist.")
 
     async def clear(self) -> None:
-        """Clear the cache directory by removing all files."""
+        """Remove top-level .npy files and symlinks from the cache."""
         for filename in os.listdir(self.cache_dir):
             if filename.endswith(".npy"):
-                os.remove(os.path.join(self.cache_dir, filename))
+                path_file = os.path.join(self.cache_dir, filename)
+                if os.path.islink(path_file) or os.path.isfile(path_file):
+                    os.remove(path_file)
 
     def _get_cache_size(self) -> float:
         """Get the current size of the cache directory in MB."""
@@ -201,19 +225,30 @@ class FileEmbeddingCache(EmbeddingCacheBase):
                 )
                 rejected_oversized = True
 
-        files = [
-            (_.name, _.stat().st_mtime)
-            for _ in os.scandir(self.cache_dir)
-            if _.is_file() and _.name.endswith(".npy")
-        ]
-        files.sort(key=lambda x: x[1])
+        files: list[tuple] = []
+        links: list[tuple[str, int]] = []
+        with os.scandir(self.cache_dir) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".npy") or not entry.is_file():
+                    continue
+                info = entry.stat()
+                if self.max_cache_size is None or rejected_oversized:
+                    files.append((entry.name, info.st_mtime))
+                elif entry.is_symlink():
+                    # A target can be evicted before its links.
+                    links.append((entry.path, info.st_size))
+                    files.append((entry.name, info.st_mtime, 0))
+                else:
+                    files.append((entry.name, info.st_mtime, info.st_size))
+        files.sort(key=lambda item: item[1])
 
         if (
             self.max_file_number is not None
             and len(files) > self.max_file_number
         ):
             excess = len(files) - self.max_file_number
-            for file_name, _ in files[:excess]:
+            for entry_info in files[:excess]:
+                file_name = entry_info[0]
                 os.remove(os.path.join(self.cache_dir, file_name))
                 logger.info(
                     "Remove cached embedding file %s for limited number "
@@ -226,16 +261,22 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         if rejected_oversized:
             return
 
-        if (
-            self.max_cache_size is not None
-            and self._get_cache_size() > self.max_cache_size
-        ):
+        if self.max_cache_size is not None:
+            limit_bytes = self.max_cache_size * 1024 * 1024
+            regular_bytes = sum(size for _, _, size in files)
             removed_files = []
-            for filename, _ in files:
+            for filename, _, size in files:
+                if regular_bytes <= limit_bytes:
+                    linked_bytes = sum(
+                        link_size
+                        for path, link_size in links
+                        if os.path.isfile(path)
+                    )
+                    if regular_bytes + linked_bytes <= limit_bytes:
+                        break
                 os.remove(os.path.join(self.cache_dir, filename))
                 removed_files.append(filename)
-                if self._get_cache_size() <= self.max_cache_size:
-                    break
+                regular_bytes -= size
 
             if removed_files:
                 logger.info(
