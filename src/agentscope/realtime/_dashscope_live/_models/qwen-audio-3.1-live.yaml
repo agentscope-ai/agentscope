@@ -1,0 +1,16 @@
+# https://docs.bailian.console.aliyun.com/zh/model-studio/qwen-audio-live
+type: realtime_model
+name: qwen-audio-3.1-live
+label: Qwen Audio 3.1 Live
+status: active
+interaction_mode: full_duplex
+delegation_backend: session_chat
+input_types:
+  - audio/pcm
+  - text/plain
+output_types:
+  - audio/pcm
+  - text/plain
+input_sample_rate: 16000
+output_sample_rate: 24000
+supports_tools: false

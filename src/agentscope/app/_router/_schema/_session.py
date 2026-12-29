@@ -67,6 +67,11 @@ class CreateSessionRequest(BaseModel):
     """Request body for creating a new session."""
 
     agent_id: str = Field(description="Agent this session belongs to.")
+    inherit_chat_model: bool = Field(
+        default=False,
+        description="Allow an unavailable inherited ChatGPT connection "
+        "to be omitted without selecting a replacement.",
+    )
     pipeline_voice_config: PipelineVoiceConfig | None = None
     workspace_id: str | None = Field(
         default=None,

@@ -12,6 +12,7 @@ import fakeredis.aioredis
 from redis.asyncio.client import Pipeline
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import NoPermissionError
+from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis.exceptions import WatchError
 
@@ -226,6 +227,96 @@ class TestSession(IsolatedAsyncioTestCase):
         """Verify list returns empty when no records exist."""
         records = await self.storage.list_sessions(self.user_id, self.agent_id)
         self.assertEqual(records, [])
+
+    async def test_list_sessions_batches_reads(self) -> None:
+        """Page across batches with tied timestamps and a missing record."""
+        index = self.storage._key(
+            self.storage.key_config.session_index,
+            user_id=self.user_id,
+            agent_id=self.agent_id,
+        )
+        client = self.storage._client
+        await client.sadd(index, "expired")
+        created = DateTime(2026, 1, 1)
+        ids = []
+        for i in range(32):
+            record = SessionRecord(
+                id=f"s-{i:02d}",
+                user_id=self.user_id,
+                agent_id=self.agent_id,
+                created_at=created,
+                config=make_session_config(),
+            )
+            key = self.storage._key(
+                self.storage.key_config.session,
+                user_id=self.user_id,
+                session_id=record.id,
+            )
+            await client.set(key, record.model_dump_json())
+            await client.sadd(index, record.id)
+            ids.append(record.id)
+
+        sizes = []
+        execute = Pipeline.execute
+
+        async def track(pipe: Pipeline) -> list:
+            sizes.append(len(pipe))
+            return await execute(pipe)
+
+        with patch.object(Pipeline, "execute", track):
+            page, total = await self.storage.list_sessions_page(
+                self.user_id,
+                self.agent_id,
+                offset=14,
+                limit=4,
+            )
+        self.assertEqual(total, 32)
+        self.assertEqual(
+            [item.session.id for item in page],
+            ["s-17", "s-16", "s-15", "s-14"],
+        )
+        self.assertEqual(await client.smembers(index), {*ids, "expired"})
+        self.assertEqual(sizes, [16, 16, 1])
+
+    async def test_list_sessions_binary_index(self) -> None:
+        """An external pool may return bytes for the session IDs."""
+        self.storage._client = await self.enterAsyncContext(
+            fakeredis.aioredis.FakeRedis(decode_responses=False),
+        )
+        session = await self.storage.upsert_session(
+            self.user_id,
+            self.agent_id,
+            make_session_config(),
+            session_id="session-1",
+        )
+        self.assertEqual(
+            await self.storage.list_sessions(self.user_id, self.agent_id),
+            [session],
+        )
+
+    async def test_list_sessions_propagates_redis_errors(self) -> None:
+        """A wrong-type key is an error, unlike an expired session."""
+        session = await self.storage.upsert_session(
+            self.user_id,
+            self.agent_id,
+            make_session_config(),
+        )
+        key = self.storage._key(
+            self.storage.key_config.session,
+            user_id=self.user_id,
+            session_id=session.id,
+        )
+        client = self.storage._client
+        await client.delete(key)
+        await client.sadd(key, "wrong-type")
+        with self.assertRaisesRegex(ResponseError, "WRONGTYPE"):
+            await self.storage.list_sessions(self.user_id, self.agent_id)
+
+        await client.set(key, session.model_dump_json())
+        self.assertEqual(
+            await self.storage.list_sessions(self.user_id, self.agent_id),
+            [session],
+        )
 
     async def test_upsert_same_triple_updates_in_place(self) -> None:
         """Second upsert with the same session_id must update the existing

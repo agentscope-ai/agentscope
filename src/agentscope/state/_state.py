@@ -172,20 +172,6 @@ class ToolContext(BaseModel):
         if new_entry_bytes > self.max_cache_bytes:
             return
 
-        # Evict the oldest entries if exceeding max_cache_files
-        while len(self.read_file_cache) >= self.max_cache_files:
-            self.read_file_cache.pop(0)
-
-        # Evict the oldest entries if exceeding max_cache_bytes
-        current_size = sum(entry.bytes for entry in self.read_file_cache)
-        while (
-            self.read_file_cache
-            and current_size + new_entry_bytes > self.max_cache_bytes
-        ):
-            removed = self.read_file_cache.pop(0)
-            current_size -= removed.bytes
-
-        # Add new entry to the end (most recent)
         self.read_file_cache.append(
             ReadCacheEntry(
                 lines=lines,
@@ -194,6 +180,21 @@ class ToolContext(BaseModel):
                 file_path=file_path,
             ),
         )
+        self.trim_cache()
+
+    def trim_cache(self) -> None:
+        """Evict least recently used files until both cache limits hold."""
+        cache = self.read_file_cache
+        size = sum(entry.bytes for entry in cache)
+        if size > self.max_cache_bytes:
+            # A lower limit can make a previously cached file too large
+            # to fit even on its own. Drop it before evicting older files.
+            cache[:] = [e for e in cache if e.bytes <= self.max_cache_bytes]
+            size = sum(entry.bytes for entry in cache)
+        while cache and (
+            len(cache) > self.max_cache_files or size > self.max_cache_bytes
+        ):
+            size -= cache.pop(0).bytes
 
     async def clean_file_cache(
         self,
@@ -202,8 +203,8 @@ class ToolContext(BaseModel):
         """Drop read caches whose paths are not in ``reserved_file_paths``.
 
         Args:
-            reserved_file_paths: Paths referenced by retained Read calls or
-                successful Write calls. All other cache entries are evicted.
+            reserved_file_paths: Paths referenced by retained Read calls
+                without a known failure or by retained successful Write calls.
         """
         reserved_file_paths = reserved_file_paths or set()
 
@@ -271,10 +272,22 @@ class ReplyContext(BaseModel):
     """The id of the current reply, which is also used as the id of the
     final message of the reply."""
 
+    request_ids: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+    )
+    """User inputs of this reply, including while waiting for a tool."""
+
     tool_approvals: dict[str, ToolApproval] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
     )
+
+    pending_approval_requests: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+    )
+    """Approved calls awaiting dispatch while denial events are streamed."""
 
     cur_iter: int = 0
     """The current iteration of the agent's reasoning-acting loop in this
@@ -360,6 +373,18 @@ class AgentState(BaseModel):
 
     context: list[Msg] = Field(default_factory=list)
     """The uncompressed conversation context, which will be fed into the LLM"""
+
+    interrupted_input_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Last interrupted input when no assistant message ends the turn."""
+
+    offloaded_user_blocks: list[tuple[str, str]] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+    )
+    """Message and block IDs already archived but still in context."""
 
     authorization_evidence: list[AuthorizationEvidence] = Field(
         default_factory=list,
@@ -551,6 +576,7 @@ class AgentState(BaseModel):
         """Set the reply id of the current reply."""
         if value != self.reply_context.reply_id:
             self.reply_context.tool_approvals.clear()
+            self.reply_context.request_ids.clear()
         self.reply_context.reply_id = value
 
     @property
@@ -775,11 +801,25 @@ class AgentState(BaseModel):
             )
         ready = False
         reissue = False
+        matched_approvals: dict[str, bool] = {}
         for result in event.confirm_results:
             call = calls.get(result.tool_call.id)
             if call is None:
                 return "invalid"
             if call.state in (ToolCallState.SUBMITTED, ToolCallState.FINISHED):
+                continue
+            if call.state == ToolCallState.ALLOWED:
+                # Only the first matching receipt for each saved call counts.
+                if matched_approvals.get(call.id):
+                    continue
+                pending = self.reply_context.pending_approval_requests
+                matched_approvals[call.id] = (
+                    result.confirmed
+                    and result.request_id is not None
+                    and result.request_id == pending.get(call.id)
+                    and result.tool_call.name == call.name
+                    and result.tool_call.input == call.input
+                )
                 continue
             if call.state != ToolCallState.ASKING:
                 return "invalid"
@@ -788,9 +828,11 @@ class AgentState(BaseModel):
                 reissue = True
             elif result.answers(call, request):
                 ready = True
+        if not all(matched_approvals.values()):
+            return "stale"
         if reissue:
             return "reissue"
-        return "ready" if ready else "stale"
+        return "ready" if ready or matched_approvals else "stale"
 
     def pending_external_results(
         self,

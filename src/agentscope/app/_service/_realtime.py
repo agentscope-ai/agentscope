@@ -175,7 +175,7 @@ class RealtimeService:
         ):
             raise ValueError(
                 "Complete the pending Chat confirmation or "
-                "external execution before starting GPT Live.",
+                "external execution before starting Live.",
             )
 
         if workspace_lease is None:
@@ -270,7 +270,7 @@ class RealtimeService:
             chat_config = session.config.chat_model_config
             if chat_config is None:
                 raise ValueError(
-                    "Configure a chat model before starting GPT Live.",
+                    "Configure a chat model before starting Live.",
                 )
             chat_model = await get_model(user_id, chat_config, self._access)
             fallback_config = session.config.fallback_chat_model_config

@@ -76,6 +76,7 @@ from agentscope.event import (
 from agentscope.types import ReplyFinishedReason
 from agentscope.message import (
     AssistantMsg,
+    HintBlock,
     Msg,
     TextBlock,
     ToolCallBlock,
@@ -481,8 +482,135 @@ class MemberApprovalRetryTest(_ChannelDeliveryFixture):
         self.assertEqual((event["name"], event["value"]), expected)
 
 
+class ExternalResultDeliveryTest(_ChannelDeliveryFixture):
+    """Deliver resumed tool results to the original chat."""
+
+    async def test_channel_delivers_complete_external_results(self) -> None:
+        """A fresh card needs each full answer even on a partial replay."""
+        service, clients, storage, _ = self._approval_fixture()
+        service._agent_cls = Agent
+        storage.channel.platform_config = {"show_tool_process": True}
+        state = storage.session.state
+        results = []
+        for key, prefix, answer in (
+            ("new", "", "First"),
+            ("partial", "Sec", "Second"),
+            ("complete", "Third", "Third"),
+        ):
+            call = ToolCallBlock(
+                id=key,
+                name="AskUser",
+                input="{}",
+                state="submitted",
+            )
+            started = ToolResultBlock(
+                id=key,
+                name=call.name,
+                output=[TextBlock(text=prefix)] if prefix else [],
+                state="running",
+            )
+            state.append_context("a", [call, started])
+            results.append(
+                ToolResultBlock(
+                    id=key,
+                    name=call.name,
+                    output=answer,
+                    state="success",
+                    metadata={
+                        "answers": [{"question": key, "selected": [answer]}],
+                    },
+                ),
+            )
+        reply = state.get_reply_message("a")
+        storage.messages[reply.id] = reply.model_copy(deep=True)
+        receipt = ExternalExecutionResultEvent(
+            reply_id=reply.id,
+            execution_results=results,
+        )
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="Done")], is_last=True)],
+        )
+        with (
+            patch(
+                "agentscope.app._service._chat.get_model",
+                AsyncMock(return_value=model),
+            ),
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                AsyncMock(return_value=Toolkit()),
+            ),
+            patch.object(
+                FeishuChannel,
+                "_card_open",
+                AsyncMock(return_value="card"),
+            ),
+        ):
+            await service._run_impl("user-1", "session-1", "agent-1", receipt)
+            await asyncio.wait_for(asyncio.gather(*clients._deliveries), 2)
+        FeishuChannel._card_push.assert_awaited_with(
+            "card",
+            "> First\n\n> Second\n\n> Third\n\nDone",
+        )
+
+
 class ChannelDeliveryFromTheRunTest(_ChannelDeliveryFixture):
     """The run starts the delivery; the channel runtime owns it."""
+
+    async def test_drained_wake_skips_model_and_channel_delivery(self) -> None:
+        """Two tool results can be consumed by the first of two wakes."""
+        service, clients, storage, bus = self._approval_fixture()
+        service._agent_cls = Agent
+        session = storage.session
+        ids = (session.user_id, session.id, session.agent_id)
+        inbox = MessageBusKeys.inbox(session.id)
+        for text in ("first", "second"):
+            hint = HintBlock(hint=text, source="tool")
+            await bus.queue_push(inbox, hint.model_dump(mode="json"))
+
+        model = MockModel(context_size=10000)
+        model.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ("Done", "Continued")
+            ],
+        )
+        with (
+            patch(
+                "agentscope.app._service._chat.get_model",
+                return_value=model,
+            ),
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                return_value=Toolkit(),
+            ),
+            patch.object(clients, "deliver") as deliver,
+        ):
+            for _ in range(2):
+                await service.run(
+                    *ids,
+                    wakeup=True,
+                    session_generation=session.generation,
+                )
+            self.assertEqual(await bus.queue_read(inbox), [])
+            self.assertEqual(model.cnt, 1)
+            deliver.assert_awaited_once()
+            self.assertEqual(len(storage.messages), 1)
+            reply = next(iter(storage.messages.values()))
+            self.assertEqual(reply.get_text_content(), "Done")
+            self.assertEqual(
+                [
+                    block.hint
+                    for block in reply.get_content_blocks("hint")
+                    if block.source == "tool"
+                ],
+                ["first", "second"],
+            )
+
+            # Explicit continuations can run without inbox input.
+            await service.run(*ids, session_generation=session.generation)
+            self.assertEqual(model.cnt, 2)
+            self.assertEqual(deliver.await_count, 2)
 
     async def test_member_approvals_survive_reconnect_independently(
         self,

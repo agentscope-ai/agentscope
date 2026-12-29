@@ -232,6 +232,23 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                         expected["reasoning_effort"] = expected_effort
                     self.assertEqual(mock_create.call_args.kwargs, expected)
 
+    async def test_per_request_model_alias(self) -> None:
+        """Use the requested alias even when the upstream model is absent."""
+        response = _mock_completion(text="Hello")
+        response.model = None
+        create = AsyncMock(return_value=response)
+        self.mock_client.chat.completions.create = create
+        result = await self.model([], model="alias")
+        self.assertEqual(
+            (
+                create.call_args.kwargs["model"],
+                result.model_name,
+                result.provider,
+                result.response_model,
+            ),
+            ("alias", "alias", "openai", None),
+        )
+
     async def test_text_response(self) -> None:
         """Non-stream text response returns a single ChatResponse."""
         mock_create = AsyncMock(
@@ -709,6 +726,32 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         )
         with self.assertRaises(ContentBlockedError):
             await anext(await self.model([]))
+
+    async def test_per_call_stream_options(self) -> None:
+        """Default usage reporting without replacing caller options."""
+        for kwargs, expected in [
+            ({}, {"include_usage": True}),
+            ({"stream_options": None}, None),
+            (
+                {"stream_options": {"include_usage": False}},
+                {"include_usage": False},
+            ),
+            (
+                {"stream_options": {"include_obfuscation": True}},
+                {"include_usage": True, "include_obfuscation": True},
+            ),
+        ]:
+            with self.subTest(kwargs=kwargs):
+                before = copy.deepcopy(kwargs)
+                create = AsyncMock(return_value=_MockAsyncStream([]))
+                self.mock_client.chat.completions.create = create
+                stream = await self.model([], **kwargs)
+                await stream.aclose()
+                self.assertEqual(
+                    create.await_args.kwargs["stream_options"],
+                    expected,
+                )
+                self.assertEqual(kwargs, before)
 
     async def test_first_stream_eof_does_not_emit_a_final_response(
         self,

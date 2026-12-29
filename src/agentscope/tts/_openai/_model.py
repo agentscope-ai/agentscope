@@ -10,7 +10,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._tts_base import TTSModelBase
 from .._tts_response import TTSResponse, TTSUsage
@@ -50,7 +50,7 @@ class OpenAITTSModel(TTSModelBase):
     <https://platform.openai.com/docs/guides/text-to-speech>`_.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(TTSModelBase.Parameters):
         """Frontend-exposed parameters for OpenAI TTS models."""
 
         voice: str | dict[str, str] = Field(
