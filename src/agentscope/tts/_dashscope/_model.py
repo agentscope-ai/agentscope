@@ -14,7 +14,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ...credential._dashscope_endpoints import _qwen_http_url
 from .._tts_base import TTSModelBase
@@ -57,7 +57,7 @@ class DashScopeTTSModel(TTSModelBase):
     <https://bailian.console.aliyun.com/?tab=doc#/doc/?type=model&url=2879134>`_.
     """
 
-    class Parameters(BaseModel):
+    class Parameters(TTSModelBase.Parameters):
         """Frontend-exposed parameters for DashScope TTS models."""
 
         voice: str = Field(

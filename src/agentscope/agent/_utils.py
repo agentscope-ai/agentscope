@@ -2,16 +2,190 @@
 """The utility classes used in building the agent class."""
 import asyncio
 from contextlib import AsyncExitStack, aclosing
-from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Callable, Literal
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from typing import Any, AsyncGenerator, Callable, Iterator, Literal
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel
 
 from ..tool import ToolChoice
-from ..message import ToolCallBlock, HintBlock, Msg
-from ..event import AgentEvent
+from ..message import ToolCallBlock, HintBlock, Msg, ThinkingBlock
+from ..event import (
+    AgentEvent,
+    ThinkingBlockDeltaEvent,
+    ThinkingBlockEndEvent,
+    ThinkingBlockStartEvent,
+)
+from ..exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
+from ..model import ChatResponse
+from ..types import JSONSerializableObject
 from .._logging import logger
+from .._utils._common import _generate_id
+
+
+_ModelAttempts = AsyncGenerator[
+    ChatResponse | AsyncGenerator[ChatResponse, None],
+    None,
+]
+
+
+def _thinking_deltas(
+    blocks: list[ThinkingBlock],
+    fields: list[JSONSerializableObject],
+) -> Iterator[tuple[str | None, str, dict[str, Any]]]:
+    """Keep one display stream unless the adapter requests block replay."""
+    if not blocks:
+        return
+    if not fields:
+        yield None, "".join(b.thinking for b in blocks), {}
+        return
+
+    for block in blocks:
+        extras = {
+            key: value
+            for key, value in (block.model_extra or {}).items()
+            if key in fields and value is not None
+        }
+        yield block.id, block.thinking, extras
+
+
+def _thinking_events(
+    reply_id: str,
+    block_ids: dict,
+    blocks: list[ThinkingBlock],
+    fields: list[JSONSerializableObject],
+    *,
+    has_data: bool,
+) -> Iterator[
+    ThinkingBlockStartEvent | ThinkingBlockDeltaEvent | ThinkingBlockEndEvent
+]:
+    """Emit thinking events and retain block IDs for late replay metadata."""
+    thinking_ids = block_ids["thinking"]
+    closed_ids = block_ids["closed_thinking"]
+    for source, delta, extras in _thinking_deltas(blocks, fields):
+        # An adapter can finalize a block after its display has ended.
+        closed = not delta and source in closed_ids
+        if not closed and source not in thinking_ids:
+            closed_ids.pop(source, None)
+            thinking_ids[source] = _generate_id()
+            yield ThinkingBlockStartEvent(
+                reply_id=reply_id,
+                block_id=thinking_ids[source],
+            )
+        if extras:
+            target = closed_ids[source] if closed else thinking_ids[source]
+            metadata = block_ids["end_metadata"]
+            items = metadata.setdefault("agentscope.thinking_replay", {})
+            items.setdefault(target, {}).update(extras)
+        if not closed:
+            yield ThinkingBlockDeltaEvent(
+                reply_id=reply_id,
+                block_id=thinking_ids[source],
+                delta=delta,
+            )
+
+    # A data-only chunk can arrive between deltas of the same thought.
+    if not blocks and not has_data:
+        for source, thinking_id in thinking_ids.items():
+            yield ThinkingBlockEndEvent(
+                reply_id=reply_id,
+                block_id=thinking_id,
+            )
+            if source is not None:
+                closed_ids[source] = thinking_id
+        thinking_ids.clear()
+
+
+def _model_retry_action(
+    error: Exception,
+    *,
+    attempt: int,
+    max_retries: int,
+    model_name: str,
+    agent_name: str,
+) -> Literal["raise", "retry", "fallback"]:
+    """Decide whether to propagate, retry, or try the next model.
+
+    The zero-based attempt index covers request setup and the first read.
+    A fallback decision propagates the last error if no model remains.
+    """
+    if isinstance(error, ModelGenerationError):
+        if error.partial_output:
+            return "raise"
+        if not error.retryable or attempt >= max_retries:
+            return "fallback" if error.fallback_allowed else "raise"
+    if isinstance(error, ContentBlockedError):
+        # Custom models or middleware may consume a stream before returning.
+        if not error.can_recover:
+            return "raise"
+        if error.phase != ContentBlockedPhase.OUTPUT:
+            logger.warning(
+                "Model %s blocked content for agent %s; skipping retries "
+                "with the same payload.",
+                model_name,
+                agent_name,
+            )
+            return "fallback"
+    if attempt < max_retries:
+        logger.warning(
+            "Model %s call failed for agent %s. Retrying (%d/%d)...",
+            model_name,
+            agent_name,
+            attempt + 1,
+            max_retries,
+        )
+        return "retry"
+    logger.warning(
+        "Model %s exhausted all %d attempt(s) for agent %s.",
+        model_name,
+        max_retries + 1,
+        agent_name,
+    )
+    return "fallback"
+
+
+async def _recover_model_stream(
+    stream: AsyncGenerator[ChatResponse, None],
+    attempts: _ModelAttempts,
+) -> AsyncGenerator[ChatResponse, None]:
+    """Allow recovery only while waiting for the first response chunk."""
+    async with aclosing(attempts):
+        while True:
+            try:
+                first = await anext(stream, None)
+            except ModelGenerationError as error:
+                # Resume the same retry loop at the failed attempt.
+                result = await attempts.athrow(error)
+                if isinstance(result, ChatResponse):
+                    # Agent streams carry deltas followed by a final snapshot.
+                    if not result.is_last:
+                        raise RuntimeError(
+                            "Missing final model response.",
+                        ) from error
+                    if result.content:
+                        yield replace(
+                            result,
+                            content=deepcopy(result.content),
+                            metadata=deepcopy(result.metadata),
+                            is_last=False,
+                            usage=None,
+                        )
+                    yield result
+                    return
+                stream = result
+                continue
+            break
+
+    if first is not None:
+        async with aclosing(stream):
+            yield first
+            async for chunk in stream:
+                yield chunk
 
 
 @dataclass

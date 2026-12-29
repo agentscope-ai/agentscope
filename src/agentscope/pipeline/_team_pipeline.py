@@ -79,6 +79,8 @@ class _TeamAssign(ToolBase):
                 },
                 "prompt": {
                     "type": "string",
+                    "minLength": 1,
+                    "pattern": r"\S",
                     "description": (
                         "The complete task for the member. It cannot see "
                         "your context, so include everything it needs."
@@ -272,6 +274,28 @@ class TeamPipeline:
                 reply_id=self.leader.state.reply_id,
                 execution_results=results,
             )
+
+        elif (
+            isinstance(inputs, ExternalExecutionResultEvent)
+            and inputs.reply_id == self.leader.state.reply_id
+        ):
+            # External callers may resolve the leader's own external tools,
+            # but TeamAssign calls are owned by this pipeline.
+            team_call_ids = {
+                _.id
+                for _ in self.leader.state.get_awaiting_tool_calls(
+                    self.leader.name,
+                )
+                if _.name == _TeamAssign.name
+            }
+            managed = [
+                _.id for _ in inputs.execution_results if _.id in team_call_ids
+            ]
+            if managed:
+                raise ValueError(
+                    "TeamAssign tool calls are managed by TeamPipeline and "
+                    f"cannot be resolved externally: {managed}.",
+                )
 
         while True:
             assignments: list[ToolCallBlock] = []

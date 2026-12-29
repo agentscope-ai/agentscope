@@ -111,10 +111,15 @@ class DashScopeCredential(CredentialBase):
         """Return the DashScope realtime model classes."""
         from ..realtime import (
             DashScopeAudioRealtimeModel,
+            DashScopeLiveModel,
             DashScopeRealtimeModel,
         )
 
-        return [DashScopeRealtimeModel, DashScopeAudioRealtimeModel]
+        return [
+            DashScopeRealtimeModel,
+            DashScopeAudioRealtimeModel,
+            DashScopeLiveModel,
+        ]
 
     @classmethod
     def get_embedding_model_class(cls) -> Type["EmbeddingModelBase"]:

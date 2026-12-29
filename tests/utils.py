@@ -114,6 +114,7 @@ class MockModel(ChatModelBase):
         mock_chat_responses: list | None = None,
         mock_structured_response: Any = None,
         formatter: FormatterBase | None = None,
+        max_retries: int = 3,
     ) -> None:
         """Initialize the mock model."""
         super().__init__(
@@ -122,6 +123,7 @@ class MockModel(ChatModelBase):
             stream=stream,
             parameters=MockModel.Parameters(),
             context_size=context_size,
+            max_retries=max_retries,
         )
         # Mirror real models, which each expose a formatter; the agent reads
         # ``formatter.supported_input_media_types`` on every incoming message.

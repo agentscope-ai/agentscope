@@ -76,6 +76,7 @@ from agentscope.event import (
 from agentscope.types import ReplyFinishedReason
 from agentscope.message import (
     AssistantMsg,
+    HintBlock,
     Msg,
     TextBlock,
     ToolCallBlock,
@@ -483,6 +484,61 @@ class MemberApprovalRetryTest(_ChannelDeliveryFixture):
 
 class ChannelDeliveryFromTheRunTest(_ChannelDeliveryFixture):
     """The run starts the delivery; the channel runtime owns it."""
+
+    async def test_drained_wake_skips_model_and_channel_delivery(self) -> None:
+        """Two tool results can be consumed by the first of two wakes."""
+        service, clients, storage, bus = self._approval_fixture()
+        service._agent_cls = Agent
+        session = storage.session
+        ids = (session.user_id, session.id, session.agent_id)
+        inbox = MessageBusKeys.inbox(session.id)
+        for text in ("first", "second"):
+            hint = HintBlock(hint=text, source="tool")
+            await bus.queue_push(inbox, hint.model_dump(mode="json"))
+
+        model = MockModel(context_size=10000)
+        model.set_responses(
+            [
+                ChatResponse(content=[TextBlock(text=text)], is_last=True)
+                for text in ("Done", "Continued")
+            ],
+        )
+        with (
+            patch(
+                "agentscope.app._service._chat.get_model",
+                return_value=model,
+            ),
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                return_value=Toolkit(),
+            ),
+            patch.object(clients, "deliver") as deliver,
+        ):
+            for _ in range(2):
+                await service.run(
+                    *ids,
+                    wakeup=True,
+                    session_generation=session.generation,
+                )
+            self.assertEqual(await bus.queue_read(inbox), [])
+            self.assertEqual(model.cnt, 1)
+            deliver.assert_awaited_once()
+            self.assertEqual(len(storage.messages), 1)
+            reply = next(iter(storage.messages.values()))
+            self.assertEqual(reply.get_text_content(), "Done")
+            self.assertEqual(
+                [
+                    block.hint
+                    for block in reply.get_content_blocks("hint")
+                    if block.source == "tool"
+                ],
+                ["first", "second"],
+            )
+
+            # Explicit continuations can run without inbox input.
+            await service.run(*ids, session_generation=session.generation)
+            self.assertEqual(model.cnt, 2)
+            self.assertEqual(deliver.await_count, 2)
 
     async def test_member_approvals_survive_reconnect_independently(
         self,
