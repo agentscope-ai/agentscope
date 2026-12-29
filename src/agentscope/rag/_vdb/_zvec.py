@@ -38,6 +38,7 @@ from ._vector_store import (
     VectorRecord,
     VectorSearchResult,
     VectorStoreBase,
+    _scope_digest,
 )
 from .._document import Chunk
 
@@ -455,7 +456,8 @@ class ZvecStore(VectorStoreBase):
         keys used by :meth:`search` and :meth:`delete`.
 
         Record ids are derived deterministically from
-        ``(document_id, chunk_index)`` and written with ``upsert``, so
+        ``(document_id, chunk_index)`` and the record's scope (see
+        :meth:`_record_id`) and written with ``upsert``, so
         re-indexing the same document after a mid-pipeline crash
         replaces the previous records instead of duplicating them.
 
@@ -512,6 +514,7 @@ class ZvecStore(VectorStoreBase):
                 id=self._record_id(
                     record.document_id,
                     record.chunk.chunk_index,
+                    record.scope,
                 ),
                 vectors={self._VECTOR_FIELD: list(record.vector)},
                 fields={
@@ -797,8 +800,8 @@ class ZvecStore(VectorStoreBase):
         if keys:
             output_fields.append(self._FILTER_KEY_FIELD)
 
-        # Records are keyed by ``(document_id, chunk_index)``, so
-        # ``iter_docs`` yields every record exactly once and the
+        # Records are keyed by ``(document_id, chunk_index)`` and
+        # scope, so ``iter_docs`` yields every record exactly once and the
         # aggregation below is the only bookkeeping needed: memory
         # stays O(documents), not O(chunks).
         summaries: dict[str, DocumentSummary] = {}
@@ -844,9 +847,18 @@ class ZvecStore(VectorStoreBase):
 
         Read the page by primary key to preserve ordering without sorting
         the whole document. Record ids are deterministic in
-        ``(document_id, chunk_index)``, which makes
-        ``[offset, offset + limit)`` a batch of point lookups.  Missing
-        indices are simply absent from the result.
+        ``(document_id, chunk_index)`` and the record's scope (see
+        :meth:`_record_id`), which makes ``[offset, offset + limit)`` a
+        batch of point lookups.  Missing indices are simply absent from
+        the result.
+
+        A non-empty ``metadata_filter`` is looked up as the scope first,
+        which is how :class:`~agentscope.rag.KnowledgeBase` reads the
+        records it wrote.  Indices still missing are then looked up by
+        the unscoped id, which covers records written without a scope
+        and records written before the scope was part of the id.  A
+        record written under another scope is not listed, even when it
+        matches ``metadata_filter``.
 
         Args:
             collection (`str`):
@@ -858,7 +870,8 @@ class ZvecStore(VectorStoreBase):
             limit (`int`, defaults to ``30``):
                 Maximum number of chunks to return.
             metadata_filter (`dict[str, Any] | None`, optional):
-                Extra ``chunk.metadata`` equality constraints.
+                Extra ``chunk.metadata`` equality constraints, also
+                looked up as the scope of the records (see above).
 
         Returns:
             `list[Chunk]`:
@@ -876,6 +889,9 @@ class ZvecStore(VectorStoreBase):
             return []
 
         keys = set(self._filter_keys(metadata=metadata_filter))
+        scopes: list[dict[str, Any] | None] = [None]
+        if _scope_digest(metadata_filter) is not None:
+            scopes.insert(0, metadata_filter)
         handle = await self._get_collection(collection)
         return await asyncio.to_thread(
             self._in_native_call,
@@ -885,6 +901,7 @@ class ZvecStore(VectorStoreBase):
             offset,
             limit,
             keys,
+            scopes,
         )
 
     def _fetch_chunk_page(
@@ -894,6 +911,7 @@ class ZvecStore(VectorStoreBase):
         offset: int,
         limit: int,
         keys: set[str],
+        scopes: list[dict[str, Any] | None],
     ) -> list[Chunk]:
         """Fetch one ``chunk_index`` window of a document.
 
@@ -909,6 +927,9 @@ class ZvecStore(VectorStoreBase):
             keys (`set[str]`):
                 Metadata filter keys a chunk must carry; empty to keep
                 every chunk of the window.
+            scopes (`list[dict[str, Any] | None]`):
+                The scopes to look each index up under, in order; an
+                index found under one scope is not looked up again.
 
         Returns:
             `list[Chunk]`:
@@ -925,30 +946,38 @@ class ZvecStore(VectorStoreBase):
                 start,
                 min(start + self._batch_size, offset + limit),
             )
-            ids = [self._record_id(document_id, index) for index in indexes]
-            fetched = handle.fetch(
-                ids,
-                output_fields=output_fields,
-                include_vector=False,
-            )
-            for record_id, index in zip(ids, indexes):
-                doc = fetched.get(record_id)
-                if doc is None:
-                    continue
-                # Match the digests written with the record, exactly
-                # like `_scan_documents`: recomputing them from the
-                # decoded chunk would compare a pre-serialization value
-                # with a post-serialization one for types such as
-                # `datetime`, and silently drop records `search` finds.
-                if keys and not keys.issubset(
-                    doc.field(self._FILTER_KEY_FIELD) or [],
-                ):
-                    continue
-                chunks.append(
-                    Chunk.model_validate_json(
-                        doc.field(self._CHUNK_FIELD),
-                    ),
+            found: dict[int, Chunk] = {}
+            for scope in scopes:
+                missing = [index for index in indexes if index not in found]
+                if not missing:
+                    break
+                ids = [
+                    self._record_id(document_id, index, scope)
+                    for index in missing
+                ]
+                fetched = handle.fetch(
+                    ids,
+                    output_fields=output_fields,
+                    include_vector=False,
                 )
+                for record_id, index in zip(ids, missing):
+                    doc = fetched.get(record_id)
+                    if doc is None:
+                        continue
+                    # Match the digests written with the record, exactly
+                    # like `_scan_documents`: recomputing them from the
+                    # decoded chunk would compare a pre-serialization
+                    # value with a post-serialization one for types such
+                    # as `datetime`, and silently drop records `search`
+                    # finds.
+                    if keys and not keys.issubset(
+                        doc.field(self._FILTER_KEY_FIELD) or [],
+                    ):
+                        continue
+                    found[index] = Chunk.model_validate_json(
+                        doc.field(self._CHUNK_FIELD),
+                    )
+            chunks.extend(found[index] for index in indexes if index in found)
         return chunks
 
     # ------------------------------------------------------------------
@@ -1370,25 +1399,38 @@ class ZvecStore(VectorStoreBase):
         return f"{cls._FILTER_KEY_FIELD} contain_all ({quoted})"
 
     @classmethod
-    def _record_id(cls, document_id: str, chunk_index: int) -> str:
+    def _record_id(
+        cls,
+        document_id: str,
+        chunk_index: int,
+        scope: dict[str, Any] | None = None,
+    ) -> str:
         """Deterministic record id for ``(document_id, chunk_index)``.
 
         A SHA-256 over the ``\0``-joined pair: ``\0`` cannot occur in
         either field, so no two pairs collide.  Stable ids make indexing
         retries idempotent (via ``upsert``) and let :meth:`list_chunks`
-        read a page by primary key.
+        read a page by primary key.  A scoped record also mixes in the
+        digest of :attr:`VectorRecord.scope`, so another scope reusing
+        the document id gets distinct records; an unscoped record keeps
+        the id of the plain pair.
 
         Args:
             document_id (`str`):
                 The source document id.
             chunk_index (`int`):
                 The index of the chunk within the document.
+            scope (`dict[str, Any] | None`, optional):
+                The record's :attr:`VectorRecord.scope`.
 
         Returns:
             `str`:
                 The 64-character hex digest.
         """
         raw = f"{document_id}\0{chunk_index}"
+        digest = _scope_digest(scope)
+        if digest is not None:
+            raw = f"{raw}\0{digest}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _normalize_score(self, score: float | None) -> float:

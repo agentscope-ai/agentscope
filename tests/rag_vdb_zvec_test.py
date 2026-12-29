@@ -2003,3 +2003,96 @@ class ZvecScopedDeleteTest(IsolatedAsyncioTestCase):
             [],
         )
         self.assertEqual(len(await self.store.list_documents("shared")), 2)
+
+
+@unittest.skipUnless(_ZVEC_AVAILABLE, "zvec is required for ZvecStore tests")
+class ZvecScopedRecordIdTest(_ZvecStoreTestBase):
+    """Scopes sharing a collection keep their own chunks of a document."""
+
+    async def asyncSetUp(self) -> None:
+        """Create the collection the scopes share."""
+        await super().asyncSetUp()
+        await self.store.create_collection("shared", dimensions=3)
+
+    async def _insert(
+        self,
+        texts: list[str],
+        scope: dict | None,
+        metadata: dict | None = None,
+    ) -> None:
+        """Insert the ``report`` document as a knowledge base writes it.
+
+        Args:
+            texts (`list[str]`):
+                The chunk texts, in ``chunk_index`` order.
+            scope (`dict | None`):
+                The record scope, as :class:`KnowledgeBase` sets it.
+            metadata (`dict | None`, optional):
+                The chunk metadata, defaulting to the scope.
+        """
+        await self.store.insert(
+            "shared",
+            [
+                _make_record(
+                    text,
+                    [1.0, 0.0, 0.0],
+                    "report",
+                    chunk_index=index,
+                    total_chunks=len(texts),
+                    metadata=dict(metadata or scope or {}),
+                ).model_copy(update={"scope": scope})
+                for index, text in enumerate(texts)
+            ],
+        )
+
+    async def _texts(self, scope: dict | None) -> list[str]:
+        """List the ``report`` chunks a scoped handle sees.
+
+        Args:
+            scope (`dict | None`):
+                The scope the handle is bound to.
+
+        Returns:
+            `list[str]`:
+                The chunk texts, in ``chunk_index`` order.
+        """
+        chunks = await _knowledge_base(self.store, scope).list_chunks(
+            "report",
+        )
+        return [chunk.content.text for chunk in chunks]
+
+    async def test_scopes_reusing_a_document_id_keep_their_chunks(
+        self,
+    ) -> None:
+        """Another scope's insert cannot replace chunks with the same id."""
+        alpha: dict = {"tenant": "alpha"}
+        beta: dict = {"tenant": "beta", "project": 2}
+        await self._insert(["b0", "b1", "b2"], beta)
+        await self._insert(["a0"], alpha)
+        # Re-inserting within one scope still replaces chunks in place.
+        await self._insert(["B0", "B1", "B2"], beta)
+
+        self.assertEqual(await self._texts(alpha), ["a0"])
+        self.assertEqual(await self._texts(beta), ["B0", "B1", "B2"])
+        for scope, count in ((alpha, 1), (beta, 3)):
+            documents = await _knowledge_base(
+                self.store,
+                scope,
+            ).list_documents()
+            self.assertEqual(
+                [(d.document_id, d.chunk_count) for d in documents],
+                [("report", count)],
+            )
+
+    async def test_records_without_a_scope_in_their_id_are_listed(
+        self,
+    ) -> None:
+        """Records written with the plain id are still read by it."""
+        alpha = {"tenant": "alpha"}
+        # Written before the scope was part of the id: only the chunk
+        # metadata carries it.
+        await self._insert(["old"], None, metadata=alpha)
+
+        self.assertEqual(await self._texts(alpha), ["old"])
+        self.assertEqual(await self._texts({"tenant": "beta"}), [])
+        self.assertEqual(await self._texts(None), ["old"])
