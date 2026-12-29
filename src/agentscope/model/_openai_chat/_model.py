@@ -21,7 +21,7 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._oauth import client_for, oauth_request
+from .._oauth import client_for, guard_chat_stream, oauth_request
 from .._utils import (
     _chat_choice,
     _chat_finish_reason,
@@ -247,7 +247,7 @@ class OpenAIChatModel(ChatModelBase):
 
     def _normalize_exception(self, error: Exception) -> Exception:
         """Normalize structured OpenAI content-filter errors."""
-        if isinstance(self.credential, ChatOAuthCredential):
+        if isinstance(getattr(self, "credential", None), ChatOAuthCredential):
             status = getattr(error, "status_code", None)
             if isinstance(error, PermissionError):
                 status = 401
@@ -366,10 +366,17 @@ class OpenAIChatModel(ChatModelBase):
         start_datetime = datetime.now()
         if isinstance(self.credential, ChatOAuthCredential):
             try:
-                async with oauth_request(self.client, self.credential):
-                    response = await self.client.chat.completions.create(
-                        **kwargs,
-                    )
+                async with oauth_request(self.client, self.credential) as sdk:
+                    response = await sdk.chat.completions.create(**kwargs)
+                    if self.stream:
+                        return guard_chat_stream(
+                            self._parse_stream_response(
+                                start_datetime,
+                                response,
+                            ),
+                            self.credential,
+                            sdk.api_key,
+                        )
             except Exception as exc:
                 raise self._normalize_exception(exc) from None
         else:

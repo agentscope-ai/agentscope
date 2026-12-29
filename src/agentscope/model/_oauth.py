@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """Shared OpenAI SDK transport for browser-authorized models."""
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 import os
+from typing import AsyncGenerator
 
 import httpx
 import openai
 
+from ._model_response import ChatResponse
 from ..credential._openai_oauth._credential import (
     ChatOAuthCredential,
     OAuthCredential,
@@ -42,15 +44,33 @@ def client_for(
 async def oauth_request(
     client: openai.AsyncOpenAI,
     credential: OAuthCredential,
-) -> AsyncIterator[None]:
-    """Reject only the token used by this request, even after rotation."""
+) -> AsyncIterator[openai.AsyncOpenAI]:
+    """Bind one token to the request without relying on exception headers."""
+    # pylint: disable-next=protected-access
+    token = await credential._access_token()
+    # Share the HTTP transport, never mutable authentication across calls.
+    request = client.with_options(api_key=token)
+    request.organization = request.project = None
     try:
-        yield
-    except openai.AuthenticationError as exc:
-        auth = exc.request.headers.get("authorization", "")
-        if auth.startswith("Bearer "):
-            await credential.invalidate(auth.removeprefix("Bearer "))
+        yield request
+    except openai.AuthenticationError:
+        await credential.invalidate(token)
         raise
     finally:
-        # The SDK retains the provider result after building the request.
-        client.api_key = ""
+        request.api_key = ""
+
+
+async def guard_chat_stream(
+    stream: AsyncGenerator[ChatResponse, None],
+    credential: ChatOAuthCredential,
+    token: str,
+) -> AsyncGenerator[ChatResponse, None]:
+    """A stream can report a provider's 401 after the gateway accepted us."""
+    try:
+        async with aclosing(stream):
+            async for chunk in stream:
+                yield chunk
+    except openai.APIError as exc:
+        if str(exc.code) == "401":
+            await credential.check_rejection(token)
+        raise

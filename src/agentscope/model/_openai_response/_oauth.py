@@ -67,8 +67,8 @@ async def create(
 ) -> Any:
     """Let the shared model retry only unambiguous transient errors."""
     try:
-        async with oauth_request(client, credential):
-            return await client.responses.create(**body)
+        async with oauth_request(client, credential) as request:
+            return await request.responses.create(**body)
     except openai.APIStatusError as exc:
         normalized = normalize(exc)
         if isinstance(normalized, ContentBlockedError):

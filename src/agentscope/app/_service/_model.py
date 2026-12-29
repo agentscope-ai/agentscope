@@ -208,9 +208,11 @@ async def get_oauth_model(
     item = next((m for m in catalog if m.name == config.model), None)
     if item is None:
         raise failure("model_unavailable", 400)
-    model = credential.get_chat_model_class()(
+    model_cls = credential.get_chat_model_class()
+    model = model_cls(
         credential=credential,
         model=item.name,
+        parameters=model_cls.Parameters(),
     )
     lease.push_async_callback(model.client.close)
     if item.context_size:

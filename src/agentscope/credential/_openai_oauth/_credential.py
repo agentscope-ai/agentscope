@@ -214,6 +214,20 @@ class ChatOAuthCredential(OAuthCredential):
     model_class = "openai_chat"
     base_url: ClassVar[str]
     catalog: ClassVar[str] = "/models"
+    account_url: ClassVar[str]
+
+    async def check_rejection(self, token: str) -> None:
+        """Only disconnect if the account endpoint rejects this token too."""
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                response = await client.get(
+                    self.account_url,
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+        except httpx.HTTPError:
+            return
+        if response.status_code == 401:
+            await self.invalidate(token)
 
     @property
     def storage_key(self) -> str:
@@ -304,6 +318,7 @@ class OpenRouterOAuthCredential(ChatOAuthCredential):
     ] = "openrouter_oauth_credential"
     base_url = "https://openrouter.ai/api/v1"
     catalog = "/models/user"
+    account_url = "https://openrouter.ai/api/v1/key"
 
     async def reconnect_action(self) -> Literal["reuse", "replace", "logout"]:
         """Keep old chat snapshots bound to their original key."""
@@ -320,6 +335,7 @@ class HuggingFaceOAuthCredential(ChatOAuthCredential):
         "huggingface_oauth_credential"
     ] = "huggingface_oauth_credential"
     base_url = "https://router.huggingface.co/v1"
+    account_url = "https://huggingface.co/oauth/userinfo"
 
     @staticmethod
     def client_id() -> str:

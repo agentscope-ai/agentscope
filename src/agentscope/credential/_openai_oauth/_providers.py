@@ -174,7 +174,8 @@ def status(credential: ChatOAuthCredential) -> dict:
     """Report local availability without a billable model request."""
     store = storage(credential.storage_key)
     # Only a marker left after the lock is released means an uncertain grant.
-    with store.locked() if store else nullcontext({}) as record:
+    empty: dict = {}
+    with store.locked() if store else nullcontext(empty) as record:
         tokens = record.get("tokens", {})
         expires = tokens.get("expires")
         valid = bool(tokens) and not (

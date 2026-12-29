@@ -502,21 +502,43 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
                 content="".join(f"data: {json.dumps(x)}\n\n" for x in data),
             )
 
-        for code, expected in (
-            (402, "payment_required"),
-            (429, "rate_limit"),
-            (502, "upstream"),
+        for code, expected, check in (
+            (402, "payment_required", None),
+            (429, "rate_limit", None),
+            (502, "upstream", None),
+            (401, "authentication", httpx.Response(200)),
+            (401, "authentication", httpx.Response(503)),
+            (401, "authentication", httpx.ReadTimeout("unknown")),
+            (401, "authentication", httpx.Response(401)),
         ):
-            with patch.object(
-                httpx.AsyncClient,
-                "send",
-                side_effect=send,
-            ) as post:
+            with (
+                patch.object(
+                    httpx.AsyncClient,
+                    "send",
+                    side_effect=send,
+                ) as post,
+                patch.object(
+                    httpx.AsyncClient,
+                    "get",
+                    side_effect=[check],
+                ) as probe,
+            ):
                 stream = await model([UserMsg("user", "hello")])
                 with self.assertRaises(ModelGenerationError) as caught:
                     async for _ in stream:
                         pass
                 post.assert_awaited_once()
+            if check is None:
+                probe.assert_not_awaited()
+            else:
+                probe.assert_awaited_once_with(
+                    "https://openrouter.ai/api/v1/key",
+                    headers={"Authorization": "Bearer test"},
+                )
+            self.assertEqual(
+                (await self.router.status())["signed_in"],
+                getattr(check, "status_code", None) != 401,
+            )
             error = caught.exception
             self.assertEqual(
                 (
@@ -529,6 +551,41 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
             )
             self.assertNotIn("provider detail", str(error))
 
+    async def test_stream_rejection_after_rotation(self) -> None:
+        """An old stream can only invalidate its own bearer token."""
+        await self._login_hf(access_token="initial")
+        model = OpenAIChatModel(self.hf, "org/chat")
+        self.addAsyncCleanup(model.client.close)
+        failure = {"error": {"code": "401", "message": "denied"}}
+
+        async def send(request: httpx.Request, **_: object) -> httpx.Response:
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"content-type": "text/event-stream"},
+                content=f"data: {json.dumps(failure)}\n\n",
+            )
+
+        with (
+            patch.object(httpx.AsyncClient, "send", side_effect=send),
+            patch.object(
+                httpx.AsyncClient,
+                "get",
+                return_value=httpx.Response(401),
+            ) as probe,
+        ):
+            stream = await model([UserMsg("user", "hello")])
+            await self._login_hf(access_token="newer")
+            with self.assertRaises(ModelGenerationError) as caught:
+                async for _ in stream:
+                    pass
+        self.assertEqual(caught.exception.reason, "http_401")
+        probe.assert_awaited_once_with(
+            "https://huggingface.co/oauth/userinfo",
+            headers={"Authorization": "Bearer initial"},
+        )
+        self.assertEqual(await self.hf._access_token(), "newer")
+
     async def test_inference_unauthorized(self) -> None:
         """Invalidate only the grant actually rejected during inference."""
         await self._login_hf()
@@ -539,6 +596,8 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
             request: httpx.Request,
             **_: object,
         ) -> httpx.Response:
+            # SDK exceptions may carry a sanitized copy of the request.
+            request.headers.pop("authorization")
             return httpx.Response(code, request=request, json={"error": "no"})
 
         with patch.object(httpx.AsyncClient, "send", side_effect=reject):

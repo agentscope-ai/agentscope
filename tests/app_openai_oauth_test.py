@@ -1522,6 +1522,88 @@ class OAuthCatalogTest(_OAuthTestCase):
             self.assertEqual(await lookup(), "ok")
             self.assertEqual(discover.await_count, 2)
 
+    async def test_catalog_overlapping_batches(self) -> None:
+        """Slow grant checks must not block new catalog batches."""
+        self.setup_app()
+        service = self.app.state.oauth
+        cid = await self._router_login()
+        credential = await service.credential("owner", cid)
+        original = credential.authorized_revision
+
+        async def lookup(refresh: bool = False) -> list[str]:
+            try:
+                models = await service.catalog(
+                    "owner",
+                    credential,
+                    login_status=401,
+                    refresh=refresh,
+                )
+            except HTTPException as error:
+                return [error.detail["code"]]
+            return [model.name for model in models]
+
+        async def check_case(case: str) -> None:
+            started = asyncio.Event()
+            checking = asyncio.Event()
+            release = asyncio.Event()
+
+            async def revision() -> str | None:
+                if asyncio.current_task() is slow:
+                    checking.set()
+                    await release.wait()
+                return await original()
+
+            async def fetch(*_: object, **__: object) -> httpx.Response:
+                if not started.is_set():
+                    started.set()
+                    await checking.wait()
+                    if case == "failure":
+                        return httpx.Response(429)
+                    return httpx.Response(200, json={"data": [{"id": "old"}]})
+                return httpx.Response(200, json={"data": [{"id": "new"}]})
+
+            slow = None
+            with (
+                patch.object(
+                    type(credential),
+                    "authorized_revision",
+                    side_effect=revision,
+                ),
+                patch.object(
+                    httpx.AsyncClient,
+                    "get",
+                    side_effect=fetch,
+                ) as get,
+                patch("agentscope.app._service._oauth.time") as clock,
+            ):
+                clock.monotonic.return_value = 100
+                first = asyncio.create_task(lookup(True))
+                await asyncio.wait_for(started.wait(), timeout=5)
+                slow = asyncio.create_task(lookup(True))
+                try:
+                    expected = (
+                        ["provider_rate_limited"]
+                        if case == "failure"
+                        else ["old"]
+                    )
+                    self.assertEqual(
+                        await asyncio.wait_for(first, 5),
+                        expected,
+                    )
+                    if case == "expired":
+                        clock.monotonic.return_value = 131
+                    self.assertEqual(await lookup(case == "manual"), ["new"])
+                finally:
+                    release.set()
+                    delayed = await asyncio.wait_for(slow, 5)
+                self.assertEqual(delayed, expected)
+                self.assertEqual(await lookup(), ["new"])
+                self.assertEqual(get.await_count, 2)
+
+        for case in ("failure", "manual", "expired"):
+            with self.subTest(case=case):
+                await check_case(case)
+
     async def test_manual_catalog_capabilities(self) -> None:
         """Apply tool requirements per turn without filtering the cache."""
         self.setup_app()

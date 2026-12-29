@@ -6,7 +6,7 @@ import asyncio
 import secrets
 import time
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import AsyncIterator, TYPE_CHECKING
 
 from fastapi import HTTPException
@@ -149,6 +149,14 @@ class OAuthService:
         # Count callers before the first await. Reading the local grant
         # can take longer than a fast upstream rejection.
         entry = self._catalogs.setdefault(key, _Catalog())
+        if entry.pending is not None and entry.pending.done():
+            # Earlier callers still hold the finished batch while checking
+            # their grants. New callers inherit only its successful cache.
+            entry = self._catalogs[key] = replace(
+                entry,
+                pending=None,
+                waiters=0,
+            )
         entry.waiters += 1
         try:
             revision = await _authorized_revision(credential)
@@ -156,9 +164,10 @@ class OAuthService:
                 entry.revision = revision
             elif entry.revision != revision:
                 entry.release()
-                entry = self._catalogs[key]
-                if entry.revision != revision:
-                    entry = self._catalogs[key] = _Catalog(revision)
+                current = self._catalogs.get(key)
+                if current is None or current.revision != revision:
+                    current = self._catalogs[key] = _Catalog(revision)
+                entry = current
                 entry.waiters += 1
             models = await entry.get(credential, refresh)
             if require_tools or self.config.mode == "local_browser":
@@ -302,7 +311,7 @@ class OAuthService:
                             raise failure("logout_required")
                         if action == "replace":
                             cid = None
-                    if cid is None:
+                    if credential is None or cid is None:
                         credential = OAUTH_TYPES[provider](
                             name=name,
                             profile=f"app_{secrets.token_hex(16)}",
