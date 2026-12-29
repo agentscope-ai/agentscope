@@ -224,6 +224,13 @@ class MiddlewareBase:  # pylint: disable=unused-argument
             f"{type(self).__name__} does not implement on_check_permission",
         )
 
+    def _record_model_input(
+        self,
+        agent: "Agent",
+        system_texts: tuple[str, ...],
+    ) -> None:
+        """Stage the system text for this attempt, replacing any prior one."""
+
     async def on_model_call(
         self,
         agent: "Agent",

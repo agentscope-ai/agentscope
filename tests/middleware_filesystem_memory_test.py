@@ -4,7 +4,7 @@ import asyncio
 import os
 import shutil
 import tempfile
-from typing import Any, AsyncGenerator, Type
+from typing import Any, AsyncGenerator, Callable, Type
 from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, call, patch
@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock, call, patch
 from pydantic import BaseModel
 from utils import AnyString, AnyValue, MockModel
 
-from agentscope.agent import Agent, InjectionConfig
+from agentscope.agent import Agent, InjectionConfig, ModelConfig
+from agentscope.exception import ModelGenerationError
 from agentscope.message import (
     DataBlock,
     HintBlock,
@@ -22,7 +23,7 @@ from agentscope.message import (
     UserMsg,
     URLSource,
 )
-from agentscope.middleware import AgenticMemoryMiddleware
+from agentscope.middleware import AgenticMemoryMiddleware, MiddlewareBase
 from agentscope.model import ChatResponse, StructuredResponse
 from agentscope.permission import (
     PermissionBehavior,
@@ -31,11 +32,13 @@ from agentscope.permission import (
 )
 from agentscope.tool import (
     BackendBase,
+    Edit,
     ExecResult,
     LocalBackend,
     ToolBase,
     ToolChunk,
     Toolkit,
+    Write,
 )
 from agentscope.workspace import SandboxLeaseLost
 
@@ -1325,6 +1328,341 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 "structured_call_count": 0,
             },
         )
+
+
+class MemoryIndexReadCacheTest(IsolatedAsyncioTestCase):
+    """The ``MEMORY.md`` shown in the prompt counts as read."""
+
+    async def asyncSetUp(self) -> None:
+        """Create a workspace whose index already has one entry."""
+        self.temp_dir = tempfile.mkdtemp()
+        self.index = os.path.join(self.temp_dir, "Memory", "MEMORY.md")
+        self._write_index(b"- [Pet](pet.md) - cat\n", mtime=1000)
+
+    async def asyncTearDown(self) -> None:
+        """Remove the workspace."""
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _write_index(self, content: bytes, mtime: int) -> None:
+        """Write the index outside of the agent, with a fixed mtime."""
+        os.makedirs(os.path.dirname(self.index), exist_ok=True)
+        with open(self.index, "wb") as f:
+            f.write(content)
+        os.utime(self.index, (mtime, mtime))
+
+    def _read_index(self) -> bytes:
+        """Return the raw bytes of the index."""
+        with open(self.index, "rb") as f:
+            return f.read()
+
+    async def _start_session(
+        self,
+        *extra: MiddlewareBase,
+        workdir: str | None = None,
+        backend: BackendBase | None = None,
+        model: MockModel | None = None,
+        model_config: ModelConfig | None = None,
+        **parameters: Any,
+    ) -> Agent:
+        """Run one reply in a new session, so the prompt shows the index."""
+        if model is None:
+            model = _RecordingMockModel()
+            model.set_responses([_text_response("ok"), _text_response("ok")])
+        agent = Agent(
+            name="assistant",
+            system_prompt="You are helpful.",
+            model=model,
+            model_config=model_config,
+            toolkit=Toolkit(tools=[Write(), Edit()]),
+            middlewares=[
+                AgenticMemoryMiddleware(
+                    workdir=workdir or self.temp_dir,
+                    backend=backend,
+                    parameters=AgenticMemoryMiddleware.Parameters(
+                        retrieval_async=False,
+                        **parameters,
+                    ),
+                ),
+                *extra,
+            ],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        await agent.reply(UserMsg("user", "hello"))
+        return agent
+
+    async def _write(self, agent: Agent) -> str:
+        """Overwrite the index with the ``Write`` tool."""
+        chunk = await Write()(
+            file_path=self.index,
+            content="new\n",
+            _agent_state=agent.state,
+        )
+        return chunk.content[0].text
+
+    async def test_first_save_in_empty_workdir(self) -> None:
+        """The index created by the middleware can be written directly."""
+        shutil.rmtree(os.path.dirname(self.index))
+        agent = await self._start_session()
+
+        self.assertIn("written successfully", await self._write(agent))
+        self.assertEqual(self._read_index(), b"new\n")
+
+    async def test_write_existing_index_in_new_session(self) -> None:
+        """An index from an earlier session can be written directly."""
+        agent = await self._start_session()
+
+        self.assertIn("written successfully", await self._write(agent))
+        self.assertEqual(self._read_index(), b"new\n")
+
+    async def test_relative_workdir_uses_absolute_cache_path(self) -> None:
+        """The file tools require absolute paths even for relative roots."""
+        agent = await self._start_session(
+            workdir=".",
+            backend=LocalBackend(workdir=self.temp_dir),
+        )
+        entries = agent.state.tool_context.read_file_cache
+        self.assertEqual(
+            [(entry.file_path, entry.lines) for entry in entries],
+            [(self.index, ["- [Pet](pet.md) - cat\n"])],
+        )
+        self.assertIn("written successfully", await self._write(agent))
+        self.assertEqual(self._read_index(), b"new\n")
+
+    async def test_failed_stat_does_not_interrupt_reply(self) -> None:
+        """Unavailable file metadata prevents caching but not reasoning."""
+        with patch.object(
+            LocalBackend,
+            "stat_mtime",
+            side_effect=SandboxLeaseLost("sandbox gone"),
+        ):
+            agent = await self._start_session()
+
+        self.assertEqual(agent.state.tool_context.read_file_cache, [])
+        self.assertIn("has not been read", await self._write(agent))
+
+    async def test_removed_index_is_not_cached(self) -> None:
+        """A later prompt transform can remove the entire memory section."""
+
+        class ClipMemory(MiddlewareBase):
+            """Remove the index before the model sees the prompt."""
+
+            async def on_system_prompt(
+                self,
+                agent: Agent,
+                current_prompt: str,
+            ) -> str:
+                return current_prompt.partition("## MEMORY.md")[0]
+
+        agent = await self._start_session(ClipMemory())
+        self.assertEqual(agent.state.tool_context.read_file_cache, [])
+        self.assertIn("has not been read", await self._write(agent))
+        self.assertEqual(self._read_index(), b"- [Pet](pet.md) - cat\n")
+
+    async def test_model_call_replacing_messages_skips_index(self) -> None:
+        """A model middleware can replace the assembled system prompt."""
+
+        class DropSystem(MiddlewareBase):
+            """Send only the conversation to the model."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., Any],
+            ) -> ChatResponse:
+                """Replace the messages without mutating the input list."""
+                messages = input_kwargs["messages"][1:]
+                return await next_handler(messages=messages)
+
+        agent = await self._start_session(DropSystem())
+        self.assertEqual(agent.state.tool_context.read_file_cache, [])
+        self.assertIn("has not been read", await self._write(agent))
+
+    async def test_restoring_messages_does_not_mark_index_read(self) -> None:
+        """Restoring the list or its text cannot change what was sent."""
+
+        class RestorePrompt(MiddlewareBase):
+            """Temporarily hide memory from the model."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., Any],
+            ) -> ChatResponse:
+                """Undo the transformation as the middleware unwinds."""
+                messages = input_kwargs["messages"]
+                if edit_text:
+                    block = messages[0].content[0]
+                    original = block.text
+                    block.text = "Base"
+                    try:
+                        return await next_handler()
+                    finally:
+                        block.text = original
+                system = messages.pop(0)
+                try:
+                    return await next_handler()
+                finally:
+                    messages.insert(0, system)
+
+        for edit_text in (False, True):
+            with self.subTest(edit_text=edit_text):
+                agent = await self._start_session(RestorePrompt())
+                self.assertEqual(agent.state.tool_context.read_file_cache, [])
+                self.assertIn("has not been read", await self._write(agent))
+
+    async def test_failed_stream_does_not_grant_retry_a_read(self) -> None:
+        """Only the request that completed can establish an index read."""
+
+        class DropOnRecovery(MiddlewareBase):
+            """Omit the system message on a retry or fallback."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., Any],
+            ) -> ChatResponse | AsyncGenerator:
+                """Keep the full prompt only for the first attempt."""
+                if agent.model.cnt:
+                    return await next_handler(
+                        messages=input_kwargs["messages"][1:],
+                    )
+                return await next_handler()
+
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                error = ModelGenerationError(
+                    "Failed before first chunk",
+                    provider="mock",
+                    reason="server_error",
+                    retryable=True,
+                )
+                primary = _RecordingMockModel()
+                if fallback:
+                    primary.set_responses([[error]])
+                    backup = _RecordingMockModel()
+                    backup.set_responses([_text_response("ok")])
+                    config = ModelConfig(fallback_model=backup)
+                else:
+                    primary.set_responses([[error], [_text_response("ok")]])
+                    config = ModelConfig(max_retries=1)
+                agent = await self._start_session(
+                    DropOnRecovery(),
+                    model=primary,
+                    model_config=config,
+                )
+                calls = primary.chat_messages.copy()
+                if fallback:
+                    calls.extend(backup.chat_messages)
+                self.assertEqual(
+                    [[msg.role for msg in call] for call in calls],
+                    [["system", "user"], ["user"]],
+                )
+                self.assertEqual(agent.state.tool_context.read_file_cache, [])
+                self.assertIn("has not been read", await self._write(agent))
+
+    async def test_successful_stream_records_index(self) -> None:
+        """A complete streamed reply still permits a direct update."""
+        model = _RecordingMockModel()
+        model.set_responses([[_text_response("ok")]])
+        agent = await self._start_session(model=model)
+        self.assertIn("written successfully", await self._write(agent))
+        self.assertEqual(self._read_index(), b"new\n")
+
+    async def test_short_circuited_call_skips_index(self) -> None:
+        """A synthetic response never sent the prompt to the model."""
+
+        class CachedReply(MiddlewareBase):
+            """Answer without invoking the model."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., Any],
+            ) -> ChatResponse:
+                """Return a previously generated response."""
+                return _text_response("cached")
+
+        agent = await self._start_session(CachedReply())
+        self.assertEqual(agent.state.tool_context.read_file_cache, [])
+        self.assertIn("has not been read", await self._write(agent))
+
+    async def test_edit_keeps_the_rest_of_the_index(self) -> None:
+        """``Edit`` rebuilds the file from the recorded lines, so everything
+        but the edited text must survive, including a BOM."""
+        self._write_index(
+            b"\xef\xbb\xbf- [Pet](pet.md) - cat\n\n- [Job](job.md) - work",
+            mtime=1000,
+        )
+        agent = await self._start_session()
+
+        await Edit()(
+            file_path=self.index,
+            old_string="cat",
+            new_string="dog",
+            _agent_state=agent.state,
+        )
+        self.assertEqual(
+            self._read_index(),
+            b"\xef\xbb\xbf- [Pet](pet.md) - dog\n\n- [Job](job.md) - work",
+        )
+
+    async def test_edit_matches_across_crlf_lines(self) -> None:
+        """Line endings are normalized as in ``Read``, so a multi-line edit
+        matches an index written on Windows."""
+        self._write_index(b"- cat\r\n- work\r\n", mtime=1000)
+        agent = await self._start_session()
+
+        chunk = await Edit()(
+            file_path=self.index,
+            old_string="- cat\n- work",
+            new_string="- dog\n- job",
+            _agent_state=agent.state,
+        )
+        self.assertNotIn("Error", chunk.content[0].text)
+        self.assertEqual(self._read_index().split(), b"- dog - job".split())
+
+    async def test_index_changed_after_the_prompt_is_rejected(self) -> None:
+        """A change the model has not seen must not be overwritten."""
+        agent = await self._start_session()
+        self._write_index(b"other session\n", mtime=2000)
+
+        self.assertIn("has not been read", await self._write(agent))
+        self.assertEqual(self._read_index(), b"other session\n")
+
+    async def test_compression_does_not_mark_a_change_as_read(self) -> None:
+        """Compression also builds the system prompt, but not for the model
+        to act on. ``Write`` can follow it in the same reasoning step."""
+        agent = await self._start_session()
+        self._write_index(b"other session\n", mtime=2000)
+        await agent.compress_context()
+
+        self.assertIn("has not been read", await self._write(agent))
+        self.assertEqual(self._read_index(), b"other session\n")
+
+    async def test_next_step_shows_and_records_the_change(self) -> None:
+        """Once the prompt shows the change, the index can be written."""
+        agent = await self._start_session()
+        self._write_index(b"other session\n", mtime=2000)
+        await agent.reply(UserMsg("user", "hello again"))
+
+        self.assertIn("written successfully", await self._write(agent))
+
+    async def test_truncated_index_is_rejected(self) -> None:
+        """The model has only seen a part of the index."""
+        agent = await self._start_session(memory_max_tokens=1)
+
+        self.assertIn("has not been read", await self._write(agent))
+
+    async def test_lossy_decoded_index_is_rejected(self) -> None:
+        """Invalid UTF-8 is shown with replacement characters."""
+        self._write_index(b"- \xff\n", mtime=1000)
+        agent = await self._start_session()
+
+        self.assertIn("has not been read", await self._write(agent))
 
 
 class FrontmatterParseTest(TestCase):
