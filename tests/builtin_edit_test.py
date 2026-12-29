@@ -154,6 +154,42 @@ class EditToolTest(IsolatedAsyncioTestCase):
 
         # Should fail without replace_all
         self.assertEqual(chunk.state, "error")
+        self.assertIn("appears 3 times", chunk.content[0].text)
+
+    async def test_edit_rejects_overlapping_matches(self) -> None:
+        """Either pair of adjacent lines matches the target."""
+        original = b"step\nstep\nstep\n"
+        with open(self.temp_file.name, "wb") as stream:
+            stream.write(original)
+
+        chunk = await self.edit_tool(
+            file_path=self.temp_file.name,
+            old_string="step\nstep\n",
+            new_string="done\n",
+        )
+
+        self.assertEqual(chunk.state, "error")
+        self.assertTrue(chunk.is_last)
+        self.assertIn("overlapping", chunk.content[0].text)
+        with open(self.temp_file.name, "rb") as stream:
+            self.assertEqual(stream.read(), original)
+
+    async def test_edit_replace_all_with_overlapping_matches(self) -> None:
+        """Replace all counts only the matches actually replaced."""
+        with open(self.temp_file.name, "wb") as stream:
+            stream.write(b"banana banana")
+
+        chunk = await self.edit_tool(
+            file_path=self.temp_file.name,
+            old_string="ana",
+            new_string="X",
+            replace_all=True,
+        )
+
+        self.assertEqual(chunk.state, "running")
+        self.assertEqual(chunk.metadata["occurrences"], 2)
+        with open(self.temp_file.name, "rb") as stream:
+            self.assertEqual(stream.read(), b"bXna bXna")
 
     async def test_edit_replace_all(self) -> None:
         """Test editing with replace_all flag."""
