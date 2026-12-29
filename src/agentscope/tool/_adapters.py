@@ -368,7 +368,7 @@ class FunctionTool(ToolBase):
         # A public alias takes precedence over another parameter's name.
         supplied = {
             key: (name, adapter)
-            for key, (name, adapter) in self._arguments.items()
+            for key, (name, adapter, _) in self._arguments.items()
             if key in kwargs
             or (name in kwargs and name not in self._arguments)
         }
@@ -413,6 +413,23 @@ class FunctionTool(ToolBase):
                             # A custom validator can return an infinite one.
                             if adapter.core_schema["type"] == "generator":
                                 value = iter(list(value))
+                    except Exception as exc:
+                        raise _model_argument_error(key, exc) from None
+                converted[name] = value
+            # Apply defaults declared through ``Field``, which the schema
+            # advertises but the Python signature does not provide. This
+            # also covers an argument that a middleware removed.
+            for key, (name, adapter, field) in self._arguments.items():
+                if field is None or name in inputs or name in converted:
+                    continue
+                # A factory may read the arguments converted so far.
+                value = field.get_default(
+                    call_default_factory=True,
+                    validated_data=dict(converted),
+                )
+                if field.validate_default and adapter is not None:
+                    try:
+                        value = adapter.validate_python(value)
                     except Exception as exc:
                         raise _model_argument_error(key, exc) from None
                 converted[name] = value
