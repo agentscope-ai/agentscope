@@ -8,8 +8,10 @@ async ``Msg`` / ``ContentBlock`` / ``EmbeddingResponse`` shapes, and
 that ``register_with_mem0`` plugs them into mem0's factories.
 """
 import asyncio
+import gc
 import json
 import unittest
+import weakref
 from typing import Any
 
 from agentscope.credential import DashScopeCredential
@@ -23,6 +25,7 @@ from agentscope.message import (
 from agentscope.middleware._longterm_memory._mem0._agentscope_adapter import (
     AgentScopeEmbedding,
     AgentScopeLLM,
+    _AsyncBridge,
     _convert_messages_to_agentscope,
     _parse_chat_response,
     build_mem0_config,
@@ -460,3 +463,93 @@ class TestBuildMem0Config(unittest.TestCase):
                     "config": {"model": _FakeEmbeddingModel()},
                 },
             )
+
+# ----------------------------------------------------------------------
+# _AsyncBridge lifecycle
+# ----------------------------------------------------------------------
+
+
+class TestAsyncBridge(unittest.TestCase):
+    """Tests for _AsyncBridge execution and clean resource shutdown."""
+
+    def test_run_executes_coroutine(self) -> None:
+        """Sync-over-async run() should return the coroutine result."""
+        bridge = _AsyncBridge()
+        try:
+
+            async def _add(a: int, b: int) -> int:
+                await asyncio.sleep(0)
+                return a + b
+
+            self.assertEqual(bridge.run(_add(2, 3)), 5)
+        finally:
+            bridge.close()
+
+    def test_close_stops_thread_and_closes_loop(self) -> None:
+        """Explicit close() should stop the thread and close the loop."""
+        bridge = _AsyncBridge()
+        loop = bridge._loop
+        thread = bridge._thread
+        self.assertTrue(thread.is_alive())
+        self.assertFalse(loop.is_closed())
+
+        bridge.close()
+
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(loop.is_closed())
+
+    def test_close_is_idempotent(self) -> None:
+        """Repeated close() calls should be safe no-ops."""
+        bridge = _AsyncBridge()
+        loop = bridge._loop
+        thread = bridge._thread
+
+        bridge.close()
+        bridge.close()
+        bridge.close()
+
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(loop.is_closed())
+
+    def test_gc_finalizes_thread_and_loop(self) -> None:
+        """Dropping the last reference should clean up via finalizer."""
+        bridge = _AsyncBridge()
+        ref = weakref.ref(bridge)
+        loop = bridge._loop
+        thread = bridge._thread
+
+        del bridge
+        gc.collect()
+
+        self.assertIsNone(ref())
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(loop.is_closed())
+
+    def test_close_cancels_pending_task(self) -> None:
+        """close() should cancel pending tasks without hanging."""
+        bridge = _AsyncBridge()
+        loop = bridge._loop
+        thread = bridge._thread
+
+        async def _sleeper() -> None:
+            await asyncio.sleep(60)
+
+        loop.call_soon_threadsafe(loop.create_task, _sleeper())
+        bridge.close()
+
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(loop.is_closed())
+
+    def test_close_from_inside_loop_does_not_deadlock(self) -> None:
+        """Calling close() from the bridge thread should not deadlock."""
+        bridge = _AsyncBridge()
+        loop = bridge._loop
+        thread = bridge._thread
+
+        async def _close_self() -> None:
+            bridge.close()
+
+        asyncio.run_coroutine_threadsafe(_close_self(), loop)
+        thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(loop.is_closed())
