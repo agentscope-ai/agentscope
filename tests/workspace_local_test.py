@@ -1213,6 +1213,52 @@ This skill is added through a tilde path.
         # Verify empty list is returned
         self.assertListEqual(skills, [])
 
+    async def test_add_skill_after_in_place_edit(self) -> None:
+        """Deduplicate against the edited manifest in each partition."""
+        header = "---\nname: demo\ndescription: Example\n---\n"
+        source = self._create_test_skill("demo", "Example")
+        manifest = Path(source) / "SKILL.md"
+        for agent_id, restart, version in (
+            (None, False, "V2"),
+            (None, False, "V1"),
+            ("writer", False, "V2"),
+            (None, True, "V2"),
+        ):
+            with self.subTest(
+                agent_id=agent_id,
+                restart=restart,
+                version=version,
+            ):
+                with tempfile.TemporaryDirectory() as workdir:
+                    workspace = LocalWorkspace(workdir=workdir)
+                    await workspace.initialize()
+                    manifest.write_text(header + "V1", encoding="utf-8")
+                    await workspace.add_skill(source, agent_id=agent_id)
+                    skills = await workspace.list_skills(agent_id=agent_id)
+                    self.assertEqual(len(skills), 1)
+                    installed = Path(skills[0].dir) / "SKILL.md"
+                    installed.write_text(header + "V2", encoding="utf-8")
+
+                    if restart:
+                        await workspace.close()
+                        workspace = LocalWorkspace(workdir=workdir)
+                        await workspace.initialize()
+
+                    manifest.write_text(header + version, encoding="utf-8")
+                    await workspace.add_skill(source, agent_id=agent_id)
+                    skills = await workspace.list_skills(agent_id=agent_id)
+                    await workspace.close()
+                    self.assertCountEqual(
+                        [skill.markdown for skill in skills],
+                        ["V2"] if version == "V2" else ["V1", "V2"],
+                    )
+                    index = installed.parent.parent / ".index"
+                    entries = json.loads(index.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        entries["skills"][installed.parent.name]["hash"],
+                        hashlib.sha256(installed.read_bytes()).hexdigest(),
+                    )
+
     async def test_add_skill_with_utf8_bom(self) -> None:
         """Test installing and listing a skill with a UTF-8 BOM."""
         skill_dir = self._create_test_skill(
