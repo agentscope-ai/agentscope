@@ -14,6 +14,7 @@ from ._k8s import K8sBackend, K8sWorkspace
 from ._opensandbox import OpenSandboxBackend, OpenSandboxWorkspace
 from ._applecontainer import AppleContainerBackend, AppleContainerWorkspace
 from ._bubblewrap import BubblewrapBackend, BubblewrapWorkspace
+from ._finshield import FinShieldBackend, FinShieldWorkspace
 
 
 __all__ = [
@@ -23,6 +24,8 @@ __all__ = [
     "LocalWorkspace",
     "BubblewrapBackend",
     "BubblewrapWorkspace",
+    "FinShieldBackend",
+    "FinShieldWorkspace",
     "DockerBackend",
     "DockerWorkspace",
     "E2BBackend",

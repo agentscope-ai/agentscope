@@ -101,10 +101,14 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
         backend: BackendBase | None = None,
         glob_helper_path: str | None = None,
         middlewares: List[ToolMiddlewareBase] | None = None,
+        python_executable: str | None = None,
     ) -> None:
         """Initialize the glob tool.
 
         Args:
+            python_executable (`str | None`, optional):
+                Interpreter inside the backend environment. When omitted,
+                use the current interpreter locally or python3 remotely.
             middlewares (`List[ToolMiddlewareBase] | None`, optional):
                 Tool middlewares wrapping the tool execution.
             backend (`BackendBase | None`, optional):
@@ -126,6 +130,7 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
         # current interpreter (``sys.executable``) rather than assuming
         # ``python3`` is on PATH.
         self._is_local = isinstance(self._backend, LocalBackend)
+        self._python_executable = python_executable
         self._glob_helper_path = (
             glob_helper_path
             if glob_helper_path is not None
@@ -300,7 +305,9 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
         # (``python3`` may be absent, e.g. on Windows or venvs exposing
         # only ``python``); remote backends run inside Linux images
         # where ``python3`` is the safe choice.
-        python = sys.executable if self._is_local else "python3"
+        python = self._python_executable or (
+            sys.executable if self._is_local else "python3"
+        )
         command = [
             python,
             self._glob_helper_path,
