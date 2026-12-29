@@ -24,6 +24,7 @@ from .._response import (
 from .._usage import ClassifierUsage
 from ...credential import OpenAICredential
 from ...message import Base64Source, DataBlock, TextBlock
+from ..._utils._common import _normalize_media_type
 
 
 def _to_sdk_question(name: str, question: ClassifierQuestion) -> dict:
@@ -99,25 +100,26 @@ def _to_sdk_input(state: str | dict | list[TextBlock | DataBlock]) -> Any:
     for block in state:
         if isinstance(block, TextBlock):
             content.append({"type": "input_text", "text": block.text})
-        elif (
-            isinstance(block, DataBlock)
-            and isinstance(block.source, Base64Source)
-            and block.source.media_type.startswith("image/")
+            continue
+        if isinstance(block, DataBlock) and isinstance(
+            block.source,
+            Base64Source,
         ):
-            content.append(
-                {
-                    "type": "input_image",
-                    "image_url": (
-                        f"data:{block.source.media_type};base64,"
-                        f"{block.source.data}"
-                    ),
-                },
-            )
-        else:
-            raise ValueError(
-                "Decisions input supports TextBlock and image DataBlock "
-                "with Base64Source only.",
-            )
+            media_type = _normalize_media_type(block.source.media_type)
+            if media_type.startswith("image/"):
+                content.append(
+                    {
+                        "type": "input_image",
+                        "image_url": (
+                            f"data:{media_type};base64," f"{block.source.data}"
+                        ),
+                    },
+                )
+                continue
+        raise ValueError(
+            "Decisions input supports TextBlock and image DataBlock "
+            "with Base64Source only.",
+        )
     return [{"role": "user", "content": content}]
 
 

@@ -269,6 +269,38 @@ class OpenAIClassifierModelTest(IsolatedAsyncioTestCase):
                     )
         self.client.decisions.create.assert_not_awaited()
 
+    async def test_mixed_case_image_media_type_is_normalized(self) -> None:
+        """Accept mixed-case image types and keep the caller's block."""
+        model = classifier.OpenAIClassifierModel(self.credential)
+        block = DataBlock(
+            source=Base64Source(
+                data="YWJj",
+                media_type="Image/PNG;name=Logo.PNG",
+            ),
+        )
+        await model(
+            [TextBlock(text="Compare."), block],
+            {"safe": BinaryQuestion()},
+        )
+        self.assertListEqual(
+            self.client.decisions.create.call_args.kwargs["input"],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Compare."},
+                        {
+                            "type": "input_image",
+                            "image_url": (
+                                "data:image/png;name=Logo.PNG;base64,YWJj"
+                            ),
+                        },
+                    ],
+                },
+            ],
+        )
+        self.assertEqual(block.source.media_type, "Image/PNG;name=Logo.PNG")
+
     async def test_provider_error_is_raised(self) -> None:
         """Leave retry and error handling to the SDK."""
         error = RuntimeError("failed")
