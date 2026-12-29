@@ -304,6 +304,54 @@ class SOPRouterTest(IsolatedAsyncioTestCase):
             run["id"],
         )
 
+    def test_run_does_not_rebind_the_agents_next_chat(self) -> None:
+        """A run's workspace belongs to the run, even for the same agent."""
+
+        def chat(**options: str) -> str:
+            return self._client.post(
+                "/sessions/",
+                json={"agent_id": self._agent_id, **options},
+                headers=HEADERS,
+            ).json()["session_id"]
+
+        first = chat()
+        sop_id = self._client.post(
+            "/sop/",
+            json={"data": self._data()},
+            headers=HEADERS,
+        ).json()["sop_id"]
+        run = self._client.post(
+            f"/sop/{sop_id}/runs",
+            json={"inputs": []},
+            headers=HEADERS,
+        ).json()
+        later = chat()
+
+        def bindings() -> dict[str, str]:
+            listed = self._client.get(
+                "/sessions/",
+                params={"agent_id": self._agent_id},
+                headers=HEADERS,
+            ).json()
+            return {
+                item["session"]["id"]: item["session"]["config"][
+                    "workspace_id"
+                ]
+                for item in listed["sessions"]
+            }
+
+        current = bindings()
+        run_workspace = current[run["sessions"]["modeller"]]
+        self.assertNotEqual(current[first], run_workspace)
+        self.assertEqual(current[later], current[first])
+
+        # Older deployments may have bound an ordinary chat to the run.
+        explicit = chat(workspace_id=run_workspace)
+        following = chat()
+        current = bindings()
+        self.assertEqual(current[explicit], run_workspace)
+        self.assertEqual(current[following], current[first])
+
     def test_deleting_a_run_takes_its_sessions_and_reports_a_miss(
         self,
     ) -> None:

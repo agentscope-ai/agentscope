@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.async_case import IsolatedAsyncioTestCase
 
+from agentscope.app.storage import UserOrigin
 from agentscope.app.workspace_manager._base import (
     IsolationPolicy,
     WorkspaceManagerBase,
@@ -331,6 +332,7 @@ class TestWorkspacePrewarm(IsolatedAsyncioTestCase):
             del user_id, agent_id
             return [
                 SimpleNamespace(
+                    origin=UserOrigin(),
                     config=SimpleNamespace(workspace_id=workspace_id),
                 )
                 for workspace_id in bound
@@ -349,6 +351,7 @@ class TestWorkspacePrewarm(IsolatedAsyncioTestCase):
             del user_id, agent_id
             return [
                 SimpleNamespace(
+                    origin=UserOrigin(),
                     config=SimpleNamespace(workspace_id=workspace_id),
                 )
                 for workspace_id in workspace_ids
