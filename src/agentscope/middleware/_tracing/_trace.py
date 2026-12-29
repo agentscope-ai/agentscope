@@ -2,7 +2,7 @@
 """TracingMiddleware and supporting utilities for OpenTelemetry tracing."""
 import asyncio
 import json
-from contextlib import nullcontext, suppress
+from contextlib import aclosing, nullcontext, suppress
 from typing import (
     Any,
     AsyncGenerator,
@@ -11,8 +11,6 @@ from typing import (
     Union,
     TYPE_CHECKING,
 )
-
-import aioitertools
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace as otel_trace
@@ -107,34 +105,74 @@ def _set_chat_model(
         span.update_name(f"{OperationNameValues.CHAT} {name}")
 
 
+async def _close_stream(
+    gen: Any,
+    span_context: otel_context.Context | None = None,
+) -> None:
+    """Close an async generator, optionally under ``span_context``."""
+    aclose = getattr(gen, "aclose", None)
+    if aclose is None:
+        return
+    if span_context is None:
+        await aclose()
+        return
+    token = otel_context.attach(span_context)
+    try:
+        await aclose()
+    finally:
+        otel_context.detach(token)
+
+
 async def _trace_async_generator_wrapper(
     res: AsyncGenerator["ChatResponse", None],
     span: "Span",
     requested: str,
+    span_context: otel_context.Context | None = None,
 ) -> AsyncGenerator["ChatResponse", None]:
     """Wrap an async generator so that response attributes are captured from
     the last yielded chunk before the span is closed."""
+    if span_context is None:
+        span_context = otel_trace.set_span_in_context(span)
+
+    cancelled = False
+    error_exc: BaseException | None = None
     last_chunk = None
     try:
-        async for chunk in aioitertools.iter(res):
-            last_chunk = chunk
-            yield chunk
-
+        try:
+            while True:
+                token = otel_context.attach(span_context)
+                try:
+                    chunk = await anext(res)
+                except StopAsyncIteration:
+                    break
+                finally:
+                    otel_context.detach(token)
+                last_chunk = chunk
+                yield chunk
+        finally:
+            await _close_stream(res, span_context)
     except (GeneratorExit, asyncio.CancelledError):
-        _set_chat_model(span, requested, last_chunk)
-        if last_chunk is not None:
-            with suppress(Exception):
-                span.set_attributes(_get_llm_response_attributes(last_chunk))
-        span.end()
+        cancelled = True
         raise
     except BaseException as e:
-        _set_chat_model(span, requested, last_chunk)
-        _set_span_error_status(span, e)
+        error_exc = e
         raise
-
-    _set_chat_model(span, requested, last_chunk)
-    span.set_attributes(_get_llm_response_attributes(last_chunk))
-    _set_span_success_status(span)
+    finally:
+        if cancelled:
+            with suppress(Exception):
+                _set_chat_model(span, requested, last_chunk)
+                if last_chunk is not None:
+                    span.set_attributes(
+                        _get_llm_response_attributes(last_chunk),
+                    )
+            span.end()
+        elif error_exc is not None:
+            _set_chat_model(span, requested, last_chunk)
+            _set_span_error_status(span, error_exc)
+        else:
+            _set_chat_model(span, requested, last_chunk)
+            span.set_attributes(_get_llm_response_attributes(last_chunk))
+            _set_span_success_status(span)
 
 
 # ---------------------------------------------------------------------------
@@ -169,8 +207,9 @@ class TracingMiddleware(MiddlewareBase):
         next_handler: Callable[..., AsyncGenerator],
     ) -> AsyncGenerator:
         if not _check_tracing_enabled():
-            async for item in next_handler(**input_kwargs):
-                yield item
+            async with aclosing(next_handler(**input_kwargs)) as stream:
+                async for item in stream:
+                    yield item
             return
 
         session_id = agent.state.session_id
@@ -233,24 +272,29 @@ class TracingMiddleware(MiddlewareBase):
 
         gen = next_handler(**input_kwargs)
         try:
-            while True:
-                token = otel_context.attach(span_context)
-                try:
-                    item = await anext(gen)
-                except StopAsyncIteration:
-                    break
-                finally:
-                    otel_context.detach(token)
+            try:
+                while True:
+                    token = otel_context.attach(span_context)
+                    try:
+                        item = await anext(gen)
+                    except StopAsyncIteration:
+                        break
+                    finally:
+                        otel_context.detach(token)
 
-                if isinstance(item, ReplyStartEvent):
-                    observed_reply_id = item.reply_id
-                elif isinstance(item, RequireUserConfirmEvent):
-                    hitl_pending.extend(t.name for t in item.tool_calls)
-                elif isinstance(item, RequireExternalExecutionEvent):
-                    external_pending.extend(t.name for t in item.tool_calls)
-                if isinstance(item, Msg):
-                    last_msg = item
-                yield item
+                    if isinstance(item, ReplyStartEvent):
+                        observed_reply_id = item.reply_id
+                    elif isinstance(item, RequireUserConfirmEvent):
+                        hitl_pending.extend(t.name for t in item.tool_calls)
+                    elif isinstance(item, RequireExternalExecutionEvent):
+                        external_pending.extend(
+                            t.name for t in item.tool_calls
+                        )
+                    if isinstance(item, Msg):
+                        last_msg = item
+                    yield item
+            finally:
+                await _close_stream(gen, span_context)
         except (GeneratorExit, asyncio.CancelledError):
             cancelled = True
             raise
@@ -331,10 +375,12 @@ class TracingMiddleware(MiddlewareBase):
                 result = await next_handler(**input_kwargs)
 
                 if isinstance(result, AsyncGenerator):
+                    span_context = otel_trace.set_span_in_context(span)
                     return _trace_async_generator_wrapper(
                         result,
                         span,
                         requested,
+                        span_context=span_context,
                     )
 
                 _set_chat_model(span, requested, result)
@@ -359,14 +405,16 @@ class TracingMiddleware(MiddlewareBase):
         next_handler: Callable[..., AsyncGenerator],
     ) -> AsyncGenerator:
         if not _check_tracing_enabled():
-            async for item in next_handler(**input_kwargs):
-                yield item
+            async with aclosing(next_handler(**input_kwargs)) as stream:
+                async for item in stream:
+                    yield item
             return
 
         tool_call = input_kwargs.get("tool_call")
         if not isinstance(tool_call, ToolCallBlock):
-            async for item in next_handler(**input_kwargs):
-                yield item
+            async with aclosing(next_handler(**input_kwargs)) as stream:
+                async for item in stream:
+                    yield item
             return
 
         tracer = _get_tracer()
@@ -390,30 +438,42 @@ class TracingMiddleware(MiddlewareBase):
         # (issue #2076).
         span_context = otel_trace.set_span_in_context(span)
 
+        cancelled = False
+        error_exc: BaseException | None = None
         last_item = None
         gen = next_handler(**input_kwargs)
         try:
-            while True:
-                token = otel_context.attach(span_context)
-                try:
-                    item = await anext(gen)
-                except StopAsyncIteration:
-                    break
-                finally:
-                    otel_context.detach(token)
-                last_item = item
-                yield item
+            try:
+                while True:
+                    token = otel_context.attach(span_context)
+                    try:
+                        item = await anext(gen)
+                    except StopAsyncIteration:
+                        break
+                    finally:
+                        otel_context.detach(token)
+                    last_item = item
+                    yield item
+            finally:
+                await _close_stream(gen, span_context)
         except (GeneratorExit, asyncio.CancelledError):
-            if isinstance(last_item, ToolResponse):
-                with suppress(Exception):
-                    attrs = _get_tool_response_attributes(last_item)
-                    span.set_attributes(attrs)
-            span.end()
+            cancelled = True
             raise
         except BaseException as e:
-            _set_span_error_status(span, e)
+            error_exc = e
             raise
-
-        if last_item is not None:
-            span.set_attributes(_get_tool_response_attributes(last_item))
-        _set_span_success_status(span)
+        finally:
+            if cancelled:
+                if isinstance(last_item, ToolResponse):
+                    with suppress(Exception):
+                        attrs = _get_tool_response_attributes(last_item)
+                        span.set_attributes(attrs)
+                span.end()
+            elif error_exc is not None:
+                _set_span_error_status(span, error_exc)
+            else:
+                if last_item is not None:
+                    span.set_attributes(
+                        _get_tool_response_attributes(last_item),
+                    )
+                _set_span_success_status(span)
