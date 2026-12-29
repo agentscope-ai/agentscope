@@ -202,6 +202,31 @@ def _normalize_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _detect_line_ending(text: str) -> str:
+    """Detect the dominant line ending of a decoded text file.
+
+    Used together with :func:`_normalize_newlines`: content is matched and
+    edited in normalized form, and this value restores the original ending
+    when the file is written back, so editing a Windows (``\\r\\n``) file
+    does not silently rewrite every line.
+
+    Args:
+        text (`str`):
+            Decoded file contents, before normalization.
+
+    Returns:
+        `str`:
+            The most common ending, preferring LF on a tie or if no
+            line endings are present.
+    """
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    cr = text.count("\r") - crlf
+    if lf >= max(crlf, cr):
+        return "\n"
+    return "\r\n" if crlf >= cr else "\r"
+
+
 # ── base class ─────────────────────────────────────────────────────────
 
 

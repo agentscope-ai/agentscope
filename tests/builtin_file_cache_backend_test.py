@@ -81,7 +81,7 @@ class BackendAwareCacheTest(IsolatedAsyncioTestCase):
 
     async def test_concurrent_ranges_share_one_read(self) -> None:
         """Different ranges of one cold file share the cache fill."""
-        await self.backend.write_file(self.path, b"one\ntwo\n")
+        await self.backend.write_file(self.path, b"one\r\ntwo\r\n")
         original = self.backend.read_file
 
         async def read_file(path: str) -> bytes:
@@ -112,6 +112,7 @@ class BackendAwareCacheTest(IsolatedAsyncioTestCase):
         )
         (entry,) = self.state.tool_context.read_file_cache
         self.assertEqual(entry.lines, ["one\n", "two\n"])
+        self.assertEqual(entry.line_ending, "\r\n")
 
     async def _read(self, state: AgentState) -> ToolChunk:
         return await self.read_tool(file_path=self.path, _agent_state=state)
@@ -251,6 +252,7 @@ class BackendAwareCacheTest(IsolatedAsyncioTestCase):
                     "updated_at": 1000.001,
                     "bytes": 6 / 1024,
                     "file_path": "/workspace/test.txt",
+                    "line_ending": "\n",
                 },
             ],
         )
@@ -370,6 +372,7 @@ class UnknownBackendMtimeTest(IsolatedAsyncioTestCase):
                     "lines": lines,
                     "updated_at": mtime,
                     "bytes": len("".join(lines).encode("utf-8")) / 1024,
+                    "line_ending": "\n",
                 },
             ],
         )

@@ -24,8 +24,8 @@ from ...message import (
     Base64Source,
     ToolResultState,
 )
-from ...state import AgentState
-from ._backend import BackendBase, _normalize_newlines
+from ...state import AgentState, ToolContext
+from ._backend import BackendBase, _detect_line_ending, _normalize_newlines
 from ._file_permission import _FileTool, suggest_file_pattern
 
 _IMAGE_EXTENSIONS: dict[str, str] = {
@@ -474,8 +474,13 @@ Usage:
             is_last=True,
         )
 
-    async def _read_lines(self, file_path: str) -> tuple[list[str], bool]:
-        """Decode the full file and flag lossy UTF-8 conversion."""
+    async def _read_lines(
+        self,
+        file_path: str,
+        cache: ToolContext | None = None,
+        mtime: float | None = None,
+    ) -> tuple[list[str], bool]:
+        """Decode the file and cache only losslessly decoded contents."""
         raw = await self._backend.read_file(file_path)
         try:
             text = raw.decode("utf-8")
@@ -483,7 +488,15 @@ Usage:
         except UnicodeDecodeError:
             text = raw.decode("utf-8", errors="replace")
             lossy = True
-        return _normalize_newlines(text).splitlines(keepends=True), lossy
+        lines = _normalize_newlines(text).splitlines(keepends=True)
+        if cache is not None and not lossy:
+            await cache.cache_file(
+                file_path,
+                lines,
+                mtime=mtime,
+                line_ending=_detect_line_ending(text),
+            )
+        return lines, lossy
 
     async def _load_lines(
         self,
@@ -526,12 +539,7 @@ Usage:
         pending.done.clear()
         self._pending_reads[key] = pending
         try:
-            lines, lossy = await self._read_lines(file_path)
-            # Edit rebuilds the file from this cache and Write takes it as
-            # proof the file was seen. Never cache a lossy decode.
-            if not lossy:
-                await cache.cache_file(file_path, lines, mtime=mtime)
-            pending.result = (lines, lossy)
+            pending.result = await self._read_lines(file_path, cache, mtime)
             return pending.result
         except Exception as exc:
             if previous is not None:
