@@ -2,6 +2,8 @@
 """The Ollama formatter module."""
 import asyncio
 from abc import ABC
+from itertools import groupby
+from operator import itemgetter
 from typing import Any
 
 from pydantic import Field
@@ -31,6 +33,38 @@ from ..message._base import _join_text_blocks
 class _OllamaFormatterBase(FormatterBase, ABC):
     """Base class for Ollama formatters, providing shared data block
     formatting logic."""
+
+    @staticmethod
+    def _skip_empty_tool_gaps(msgs: list[Msg]) -> list[Msg]:
+        """Ignore empty assistant placeholders only inside a tool batch."""
+        history: list[Msg] = []
+        last_tool_end = 0
+        for msg in msgs:
+            if (
+                last_tool_end
+                and msg.role == "assistant"
+                and all(
+                    isinstance(b, TextBlock) and not b.text
+                    for b in msg.content
+                )
+            ):
+                history.append(msg)
+                continue
+            if (
+                last_tool_end
+                and msg.content
+                and isinstance(msg.content[0], ToolResultBlock)
+            ):
+                # Only discard placeholders once another result follows.
+                del history[last_tool_end:]
+            history.append(msg)
+            last_tool_end = 0
+            if msg.content and isinstance(
+                msg.content[-1],
+                (ToolCallBlock, ToolResultBlock),
+            ):
+                last_tool_end = len(history)
+        return history
 
     async def _format_ollama_data_block(
         self,
@@ -129,20 +163,16 @@ class OllamaChatFormatter(_OllamaFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
-        for msg in msgs:
+        # Results can arrive in later messages of the same batch.
+        tool_call_order: dict[str, int] = {}
+        for msg in self._skip_empty_tool_gaps(msgs):
             content_parts = []
             images = []
-            # Hold the promoted media until this turn's tool messages are out.
-            pending_media: list[dict] = []
             # The message carrying this turn's tool calls, which later
             # parallel tool calls join.
             tool_call_msg: dict[str, Any] | None = None
 
             for block in msg.get_content_blocks():
-                if pending_media and not isinstance(block, ToolResultBlock):
-                    messages.extend(pending_media)
-                    pending_media = []
-
                 if isinstance(block, TextBlock):
                     content_parts.append(block)
 
@@ -217,13 +247,16 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                             formatted_call,
                         )
                     else:
+                        # Older Ollama histories reuse IDs across batches.
+                        tool_call_order.clear()
                         tool_call_msg = formatted_call
                         messages.append(tool_call_msg)
+                    tool_call_order.setdefault(block.id, len(tool_call_order))
                     content_parts = []
                     images = []
 
                 elif isinstance(block, ToolResultBlock):
-                    if content_parts or images:
+                    if images or any(part.text for part in content_parts):
                         msg_flush = {
                             "role": msg.role,
                             "content": _join_text_blocks(content_parts),
@@ -231,8 +264,8 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         if images:
                             msg_flush["images"] = images
                         messages.append(msg_flush)
-                        content_parts = []
                         images = []
+                    content_parts = []
 
                     (
                         textual_output,
@@ -246,15 +279,19 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     # "tool_call_id") so the model can correlate the result
                     # with the function that produced it — see
                     # https://docs.ollama.com/capabilities/tool-calling
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_name": block.name,
-                            "content": textual_output,
-                        },
-                    )
+                    tool_msg: dict[str, Any] = {
+                        "role": "tool",
+                        "tool_name": block.name,
+                        "content": textual_output,
+                        "_tool_order": tool_call_order.get(
+                            block.id,
+                            len(tool_call_order),
+                        ),
+                    }
+                    messages.append(tool_msg)
 
-                    # If there's multimodal data, append an extra user message.
+                    # Keep promoted media with the result until the entire
+                    # batch has been sorted, even across Msg boundaries.
                     if multimodal_data:
                         user_images = []
                         user_content_parts = []
@@ -278,7 +315,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         }
                         if user_images:
                             user_msg["images"] = user_images
-                        pending_media.append(user_msg)
+                        tool_msg["_tool_media"] = user_msg
 
                 else:
                     logger.warning(
@@ -286,9 +323,14 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         type(block),
                     )
 
-            messages.extend(pending_media)
-
-            # Add the message if there's content or images
+            # A trailing empty text block must not split sibling results.
+            if (
+                content_parts
+                and not images
+                and not any(part.text for part in content_parts)
+                and msg.has_content_blocks("tool_result")
+            ):
+                continue
             if content_parts or images:
                 msg_ollama: dict[str, Any] = {
                     "role": msg.role,
@@ -298,7 +340,35 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                     msg_ollama["images"] = images
                 messages.append(msg_ollama)
 
-        return messages
+        return self._order_tool_results(messages)
+
+    @staticmethod
+    def _order_tool_results(
+        messages: list[dict],
+    ) -> list[dict]:
+        """Order tool results to match their tool calls.
+
+        Ollama tool messages carry only ``tool_name``, no call id, so
+        the model correlates parallel results by position. Results
+        arrive in completion order, which swaps same-tool results
+        when a later call finishes first. Reorder each run of
+        consecutive tool messages by the position of the call each
+        result answers; results without a known call keep their
+        relative order after the known ones.
+        """
+        ordered: list[dict] = []
+        for role, group in groupby(messages, key=itemgetter("role")):
+            if role != "tool":
+                ordered.extend(group)
+                continue
+            pending_media = []
+            for message in sorted(group, key=itemgetter("_tool_order")):
+                del message["_tool_order"]
+                if "_tool_media" in message:
+                    pending_media.append(message.pop("_tool_media"))
+                ordered.append(message)
+            ordered.extend(pending_media)
+        return ordered
 
     def _format_tool_call_message(
         self,
@@ -419,8 +489,10 @@ class OllamaMultiAgentFormatter(_OllamaFormatterBase):
             )
             start_index = 1
 
+        # Filter before grouping so a placeholder cannot become history.
+        history = self._skip_empty_tool_gaps(msgs[start_index:])
         is_first_agent_message = True
-        async for typ, group in self._group_messages(msgs[start_index:]):
+        async for typ, group in self._group_messages(history):
             match typ:
                 case "tool_sequence":
                     formatted_msgs.extend(
