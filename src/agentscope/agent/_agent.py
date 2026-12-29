@@ -125,6 +125,7 @@ from ..model import (
     ChatModelBase,
     FinishedReason,
 )
+from ..model._base import _fit_tool_result_prefix
 from ..state._state import ActingRewrite
 from ..message import (
     Msg,
@@ -167,6 +168,8 @@ from ..workspace import Offloader, WorkspaceBase
 _COMPRESSION_TOOL_NAME = "CompressContext"
 _EXTERNAL_REQUEST_ID = "_agentscope_external_request_id"
 _ToolProgress = list[ToolResultStartEvent | ToolResultDataDeltaEvent | str]
+# Keep the original counter to detect runtime overrides on the base class.
+_DEFAULT_COUNT_TOKENS = ChatModelBase.count_tokens
 
 if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
@@ -3003,11 +3006,7 @@ class Agent:
                 tool_call,
                 e.message,
                 state=ToolResultState.ERROR,
-                validation_path=(
-                    e.__cause__.json_path
-                    if isinstance(e.__cause__, jsonschema.ValidationError)
-                    else None
-                ),
+                cause=e.__cause__,
             ):
                 yield evt
 
@@ -3609,7 +3608,7 @@ class Agent:
         *,
         rewritten_input: str | None = None,
         result_started: bool = False,
-        validation_path: str | None = None,
+        cause: BaseException | None = None,
     ) -> AsyncGenerator[
         ToolResultStartEvent
         | ToolResultTextDeltaEvent
@@ -3632,13 +3631,24 @@ class Agent:
             output=message,
             state=state,
         )
-        if validation_path is None:
-            self._save_to_context([result])
+        if isinstance(cause, jsonschema.ValidationError):
+            path = cause.json_path
+            limit = self.context_config.tool_result_limit
+
+            async def count(text: str) -> int:
+                return await self.model.count_tokens(
+                    [AssistantMsg(self.name, text)],
+                    None,
+                )
+
+            if await count(message) > limit >= await count(path):
+                result.output = [
+                    TextBlock(text=path),
+                    TextBlock(text=f": {message}"),
+                ]
+            await self._save_tool_result(result)
         else:
-            await self._save_tool_result(
-                result,
-                validation_path=validation_path,
-            )
+            self._save_to_context([result])
 
         yield ToolResultTextDeltaEvent(
             reply_id=self.state.reply_id,
@@ -3782,7 +3792,9 @@ class Agent:
         self,
         msgs_to_reserve: list[Msg],
     ) -> None:
-        """Keep caches referenced by reserved Reads or successful Writes."""
+        """Keep caches for retained Reads without a known failure and for
+        successful Writes.
+        """
         successful_writes = {
             result.id
             for msg in msgs_to_reserve
@@ -3790,11 +3802,35 @@ class Agent:
             if result.name == "Write"
             and result.state == ToolResultState.SUCCESS
         }
+        failed_read_states = (
+            ToolResultState.ERROR,
+            ToolResultState.DENIED,
+            ToolResultState.INTERRUPTED,
+        )
         reserved_paths: set[str] = set()
-        for msg in msgs_to_reserve:
-            for block in msg.get_content_blocks("tool_call"):
-                if block.name != "Read" and not (
-                    block.name == "Write" and block.id in successful_writes
+        # A Read result can follow its call in a later assistant message.
+        # Match backwards once per result, within the same turn and agent.
+        read_results: dict[tuple[str, str], ToolResultState] = {}
+        for msg in reversed(msgs_to_reserve):
+            if msg.role != "assistant":
+                read_results.clear()
+                continue
+
+            for block in reversed(msg.get_content_blocks()):
+                if isinstance(block, ToolResultBlock):
+                    if block.name == "Read":
+                        read_results[msg.name, block.id] = block.state
+                    continue
+
+                if not isinstance(block, ToolCallBlock):
+                    continue
+
+                if block.name == "Read":
+                    result_state = read_results.pop((msg.name, block.id), None)
+                    if result_state in failed_read_states:
+                        continue
+                elif (
+                    block.name != "Write" or block.id not in successful_writes
                 ):
                     continue
 
@@ -3811,12 +3847,7 @@ class Agent:
             reserved_file_paths=reserved_paths,
         )
 
-    async def _save_tool_result(
-        self,
-        result: ToolResultBlock,
-        *,
-        validation_path: str | None = None,
-    ) -> None:
+    async def _save_tool_result(self, result: ToolResultBlock) -> None:
         """Save the bounded output before the reply adds failure notices."""
         reserved = None
         path = None
@@ -3824,10 +3855,7 @@ class Agent:
             (
                 reserved,
                 remainder,
-            ) = await self._split_tool_result_for_compression(
-                result,
-                validation_path=validation_path,
-            )
+            ) = await self._split_tool_result_for_compression(result)
             if remainder is not None and self.offloader:
                 if remainder.state == ToolResultState.RUNNING:
                     # The history prefix stays open until the closing events.
@@ -3853,16 +3881,12 @@ class Agent:
     async def _split_tool_result_for_compression(
         self,
         tool_result: ToolResultBlock,
-        *,
-        validation_path: str | None = None,
     ) -> tuple[ToolResultBlock, ToolResultBlock | None]:
         """Split the tool result for compression.
 
         Args:
             tool_result (`ToolResultBlock`):
                 The tool result block.
-            validation_path (`str | None`):
-                Field to keep first in an oversized validation error.
 
         Returns:
             `tuple[ToolResultBlock, ToolResultBlock | None]`:
@@ -3879,61 +3903,44 @@ class Agent:
         if n_tokens <= limit:
             return tool_result, None
 
-        # Put the path first only if it fits in full. The normal splitter
-        # can then keep it as a whole block and offload the remaining text.
-        if validation_path is not None and isinstance(tool_result.output, str):
-            path_tokens = await self.model.count_tokens(
-                [AssistantMsg(self.name, validation_path)],
-                None,
-            )
-            if path_tokens <= limit:
-                blocks = [
-                    TextBlock(text=validation_path),
-                    TextBlock(text=f": {tool_result.output}"),
-                ]
-            else:
-                blocks = [TextBlock(text=tool_result.output)]
-            tool_result = tool_result.model_copy(update={"output": blocks})
-
-        # Use a copied block for token counting
-        copied_tool_result = deepcopy(tool_result)
-
-        # Normalized into content blocks
-        if isinstance(copied_tool_result.output, str):
-            copied_tool_result.output = [
-                TextBlock(text=copied_tool_result.output),
-            ]
+        blocks = tool_result.output
+        if isinstance(blocks, str):
+            blocks = [TextBlock(text=blocks)]
 
         # Keep the longest prefix of whole blocks that fits the limit.
-        boundary_index = 0
-        budget_exhausted = False
-        for i in range(len(copied_tool_result.output) - 1, 0, -1):
-            copied_tool_result.output = tool_result.output[:i]
-            cur_tokens = await self.model.count_tokens(
-                [
-                    AssistantMsg(
-                        self.name,
-                        content=copied_tool_result.output,
-                    ),
-                ],
-                None,
+        counter = getattr(self.model.count_tokens, "__func__", None)
+        if counter is _DEFAULT_COUNT_TOKENS:
+            # Adding blocks never lowers the built-in estimate, so we can
+            # stop as soon as a prefix exceeds the limit.
+            boundary_index, budget_exhausted = _fit_tool_result_prefix(
+                blocks,
+                limit,
             )
-            if cur_tokens <= limit:
-                boundary_index = i
-                budget_exhausted = cur_tokens == limit
-                break
+        else:
+            # With a custom counter, a longer prefix may fit even when a
+            # shorter one exceeds the limit. Search backwards so the first
+            # prefix that fits is the longest.
+            boundary_index = 0
+            budget_exhausted = False
+            for i in range(len(blocks) - 1, 0, -1):
+                cur_tokens = await self.model.count_tokens(
+                    [AssistantMsg(self.name, content=blocks[:i])],
+                    None,
+                )
+                if cur_tokens <= limit:
+                    boundary_index = i
+                    budget_exhausted = cur_tokens == limit
+                    break
 
         # The blocks to reserve and offload (deep copy to avoid
         # modifying original)
-        reserved_blocks: list = [
-            deepcopy(b) for b in tool_result.output[:boundary_index]
-        ]
+        reserved_blocks: list = [deepcopy(b) for b in blocks[:boundary_index]]
         offload_blocks: list = [
-            deepcopy(b) for b in tool_result.output[boundary_index + 1 :]
+            deepcopy(b) for b in blocks[boundary_index + 1 :]
         ]
 
         # Only split the next text block if there is still room for it.
-        boundary_block = tool_result.output[boundary_index]
+        boundary_block = blocks[boundary_index]
         if isinstance(boundary_block, TextBlock) and not budget_exhausted:
             # Truncate it
             truncated_text = boundary_block.text
