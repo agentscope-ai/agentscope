@@ -109,6 +109,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             storage=storage,
             policy=resource_access_policy,
         )
+        if getattr(app.state, "oauth", None):
+            resource_access_service.oauth = app.state.oauth
+            stack.push_async_callback(app.state.oauth.close)
         app.state.resource_access_service = resource_access_service
 
         # Channel wiring is built here (before ChatService) so the chat
@@ -177,6 +180,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             custom_subagent_templates=app.state.custom_subagent_templates,
             custom_agent_cls=app.state.custom_agent_cls,
             tool_offload_timeout_secs=app.state.tool_offload_timeout_secs,
+            tool_offload_timeouts=app.state.tool_offload_timeouts,
             channel_clients=channel_clients,
             chat_run_registry=chat_run_registry,
         )
@@ -251,6 +255,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             if enable_index_worker:
                 node_id = f"{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
                 worker = IndexWorker(
+                    message_bus=message_bus,
                     storage=storage,
                     blob_store=blob_store,
                     knowledge_base_manager=knowledge_base_manager,
@@ -269,6 +274,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 storage=storage,
                 message_bus=message_bus,
             )
+            app.state.index_sweeper = sweeper
             await sweeper.start()
             stack.push_async_callback(sweeper.stop)
 
@@ -279,6 +285,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 message_bus=message_bus,
                 resource_access_service=resource_access_service,
                 chunkers=app.state.knowledge_chunkers,
+                enable_chunker_updates=app.state.enable_chunker_updates,
             )
 
         app.state.knowledge_base_service = knowledge_base_service

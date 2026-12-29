@@ -16,11 +16,11 @@ from pydantic import Field
 
 from ._formatter_base import (
     FormatterBase,
-    _normalize_media_type,
     _read_local_file_as_base64,
     file_url_to_path,
 )
 from .._logging import logger
+from .._utils._common import _normalize_media_type
 from ..message import (
     Msg,
     TextBlock,
@@ -205,11 +205,12 @@ class XAIChatFormatter(FormatterBase):
                         if content_args:
                             xai_messages.append(user(*content_args))
                             content_args = []
-                        if isinstance(block.hint, str):
-                            xai_messages.append(user(block.hint))
+                        hint = self._hint_content_with_sender(block)
+                        if isinstance(hint, str):
+                            xai_messages.append(user(hint))
                         else:
                             hint_args = await _xai_user_args_from_blocks(
-                                block.hint,
+                                hint,
                                 image,
                                 self.supported_input_media_types,
                             )
@@ -291,11 +292,12 @@ class XAIChatFormatter(FormatterBase):
                             pending_text,
                             pending_tool_calls,
                         )
-                        if isinstance(block.hint, str):
-                            xai_messages.append(user(block.hint))
+                        hint = self._hint_content_with_sender(block)
+                        if isinstance(hint, str):
+                            xai_messages.append(user(hint))
                         else:
                             hint_args = await _xai_user_args_from_blocks(
-                                block.hint,
+                                hint,
                                 image,
                                 self.supported_input_media_types,
                             )
