@@ -13,10 +13,12 @@ Supported options: ``include_sheet_names``, ``include_cell_coordinates``,
 intact inside a section and is split downstream by a
 :class:`~agentscope.rag.ChunkerBase`.
 """
+
 import base64
 import io
 import json
 from collections.abc import Iterator
+from datetime import datetime, time
 from typing import Any, Literal
 from zipfile import is_zipfile
 
@@ -64,11 +66,32 @@ def _get_excel_column_name(col_index: int) -> str:
     return result
 
 
+def _format_cell_value(value: Any) -> str:
+    """Render one non-empty cell value as text.
+
+    Excel stores a date as a timestamp at midnight, and the readers
+    return it as a :class:`~datetime.datetime`. The time of day is left
+    out in that case, because nobody typed it.
+
+    Args:
+        value (`Any`):
+            The cell value as read by pandas.
+
+    Returns:
+        `str`:
+            The cell text, with line breaks normalised to ``\\n``.
+    """
+    if isinstance(value, datetime) and value.time() == time.min:
+        return value.date().isoformat()
+    return str(value).replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _extract_table_data(df: Any) -> list[list[str]]:
     """Extract table data from a DataFrame read with ``header=None``.
 
-    NaN values are converted to empty strings, and Windows-style line
-    breaks (``\\r\\n``) are normalised to ``\\n``.
+    NaN values are converted to empty strings, dates without a time of
+    day are written as ``YYYY-MM-DD``, and Windows-style line breaks
+    (``\\r\\n``) are normalised to ``\\n``.
 
     Args:
         df (`pandas.DataFrame`):
@@ -88,9 +111,7 @@ def _extract_table_data(df: Any) -> list[list[str]]:
             if pd.isna(val):
                 cells.append("")
             else:
-                text = str(val)
-                text = text.replace("\r\n", "\n").replace("\r", "\n")
-                cells.append(text)
+                cells.append(_format_cell_value(val))
         rows.append(cells)
     return rows
 
