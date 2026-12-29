@@ -67,6 +67,13 @@ class IndexTaskConsumer:
             name="index-task-consumer",
         )
         await ready.wait()
+        # A reconnecting listener can recover, a terminated one cannot.
+        if self._task.done():
+            self._task = None
+            raise RuntimeError(
+                "IndexTaskConsumer could not subscribe to the index-task "
+                "signal during startup.",
+            )
         await self._drain_and_dispatch()
         self._dispatcher = asyncio.create_task(self._dispatch_loop())
         return self
