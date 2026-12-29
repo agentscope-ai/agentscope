@@ -109,7 +109,7 @@ class _LongResultTool(ToolBase):
         can also verify base64 data offloading."""
         return ToolChunk(
             content=[
-                TextBlock(text="0" * 30000),
+                TextBlock(text="a" * 200 + "b" * 29800),
                 DataBlock(
                     name="fake_image.png",
                     source=Base64Source(
@@ -1432,12 +1432,11 @@ class TestLocalWorkspaceWithAgent(IsolatedAsyncioTestCase):
             async with aiofiles.open(data_file_path, "rb") as f:
                 self.assertEqual(await f.read(), base64.b64decode(b64_data))
 
-            # The full text is "0" * 30000 followed by a base64 DataBlock;
-            # tool_result_limit=50 reserves ~200 chars of text in context, the
-            # remaining 29800 chars + the DataBlock placeholder are offloaded.
+            # The 50-token budget keeps the 200-character ASCII prefix.
+            # Only the suffix and the data placeholder belong on disk.
             data_url = f"workspace:///data/{data_hash}.png"
             expected_offload_content = (
-                "0" * 29800 + f"<data url='{data_url}' name='fake_image.png' "
+                "b" * 29800 + f"<data url='{data_url}' name='fake_image.png' "
                 f"media_type='image/png'/>"
             )
             self.assertEqual(offload_content, expected_offload_content)
@@ -1475,7 +1474,7 @@ class TestLocalWorkspaceWithAgent(IsolatedAsyncioTestCase):
                                 "type": "text",
                                 "created_at": AnyString(),
                                 "finished_at": None,
-                                "text": "0" * 200 + reminder_1,
+                                "text": "a" * 200 + reminder_1,
                                 "id": AnyString(),
                             },
                         ],
@@ -3193,6 +3192,39 @@ class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
         self.assertTrue(
             os.path.isdir(os.path.join(self.skills_dir, "A", "a-skill")),
         )
+
+    async def test_reinstall_after_moving_skill_out_of_partition(self) -> None:
+        """A stale index must not suppress an install or reserve its name."""
+        ws = await self._workspace()
+        source = self._make_skill("source", "orders")
+        for agent_id in (None, "A"):
+            with self.subTest(agent_id=agent_id):
+                await ws.add_skill(source, agent_id=agent_id)
+                (skill,) = await ws.list_skills(agent_id=agent_id)
+                installed = Path(skill.dir)
+                archive = Path(self.temp_dir.name) / f"archive-{agent_id}"
+                installed.rename(archive)
+
+                await ws.add_skill(source, agent_id=agent_id)
+                self.assertTrue((installed / "SKILL.md").is_file())
+                await ws.add_skill(source, agent_id=agent_id)
+                (restored,) = await ws.list_skills(agent_id=agent_id)
+                self.assertEqual(restored.name, "orders")
+                self.assertEqual(Path(restored.dir), installed)
+
+    async def test_reinstall_after_renaming_skill_in_partition(self) -> None:
+        """An existing copy under a new directory still counts as installed."""
+        ws = await self._workspace()
+        source = self._make_skill("source", "orders")
+        await ws.add_skill(source)
+        (skill,) = await ws.list_skills()
+        installed = Path(skill.dir)
+        renamed = installed.rename(installed.with_name("renamed"))
+
+        await ws.add_skill(source)
+        self.assertFalse(installed.exists())
+        (existing,) = await ws.list_skills()
+        self.assertEqual(Path(existing.dir), renamed)
 
     @skipUnless(_CASE_INSENSITIVE_FS, "requires case-insensitive FS")
     async def test_add_skill_case_only_directory_collision(self) -> None:
