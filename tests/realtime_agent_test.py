@@ -47,6 +47,7 @@ from agentscope.realtime import (
     AudioFrame,
     ControlFrame,
     ControlFrameType,
+    InteractionMode,
     ModelDisconnectedError,
     PlayoutPosition,
     _events as me,
@@ -1261,6 +1262,33 @@ class DropsSocketModel(ScriptedModel):
         await super().push_audio(pcm)
 
 
+class DropsCancelModel(ScriptedModel):
+    """Raises ``ModelDisconnectedError`` once when cancelling a response."""
+
+    def __init__(self, scripts: list[list[Any]]) -> None:
+        super().__init__(scripts)
+        self.dropped = False
+
+    async def cancel_response(self) -> None:
+        """Fail the first cancel on session 1 as if the socket closed."""
+        if self.sessions == 1 and not self.dropped:
+            self.dropped = True
+            self.calls.append("cancel_error")
+            raise ModelDisconnectedError("socket closed")
+        await super().cancel_response()
+
+
+class DropsLiveInterruptModel(ScriptedModel):
+    """Full-duplex model whose ``interrupt_speech`` hits a closed socket."""
+
+    interaction_mode = InteractionMode.FULL_DUPLEX
+
+    async def interrupt_speech(self) -> None:
+        """Raise ``ModelDisconnectedError`` to simulate a dead socket."""
+        self.calls.append("interrupt_speech")
+        raise ModelDisconnectedError("socket closed")
+
+
 class RealtimeAgentDisconnectTest(IsolatedAsyncioTestCase):
     """A send that hits a closed provider socket must not kill the run."""
 
@@ -1317,4 +1345,238 @@ class RealtimeAgentDisconnectTest(IsolatedAsyncioTestCase):
                 "push_text('hello')",
                 "close",
             ],
+        )
+
+    async def test_text_send_reconnects_when_barge_in_cancel_disconnects(
+        self,
+    ) -> None:
+        """A closed socket during barge-in cancel marks disconnected,
+        interrupts the active reply, and lets text send reconnect."""
+        model = DropsCancelModel(
+            [
+                [
+                    me.ResponseCreatedEvent(item_id="r1"),
+                    me.TranscriptDeltaEvent(item_id="r1", delta="partial"),
+                ],
+                [],
+            ],
+        )
+        model.supports_text_input = True
+        agent = RealtimeAgent("Friday", "be brief", model)
+
+        async with agent:
+            await asyncio.wait_for(model.played.wait(), timeout=2)
+            await agent.send("follow up")
+
+        self.assertTrue(model.dropped)
+        self.assertEqual(model.sessions, 2)
+        self.assertListEqual(
+            model.calls,
+            [
+                "connect(session=1,td_off=False)",
+                "cancel_error",
+                "connect(session=2,td_off=False)",
+                "push_text('follow up')",
+                "close",
+            ],
+        )
+        self.assertListEqual(
+            [
+                (m.role, m.get_text_content(), m.finished_reason)
+                for m in agent.state.context
+            ],
+            [
+                ("assistant", "partial", ReplyFinishedReason.INTERRUPTED),
+                ("user", "follow up", None),
+            ],
+        )
+
+    async def test_interrupt_control_frame_on_closed_socket_finishes_reply(
+        self,
+    ) -> None:
+        """An INTERRUPT control frame hitting a closed socket still clears
+        playout, marks disconnected, and finishes the reply."""
+        model = DropsCancelModel(
+            [
+                [
+                    me.ResponseCreatedEvent(item_id="r1"),
+                    me.TranscriptDeltaEvent(item_id="r1", delta="partial"),
+                    me.AudioDeltaEvent(
+                        item_id="r1",
+                        pcm=PCM_100MS,
+                        sample_rate=24000,
+                    ),
+                ],
+            ],
+        )
+        agent = RealtimeAgent("Friday", "be brief", model)
+        transport = GatedTransport(
+            [ControlFrame(type=ControlFrameType.INTERRUPT)],
+        )
+        events: list[Any] = []
+
+        async def _collect() -> None:
+            async for event in agent.reply_stream(transport):
+                events.append(event)
+
+        async with agent, transport:
+            task = asyncio.create_task(_collect())
+            await asyncio.wait_for(model.played.wait(), timeout=2)
+            transport.gate.set()
+            await asyncio.wait_for(task, timeout=2)
+            connected_after = agent._connected  # pylint: disable=W0212
+
+        self.assertTrue(model.dropped)
+        self.assertEqual(transport.cleared, 1)
+        self.assertFalse(connected_after)
+        self.assertListEqual(
+            [
+                (event.reply_id, event.finished_reason)
+                for event in events
+                if isinstance(event, ReplyEndEvent)
+            ],
+            [("r1", ReplyFinishedReason.INTERRUPTED)],
+        )
+        self.assertListEqual(
+            [
+                (m.role, m.get_text_content(), m.finished_reason)
+                for m in agent.state.context
+            ],
+            [("assistant", "partial", ReplyFinishedReason.INTERRUPTED)],
+        )
+
+    async def test_reply_stream_exit_on_closed_socket_drains_interrupted_reply(
+        self,
+    ) -> None:
+        """Transport EOF with a closed model socket exits cleanly and
+        yields the interrupted ``ReplyEndEvent``."""
+        model = DropsCancelModel(
+            [
+                [
+                    me.ResponseCreatedEvent(item_id="r1"),
+                    me.TranscriptDeltaEvent(item_id="r1", delta="partial"),
+                    me.AudioDeltaEvent(
+                        item_id="r1",
+                        pcm=PCM_100MS,
+                        sample_rate=24000,
+                    ),
+                ],
+            ],
+        )
+        agent = RealtimeAgent("Friday", "be brief", model)
+        transport = FakeTransport(frames=0, until=model.played)
+        events: list[Any] = []
+
+        async with agent, transport:
+            async for event in agent.reply_stream(transport):
+                events.append(event)
+            connected_after = agent._connected  # pylint: disable=W0212
+
+        self.assertTrue(model.dropped)
+        self.assertEqual(transport.cleared, 1)
+        self.assertFalse(connected_after)
+        self.assertListEqual(
+            [
+                (event.reply_id, event.finished_reason)
+                for event in events
+                if isinstance(event, ReplyEndEvent)
+            ],
+            [("r1", ReplyFinishedReason.INTERRUPTED)],
+        )
+
+    async def test_full_duplex_interrupt_speech_on_closed_socket_finishes(
+        self,
+    ) -> None:
+        """A failed ``interrupt_speech`` in FULL_DUPLEX mode marks
+        disconnected and closes the active assistant live reply."""
+        model = DropsLiveInterruptModel(
+            [
+                [
+                    me.SessionStartedEvent(session_id="live-1"),
+                    me.TimelineTranscriptDeltaEvent(
+                        role="assistant",
+                        delta="partial",
+                        start_ms=0,
+                        end_ms=500,
+                    ),
+                    me.TimelineAudioDeltaEvent(
+                        pcm=PCM_100MS,
+                        sample_rate=24000,
+                        start_ms=0,
+                        end_ms=100,
+                    ),
+                ],
+            ],
+        )
+        agent = RealtimeAgent("Friday", "be brief", model)
+        transport = GatedTransport([])
+        events: list[Any] = []
+
+        async def _collect() -> None:
+            async for event in agent.reply_stream(transport):
+                events.append(event)
+
+        async with agent, transport:
+            task = asyncio.create_task(_collect())
+            await asyncio.wait_for(model.played.wait(), timeout=2)
+            await agent.interrupt()
+            connected_after = agent._connected  # pylint: disable=W0212
+            transport.gate.set()
+            await asyncio.wait_for(task, timeout=2)
+
+        self.assertIn("interrupt_speech", model.calls)
+        self.assertEqual(transport.cleared, 1)
+        self.assertFalse(connected_after)
+        self.assertListEqual(
+            [
+                event.finished_reason
+                for event in events
+                if isinstance(event, ReplyEndEvent)
+            ],
+            [ReplyFinishedReason.INTERRUPTED],
+        )
+        self.assertListEqual(
+            [
+                (m.role, m.get_text_content(), m.finished_reason)
+                for m in agent.state.context
+            ],
+            [("assistant", "partial", ReplyFinishedReason.INTERRUPTED)],
+        )
+
+    async def test_downlink_barge_in_on_closed_socket_does_not_crash_pump(
+        self,
+    ) -> None:
+        """A provider VAD barge-in hitting a closed socket must not kill
+        the background downlink pump."""
+        model = DropsCancelModel(
+            [
+                [
+                    me.ResponseCreatedEvent(item_id="r1"),
+                    me.TranscriptDeltaEvent(item_id="r1", delta="partial"),
+                    me.SpeechStartedEvent(item_id="u2"),
+                ],
+            ],
+        )
+        agent = RealtimeAgent("Friday", "be brief", model)
+
+        async with agent:
+            await asyncio.wait_for(model.played.wait(), timeout=2)
+            downlink = agent._downlink  # pylint: disable=W0212
+            downlink_done = downlink is not None and downlink.done()
+            connected_after = agent._connected  # pylint: disable=W0212
+            reply_after = agent._reply  # pylint: disable=W0212
+            reply_id_after = agent._reply_id  # pylint: disable=W0212
+
+        self.assertTrue(model.dropped)
+        self.assertIsNotNone(downlink)
+        self.assertFalse(downlink_done)
+        self.assertFalse(connected_after)
+        self.assertIsNone(reply_after)
+        self.assertEqual(reply_id_after, "")
+        self.assertListEqual(
+            [
+                (m.role, m.get_text_content(), m.finished_reason)
+                for m in agent.state.context
+            ],
+            [("assistant", "partial", ReplyFinishedReason.INTERRUPTED)],
         )
