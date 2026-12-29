@@ -83,16 +83,18 @@ class ModelCountTokensTest(IsolatedAsyncioTestCase):
             ("1年2月3日", 7),
             ("1234567890" * 1700, 13600),
             ("12,34,56,78,90\n" * 1200, 17699),
-            ("    return (value)\n" * 100, 545),
+            ("    return (value)\n" * 100, 595),
+            ("alpha  bravo  delta  gamma\n" * 1960, 14014),
+            (" " * 10, 3),
         ):
             with self.subTest(text=text[:40]):
-                self.assertEqual(
-                    await self.model.count_tokens(
-                        [UserMsg("user", text)],
-                        None,
-                    ),
-                    expected,
+                estimate = await self.model.count_tokens(
+                    [UserMsg("user", text)],
+                    None,
                 )
+                self.assertEqual(estimate, expected)
+                legacy = int(len(text.encode("utf-8")) / 4 + 0.5)
+                self.assertGreaterEqual(estimate, legacy)
 
     async def test_appending_prose_preserves_structured_weight(self) -> None:
         """Crossing a punctuation density threshold must not reduce counts."""

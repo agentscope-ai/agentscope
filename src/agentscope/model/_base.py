@@ -66,9 +66,8 @@ def _estimate_text_tokens(text: str) -> int:
     ordinary = len(non_digits.translate(None, _STRUCTURAL_ASCII))
     punctuation = len(non_digits) - ordinary
 
-    # Keep four characters per token for prose. Discount indentation and
-    # allow for tokenizers that merge adjacent punctuation in JSON and code.
-    prose = (ordinary - text.count("  ")) / 4
+    # Repeated spaces can separate columns in tables and terminal output.
+    prose = ordinary / 4
     structured = 0.65 * punctuation
 
     # Qwen splits individual digits, while other tokenizers group them.
@@ -82,7 +81,11 @@ def _estimate_text_tokens(text: str) -> int:
         mask = ascii_text.translate(_DIGIT_MASK)
         runs = mask[0] + mask.count(b"\x00\x01")
         numeric += 0.7 * (runs - 1)
-    return int(non_ascii + prose + structured + numeric + 0.5)
+
+    # Never skip compression that the previous UTF-8 estimate would trigger.
+    weighted = int(non_ascii + prose + structured + numeric + 0.5)
+    baseline = (len(text.encode("utf-8")) + 2) // 4
+    return max(weighted, baseline)
 
 
 def _skip_model_retry(

@@ -3440,22 +3440,34 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
         """Get the message ids."""
         return [msg.id for msg in messages]
 
-    async def test_numeric_csv_triggers_compression(self) -> None:
-        """Summarize dense CSV history before sending the next request."""
-        agent, model = self._make_agent(
-            [UserMsg("User", "12,34,56,78,90\n" * 950, id="csv")],
-        )
-        model.context_size = 16384
-        model.set_responses(
-            [ChatResponse(content=[TextBlock(text="OK")], is_last=True)],
-        )
+    async def test_tabular_history_triggers_compression(self) -> None:
+        """Summarize CSV and space-aligned tables before the next request."""
+        for name, text in (
+            ("csv", "12,34,56,78,90\n" * 950),
+            ("aligned", "alpha  bravo  delta  gamma\n" * 1960),
+        ):
+            with self.subTest(name=name):
+                agent, model = self._make_agent(
+                    [UserMsg("User", text, id=name)],
+                )
+                model.context_size = 16384
+                response = ChatResponse(
+                    content=[TextBlock(text="OK")],
+                    is_last=True,
+                )
+                model.set_responses([response])
 
-        await agent.reply(UserMsg("User", "Continue", id="request"))
+                await agent.reply(UserMsg("User", "Continue", id="request"))
 
-        (summary_input,) = model.recorded_structured_messages
-        (reply_input,) = model.recorded_messages
-        self.assertEqual(self._ids(summary_input[1:-1]), ["csv"])
-        self.assertEqual(self._ids(reply_input[2:]), ["request"])
+                summaries = model.recorded_structured_messages
+                self.assertEqual(
+                    [self._ids(m[1:-1]) for m in summaries],
+                    [[name]],
+                )
+                self.assertEqual(
+                    [self._ids(m[2:]) for m in model.recorded_messages],
+                    [["request"]],
+                )
 
     async def test_request_is_kept_when_fixed_input_fills_reserve(
         self,
