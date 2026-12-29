@@ -1025,6 +1025,137 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
         self.assertIn("safety", decision.decision_reason.lower())
 
+    async def test_symlinked_dangerous_file_and_git_hook_still_ask(
+        self,
+    ) -> None:
+        """A symlinked sensitive entry (such as ``.git/hooks/pre-commit``,
+        ``.env``, or ``.zshrc``) pointing to a safe-named target inside an
+        allowed workspace must retain its bypass-immune safety ASK."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = os.path.realpath(tmp)
+            hooks_dir = os.path.join(workspace, ".git", "hooks")
+            scripts_dir = os.path.join(workspace, "scripts")
+            config_dir = os.path.join(workspace, "config")
+            dotfiles_dir = os.path.join(workspace, "dotfiles")
+            for directory in (
+                hooks_dir,
+                scripts_dir,
+                config_dir,
+                dotfiles_dir,
+            ):
+                os.makedirs(directory, exist_ok=True)
+
+            hook_target = os.path.join(scripts_dir, "pre-commit.sh")
+            env_target = os.path.join(config_dir, "dev_settings")
+            zshrc_target = os.path.join(dotfiles_dir, "zshrc")
+            for target_file in (hook_target, env_target, zshrc_target):
+                with open(target_file, "w", encoding="utf-8") as handle:
+                    handle.write("safe\n")
+
+            git_hook = os.path.join(hooks_dir, "pre-commit")
+            dotenv = os.path.join(workspace, ".env")
+            zshrc = os.path.join(workspace, ".zshrc")
+            os.symlink(hook_target, git_hook)
+            os.symlink(env_target, dotenv)
+            os.symlink(zshrc_target, zshrc)
+
+            working_dirs = {
+                workspace: AdditionalWorkingDirectory(
+                    path=workspace,
+                    source="session",
+                ),
+            }
+            interactive_engine = PermissionEngine(
+                PermissionContext(
+                    mode=PermissionMode.ASK,
+                    allow_workspace_edits=True,
+                    working_directories=working_dirs,
+                ),
+            )
+            for tool_name in ("Write", "Edit", "Bash"):
+                interactive_engine.add_rule(
+                    PermissionRule(
+                        tool_name=tool_name,
+                        rule_content=None,
+                        behavior=PermissionBehavior.ALLOW,
+                        source="test",
+                    ),
+                )
+            unattended_engine = PermissionEngine(
+                PermissionContext(
+                    allow_workspace_edits=True,
+                    interactive=False,
+                    working_directories=working_dirs,
+                ),
+            )
+
+            invocations: list[tuple[ToolBase, dict[str, Any]]] = [
+                (Write(), {"file_path": git_hook, "content": "x"}),
+                (
+                    Edit(),
+                    {
+                        "file_path": git_hook,
+                        "old_string": "safe",
+                        "new_string": "x",
+                    },
+                ),
+                (
+                    Bash(cwd=workspace),
+                    {"command": f"rm {git_hook}"},
+                ),
+                (Write(), {"file_path": dotenv, "content": "x"}),
+                (Write(), {"file_path": zshrc, "content": "x"}),
+            ]
+            for tool, tool_input in invocations:
+                with self.subTest(tool=tool.name, tool_input=tool_input):
+                    decision = await interactive_engine.check_permission(
+                        tool,
+                        tool_input,
+                    )
+                    self.assertEqual(
+                        (decision.behavior, decision.bypass_immune),
+                        (PermissionBehavior.ASK, True),
+                    )
+                    denied = await unattended_engine.check_permission(
+                        tool,
+                        tool_input,
+                    )
+                    self.assertEqual(denied.behavior, PermissionBehavior.DENY)
+
+    async def test_traversal_out_of_dangerous_dir_to_safe_file_is_not_flagged(
+        self,
+    ) -> None:
+        """A path like ``.git/../README.md`` that normalizes to a safe
+        workspace file is not falsely treated as dangerous."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = os.path.realpath(tmp)
+            os.makedirs(os.path.join(workspace, ".git"), exist_ok=True)
+            readme = os.path.join(workspace, "README.md")
+            with open(readme, "w", encoding="utf-8") as handle:
+                handle.write("hello\n")
+
+            engine = PermissionEngine(
+                PermissionContext(
+                    mode=PermissionMode.ASK,
+                    allow_workspace_edits=True,
+                    working_directories={
+                        workspace: AdditionalWorkingDirectory(
+                            path=workspace,
+                            source="session",
+                        ),
+                    },
+                ),
+            )
+            traversed = os.path.join(workspace, ".git", "..", "README.md")
+            decision = await engine.check_permission(
+                Write(),
+                {"file_path": traversed, "content": "updated\n"},
+            )
+            self.assertEqual(
+                (decision.behavior, decision.bypass_immune),
+                (PermissionBehavior.ALLOW, False),
+            )
+
     async def asyncTearDown(self) -> None:
         """Clean up test fixtures."""
         self.engine = None
