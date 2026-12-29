@@ -25,6 +25,7 @@ from typing import AsyncIterator
 
 from ..._logging import logger
 from ..._utils._common import _generate_id
+from .._bus_ops import finish_cancelled_wait
 from ..message_bus import MessageBus, MessageBusKeys
 from ..storage import ChannelRecord, StorageBase
 from ._base import (
@@ -84,20 +85,47 @@ class ChannelLifecycleDispatcher:
     @asynccontextmanager
     async def lifespan(self) -> AsyncIterator[None]:
         """Start reconcile/heartbeat loops; stop all instances on exit."""
-        await self.reconcile()
-        await self._publish_status()
-        self._tasks = [
-            asyncio.create_task(self._listen(), name="channel-lifecycle"),
-            asyncio.create_task(self._periodic(), name="channel-heartbeat"),
-        ]
         try:
+            await self.reconcile()
+            await self._publish_status()
+            self._tasks = [
+                asyncio.create_task(
+                    self._listen(),
+                    name="channel-lifecycle",
+                ),
+                asyncio.create_task(
+                    self._periodic(),
+                    name="channel-heartbeat",
+                ),
+            ]
             yield
         finally:
-            for task in self._tasks:
-                task.cancel()
-            await asyncio.gather(*self._tasks, return_exceptions=True)
-            for cid in set(self._instances):
+            cleanup = asyncio.create_task(self._shutdown())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await finish_cancelled_wait(cleanup)
+                raise
+
+    async def _shutdown(self) -> None:
+        """Drain the reconciles before stopping the remaining listeners."""
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        cancellation: asyncio.CancelledError | None = None
+        for cid in set(self._instances):
+            try:
                 await self._stop(cid)
+            except asyncio.CancelledError as exc:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+                # A dependency can cancel its own cleanup. Continue
+                # shutting down the other listeners, then propagate it.
+                if cancellation is None:
+                    cancellation = exc
+        if cancellation is not None:
+            raise cancellation
 
     # -- Reconcile --
 
@@ -183,22 +211,37 @@ class ChannelLifecycleDispatcher:
         if inst is None:
             return
         inst.task.cancel()
+
+        async def drain() -> None:
+            try:
+                await inst.task
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+            except Exception:  # pylint: disable=broad-except
+                pass
+            # Withdraw this node's report rather than leaving it to age out.
+            try:
+                await self._bus.registry_del(
+                    MessageBusKeys.channel_liveness(channel_id),
+                    self._node_id,
+                )
+            except Exception:  # pylint: disable=broad-except
+                logger.debug(
+                    "channel '%s' status withdrawal failed",
+                    channel_id,
+                )
+            logger.info("channel '%s' stopped", channel_id)
+
+        # A caller cancellation must not cancel listener teardown again or
+        # let the reconcile loop resume while the dispatcher is shutting down.
+        cleanup = asyncio.create_task(drain())
         try:
-            await inst.task
-        except (
-            asyncio.CancelledError,
-            Exception,
-        ):  # pylint: disable=broad-except
-            pass
-        # Withdraw this node's report rather than leaving it to age out.
-        try:
-            await self._bus.registry_del(
-                MessageBusKeys.channel_liveness(channel_id),
-                self._node_id,
-            )
-        except Exception:  # pylint: disable=broad-except
-            logger.debug("channel '%s' status withdrawal failed", channel_id)
-        logger.info("channel '%s' stopped", channel_id)
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await finish_cancelled_wait(cleanup)
+            raise
 
     # -- Loops --
 
