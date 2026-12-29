@@ -164,7 +164,9 @@ class ContextConfig(BaseModel):
         ),
     )
     """Whether to fall back to context truncation when the summary generation
-    fails."""
+    fails. After truncation the ``as`` logger emits an INFO record with a
+    ``history_truncation`` dictionary containing the agent name, dropped and
+    retained message counts, and the oldest retained role."""
 
     compression_tool_enabled: bool = Field(
         default=False,

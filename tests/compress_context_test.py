@@ -3215,8 +3215,12 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         """The compression usage is recorded on the last retained message."""
         agent = _make_usage_recording_compression_agent()
 
-        await agent.compress_context()
+        with self.assertLogs("as", level="INFO") as logs:
+            await agent.compress_context()
 
+        self.assertFalse(
+            any(hasattr(r, "history_truncation") for r in logs.records),
+        )
         self.assertListEqual(
             [_.model_dump() for _ in agent.state.context],
             [
@@ -3529,9 +3533,25 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             "context.</system-info>"
         )
 
-        await agent.compress_context()
+        with self.assertLogs("as", level="INFO") as logs:
+            await agent.compress_context()
 
         self.assertEqual(agent.state, expected_state)
+        self.assertEqual(
+            [
+                record.history_truncation
+                for record in logs.records
+                if hasattr(record, "history_truncation")
+            ],
+            [
+                {
+                    "agent_name": "Friday",
+                    "dropped_message_count": 1,
+                    "retained_message_count": 2,
+                    "oldest_retained_role": "assistant",
+                },
+            ],
+        )
 
     async def test_no_replay_or_truncation_on_stop(self) -> None:
         """Never discard history on interruption or a non-replayable error."""

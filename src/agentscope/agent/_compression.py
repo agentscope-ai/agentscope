@@ -91,6 +91,35 @@ def _messages_to_offload(
     return result
 
 
+def _log_compression_result(
+    name: str,
+    retained: list[Msg],
+    truncated: list[Msg] | None,
+) -> None:
+    """Report context loss only after the fallback has committed."""
+    if truncated is None:
+        logger.info("[AGENT %s]: The context compression finished.", name)
+        return
+
+    # A split message or a restored request can occur on both sides.
+    kept_ids = {msg.id for msg in retained}
+    dropped = sum(msg.id not in kept_ids for msg in truncated)
+    logger.info(
+        "[AGENT %s]: Context truncated, dropped %d messages and retained %d.",
+        name,
+        dropped,
+        len(retained),
+        extra={
+            "history_truncation": {
+                "agent_name": name,
+                "dropped_message_count": dropped,
+                "retained_message_count": len(retained),
+                "oldest_retained_role": retained[0].role if retained else None,
+            },
+        },
+    )
+
+
 def _prune_compression_state(
     state: "AgentState",
     archived: set[tuple[str, str]],
