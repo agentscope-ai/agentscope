@@ -518,6 +518,66 @@ class TestOllamaThinkParameter(IsolatedAsyncioTestCase):
         )
 
 
+def _stream_override_transport(seen: list[bool]) -> httpx.MockTransport:
+    """Fake ``/api/chat`` that answers in the requested stream mode."""
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        stream = json.loads(request.content)["stream"]
+        seen.append(stream)
+        body = {
+            "model": "test",
+            "created_at": "2026-12-24T00:00:00Z",
+            "message": {
+                "role": "assistant",
+                "content": "hello",
+            },
+            "done": True,
+            "done_reason": "stop",
+        }
+        if stream:
+            done = {
+                **body,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                },
+            }
+            return httpx.Response(
+                200,
+                content=json.dumps(body) + "\n" + json.dumps(done) + "\n",
+                headers={"content-type": "application/x-ndjson"},
+            )
+        return httpx.Response(200, json=body)
+
+    return httpx.MockTransport(reply)
+
+
+class TestOllamaPerCallStreamOverride(IsolatedAsyncioTestCase):
+    """A per-call ``stream`` override parses the matching response mode."""
+
+    async def test_per_call_stream_override(self) -> None:
+        """Overrides work in both directions without changing the model."""
+        for default, override in ((True, False), (False, True)):
+            with self.subTest(default=default, override=override):
+                seen: list[bool] = []
+                model = OllamaChatModel(
+                    model="test",
+                    stream=default,
+                    max_retries=0,
+                    client_kwargs={
+                        "transport": _stream_override_transport(seen),
+                    },
+                )
+                result = await model(
+                    [UserMsg("user", "hi")],
+                    stream=override,
+                )
+                if override:
+                    result = [chunk async for chunk in result][-1]
+                self.assertListEqual(seen, [override])
+                self.assertEqual(result.content[0].text, "hello")
+
+
 def _api_chat_transport(
     messages: list[dict | list[dict]],
     stream: bool,
