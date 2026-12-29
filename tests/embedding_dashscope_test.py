@@ -775,6 +775,31 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
                     self.assertEqual(sdk.call_count, 2)
 
     @patch("dashscope.MultiModalEmbedding.call")
+    async def test_empty_multimodal_vector_is_not_cached(
+        self,
+        sdk: Any,
+    ) -> None:
+        """Reject an empty vector but allow a non-empty all-zero vector."""
+        with TemporaryDirectory() as path:
+            model = _multimodal_model(
+                2,
+                "qwen3-vl-embedding",
+                FileEmbeddingCache(path),
+            )
+            response = _indexed_multimodal_resp([0])
+            response.output["embeddings"][0]["embedding"] = []
+            sdk.return_value = response
+            with self.assertRaisesRegex(ValueError, "Empty multimodal"):
+                await model(["invoice"])
+            self.assertEqual(list(Path(path).iterdir()), [])
+
+            response.output["embeddings"][0]["embedding"] = [0.0, 0.0]
+            for source in ("api", "cache"):
+                result = await model(["invoice"])
+                self._assert_response(result, [[0.0, 0.0]], source)
+            self.assertEqual(sdk.call_count, 2)
+
+    @patch("dashscope.MultiModalEmbedding.call")
     async def test_explicit_qwen3_fusion(self, sdk: Any) -> None:
         """Reuse a fused vector separately from independent embeddings."""
         inputs = ["describe this", _img()]
@@ -798,7 +823,7 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
             self.assertEqual(sdk.call_count, 2)
 
     @patch("dashscope.MultiModalEmbedding.call")
-    async def test_refresh_short_multimodal_cache(self, sdk: Any) -> None:
+    async def test_refresh_incomplete_multimodal_cache(self, sdk: Any) -> None:
         """Replace an incomplete cache entry after a successful retry."""
         inputs = ["first", "second"]
         sdk.return_value = _indexed_multimodal_resp([1, 0])
@@ -809,15 +834,18 @@ class DashScopeMultimodalCallTest(IsolatedAsyncioTestCase):
             self._assert_response(first, [[2.0], [1.0]], "api")
             identifier = dict(sdk.call_args.kwargs)
             identifier.pop("api_key")
-            await cache.store(
-                embeddings=[[0.5]],
-                identifier=identifier,
-                overwrite=True,
-            )
-            for source in ("api", "cache"):
-                result = await model(inputs)
-                self._assert_response(result, [[2.0], [1.0]], source)
-                self.assertEqual(sdk.call_count, 2)
+            for invalid in ([[0.5]], [[], []]):
+                with self.subTest(embeddings=invalid):
+                    sdk.reset_mock()
+                    await cache.store(
+                        embeddings=invalid,
+                        identifier=identifier,
+                        overwrite=True,
+                    )
+                    for source in ("api", "cache"):
+                        result = await model(inputs)
+                        self._assert_response(result, [[2.0], [1.0]], source)
+                    self.assertEqual(sdk.call_count, 1)
 
     @patch("dashscope.MultiModalEmbedding.call")
     async def test_mixed_multimodal_indices(self, sdk: Any) -> None:

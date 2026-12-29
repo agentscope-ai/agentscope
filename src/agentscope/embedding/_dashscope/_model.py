@@ -533,7 +533,7 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             cached = await self.embedding_cache.retrieve(
                 identifier=cache_identifier,
             )
-            if cached and len(cached) == expected_count:
+            if cached and len(cached) == expected_count and all(cached):
                 return EmbeddingResponse(
                     embeddings=cached,
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -569,7 +569,12 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
                 raise ValueError(
                     f"Invalid multimodal embedding index: {index!r}.",
                 )
-            by_index[index] = row["embedding"]
+            embedding = row["embedding"]
+            if not embedding:
+                raise ValueError(
+                    f"Empty multimodal embedding at index {index}.",
+                )
+            by_index[index] = embedding
         embeddings = [by_index[i] for i in range(len(rows))]
         if self.embedding_cache:
             await self.embedding_cache.store(
