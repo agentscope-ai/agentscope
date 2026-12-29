@@ -146,3 +146,50 @@ class ReconnectTest(IsolatedAsyncioTestCase):
                     [event async for event in model.events()],
                     [me.SessionEndedEvent(reason="closed")],
                 )
+
+    async def test_reconnect_isolates_active_events_consumer(self) -> None:
+        """An events() consumer from the old session terminates cleanly
+        and does not steal events from the reconnected session."""
+        for model in (
+            OpenAIRealtimeModel(
+                "gpt-realtime-1.5",
+                OpenAICredential(api_key="sk-x"),
+            ),
+            XAIRealtimeModel(
+                "grok-voice-latest",
+                XAICredential(api_key="sk-x"),
+            ),
+        ):
+            with self.subTest(model=type(model).__name__):
+                await self._connect(model, [])
+                old_events: list[me.ModelEvent] = []
+                resume_old = asyncio.Event()
+
+                async def consume_old(
+                    target: RealtimeModelBase,
+                    sink: list[me.ModelEvent],
+                    gate: asyncio.Event,
+                ) -> None:
+                    async for event in target.events():
+                        sink.append(event)
+                        await gate.wait()
+
+                old_consumer = asyncio.create_task(
+                    consume_old(model, old_events, resume_old),
+                )
+                await asyncio.sleep(0)
+
+                await self._connect(model, [])
+                resume_old.set()
+                await asyncio.sleep(0)
+                new_events = await self._read_new_session(model)
+                await asyncio.wait_for(old_consumer, timeout=1.0)
+
+                self.assertListEqual(
+                    old_events,
+                    [me.SessionEndedEvent(reason="closed")],
+                )
+                self.assertListEqual(
+                    new_events,
+                    [me.ResponseCreatedEvent(item_id="item_new")],
+                )
