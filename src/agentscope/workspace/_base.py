@@ -362,12 +362,12 @@ def _read_skill_frontmatter(raw: bytes, origin: str) -> tuple[str, str]:
         "(requires 'name' and 'description' fields)."
     )
     try:
-        doc = fm.loads(raw.decode("utf-8-sig"))
+        metadata, _ = fm.parse(raw.decode("utf-8-sig"))
     except Exception as e:  # pylint: disable=broad-except
         raise ValueError(message) from e
 
-    name = doc.get("name")
-    description = doc.get("description")
+    name = metadata.get("name")
+    description = metadata.get("description")
     if not name or not description:
         raise ValueError(message)
     return str(name), str(description)
@@ -1918,9 +1918,9 @@ class WorkspaceBase:
             try:
                 raw = await backend.read_file(md_path)
                 # Strip an optional UTF-8 BOM before parsing front matter.
-                doc = fm.loads(raw.decode("utf-8-sig"))
-                name = doc.get("name")
-                desc = doc.get("description")
+                metadata, markdown = fm.parse(raw.decode("utf-8-sig"))
+                name = metadata.get("name")
+                desc = metadata.get("description")
                 if not name or not desc:
                     continue
                 skills.append(
@@ -1928,7 +1928,7 @@ class WorkspaceBase:
                         name=str(name),
                         description=str(desc),
                         dir=skill_dir,
-                        markdown=doc.content or "",
+                        markdown=markdown,
                         updated_at=0.0,
                     ),
                 )

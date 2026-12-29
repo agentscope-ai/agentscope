@@ -56,6 +56,26 @@ class ClawSkillContentTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_skill_with_extra_frontmatter_keys(self) -> None:
+        """Extra metadata must not replace the description or body."""
+        skill_md = (
+            "---\nname: demo\ndescription: Demo skill\n"
+            "content: extra\nhandler: custom\n---\nInstructions"
+        )
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/file"):
+                return httpx.Response(200, text=skill_md)
+            return httpx.Response(200, json={"skill": {"slug": "demo"}})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with patch("httpx.AsyncClient", return_value=client):
+            async with ClawSkillHub() as hub:
+                card = await hub.get_skill("user", "demo")
+
+        self.assertEqual(card.description, "Demo skill")
+        self.assertEqual(card.markdown, "Instructions")
+
 
 class ClawCardTest(TestCase):
     """Turning an upstream catalog record into a ``SkillCard``."""

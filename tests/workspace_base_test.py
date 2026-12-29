@@ -94,6 +94,24 @@ class TestWorkspaceBaseSkillInstall(IsolatedAsyncioTestCase):
                     ["demo"],
                 )
 
+    async def test_add_skill_with_extra_frontmatter_keys(self) -> None:
+        """Extra metadata must not conflict with frontmatter.Post arguments."""
+        with tempfile.TemporaryDirectory() as workdir:
+            with tempfile.TemporaryDirectory() as src:
+                skill_dir = self._write_skill(
+                    src,
+                    "---\nname: demo\ndescription: d\n"
+                    "content: extra\nhandler: custom\n---\n\nBody.\n",
+                )
+                workspace = _BareWorkspace(workdir)
+
+                await workspace.add_skill(skill_dir)
+
+                skills = await workspace.list_skills()
+                self.assertEqual([skill.name for skill in skills], ["demo"])
+                self.assertEqual(skills[0].description, "d")
+                self.assertEqual(skills[0].markdown, "Body.")
+
     async def test_add_skill_archive_rejects_missing_frontmatter(
         self,
     ) -> None:

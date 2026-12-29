@@ -365,9 +365,9 @@ class LocalWorkspace(WorkspaceBase):
             content_str = raw.decode("utf-8-sig")
 
             # Parse frontmatter
-            content = frontmatter.loads(content_str)
-            name = content.get("name")
-            description = content.get("description")
+            metadata, _ = frontmatter.parse(content_str)
+            name = metadata.get("name")
+            description = metadata.get("description")
 
             if not name or not description:
                 logger.warning(
@@ -664,9 +664,9 @@ class LocalWorkspace(WorkspaceBase):
             raw = await self._backend.read_file(skill_md_path)
             # Strip an optional UTF-8 BOM before parsing front matter.
             content_str = raw.decode("utf-8-sig")
-            content = frontmatter.loads(content_str)
+            metadata, markdown = frontmatter.parse(content_str)
 
-            description = content.get("description")
+            description = metadata.get("description")
             if not description:
                 logger.warning(
                     "SKILL.md in %s is missing 'description'. Skipping.",
@@ -678,7 +678,7 @@ class LocalWorkspace(WorkspaceBase):
                 name=skill_name,
                 description=str(description),
                 dir=skill_dir,
-                markdown=content.content,
+                markdown=markdown,
                 updated_at=updated_at,
             )
 
