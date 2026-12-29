@@ -257,6 +257,7 @@ class DockerWorkspace(SandboxedWorkspaceBase):
                 tag=tag,
                 stream=True,
                 rm=True,
+                forcerm=True,
             )
             # Buffer recent stream lines so that a failing RUN step's
             # stderr is included in the RuntimeError below — the
