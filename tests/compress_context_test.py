@@ -1491,8 +1491,11 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             (ToolResultState.DENIED, "Permission denied.", {}),
             (ToolResultState.INTERRUPTED, "Read interrupted.", {}),
         ]
-        for state, output, args in failure_cases:
-            with self.subTest(state=state):
+        for (state, output, args), split in product(
+            failure_cases,
+            (False, True),
+        ):
+            with self.subTest(state=state, split=split):
                 failed_read = _read_cache_pair(
                     "failed-read",
                     file_path,
@@ -1500,6 +1503,13 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     output,
                     **args,
                 )
+                if split:
+                    replies = [
+                        AssistantMsg("Friday", [block])
+                        for block in failed_read
+                    ]
+                else:
+                    replies = [AssistantMsg("Friday", failed_read)]
                 agent = _make_file_cache_compression_agent(
                     [
                         AssistantMsg(
@@ -1507,7 +1517,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                             _read_cache_pair("evicted-read", file_path),
                         ),
                         UserMsg("User", "x" * 1600),
-                        AssistantMsg("Friday", failed_read),
+                        *replies,
                     ],
                 )
                 cache = agent.state.tool_context
@@ -1529,6 +1539,32 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 self.assertIsNone(
                     await cache.get_cache(file_path, mtime=1.0),
                 )
+
+    async def test_context_compression_ignores_unrelated_read_results(
+        self,
+    ) -> None:
+        """A failed result cannot invalidate a different turn or agent."""
+        path = "/test.txt"
+        call, result = _read_cache_pair("shared", path, ToolResultState.ERROR)
+        for later in (
+            [UserMsg("User", "Next turn"), AssistantMsg("Friday", [result])],
+            [AssistantMsg("Other", [result])],
+        ):
+            with self.subTest(sender=later[-1].name):
+                agent = _make_file_cache_compression_agent(
+                    [
+                        UserMsg("User", "x" * 1600),
+                        AssistantMsg("Friday", [call]),
+                        *later,
+                    ],
+                )
+                cache = agent.state.tool_context
+                await cache.cache_file(path, ["content\n"], mtime=1.0)
+
+                await agent.compress_context()
+
+                self.assertEqual(_retained_tool_call_ids(agent), ["shared"])
+                self.assertIsNotNone(await cache.get_cache(path, mtime=1.0))
 
     async def test_context_compression_pairs_reused_read_ids(self) -> None:
         """A result belongs to its own call even when IDs recur in context."""
@@ -1610,10 +1646,9 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 ),
             ]
 
-        evicted, written, interrupted = (
-            os.path.abspath(name)
-            for name in ("evicted.txt", "written.txt", "interrupted.txt")
-        )
+        evicted = "/evicted.txt"
+        written = "/written.txt"
+        interrupted = "/interrupted.txt"
         state.context = [
             AssistantMsg(
                 "Friday",

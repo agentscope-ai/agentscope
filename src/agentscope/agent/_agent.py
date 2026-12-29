@@ -3785,21 +3785,25 @@ class Agent:
             ToolResultState.INTERRUPTED,
         )
         reserved_paths: set[str] = set()
-        for msg in msgs_to_reserve:
-            # Read pairs share a reply message. Consume each result once so
-            # that it cannot match an earlier call that used the same ID.
-            read_results: dict[str, ToolResultState] = {}
+        # A Read result can follow its call in a later assistant message.
+        # Match backwards once per result, within the same turn and agent.
+        read_results: dict[tuple[str, str], ToolResultState] = {}
+        for msg in reversed(msgs_to_reserve):
+            if msg.role != "assistant":
+                read_results.clear()
+                continue
+
             for block in reversed(msg.get_content_blocks()):
                 if isinstance(block, ToolResultBlock):
                     if block.name == "Read":
-                        read_results[block.id] = block.state
+                        read_results[msg.name, block.id] = block.state
                     continue
 
                 if not isinstance(block, ToolCallBlock):
                     continue
 
                 if block.name == "Read":
-                    result_state = read_results.pop(block.id, None)
+                    result_state = read_results.pop((msg.name, block.id), None)
                     if result_state in failed_read_states:
                         continue
                 elif (
