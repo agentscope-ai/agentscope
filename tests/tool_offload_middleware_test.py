@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, ContextConfig
+from agentscope.app import create_app
 from agentscope.app.message_bus import (
     InMemoryMessageBus,
     MessageBus,
@@ -44,6 +45,7 @@ from agentscope.tool import (
     FunctionTool,
     ToolBase,
     ToolChunk,
+    ToolGroup,
     Toolkit,
     ToolResponse,
 )
@@ -225,10 +227,8 @@ def _interrupted_result(tool_call_id: str, name: str) -> dict:
     }
 
 
-class ToolOffloadMiddlewareTest(  # pylint: disable=too-many-public-methods
-    IsolatedAsyncioTestCase,
-):
-    """Test cases for the ToolOffloadMiddleware."""
+class _OffloadTestCase(IsolatedAsyncioTestCase):
+    """Shared agent and background task fixtures."""
 
     async def asyncSetUp(self) -> None:
         """Set up test fixtures."""
@@ -245,6 +245,7 @@ class ToolOffloadMiddlewareTest(  # pylint: disable=too-many-public-methods
         self,
         toolkit: Toolkit,
         timeout_secs: float,
+        tool_timeouts: dict[str, float | None] | None = None,
     ) -> tuple[Agent, ToolOffloadMiddleware]:
         """Create an agent with ToolOffloadMiddleware attached.
 
@@ -253,6 +254,8 @@ class ToolOffloadMiddlewareTest(  # pylint: disable=too-many-public-methods
                 The toolkit to attach to the agent.
             timeout_secs (`float`):
                 The middleware timeout.
+            tool_timeouts (`dict[str, float | None] | None`):
+                Timeout overrides by tool name.
 
         Returns:
             `tuple[Agent, ToolOffloadMiddleware]`:
@@ -270,6 +273,7 @@ class ToolOffloadMiddlewareTest(  # pylint: disable=too-many-public-methods
             user_id="u",
             agent_id="a",
             timeout_secs=timeout_secs,
+            tool_timeouts=tool_timeouts,
         )
         agent = Agent(
             name="test_agent",
@@ -328,9 +332,117 @@ class ToolOffloadMiddlewareTest(  # pylint: disable=too-many-public-methods
             if block.type == "tool_result"
         ]
 
-    # ------------------------------------------------------------------
-    # Tests
-    # ------------------------------------------------------------------
+
+class ToolOffloadPolicyTest(_OffloadTestCase):
+    """Tool constraints and application timeout overrides."""
+
+    async def test_app_passes_tool_timeouts_to_chat_service(self) -> None:
+        """The application forwards both numeric and disabled overrides."""
+        app = create_app(
+            storage=MagicMock(),
+            message_bus=InMemoryMessageBus(),
+            workspace_manager=MagicMock(),
+            enable_scheduler=False,
+            tool_offload_timeouts={"lookup": 2.0, "submit": None},
+        )
+        async with app.router.lifespan_context(app):
+            self.assertEqual(
+                app.state.chat_service._tool_offload_timeouts,
+                {"lookup": 2.0, "submit": None},
+            )
+
+    async def test_active_tool_can_forbid_offload(self) -> None:
+        """An inactive namesake cannot override the active tool's opt-out."""
+
+        async def lookup() -> str:
+            """Return the active tool's result."""
+            return "active"
+
+        active = FunctionTool(lookup, is_offloadable=False)
+        inactive = ToolGroup(
+            name="other",
+            description="Inactive group",
+            tools=[FunctionTool(lookup)],
+        )
+        agent, _ = self._make_agent(
+            Toolkit(tools=[active], tool_groups=[inactive]),
+            timeout_secs=5.0,
+            tool_timeouts={"lookup": 0.0},
+        )
+        call = ToolCallBlock(id="lookup", name="lookup", input="{}")
+        results = [item async for item in agent._acting(call)]
+        self.assertEqual(
+            [(item.content[0].text, item.metadata) for item in results],
+            [("active", {}), ("active", {})],
+        )
+        self.assertEqual(len(self.bg_manager.tasks), 0)
+
+    async def test_unavailable_tool_reports_error_in_foreground(self) -> None:
+        """Policy lookup preserves the toolkit's normal error response."""
+        group = ToolGroup(
+            name="other",
+            description="Inactive group",
+            tools=[SlowTool()],
+        )
+        agent, _ = self._make_agent(
+            Toolkit(tool_groups=[group]),
+            timeout_secs=0.0,
+        )
+        for name in ("missing", "slow_tool"):
+            with self.subTest(name=name):
+                call = ToolCallBlock(id=name, name=name, input="{}")
+                results = [item async for item in agent._acting(call)]
+                self.assertEqual(
+                    [(item.state, item.metadata) for item in results],
+                    [(ToolResultState.ERROR, {})] * 2,
+                )
+                self.assertEqual(len(self.bg_manager.tasks), 0)
+
+    async def test_extend_or_disable_offload_for_one_tool(self) -> None:
+        """An override can extend or remove the default deadline."""
+        for timeout in (5.0, None):
+            with self.subTest(timeout=timeout):
+                agent, _ = self._make_agent(
+                    Toolkit(tools=[SlowTool()]),
+                    timeout_secs=0.0,
+                    tool_timeouts={"slow_tool": timeout},
+                )
+                call = ToolCallBlock(
+                    id="slow",
+                    name="slow_tool",
+                    input=json.dumps({"delay": 0.01}),
+                )
+                results = [item async for item in agent._acting(call)]
+                self.assertEqual(
+                    [item.content[0].text for item in results],
+                    ["SlowTool finished after 0.01s"] * 2,
+                )
+                self.assertEqual(len(self.bg_manager.tasks), 0)
+
+    async def test_shorten_offload_timeout_for_one_tool(self) -> None:
+        """The placeholder reports the effective timeout for this call."""
+        agent, _ = self._make_agent(
+            Toolkit(tools=[SlowTool()]),
+            timeout_secs=5.0,
+            tool_timeouts={"slow_tool": 0.01},
+        )
+        call = ToolCallBlock(
+            id="slow",
+            name="slow_tool",
+            input=json.dumps({"delay": 0.5}),
+        )
+        results = [item async for item in agent._acting(call)]
+        self.assertEqual(len(self.bg_manager.tasks), 1)
+        self.assertEqual(
+            [item.metadata["tool_state"] for item in results],
+            ["running", "running"],
+        )
+        self.assertIn("for over 0.01s", results[-1].content[0].text)
+
+
+# pylint: disable-next=too-many-public-methods
+class ToolOffloadMiddlewareTest(_OffloadTestCase):
+    """Execution, completion delivery and cancellation."""
 
     async def test_fast_tool_completes_normally(self) -> None:
         """A tool that finishes within the timeout yields its real result."""
