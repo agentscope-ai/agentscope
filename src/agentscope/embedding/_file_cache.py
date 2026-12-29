@@ -137,11 +137,16 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         filename = self._get_filename(identifier)
         path_file = os.path.join(self.cache_dir, filename)
 
-        if os.path.exists(path_file):
+        # Another worker can evict the entry before it is opened.
+        try:
+            cache_file = open(path_file, "rb")
+        except FileNotFoundError:
+            return None
+
+        with cache_file:
             import numpy as np
 
-            return np.load(path_file).tolist()
-        return None
+            return np.load(cache_file).tolist()
 
     async def remove(self, identifier: JSONSerializableObject) -> None:
         """Remove the embeddings with the given identifier.
