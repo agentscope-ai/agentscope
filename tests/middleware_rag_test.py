@@ -1341,6 +1341,53 @@ class CitationFormattingTest(IsolatedAsyncioTestCase):
 class SearchAcrossRerankTest(IsolatedAsyncioTestCase):
     """Rerank behaviour of the shared ``_search_across`` helper."""
 
+    async def test_rerank_receives_citation_locations(self) -> None:
+        """Carry only validated locations into text and media headers."""
+        image = DataBlock(
+            source=Base64Source(data="aGk=", media_type="image/png"),
+        )
+        hits = [
+            _make_result("Training", "paper", 0.9),
+            _make_result(image, "chart", 0.8),
+            _make_result("Sales", "table", 0.7),
+            _make_result("Notes", "notes", 0.6),
+        ]
+        hits[0].chunk.metadata = {"page": 7, "slide": 2, "private": "x"}
+        hits[1].chunk.metadata = {"page": True, "slide": 3, "sheet": "Q1"}
+        hits[2].chunk.metadata = {"slide": -1, "sheet": 'Q1 & "Q2"'}
+        hits[2].chunk.source = 'Sales <"2026">.xlsx'
+        hits[3].chunk.metadata = {"page": "1", "sheet": "  "}
+        reranker = _RecordingRerankModel(["c3", "c1"])
+
+        results = await _search_across(
+            knowledge_bases=[_StubKnowledgeBase(hits)],
+            queries=["What does page 7 cover?"],
+            top_k=2,
+            score_threshold=None,
+            rerank_model=reranker,
+        )
+
+        self.assertEqual(
+            [
+                block.text.splitlines()[0]
+                for block in reranker.structured_calls[0][0].content
+                if isinstance(block, TextBlock)
+                and block.text.startswith("<candidate ")
+            ],
+            [
+                '<candidate id="c1" source="paper.txt" page="7">',
+                '<candidate id="c2" source="chart.txt" slide="3">',
+                '<candidate id="c3" source="Sales &lt;&quot;2026&quot;&gt;'
+                '.xlsx" sheet="Q1 &amp; &quot;Q2&quot;">',
+                '<candidate id="c4" source="notes.txt">',
+            ],
+        )
+        self.assertEqual(
+            _format_results(results)[0].text,
+            '[1] (source: Sales <"2026">.xlsx, sheet: Q1 & "Q2")\nSales'
+            "\n\n[2] (source: paper.txt, page: 7)\nTraining",
+        )
+
     async def test_rerank_ranks_data_chunks(self) -> None:
         """DataBlock chunks are ranked alongside the text ones."""
         data_block = DataBlock(
