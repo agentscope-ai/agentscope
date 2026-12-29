@@ -1529,6 +1529,39 @@ class PPTChartTest(IsolatedAsyncioTestCase):
         presentation.save(buffer)
         return buffer.getvalue()
 
+    async def test_chart_values_preserve_decimal_precision(self) -> None:
+        """Keep distinct counts and values outside the float range."""
+        from pptx import Presentation
+
+        data = CategoryChartData()
+        data.categories = ["Before", "After", "Large", "Small", "Office"]
+        data.add_series("Bytes", (9007199254740992, 9007199254740993, 1, 2, 3))
+        deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
+        presentation = Presentation(io.BytesIO(deck))
+        chart = presentation.slides[0].shapes[0].chart
+        # Set values that cannot be passed to python-pptx as floats.
+        # pylint: disable-next=protected-access
+        points = chart.part._element.xpath(".//c:val//c:pt/c:v")
+        points[2].text = "1e400"
+        points[3].text = "-1e-400"
+        # Office writes the float 0.29 with 17 significant digits.
+        points[4].text = "0.28999999999999998"
+        buffer = io.BytesIO()
+        presentation.save(buffer)
+
+        sections = await PPTParser().parse(buffer.getvalue(), "counts.pptx")
+        await self._assert_output(
+            sections,
+            "counts.pptx",
+            "<slide index=1>\nQuarterly revenue\n"
+            "| Category | Bytes |\n| --- | --- |\n"
+            "| Before | 9007199254740992.0 |\n"
+            "| After | 9007199254740993 |\n"
+            "| Large | 1e400 |\n"
+            "| Small | -1e-400 |\n"
+            "| Office | 0.29 |\n\n</slide>",
+        )
+
     async def test_common_category_charts_are_indexable(self) -> None:
         """Column, line and pie charts retain labels, zero and missing data."""
         data = CategoryChartData()
