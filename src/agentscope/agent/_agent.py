@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=too-many-lines
 """The unified agent class in AgentScope library."""
 import asyncio
 import collections
@@ -4199,11 +4200,24 @@ class Agent:
         tools: list[dict],
         tool_choice: ToolChoice | None = None,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-        """Return a model response or stream after applying middleware.
+        """Perform model inference with retry logic and middleware support.
 
-        Request setup and recoverable first-chunk failures share a retry
-        budget. Each attempt captures its own system text because middleware
-        may rewrite or restore messages between calls.
+        Request setup and recoverable generation failures before the first
+        stream chunk share the same retry budget for each model.
+
+        Args:
+            messages (`list[Msg]`):
+                The input messages to the model.
+            tools (`list[dict]`):
+                The function schemas of the tools.
+            tool_choice (`ToolChoice | None`, optional):
+                The tool choice strategy for the model call.
+
+        Returns:
+            `ChatResponse | AsyncGenerator[ChatResponse, None]`:
+                The model response, which can be a `ChatResponse` for
+                non-streaming models, or an async generator yielding
+                `ChatResponse` chunks for streaming models.
         """
         attempts = self._model_attempts(messages, tools, tool_choice)
         result = await anext(attempts)
