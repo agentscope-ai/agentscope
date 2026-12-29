@@ -274,22 +274,36 @@ class ChannelClients:
             session_id (`str`): Session that owns the reply.
 
         Yields:
-            `dict`: The original event, with approval ids added to confirmation
-            event metadata and outputs removed from external receipts.
+            `dict`: Channel events with approval ids and the full output
+            of each external result acknowledged by the agent.
         """
+        receipts: dict[tuple[str, str], dict] = {}
         async for raw in events:
             event_type = raw.get("type")
             reply_id = raw.get("reply_id", "")
             if event_type == EventType.EXTERNAL_EXECUTION_RESULT:
-                # The resumed run streams these outputs again. A channel folds
-                # both into one new message, so drop the copy in the receipt.
-                raw = {
-                    **raw,
-                    "execution_results": [
-                        {**result, "output": []}
-                        for result in raw["execution_results"]
-                    ],
-                }
+                # A fresh channel message lacks the saved prefix. The agent
+                # replays only the missing suffix, which may even be empty.
+                for result in raw["execution_results"]:
+                    receipts[reply_id, result["id"]] = {
+                        **raw,
+                        "execution_results": [result],
+                    }
+                continue
+            if receipts and event_type in (
+                EventType.TOOL_RESULT_TEXT_DELTA,
+                EventType.TOOL_RESULT_DATA_DELTA,
+                EventType.TOOL_RESULT_END,
+            ):
+                key = (reply_id, raw["tool_call_id"])
+                if key in receipts:
+                    if event_type != EventType.TOOL_RESULT_END:
+                        continue
+                    # A submission may be interrupted before acceptance.
+                    receipt = receipts.pop(key)
+                    if raw.get("external_request_id") != receipt["id"]:
+                        continue
+                    yield receipt
             if event_type in (
                 EventType.REQUIRE_USER_CONFIRM,
                 EventType.REQUIRE_EXTERNAL_EXECUTION,
