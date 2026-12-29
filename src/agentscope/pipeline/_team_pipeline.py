@@ -285,6 +285,14 @@ class TeamPipeline:
             else:
                 # pylint: disable-next=protected-access
                 await member.agent._check_incoming_event(inputs)
+                if (
+                    member.agent.state.confirmation_status(
+                        member.agent.name,
+                        inputs,
+                    )
+                    == "stale"
+                ):
+                    return
             async with aclosing(
                 self._run_assignments(
                     self._assigning_calls(member),

@@ -1641,3 +1641,136 @@ class TeamPipelineTest(IsolatedAsyncioTestCase):
                     "Input validation failed for tool 'TeamAssign'",
                     bad_output,
                 )
+
+    async def test_missing_or_stale_confirmation_id_preserves_parked_team(
+        self,
+    ) -> None:
+        """A missing or stale confirmation request_id must not interrupt a
+        parked member or its concurrently parked siblings."""
+        reviewer = _agent("reviewer", [AskTool()])
+        pipeline = TeamPipeline(
+            leader=self.leader,
+            members=[
+                TeamMember(agent=self.researcher, description="Researches"),
+                TeamMember(agent=reviewer, description="Reviews"),
+            ],
+        )
+        self.leader.model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="assign-1",
+                                name="TeamAssign",
+                                input='{"member": "researcher", '
+                                '"prompt": "Find A"}',
+                            ),
+                            ToolCallBlock(
+                                id="assign-2",
+                                name="TeamAssign",
+                                input='{"member": "reviewer", '
+                                '"prompt": "Check B"}',
+                            ),
+                        ],
+                        is_last=True,
+                        usage=None,
+                    ),
+                ],
+                _text("All confirmed."),
+            ],
+        )
+        self.researcher.model.set_responses(
+            [
+                _tool_call("ask-a", '{"input": "A"}', name="ask_tool"),
+                _text("Found A"),
+            ],
+        )
+        reviewer.model.set_responses(
+            [
+                _tool_call("ask-b", '{"input": "B"}', name="ask_tool"),
+                _text("Checked B"),
+            ],
+        )
+
+        _ = [evt async for evt in pipeline.reply_stream(self.query)]
+
+        researcher_call = self.researcher.state.context[-1].content[0]
+        reviewer_call = reviewer.state.context[-1].content[0]
+        researcher_req = self.researcher.state.confirmation_request(
+            self.researcher.name,
+            researcher_call.id,
+        )
+        reviewer_req = reviewer.state.confirmation_request(
+            reviewer.name,
+            reviewer_call.id,
+        )
+
+        with self.assertRaisesRegex(ValueError, "request_id"):
+            _ = [
+                evt
+                async for evt in pipeline.reply_stream(
+                    UserConfirmResultEvent(
+                        reply_id=self.researcher.state.reply_id,
+                        confirm_results=[
+                            ConfirmResult(
+                                confirmed=True,
+                                tool_call=researcher_call,
+                            ),
+                        ],
+                    ),
+                )
+            ]
+
+        # Neither parked member nor the leader should have been interrupted.
+        self.assertTrue(
+            self.researcher.state.has_awaiting_tool_calls("researcher"),
+        )
+        self.assertTrue(reviewer.state.has_awaiting_tool_calls("reviewer"))
+        self.assertTrue(self.leader.state.has_awaiting_tool_calls("leader"))
+
+        stale_events = [
+            evt
+            async for evt in pipeline.reply_stream(
+                UserConfirmResultEvent(
+                    reply_id=self.researcher.state.reply_id,
+                    confirm_results=[
+                        ConfirmResult(
+                            request_id="stale-request-id",
+                            confirmed=True,
+                            tool_call=researcher_call,
+                        ),
+                    ],
+                ),
+            )
+        ]
+        self.assertEqual(stale_events, [])
+        self.assertTrue(
+            self.researcher.state.has_awaiting_tool_calls("researcher"),
+        )
+        self.assertTrue(reviewer.state.has_awaiting_tool_calls("reviewer"))
+
+        for agent, call, req_id in (
+            (self.researcher, researcher_call, researcher_req),
+            (reviewer, reviewer_call, reviewer_req),
+        ):
+            _ = [
+                evt
+                async for evt in pipeline.reply_stream(
+                    UserConfirmResultEvent(
+                        reply_id=agent.state.reply_id,
+                        confirm_results=[
+                            ConfirmResult(
+                                request_id=req_id,
+                                confirmed=True,
+                                tool_call=call,
+                            ),
+                        ],
+                    ),
+                )
+            ]
+
+        self.assertEqual(
+            self.leader.state.context[-1].get_text_content(),
+            "All confirmed.",
+        )
