@@ -7,6 +7,7 @@ boundaries.  Each section's :attr:`Section.metadata` carries the
 page number (starting at 1) for later citation.
 """
 import io
+import re
 
 from ...message import TextBlock
 from .._document import Section
@@ -79,6 +80,9 @@ class PDFParser(ParserBase):
             sections: list[Section] = []
             for page_idx, page in enumerate(reader.pages, start=1):
                 text = page.extract_text() or ""
+                # Broken PDF character maps can yield lone UTF-16 surrogates,
+                # which cannot be encoded as UTF-8 by downstream chunkers.
+                text = re.sub(r"[\ud800-\udfff]", "\ufffd", text)
                 sections.append(
                     Section(
                         content=TextBlock(text=text),
