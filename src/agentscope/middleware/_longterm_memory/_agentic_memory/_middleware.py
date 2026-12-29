@@ -700,8 +700,10 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 and self._retrieval_tasks.get(agent_key) is task
             ):
                 del self._retrieval_tasks[agent_key]
-            if task is not None and not task.done():
-                task.cancel()
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                # A lookup may have failed after the last reasoning step.
                 try:
                     await task
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
