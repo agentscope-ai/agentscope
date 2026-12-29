@@ -69,6 +69,44 @@ class ChannelMessageSplitTest(TestCase):
             ["Some words here", "```py\nabcdefgh\nabcdefgh\n```"],
         )
 
+    def test_literal_fence_with_suffix_is_not_closed_by_a_cut(self) -> None:
+        """A cut cannot make a literal marker into the closing fence."""
+        text = "```py\nxxxxx\n   ``` examples\n" + "y" * 45 + "\n```\nend"
+        self.assertEqual(
+            _split(text, 30),
+            [
+                "```py\nxxxxx\n```",
+                "```py\n   ``` examples\n```",
+                "```py\n" + "y" * 20 + "\n```",
+                "```py\n" + "y" * 20 + "\n```",
+                "```py\nyyyyy\n```\nend",
+            ],
+        )
+
+    def test_long_literal_fence_line_keeps_code_fenced(self) -> None:
+        """Even a literal marker with a long suffix must remain code."""
+        for spaces in (12, 40):
+            with self.subTest(spaces=spaces):
+                code = (
+                    "x\n```"
+                    + " " * spaces
+                    + "literal"
+                    + "z" * 50
+                    + "\n"
+                    + "y" * 20
+                )
+                parts = _split(f"```py\n{code}\n```\nend", 30)
+                self.assertEqual(parts[-1], "end")
+                for part in parts[:-1]:
+                    self.assertLessEqual(len(part), 30)
+                    self.assertTrue(part.startswith("```py\n"), part)
+                    self.assertTrue(part.endswith("\n```"), part)
+                rejoined = "".join(part[6:-4] for part in parts[:-1])
+                self.assertEqual(
+                    "".join(rejoined.split()),
+                    "".join(code.split()),
+                )
+
     def test_longer_fence_keeps_its_length(self) -> None:
         """A four-backtick block may contain three backticks."""
         text = "````md\n" + "```\nabcd\n```\n" * 3 + "````"

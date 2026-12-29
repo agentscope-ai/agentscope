@@ -67,6 +67,54 @@ def _find_cut(text: str, room: int) -> tuple[int, int]:
     return room, room
 
 
+def _avoid_false_fence_end(
+    text: str,
+    prefix: str,
+    room: int,
+    end: int,
+    start: int,
+) -> tuple[int, int]:
+    """Keep a truncated literal fence inside a code block from closing it.
+
+    Args:
+        text (`str`): The unsplit text.
+        prefix (`str`): The opening fence carried over from the last part.
+        room (`int`): The number of characters available for this cut.
+        end (`int`): The candidate end of this part.
+        start (`int`): The candidate start of the next part.
+
+    Returns:
+        `tuple[int, int]`: The adjusted cut and restart positions.
+    """
+    line_start = text.rfind("\n", 0, end) + 1
+    fragment = text[line_start:end]
+    match = _FENCE_PATTERN.fullmatch(fragment)
+    if match is None or match[2].strip():
+        return end, start
+    fence = _find_open_fence(prefix + text[:line_start])
+    line = text[line_start:].partition("\n")[0]
+    if (
+        fence is None
+        or not _closes_fence(fragment, fence[1])
+        or _closes_fence(line, fence[1])
+    ):
+        return end, start
+
+    # If possible, keep this pseudo-closing line in the next part.
+    if line_start > 0:
+        return line_start - 1, line_start
+
+    # If the literal line begins this part, include its suffix when it fits.
+    suffix = line[len(fragment) :]
+    cut = end + len(suffix) - len(suffix.lstrip()) + 1
+    if cut <= room:
+        return cut, cut
+
+    # A very long line may still need a hard cut. Stop before a full marker.
+    cut = match.start(1) + len(fence[1]) - 1
+    return cut, cut
+
+
 def split_message(text: str, limit: int) -> list[str]:
     """Split Markdown text into parts of at most ``limit`` characters.
 
@@ -90,7 +138,9 @@ def split_message(text: str, limit: int) -> list[str]:
         available = limit - len(prefix)
         reserved = 0
         while True:
-            end, start = _find_cut(text, available - reserved)
+            room = available - reserved
+            end, start = _find_cut(text, room)
+            end, start = _avoid_false_fence_end(text, prefix, room, end, start)
             fence = _find_open_fence(prefix + text[:end])
             # A marker too long to repeat would leave no room for text.
             if fence and len(fence[0]) + len(fence[1]) + 2 > limit // 3:
