@@ -270,6 +270,53 @@ class IndexWorkerLeaseTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(storage.released), 1)
 
+    async def test_transient_renew_error_keeps_pipeline_alive(self) -> None:
+        """A successful retry keeps the pipeline on its original lease."""
+        storage = _LeaseStorage()
+        worker = _SlowPipelineWorker(storage, 0)
+        renewed = asyncio.Event()
+
+        async def renew(**kwargs: Any) -> bool:
+            if not storage.renew_calls:
+                storage.renew_calls += 1
+                raise ConnectionError("redis blip")
+            renewed.set()
+            return kwargs["processing_node"] == storage.holder
+
+        with (
+            patch.object(worker, "_run_pipeline", lambda *_: renewed.wait()),
+            patch.object(
+                storage,
+                "renew_knowledge_document_lease",
+                side_effect=renew,
+            ) as heartbeat,
+        ):
+            await asyncio.wait_for(worker.process("u", "kb", "doc"), 2)
+
+        self.assertEqual(heartbeat.await_count, 2)
+        self.assertEqual(
+            [c.kwargs["processing_node"] for c in heartbeat.await_args_list],
+            [storage.holder] * 2,
+        )
+        self.assertEqual(len(storage.released), 1)
+        self.assertEqual(storage.status_updates, [])
+
+    async def test_repeated_renew_error_stops_pipeline(self) -> None:
+        """An unconfirmed lease must be left for recovery."""
+        storage = _LeaseStorage()
+        worker = _SlowPipelineWorker(storage, 5)
+        with patch.object(
+            storage,
+            "renew_knowledge_document_lease",
+            side_effect=ConnectionError("redis unavailable"),
+        ) as renew:
+            await asyncio.wait_for(worker.process("u", "kb", "doc"), 2)
+
+        self.assertEqual(renew.await_count, 2)
+        self.assertTrue(worker.pipeline_cancelled)
+        self.assertEqual(storage.released, [])
+        self.assertEqual(storage.status_updates, [])
+
     async def test_renewal_returning_after_cancel_releases_lease(self) -> None:
         """Finishing an in-flight renewal must not start another heartbeat."""
         storage = _LeaseStorage()
