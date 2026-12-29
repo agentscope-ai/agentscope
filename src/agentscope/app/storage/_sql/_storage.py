@@ -16,6 +16,7 @@ nodes in a distributed deployment regardless of each node's local
 timezone, while staying tz-naive so the plain ``DateTime`` columns
 need no dialect-specific timezone handling.
 """
+import asyncio
 import sqlite3
 from collections.abc import AsyncIterator, Iterable
 from datetime import datetime, timedelta, timezone
@@ -228,10 +229,15 @@ class AsyncSQLAlchemyStorage(StorageBase):
                 **self._engine_kwargs,
             )
             self._owns_engine = True
+
+        try:
             # SQLite ignores foreign keys unless enabled per connection,
             # so ``ON DELETE CASCADE`` would silently not fire. Turn it
             # on for every pooled connection.
-            if self._engine.sync_engine.dialect.name == "sqlite":
+            if (
+                self._owns_engine
+                and self._engine.sync_engine.dialect.name == "sqlite"
+            ):
                 from sqlalchemy import event
 
                 @event.listens_for(self._engine.sync_engine, "connect")
@@ -240,21 +246,37 @@ class AsyncSQLAlchemyStorage(StorageBase):
                     cursor.execute("PRAGMA foreign_keys=ON")
                     cursor.close()
 
-        # ``expire_on_commit=False`` keeps mapper-returned rows readable
-        # after commit — :class:`AsyncSQLAlchemyStorage` immediately
-        # projects rows back into pydantic records outside the session
-        # scope, which would otherwise trigger a detached-load error.
-        self._session_factory = async_sessionmaker(
-            self._engine,
-            expire_on_commit=False,
-        )
+            # ``expire_on_commit=False`` keeps mapper-returned rows readable
+            # after commit — :class:`AsyncSQLAlchemyStorage` immediately
+            # projects rows back into pydantic records outside the session
+            # scope, which would otherwise trigger a detached-load error.
+            self._session_factory = async_sessionmaker(
+                self._engine,
+                expire_on_commit=False,
+            )
 
-        if self._auto_migrate:
-            await self._run_alembic_upgrade()
+            if self._auto_migrate:
+                await self._run_alembic_upgrade()
 
-        if self._create_tables:
-            async with self._engine.begin() as conn:
-                await conn.run_sync(_Base.metadata.create_all)
+            if self._create_tables:
+                async with self._engine.begin() as conn:
+                    await conn.run_sync(_Base.metadata.create_all)
+
+        except BaseException:
+            # A failed __aenter__ is not registered with the exit stack.
+            # Drain disposal before propagating any further cancellation.
+            cleanup = asyncio.create_task(self.aclose())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+                cleanup.result()
+                raise
+            raise
 
         return self
 
@@ -272,7 +294,6 @@ class AsyncSQLAlchemyStorage(StorageBase):
         Failures propagate: a broken migration MUST prevent
         ``__aenter__`` from returning a half-configured storage.
         """
-        import asyncio
         from pathlib import Path
 
         from alembic import command
