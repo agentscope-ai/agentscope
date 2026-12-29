@@ -14,6 +14,7 @@ Details about the agent service please refer to the [tutorial](https://docs.agen
 - Python ≥ 3.11
 - Node.js ≥ 20 with `npx`
 - [optional] Gaode/AMap API key in `AMAP_API_KEY` (for the `amap` MCP)
+- [optional] Floo API key in `FLOO_KEY` (for the `floo` MCP, which gives agents tools to build and run production web apps on [Floo](https://getfloo.com/docs/guides/mcp): hosting, Postgres, auth, scheduled jobs and storage)
 
 ## Quickstart
 
