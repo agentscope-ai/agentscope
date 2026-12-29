@@ -38,6 +38,34 @@ def _dump_pdf_text(item: Section | Chunk) -> dict[str, Any]:
     return result
 
 
+def _make_pdf_with_images(
+    pages: list[tuple[str, list[bytes]]],
+) -> bytes:
+    """Render PDF pages with optional text and embedded images.
+
+    Each page is a ``(text, images)`` pair; ``text`` may be empty and
+    the same image bytes may be drawn several times on a page.
+    """
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer)
+    for text, images in pages:
+        pdf.drawString(72, 720, text)
+        for index, image in enumerate(images):
+            pdf.drawImage(
+                ImageReader(io.BytesIO(image)),
+                72 + 90 * index,
+                500,
+                64,
+                64,
+            )
+        pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
+
+
 def _make_pptx_rich() -> bytes:
     """Build a richer PPTX with text, a table, and an embedded image.
 
