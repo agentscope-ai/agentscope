@@ -840,12 +840,9 @@ class AgenticMemoryMiddleware(MiddlewareBase):
     async def _ensure_layout(self) -> bool:
         """Create the memory directory and initial files idempotently.
 
-        Existing human-edited documents are never replaced. The index file is
-        created only when absent so manual edits survive restarts. The memory
-        directory itself is materialized as a side effect of writing
-        ``MEMORY.md`` — :meth:`BackendBase.write_file` creates parent
-        directories — which avoids a platform-specific ``mkdir -p`` shell
-        invocation that is not portable on Windows.
+        A failed remote probe can look like a missing file. Use exclusive
+        creation so neither a false negative nor a concurrent writer can
+        cause an existing index to be truncated.
 
         Returns:
             `bool`:
@@ -854,11 +851,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         try:
             path = self._get_memory_md_path()
             if not await self._backend.file_exists(path):
-                logger.info(
-                    "Creating 'MEMORY.md' file in '%s'",
-                    self._workdir,
-                )
-                await self._backend.write_file(path, b"")
+                await self._backend.create_file_if_absent(path)
         except Exception as exc:
             logger.warning(
                 "Could not initialize memory in '%s' (%s).",

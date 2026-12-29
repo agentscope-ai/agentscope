@@ -793,7 +793,7 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
         )
 
     async def test_memory_prompts_recover_after_backend_failure(self) -> None:
-        """Skip unavailable memory and retry on the next prompt."""
+        """Preserve saved memory across failed probes and reads."""
         backend = LocalBackend()
         middleware = AgenticMemoryMiddleware(
             workdir=self.temp_dir,
@@ -802,6 +802,22 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
         agent = self._make_agent(_RecordingMockModel(), middleware)
         path = os.path.join(self.temp_dir, "Memory", "MEMORY.md")
         await backend.write_file(path, b"saved memory")
+        # Only the shell probe times out. File I/O still works.
+        with (
+            self.subTest(method="exec_shell"),
+            patch.object(LocalBackend, "file_exists", BackendBase.file_exists),
+            patch.object(
+                backend,
+                "exec_shell",
+                return_value=ExecResult(-1, b"", b"timeout"),
+            ),
+        ):
+            prompt = await middleware.on_system_prompt(agent, "base")
+            self.assertEqual(
+                (await backend.read_file(path), "saved memory" in prompt),
+                (b"saved memory", True),
+            )
+
         for method, error in (
             ("file_exists", SandboxLeaseLost("sandbox gone")),
             ("read_file", PermissionError("cannot read index")),
