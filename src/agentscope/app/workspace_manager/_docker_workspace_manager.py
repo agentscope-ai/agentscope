@@ -325,22 +325,24 @@ class DockerWorkspaceManager(
                 self._cache[resolved_id] = (ws, time.monotonic())
                 return ws
 
-        # Cache miss: build under the lock to prevent two concurrent
-        # get_workspace(workspace_id=X) calls from creating two
-        # workspaces for the same id.
-        async with self._workspace_lock(resolved_id), self._lock:
-            cached = self._cache.get(resolved_id)
-            if cached is not None:
-                ws, _ = cached
-                self._cache[resolved_id] = (ws, time.monotonic())
-                return ws
+        # Cache miss: build under the workspace lock to prevent two
+        # concurrent get_workspace(workspace_id=X) calls from creating
+        # two workspaces for the same id.
+        async with self._workspace_lock(resolved_id):
+            async with self._lock:
+                cached = self._cache.get(resolved_id)
+                if cached is not None:
+                    ws, _ = cached
+                    self._cache[resolved_id] = (ws, time.monotonic())
+                    return ws
 
             ws = await self._build_and_start(
                 workspace_id=resolved_id,
                 user_id=user_id,
                 agent_id=agent_id,
             )
-            self._cache[resolved_id] = (ws, time.monotonic())
+            async with self._lock:
+                self._cache[resolved_id] = (ws, time.monotonic())
             return ws
 
     @deprecated(
@@ -390,12 +392,13 @@ class DockerWorkspaceManager(
             workspace_id (`str`):
                 The workspace to close.
         """
-        async with self._lock:
-            entry = self._cache.pop(workspace_id, None)
-        if entry is None:
-            return
-        ws, _ = entry
-        await self._safe_close(ws)
+        async with self._workspace_lock(workspace_id):
+            async with self._lock:
+                entry = self._cache.pop(workspace_id, None)
+            if entry is None:
+                return
+            ws, _ = entry
+            await self._safe_close(ws)
 
     async def close_all(self) -> None:
         """Close every cached workspace in parallel.
