@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from .._bus_ops import (
     abandon_inbox_consumer,
+    ack_inbox_claims,
     bind_chat_submission,
     deliver_to_inbox,
     enqueue_run_trigger,
@@ -34,6 +35,7 @@ from .._bus_ops import (
     has_pending_inbox_or_release,
     inbox_consumer_lease,
     publish_session_event,
+    recover_inbox_inflight,
     register_active_chat_reply,
     session_execution,
 )
@@ -1881,6 +1883,7 @@ class ChatService:
                     )
 
                 # Framework middlewares precede caller-supplied extras.
+                await recover_inbox_inflight(self._message_bus, session_id)
                 inbox = InboxMiddleware(self._message_bus)
                 middlewares: list = [
                     inbox,
@@ -2667,6 +2670,14 @@ class ChatService:
                             requester_id=requester_id,
                             pending_bindings=pending_bindings,
                         )
+                        if inbox.claimed_ids:
+                            drained_claims = list(inbox.claimed_ids)
+                            inbox.claimed_ids.clear()
+                            await ack_inbox_claims(
+                                self._message_bus,
+                                session_id,
+                                drained_claims,
+                            )
                         # Only live subscribers need this refresh hint.
                         # Replaying it would restart searches on every visit.
                         try:

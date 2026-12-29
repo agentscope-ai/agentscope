@@ -273,6 +273,7 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     # ------------------------------------------------------------------
 
     _INBOX = "agentscope:inbox:{sid}"
+    _INBOX_INFLIGHT = "agentscope:inbox:inflight:{sid}"
     _INBOX_LOCK = "agentscope:inbox:lock:{sid}"
     _INBOX_CONSUMER = "agentscope:inbox:consumer:{sid}"
 
@@ -281,6 +282,10 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     guards are a single queue op plus a single registry op, so a lease
     this short only ever matters when a process dies inside one."""
 
+    INBOX_CLAIM_LEASE_SECS = 600
+    """Lease after which an unacknowledged inflight inbox payload is
+    returned to the session inbox for redelivery."""
+
     INBOX_CONSUMER_FIELD = "running"
     """Field name inside the per-session inbox-consumer registry."""
 
@@ -288,6 +293,12 @@ class MessageBusKeys:  # pylint: disable=too-many-public-methods
     def inbox(cls, session_id: str) -> str:
         """Per-session inbox drain-queue key."""
         return cls._INBOX.format(sid=session_id)
+
+    @classmethod
+    def inbox_inflight(cls, session_id: str) -> str:
+        """Per-session queue holding claimed-but-unacknowledged inbox
+        payloads until the consuming turn is checkpointed."""
+        return cls._INBOX_INFLIGHT.format(sid=session_id)
 
     @classmethod
     def inbox_lock(cls, session_id: str) -> str:
