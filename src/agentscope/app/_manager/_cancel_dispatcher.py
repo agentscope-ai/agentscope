@@ -114,6 +114,27 @@ class CancelDispatcher:
         await session_ready.wait()
         await task_ready.wait()
         await interrupt_ready.wait()
+
+        # Each loop sets its ready event in ``finally`` so a failed
+        # ``subscribe`` cannot deadlock startup. That also means an ended
+        # task is the only sign the channel was never subscribed: report
+        # it instead of entering with a dispatcher that cancels nothing.
+        try:
+            for task, channel in (
+                (self._session_task, "session-cancel"),
+                (self._task_cancel_task, "task-cancel"),
+                (self._interrupt_task, "session-interrupt"),
+            ):
+                if task.done():
+                    raise RuntimeError(
+                        "CancelDispatcher could not subscribe to the "
+                        f"{channel} channel during startup.",
+                    )
+        except BaseException:
+            # A failed ``__aenter__`` does not run ``__aexit__``; stop the
+            # loops that did start so none is left running.
+            await self.__aexit__(None, None, None)
+            raise
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -284,8 +305,9 @@ class CancelDispatcher:
         A generator that returns or raises is logged and retried with
         bounded exponential backoff. ``asyncio.CancelledError`` exits
         without sleeping so :meth:`__aexit__` stays prompt. ``ready`` is
-        set from ``on_ready`` and again in ``finally``, including when
-        the first subscribe fails before ``on_ready``.
+        set from ``on_ready`` and again in ``finally``. A first attempt
+        that ends before ``on_ready`` exits so startup can report failure;
+        established subscriptions keep reconnecting after a drop.
 
         Args:
             channel (`str`):
@@ -322,9 +344,13 @@ class CancelDispatcher:
                     name,
                 )
             finally:
-                # Unblock ``__aenter__`` even if subscribe failed before
-                # ``on_ready`` ran, so startup cannot deadlock.
+                # Unblock startup on a failed first attempt. Returning
+                # leaves a done task for ``__aenter__`` to detect, while a
+                # subscription that reached on_ready keeps reconnecting.
+                subscribed = ready.is_set()
                 ready.set()
+            if not subscribed:
+                return
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, _SUBSCRIBE_BACKOFF_MAX_SECS)
 
