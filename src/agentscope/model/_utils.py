@@ -212,6 +212,8 @@ class _AccToolCallBlock(ToolCallBlock):
         # placeholder must not win over a name that arrives later.
         if block.name and self.name in ("", _UNKNOWN_TOOL_NAME):
             self.name = block.name
+        if block.google_thought_signature:
+            self.google_thought_signature = block.google_thought_signature
 
     def build(self) -> ToolCallBlock:
         """Join the fragments into a plain ``ToolCallBlock``."""

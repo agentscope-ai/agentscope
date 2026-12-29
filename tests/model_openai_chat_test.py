@@ -25,13 +25,16 @@ from utils import AnyString
 
 from agentscope.exception import ContentBlockedError
 from agentscope.message import (
+    AssistantMsg,
+    Msg,
     TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
     ThinkingBlock,
     DataBlock,
     Base64Source,
 )
-from agentscope.model import OpenAIChatModel
+from agentscope.model import ChatResponse, OpenAIChatModel
 from agentscope.credential import OpenAICredential
 from agentscope.tool import ToolChoice
 
@@ -406,6 +409,44 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                 ],
             ),
         )
+
+    async def test_gemini_tool_signature_round_trip(self) -> None:
+        """Replay only the signature on the matching parallel tool call."""
+        completion = _mock_completion(
+            tool_calls=[
+                {"id": "a", "name": "check_flight", "arguments": "{}"},
+                {"id": "b", "name": "check_flight", "arguments": "{}"},
+            ],
+        )
+        first, second = completion.choices[0].message.tool_calls
+        first.extra_content = {
+            "google": {"thought_signature": "c2ln", "other": "ignored"},
+            "other": "ignored",
+        }
+        second.extra_content = {"google": {"thought_signature": 123}}
+        create = AsyncMock(return_value=completion)
+        self.mock_client.chat.completions.create = create
+
+        response = await self.model([])
+        reply = AssistantMsg(
+            "agent",
+            [
+                *response.content,
+                ToolResultBlock(id="a", name="check_flight", output="late"),
+                ToolResultBlock(id="b", name="check_flight", output="early"),
+            ],
+        )
+        await self.model([Msg.model_validate_json(reply.model_dump_json())])
+
+        assistant, *results = create.call_args.kwargs["messages"]
+        calls = assistant["tool_calls"]
+        self.assertEqual([call["id"] for call in calls], ["a", "b"])
+        self.assertEqual([r["tool_call_id"] for r in results], ["a", "b"])
+        self.assertEqual(
+            calls[0].get("extra_content"),
+            {"google": {"thought_signature": "c2ln"}},
+        )
+        self.assertNotIn("extra_content", calls[1])
 
     async def test_audio_response(
         self,
@@ -1007,6 +1048,37 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                     ],
                 ),
             ],
+        )
+
+    async def test_stream_gemini_tool_signatures(self) -> None:
+        """Keep opening and late signatures on their own parallel calls."""
+        first = _make_tool_call_delta(0, "a", "check_flight", "{")
+        first.extra_content = {"google": {"thought_signature": "sig-a"}}
+        second = _make_tool_call_delta(1, "b", "check_flight", "{}")
+        late = _make_tool_call_delta(1)
+        late.function = None
+        late.extra_content = {"google": {"thought_signature": "sig-b"}}
+        chunks = [
+            _make_stream_chunk(tool_calls=[first, second]),
+            _make_stream_chunk(
+                tool_calls=[late, _make_tool_call_delta(0, arguments="}")],
+                finish_reason="tool_calls",
+            ),
+        ]
+        self.mock_client.chat.completions.create = AsyncMock(
+            return_value=_MockAsyncStream(chunks),
+        )
+
+        stream = await self.model([])
+        responses = [r async for r in stream]
+        replay = ChatResponse(content=[], is_last=True)
+        for delta in responses[:-1]:
+            replay.append_chat_response(delta)
+        calls = responses[-1].content
+        self.assertEqual(replay.content, calls)
+        self.assertEqual(
+            [(c.id, c.input, c.google_thought_signature) for c in calls],
+            [("a", "{}", "sig-a"), ("b", "{}", "sig-b")],
         )
 
     async def test_stream_tool_call_name_arriving_after_the_opening_delta(

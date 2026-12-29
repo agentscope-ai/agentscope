@@ -50,6 +50,14 @@ class MessageTest(IsolatedAsyncioTestCase):
             [{"role": "user", "content": "A\nB"}],
         )
 
+    def test_legacy_tool_call_pickle(self) -> None:
+        """An older tool call can still be replayed without a signature."""
+        call = ToolCallBlock(id="a", name="check_flight", input="{}")
+        del call.__dict__["google_thought_signature"]
+        restored = pickle.loads(pickle.dumps(call))
+        self.assertIsNone(restored.google_thought_signature)
+        self.assertNotIn("google_thought_signature", restored.model_dump())
+
     def test_legacy_text_start_event_pickle(self) -> None:
         """Replay a start event saved before continuation support."""
         message = AssistantMsg("agent", [])
