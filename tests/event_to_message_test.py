@@ -1246,6 +1246,56 @@ class DataBlockReplayTest(TestCase):
             self.assertEqual(wav.readframes(wav.getnframes()), pcm)
         self.assertEqual(int.from_bytes(audio[4:8], "little"), len(audio) - 8)
 
+    def test_wav_sizes_are_finalized_with_mixed_case_media_type(self) -> None:
+        """RFC 2045: WAV finalization matches type/subtype case-insensitively.
+
+        Mixed-case ``Audio/WAV`` and parameterized ``AUDIO/WAV;rate=16000``
+        must still rewrite the streaming placeholder sizes.
+        """
+        for media_type in ("Audio/WAV", "AUDIO/WAV;rate=16000"):
+            with self.subTest(media_type=media_type):
+                msg = AssistantMsg("agent", [], id=_REPLY_ID)
+                msg.append_event(
+                    DataBlockStartEvent(
+                        reply_id=msg.id,
+                        block_id=_B_DATA,
+                        media_type=media_type,
+                    ),
+                )
+                header = _build_streaming_wav_header(sample_rate=16000)
+                pcm = bytes(range(8))
+                for chunk in (header + pcm[:2], pcm[2:]):
+                    msg.append_event(
+                        DataBlockDeltaEvent(
+                            reply_id=msg.id,
+                            block_id=_B_DATA,
+                            media_type=media_type,
+                            data=base64.b64encode(chunk).decode("ascii"),
+                        ),
+                    )
+                block = msg.content[0]
+                self.assertIsInstance(block, DataBlock)
+                self.assertEqual(
+                    base64.b64decode(block.source.data),
+                    header + pcm,
+                )
+
+                msg.append_event(
+                    DataBlockEndEvent(reply_id=msg.id, block_id=_B_DATA),
+                )
+                audio = base64.b64decode(block.source.data)
+                with wave.open(io.BytesIO(audio), "rb") as wav:
+                    self.assertEqual(wav.getnframes(), len(pcm) // 2)
+                    self.assertEqual(wav.getframerate(), 16000)
+                    self.assertEqual(
+                        wav.readframes(wav.getnframes()),
+                        pcm,
+                    )
+                self.assertEqual(
+                    int.from_bytes(audio[4:8], "little"),
+                    len(audio) - 8,
+                )
+
 
 class HintBlockReplayTest(TestCase):
     """Tests for reconstructing one-shot hint blocks."""

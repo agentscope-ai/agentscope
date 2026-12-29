@@ -476,9 +476,17 @@ class ChatResponseAppendTest(IsolatedAsyncioTestCase):
             ),
         )
 
-    # ------------------------------------------------------------------
-    # append_data_block / audio MIME matching (RFC 2045 §5.1)
-    # ------------------------------------------------------------------
+    async def asyncTearDown(self) -> None:
+        """The async teardown method."""
+
+
+class ChatResponseAudioMimeTest(IsolatedAsyncioTestCase):
+    """RFC 2045 §5.1 audio MIME matching for ``ChatResponse``.
+
+    Split from ``ChatResponseAppendTest`` so that class stays under
+    pylint's public-method limit.
+    """
+
     async def test_append_chat_response_audio_mime_case_insensitive(
         self,
     ) -> None:
@@ -563,6 +571,3 @@ class ChatResponseAppendTest(IsolatedAsyncioTestCase):
             base64.b64decode(result.content[1].source.data),
             b"bb",
         )
-
-    async def asyncTearDown(self) -> None:
-        """The async teardown method."""
