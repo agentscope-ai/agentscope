@@ -64,6 +64,7 @@ from .._service import (
     verify_download_token,
     KnowledgeBaseView,
     ResourceAccessService,
+    validate_embedding_model_config,
 )
 from .._service._knowledge_base import chunker_parameter_schema
 from ...middleware import RAGMiddleware
@@ -297,6 +298,7 @@ async def list_supported_content_types(
 async def create_knowledge_base(
     body: CreateKnowledgeBaseRequest,
     user_id: str = Depends(get_current_user_id),
+    access: ResourceAccessService = Depends(get_resource_access_service),
     service: "KnowledgeBaseService" = Depends(get_knowledge_base_service),
 ) -> CreateKnowledgeBaseResponse:
     """Create a new knowledge base for the authenticated user.
@@ -310,13 +312,26 @@ async def create_knowledge_base(
             configuration.
         user_id (`str`):
             Injected authenticated user ID.
+        access (`ResourceAccessService`):
+            Injected access service; validates the embedding credential
+            and provider before persisting anything.
         service (`KnowledgeBaseService`):
             Injected knowledge base service.
 
     Returns:
         `CreateKnowledgeBaseResponse`:
             The server-assigned knowledge base identifier.
+
+    Raises:
+        `HTTPException`:
+            400 if the embedding provider or parameters are invalid, or
+            404 if the embedding credential is not visible.
     """
+    await validate_embedding_model_config(
+        user_id,
+        body.embedding_model_config,
+        access,
+    )
     record = await service.create_knowledge_base(
         user_id=user_id,
         name=body.name,

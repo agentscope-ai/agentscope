@@ -18,6 +18,7 @@ from agentscope.app.rag.knowledge_base_manager import (
 )
 from agentscope.app.storage import EmbeddingModelConfig, RedisStorage
 from agentscope.app.workspace_manager._base import WorkspaceManagerBase
+from agentscope.credential import OpenAICredential
 from agentscope.embedding import EmbeddingModelBase, EmbeddingResponse
 from agentscope.rag import (
     DocumentSummary,
@@ -216,6 +217,14 @@ class KnowledgeBaseAppTestCase(IsolatedAsyncioTestCase):
         )
         # Seed the collection before the app starts its index sweeper.
         async with storage:
+            await storage.upsert_credential(
+                "user-1",
+                OpenAICredential(
+                    id="cred-1",
+                    name="Test OpenAI Key",
+                    api_key="sk-test",
+                ),
+            )
             record = await manager.create_knowledge_base(
                 "user-1",
                 "kb",

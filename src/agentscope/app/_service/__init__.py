@@ -14,7 +14,10 @@ from ._credential_binding import (
 )
 from ._chat import ChatService
 from ._asr_model import get_asr_model
-from ._embedding import get_embedding_model
+from ._embedding import (
+    get_embedding_model,
+    validate_embedding_model_config,
+)
 from ._index_sweeper import IndexSweeper
 from ._index_task_consumer import IndexTaskConsumer
 from ._index_worker import IndexWorker
@@ -63,6 +66,7 @@ __all__ = [
     "verify_download_token",
     "WorkspaceStatus",
     "get_embedding_model",
+    "validate_embedding_model_config",
     "get_asr_model",
     "get_model",
     "get_realtime_model",
