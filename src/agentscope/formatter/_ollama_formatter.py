@@ -163,11 +163,11 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                             {"role": "user", "content": block.hint},
                         )
                     else:
-                        hint_text_parts: list[str] = []
+                        hint_text_parts: list[TextBlock] = []
                         hint_images: list[str] = []
                         for sub in block.hint:
                             if isinstance(sub, TextBlock):
-                                hint_text_parts.append(sub.text)
+                                hint_text_parts.append(sub)
                             elif isinstance(sub, DataBlock):
                                 formatted_sub = (
                                     await self._format_ollama_data_block(
@@ -179,7 +179,7 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         if hint_text_parts or hint_images:
                             hint_msg: dict[str, Any] = {
                                 "role": "user",
-                                "content": "\n".join(hint_text_parts),
+                                "content": _join_text_blocks(hint_text_parts),
                             }
                             if hint_images:
                                 hint_msg["images"] = hint_images

@@ -1050,6 +1050,23 @@ class TestOllamaFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_continued_text_in_hint(self) -> None:
+        """Only independent text blocks in a hint need a newline."""
+        hint = HintBlock(
+            hint=[
+                TextBlock(text="Use"),
+                TextBlock(text="HTTP"),
+                TextBlock(text="Client", continues_text=True),
+            ],
+        )
+        msg = AssistantMsg("writer", [hint])
+        for fmt in (OllamaChatFormatter(), OllamaMultiAgentFormatter()):
+            with self.subTest(formatter=type(fmt).__name__):
+                self.assertEqual(
+                    await fmt.format([msg]),
+                    [{"role": "user", "content": "Use\nHTTPClient"}],
+                )
+
     async def test_chat_formatter_hint_block_multimodal(self) -> None:
         """Multimodal HintBlock becomes one user message with text + images
         list."""
