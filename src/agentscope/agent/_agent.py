@@ -32,7 +32,12 @@ import jsonschema
 from pydantic import BaseModel, ValidationError
 
 from ._compression import (
+    _append_offload_reminder,
     _append_truncation_notice,
+    _messages_to_offload,
+    _pending_request,
+    _prune_compression_state,
+    _reserve_latest_request,
     _should_stop_compression,
 )
 from ._tool_dispatch import (
@@ -778,33 +783,25 @@ class Agent:
                 )
 
             # Offload the compressed context if offloader is provided
+            archived = set(self.state.offloaded_user_blocks)
             if self.offloader:
                 path = await self.offloader.offload_context(
                     self.state.session_id,
-                    msgs=msgs_to_compress,
+                    msgs=_messages_to_offload(msgs_to_compress, archived),
                 )
-                offload_reminder = (
-                    f"<system-reminder>The compressed context"
-                    f" is offloaded to '{path}', you can refer"
-                    f" to it when needed.</system-reminder>"
-                )
-                # Avoid duplicating the reminder when the previous summary
-                # is reused after a failed compression
-                if isinstance(new_summary, list):
-                    if not any(
-                        isinstance(block, TextBlock)
-                        and block.text == offload_reminder
-                        for block in new_summary
-                    ):
-                        new_summary = [
-                            *new_summary,
-                            TextBlock(text=offload_reminder),
-                        ]
-                elif offload_reminder not in new_summary:
-                    new_summary += f"\n{offload_reminder}"
+                new_summary = _append_offload_reminder(new_summary, path)
+
+            reserved = await _reserve_latest_request(
+                self,
+                msgs_to_reserve,
+                msgs_system[0],
+                new_summary,
+                cfg.trigger_ratio,
+                tools,
+            )
 
             # Clear the read tool cache
-            await self._clear_unreserved_read_cache(msgs_to_reserve)
+            await self._clear_unreserved_read_cache(reserved)
 
             # The current reply msg may be fully compressed, so keep its usage
             current_reply_usage = self._get_reply_usage()
@@ -812,7 +809,8 @@ class Agent:
             # Update the context and summary
             self.state.retain_authorization(msgs_to_compress)
             self.state.summary = new_summary
-            self.state.context = msgs_to_reserve
+            self.state.context = reserved
+            _prune_compression_state(self.state, archived)
 
             if (
                 current_reply_usage is not None
@@ -1021,6 +1019,12 @@ class Agent:
                 finished_reason=ReplyFinishedReason.INTERRUPTED,
             ),
         ]
+        # Without an assistant message, the interrupted input still looks
+        # like a pending request after the session is restored.
+        request_ids = state.reply_context.request_ids
+        if request_ids and state.get_reply_message(name) is None:
+            state.interrupted_input_id = request_ids[-1]
+        request_ids.clear()
         yield from events
 
     async def _reply(
@@ -1136,6 +1140,13 @@ class Agent:
                 # Set before yielding so the suspended loop can observe it.
                 if isinstance(item, ReplyEndEvent):
                     self._receive_reply_end = True
+                    # A rejected tool result ends this attempt, but the
+                    # parked reply still needs its inputs for a retry.
+                    if (
+                        item.finished_reason != ReplyFinishedReason.ERROR
+                        or not self.state.has_awaiting_tool_calls(self.name)
+                    ):
+                        self.state.reply_context.request_ids.clear()
                 yield item
 
     async def _close_failed_tool_calls(
@@ -1292,6 +1303,9 @@ class Agent:
                 # Update the context with the incoming message and state
                 self.state.reply_context = ReplyContext(
                     reply_id=_generate_id(),
+                    request_ids=[
+                        msg.id for msg in _pending_request(self.state)
+                    ],
                     cur_iter=0,
                     structured_schema=structured_schema,
                     structured_output=None,
