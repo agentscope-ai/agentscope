@@ -2298,7 +2298,9 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_compression_prunes_only_delegated_history(self) -> None:
         """Sync real compression while retaining concurrent Live messages."""
-        recent = UserMsg("user", "3" * 40, id="recent")
+        # Plain ASCII keeps the prompt, summary, tail and recent turn
+        # within the 40-token reserve.
+        recent = UserMsg("user", "c" * 40, id="recent")
         parent = RealtimeAgent(
             "Friday",
             "Be brief.",
@@ -2306,8 +2308,8 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
             state=AgentState(
                 summary="old summary",
                 context=[
-                    UserMsg("user", "1" * 120, id="old1"),
-                    AssistantMsg("Friday", "2" * 40, id="old2"),
+                    UserMsg("user", "a" * 120, id="old1"),
+                    AssistantMsg("Friday", "b" * 40, id="old2"),
                     recent,
                 ],
             ),
@@ -2327,7 +2329,7 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
         )
         backend = Agent(
             "Friday",
-            "0" * 80,
+            "s" * 80,
             model,
             toolkit=Toolkit(),
             state=parent._copy_delegation_state(),

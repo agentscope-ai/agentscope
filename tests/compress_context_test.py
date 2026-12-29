@@ -226,7 +226,7 @@ def _make_failing_compression_agent(
     )
     agent = Agent(
         name="Friday",
-        system_prompt="".join(["0" for _ in range(20 * 4)]),
+        system_prompt=_text("s", 20),
         model=model,
         context_config=ContextConfig(
             trigger_ratio=0.7,
@@ -238,17 +238,17 @@ def _make_failing_compression_agent(
             context=[
                 UserMsg(
                     "User",
-                    "".join(["1" for _ in range(30 * 4)]),
+                    _text("a", 30),
                     id="1",
                 ),
                 AssistantMsg(
                     "Friday",
-                    "".join(["2" for _ in range(10 * 4)]),
+                    _text("b", 10),
                     id="2",
                 ),
                 UserMsg(
                     "User",
-                    "".join(["3" for _ in range(10 * 4)]),
+                    _text("c", 10),
                     id="3",
                 ),
             ],
@@ -266,13 +266,13 @@ def _make_usage_recording_compression_agent(
     model = MockModel(context_size=100)
     last_msg = UserMsg(
         "User",
-        "".join(["3" for _ in range(10 * 4)]),
+        _text("c", 10),
         id="3",
     )
     last_msg.usage = last_msg_usage
     agent = Agent(
         name="Friday",
-        system_prompt="".join(["0" for _ in range(20 * 4)]),
+        system_prompt=_text("s", 20),
         model=model,
         context_config=ContextConfig(
             trigger_ratio=0.7,
@@ -283,12 +283,12 @@ def _make_usage_recording_compression_agent(
             context=[
                 UserMsg(
                     "User",
-                    "".join(["1" for _ in range(30 * 4)]),
+                    _text("a", 30),
                     id="1",
                 ),
                 AssistantMsg(
                     "Friday",
-                    "".join(["2" for _ in range(10 * 4)]),
+                    _text("b", 10),
                     id="2",
                 ),
                 last_msg,
@@ -440,7 +440,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         """The template test."""
         agent = Agent(
             name="Friday",
-            system_prompt="".join(["0" for _ in range(60 * 4)]),
+            system_prompt=_text("s", 60),
             model=MockModel(),
             context_config=ContextConfig(
                 trigger_ratio=0.8,
@@ -451,17 +451,17 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 context=[
                     UserMsg(
                         "User",
-                        "".join(["1" for _ in range(30 * 4)]),
+                        _text("a", 30),
                         id="1",
                     ),
                     AssistantMsg(
                         "Friday",
-                        "".join(["2" for _ in range(10 * 4)]),
+                        _text("b", 10),
                         id="2",
                     ),
                     UserMsg(
                         "User",
-                        "".join(["3" for _ in range(10 * 4)]),
+                        _text("c", 10),
                         id="3",
                     ),
                 ],
@@ -486,13 +486,13 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
 
         # When one message is in the dividing line
         agent.state.context = [
-            UserMsg("User", "".join(["2" for _ in range(30 * 4)]), id="1"),
+            UserMsg("User", _text("b", 30), id="1"),
             AssistantMsg(
                 "Friday",
-                "".join(["3" for _ in range(15 * 4)]),
+                _text("c", 15),
                 id="2",
             ),
-            UserMsg("User", "".join(["3" for _ in range(10 * 4)]), id="3"),
+            UserMsg("User", _text("c", 10), id="3"),
         ]
 
         to_compress, to_reserve = await agent._split_context_for_compression(
@@ -510,13 +510,13 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
 
         # When compress all messages
         agent.state.context = [
-            UserMsg("User", "".join(["2" for _ in range(30 * 4)]), id="1"),
+            UserMsg("User", _text("b", 30), id="1"),
             AssistantMsg(
                 "Friday",
-                "".join(["3" for _ in range(15 * 4)]),
+                _text("c", 15),
                 id="2",
             ),
-            UserMsg("User", "".join(["3" for _ in range(30 * 4)]), id="3"),
+            UserMsg("User", _text("c", 30), id="3"),
         ]
         to_compress, to_reserve = await agent._split_context_for_compression(
             to_reserved_tokens=80,
@@ -1269,7 +1269,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         model = MockModel(context_size=100)
         agent = Agent(
             name="Friday",
-            system_prompt="".join(["0" for _ in range(20 * 4)]),
+            system_prompt=_text("s", 20),
             model=model,
             context_config=ContextConfig(
                 trigger_ratio=0.7,
@@ -1280,17 +1280,17 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 context=[
                     UserMsg(
                         "User",
-                        "".join(["1" for _ in range(30 * 4)]),
+                        _text("a", 30),
                         id="1",
                     ),
                     AssistantMsg(
                         "Friday",
-                        "".join(["2" for _ in range(10 * 4)]),
+                        _text("b", 10),
                         id="2",
                     ),
                     UserMsg(
                         "User",
-                        "".join(["3" for _ in range(10 * 4)]),
+                        _text("c", 10),
                         id="3",
                     ),
                 ],
@@ -1346,7 +1346,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     "content": [
                         {
                             "id": AnyString(),
-                            "text": "2" * 40,
+                            "text": _text("b", 10),
                             "type": "text",
                             "created_at": AnyString(),
                             "finished_at": None,
@@ -1367,7 +1367,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     "content": [
                         {
                             "id": AnyString(),
-                            "text": "3" * 40,
+                            "text": _text("c", 10),
                             "type": "text",
                             "created_at": AnyString(),
                             "finished_at": None,
@@ -1389,7 +1389,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             model = MockModel(context_size=100)
             agent = Agent(
                 name="Friday",
-                system_prompt="".join(["0" for _ in range(20 * 4)]),
+                system_prompt=_text("s", 20),
                 model=model,
                 context_config=ContextConfig(
                     trigger_ratio=0.7,
@@ -1413,12 +1413,12 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                         ),
                         UserMsg(
                             "User",
-                            "".join(["2" for _ in range(30 * 4)]),
+                            _text("b", 30),
                             id="2",
                         ),
                         UserMsg(
                             "User",
-                            "".join(["3" for _ in range(10 * 4)]),
+                            _text("c", 10),
                             id="3",
                         ),
                     ],
@@ -1454,30 +1454,83 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
     async def test_context_compression_keeps_reserved_read_cache(
         self,
     ) -> None:
-        """A retained Read reference preserves the cache without a result."""
-        file_path = "/test.txt"
-        bare_read = ToolCallBlock(
-            id="read-call-2",
-            name="Read",
-            input=json.dumps({"file_path": file_path}),
-        )
-        agent = _make_file_cache_compression_agent(
-            [
-                AssistantMsg(
-                    "Friday",
-                    _read_cache_pair("read-call-1", file_path),
+        """Read cache is kept when the same file is still read in context."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            file_path = os.path.join(temp_dir, "test.txt")
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write("content\n")
+
+            # Leave room for platform-specific paths in the reserved call.
+            model = MockModel(context_size=1000)
+            agent = Agent(
+                name="Friday",
+                system_prompt=_text("s", 20),
+                model=model,
+                context_config=ContextConfig(
+                    trigger_ratio=0.7,
+                    reserve_ratio=0.6,
                 ),
-                UserMsg("User", "x" * 1600),
-                AssistantMsg("Friday", [bare_read]),
-            ],
-        )
-        cache = agent.state.tool_context
-        await cache.cache_file(file_path, ["content\n"], mtime=1.0)
+                state=AgentState(
+                    session_id="123",
+                    context=[
+                        AssistantMsg(
+                            "Friday",
+                            [
+                                ToolCallBlock(
+                                    id="read-call-1",
+                                    name="Read",
+                                    input=json.dumps(
+                                        {"file_path": file_path},
+                                    ),
+                                ),
+                            ],
+                            id="1",
+                        ),
+                        UserMsg(
+                            "User",
+                            _text("b", 800),
+                            id="2",
+                        ),
+                        AssistantMsg(
+                            "Friday",
+                            [
+                                ToolCallBlock(
+                                    id="read-call-2",
+                                    name="Read",
+                                    input=json.dumps(
+                                        {"file_path": file_path},
+                                    ),
+                                ),
+                            ],
+                            id="3",
+                        ),
+                    ],
+                ),
+                toolkit=Toolkit(),
+            )
+            await agent.state.tool_context.cache_file(
+                file_path=file_path,
+                lines=["content\n"],
+            )
 
-        await agent.compress_context()
+            model.set_structured_response(
+                StructuredResponse(
+                    content={
+                        "task_overview": "1",
+                        "current_state": "2",
+                        "important_discoveries": "3",
+                        "next_steps": "4",
+                        "context_to_preserve": "5",
+                    },
+                ),
+            )
 
-        self.assertEqual(_retained_tool_call_ids(agent), ["read-call-2"])
-        self.assertIsNotNone(await cache.get_cache(file_path, mtime=1.0))
+            await agent.compress_context()
+
+            self.assertEqual([msg.id for msg in agent.state.context], ["3"])
+            self.assertIsNotNone(
+                await agent.state.tool_context.get_cache(file_path),
+            )
 
     async def test_context_compression_clears_failed_read_cache(self) -> None:
         """A failed Read cannot preserve the cache from an evicted Read."""
@@ -1736,7 +1789,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             model = MockModel(context_size=100)
             agent = Agent(
                 name="Friday",
-                system_prompt="".join(["0" for _ in range(20 * 4)]),
+                system_prompt=_text("s", 20),
                 model=model,
                 context_config=ContextConfig(
                     trigger_ratio=0.7,
@@ -1747,12 +1800,12 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     context=[
                         UserMsg(
                             "User",
-                            "".join(["2" for _ in range(60 * 4)]),
+                            _text("b", 60),
                             id="1",
                         ),
                         UserMsg(
                             "User",
-                            "".join(["3" for _ in range(30 * 4)]),
+                            _text("c", 30),
                             id="2",
                         ),
                     ],
@@ -1789,7 +1842,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         model = RecordingStructuredMockModel(context_size=100)
         agent = Agent(
             name="Friday",
-            system_prompt="".join(["0" for _ in range(20 * 4)]),
+            system_prompt=_text("s", 20),
             model=model,
             context_config=ContextConfig(
                 trigger_ratio=0.7,
@@ -1800,17 +1853,17 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 context=[
                     UserMsg(
                         "User",
-                        "".join(["1" for _ in range(30 * 4)]),
+                        _text("a", 30),
                         id="1",
                     ),
                     AssistantMsg(
                         "Friday",
-                        "".join(["2" for _ in range(10 * 4)]),
+                        _text("b", 10),
                         id="2",
                     ),
                     UserMsg(
                         "User",
-                        "".join(["3" for _ in range(10 * 4)]),
+                        _text("c", 10),
                         id="3",
                     ),
                 ],
@@ -1858,7 +1911,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         )
         agent = Agent(
             name="Friday",
-            system_prompt="".join(["0" for _ in range(20 * 4)]),
+            system_prompt=_text("s", 20),
             model=model,
             context_config=ContextConfig(
                 trigger_ratio=0.7,
@@ -1874,17 +1927,17 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 context=[
                     UserMsg(
                         "User",
-                        "".join(["1" for _ in range(30 * 4)]),
+                        _text("a", 30),
                         id="1",
                     ),
                     AssistantMsg(
                         "Friday",
-                        "".join(["2" for _ in range(10 * 4)]),
+                        _text("b", 10),
                         id="2",
                     ),
                     UserMsg(
                         "User",
-                        "".join(["3" for _ in range(10 * 4)]),
+                        _text("c", 10),
                         id="3",
                     ),
                 ],
@@ -1931,7 +1984,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         )
         agent = Agent(
             name="Friday",
-            system_prompt="".join(["0" for _ in range(20 * 4)]),
+            system_prompt=_text("s", 20),
             model=model,
             context_config=ContextConfig(
                 trigger_ratio=0.7,
@@ -1942,17 +1995,17 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 context=[
                     UserMsg(
                         "User",
-                        "".join(["1" for _ in range(30 * 4)]),
+                        _text("a", 30),
                         id="1",
                     ),
                     AssistantMsg(
                         "Friday",
-                        "".join(["2" for _ in range(10 * 4)]),
+                        _text("b", 10),
                         id="2",
                     ),
                     UserMsg(
                         "User",
-                        "".join(["3" for _ in range(10 * 4)]),
+                        _text("c", 10),
                         id="3",
                     ),
                 ],
@@ -2007,8 +2060,8 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             name="Friday",
             system_prompt="You are helpful.",
             model=model,
-            # The context is 316 tokens, above the 250 tokens the tool
-            # compresses from, and below the 450 tokens hard threshold
+            # Above the tool's 250-token trigger and below the 450-token
+            # automatic compression threshold.
             context_config=ContextConfig(
                 trigger_ratio=0.9,
                 reserve_ratio=0.3,
@@ -2018,7 +2071,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             state=AgentState(
                 session_id="123",
                 context=[
-                    UserMsg("User", str(index) * 80, id=str(index))
+                    UserMsg("User", _text("x", 20), id=str(index))
                     for index in range(8)
                 ],
             ),
@@ -2092,8 +2145,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             name="Friday",
             system_prompt="You are helpful.",
             model=model,
-            # The context is 176 tokens, below the 250 tokens the tool
-            # compresses from
+            # Below the tool's 250-token trigger.
             context_config=ContextConfig(
                 trigger_ratio=0.9,
                 reserve_ratio=0.3,
@@ -2102,7 +2154,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             ),
             state=AgentState(
                 session_id="123",
-                context=[UserMsg("User", "1" * 80, id="1")],
+                context=[UserMsg("User", _text("a", 20), id="1")],
             ),
             toolkit=Toolkit(),
         )
@@ -2171,8 +2223,8 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             system_prompt="You are helpful.",
             model=model,
             toolkit=Toolkit(),
-            # The context is 316 tokens, above the 250 tokens the tool
-            # compresses from, and below the 450 tokens hard threshold
+            # Above the tool's 250-token trigger and below the 450-token
+            # automatic compression threshold.
             context_config=ContextConfig(
                 trigger_ratio=0.9,
                 reserve_ratio=0.3,
@@ -2182,7 +2234,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             state=AgentState(
                 session_id="123",
                 context=[
-                    UserMsg("User", str(index) * 80, id=str(index))
+                    UserMsg("User", _text("x", 20), id=str(index))
                     for index in range(8)
                 ],
             ),
@@ -3180,7 +3232,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     "content": [
                         {
                             "id": AnyString(),
-                            "text": "2" * 40,
+                            "text": _text("b", 10),
                             "type": "text",
                             "created_at": AnyString(),
                             "finished_at": None,
@@ -3201,7 +3253,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     "content": [
                         {
                             "id": AnyString(),
-                            "text": "3" * 40,
+                            "text": _text("c", 10),
                             "type": "text",
                             "created_at": AnyString(),
                             "finished_at": None,
@@ -3246,7 +3298,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     "content": [
                         {
                             "id": AnyString(),
-                            "text": "2" * 40,
+                            "text": _text("b", 10),
                             "type": "text",
                             "created_at": AnyString(),
                             "finished_at": None,
@@ -3267,7 +3319,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                     "content": [
                         {
                             "id": AnyString(),
-                            "text": "3" * 40,
+                            "text": _text("c", 10),
                             "type": "text",
                             "created_at": AnyString(),
                             "finished_at": None,
@@ -3290,7 +3342,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
         model = MockModel(context_size=100)
         agent = Agent(
             name="Friday",
-            system_prompt="".join(["0" for _ in range(20 * 4)]),
+            system_prompt=_text("s", 20),
             model=model,
             context_config=ContextConfig(
                 trigger_ratio=0.7,
@@ -3301,7 +3353,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 context=[
                     UserMsg(
                         "User",
-                        "".join(["1" for _ in range(55 * 4)]),
+                        _text("a", 55),
                         id="1",
                     ),
                 ],
@@ -3818,6 +3870,35 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
     def _ids(messages: list[Msg]) -> list[str]:
         """Get the message ids."""
         return [msg.id for msg in messages]
+
+    async def test_tabular_history_triggers_compression(self) -> None:
+        """Summarize CSV and space-aligned tables before the next request."""
+        for name, text in (
+            ("csv", "12,34,56,78,90\n" * 950),
+            ("aligned", "alpha  bravo  delta  gamma\n" * 1960),
+        ):
+            with self.subTest(name=name):
+                agent, model = self._make_agent(
+                    [UserMsg("User", text, id=name)],
+                )
+                model.context_size = 16384
+                response = ChatResponse(
+                    content=[TextBlock(text="OK")],
+                    is_last=True,
+                )
+                model.set_responses([response])
+
+                await agent.reply(UserMsg("User", "Continue", id="request"))
+
+                summaries = model.recorded_structured_messages
+                self.assertEqual(
+                    [self._ids(m[1:-1]) for m in summaries],
+                    [[name]],
+                )
+                self.assertEqual(
+                    [self._ids(m[2:]) for m in model.recorded_messages],
+                    [["request"]],
+                )
 
     async def test_compression_keeps_finalization_hint_after_thinking(
         self,
