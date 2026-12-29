@@ -5,6 +5,7 @@ The token count is approximated as ``len(text.encode("utf-8")) // 4``,
 which avoids a hard dependency on any tokenizer library while staying
 within the right order of magnitude for most LLM tokenizers.
 """
+import asyncio
 from typing import Any
 
 from pydantic import Field, model_validator
@@ -138,6 +139,10 @@ class ApproxTokenChunker(ChunkerBase):
                 ``0..N-1`` and ``total_chunks`` set to ``N`` on every
                 chunk.
         """
+        return await asyncio.to_thread(self._chunk_sync, sections)
+
+    def _chunk_sync(self, sections: list[Section]) -> list[Chunk]:
+        """Split sections and build all chunks off the event loop."""
         chunks: list[Chunk] = []
         for section in sections:
             contents: list[TextBlock | DataBlock]
