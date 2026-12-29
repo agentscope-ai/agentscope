@@ -197,8 +197,25 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                     source="cache",
                 )
 
+        import openai
+
         start_time = datetime.now()
-        response = await self.client.embeddings.create(**api_kwargs)
+        try:
+            response = await self.client.embeddings.create(**api_kwargs)
+        except openai.BadRequestError as error:
+            if len(inputs) <= 1 or not _is_max_tokens_per_request_error(error):
+                raise
+            mid = len(inputs) // 2
+            merged = await self._call_batches(
+                [inputs[:mid], inputs[mid:]],
+                **kwargs,
+            )
+            if self.embedding_cache:
+                await self.embedding_cache.store(
+                    identifier=cache_identifier,
+                    embeddings=merged.embeddings,
+                )
+            return merged
         time = (datetime.now() - start_time).total_seconds()
 
         embeddings: list[Any] = [None] * len(inputs)
@@ -266,6 +283,20 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
         if delay > 0:
             return delay
     return None
+
+
+def _is_max_tokens_per_request_error(error: Exception) -> bool:
+    """Return whether the provider rejected the batch for aggregate tokens."""
+    if getattr(error, "code", None) == "max_tokens_per_request":
+        return True
+    body = getattr(error, "body", None)
+    if isinstance(body, Mapping):
+        if body.get("code") == "max_tokens_per_request":
+            return True
+        nested = body.get("error")
+        if isinstance(nested, Mapping):
+            return nested.get("code") == "max_tokens_per_request"
+    return False
 
 
 def _decode_embedding(value: list[float] | str) -> list[float]:

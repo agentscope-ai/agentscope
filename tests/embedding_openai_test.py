@@ -875,3 +875,225 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                 "source": "cache",
             },
         )
+
+
+class OpenAIEmbeddingMaxTokensSplitTest(IsolatedAsyncioTestCase):
+    """Test batch splitting on provider max_tokens_per_request errors."""
+
+    def _make_model(
+        self,
+        handle: Any,
+        *,
+        max_retries: int = 1,
+        retry_delay: float = 0.0,
+        embedding_cache: FileEmbeddingCache | None = None,
+    ) -> OpenAIEmbeddingModel:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(client.aclose)
+        factory = partial(openai.AsyncClient, http_client=client)
+        with patch("openai.AsyncClient", factory):
+            return OpenAIEmbeddingModel(
+                credential=OpenAICredential(
+                    api_key="test-key",
+                    base_url="https://embedding.invalid/v1",
+                ),
+                model="text-embedding-3-small",
+                dimensions=2,
+                embedding_cache=embedding_cache,
+                max_retries=max_retries,
+                retry_delay=retry_delay,
+            )
+
+    @staticmethod
+    def _ok_response(items: list[str], tokens: int) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "text-embedding-3-small",
+                "data": [
+                    {
+                        "object": "embedding",
+                        "index": idx,
+                        "embedding": [float(len(text)), float(idx)],
+                    }
+                    for idx, text in enumerate(items)
+                ],
+                "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+            },
+        )
+
+    async def test_splits_skewed_batch_recursively_and_preserves_order(
+        self,
+    ) -> None:
+        """Split oversized batches recursively and preserve order/kwargs."""
+        # Token count equals len(text); limit per request is 150 tokens.
+        inputs = [
+            "a" * 100,
+            "b" * 100,
+            "c" * 100,
+            "d" * 100,
+            "e" * 10,
+            "f" * 5,
+        ]
+        seen_batches: list[list[str]] = []
+        seen_users: list[str | None] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            items = payload["input"]
+            seen_batches.append(items)
+            seen_users.append(payload.get("user"))
+            total = sum(len(item) for item in items)
+            if total > 150:
+                return httpx.Response(
+                    400,
+                    # Even if a proxy sets x-should-retry, split immediately.
+                    headers={"x-should-retry": "true"},
+                    json={
+                        "error": {
+                            "code": "max_tokens_per_request",
+                            "message": (
+                                f"Requested {total} tokens, "
+                                "max 150 tokens per request"
+                            ),
+                        },
+                    },
+                )
+            return self._ok_response(items, total)
+
+        model = self._make_model(handle, max_retries=1)
+        result = await model(inputs, user="batch-user")
+
+        self.assertEqual(
+            [vec[0] for vec in result.embeddings],
+            [100.0, 100.0, 100.0, 100.0, 10.0, 5.0],
+        )
+        self.assertEqual(result.usage.tokens, sum(len(x) for x in inputs))
+        self.assertEqual(result.source, "api")
+        self.assertTrue(all(user == "batch-user" for user in seen_users))
+        # The full 6-item batch was rejected once and not retried unsplit.
+        self.assertEqual(seen_batches.count(inputs), 1)
+
+    async def test_single_oversized_item_and_other_400_are_not_split(
+        self,
+    ) -> None:
+        """Single-item limit and unrelated 400 errors re-raise directly."""
+        cases = [
+            (["x" * 200], "max_tokens_per_request"),
+            (["a", "b", "c"], "invalid_request_error"),
+        ]
+        for inputs, code in cases:
+            with self.subTest(inputs=len(inputs), code=code):
+                calls = 0
+
+                def handle(
+                    _request: httpx.Request,
+                    err_code: str = code,
+                ) -> httpx.Response:
+                    nonlocal calls
+                    calls += 1
+                    return httpx.Response(
+                        400,
+                        json={"error": {"code": err_code, "message": "bad"}},
+                    )
+
+                model = self._make_model(handle, max_retries=1)
+                with self.assertRaises(openai.BadRequestError) as caught:
+                    await model(inputs)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(calls, 1)
+
+    async def test_split_sub_batch_retries_transient_error_and_caches_batch(
+        self,
+    ) -> None:
+        """Split sub-batches keep retry and populate cache on success."""
+        inputs = ["a" * 80, "b" * 80, "c" * 80, "d" * 80]
+        rate_limited_once = False
+        calls: list[list[str]] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            nonlocal rate_limited_once
+            items = json.loads(request.content)["input"]
+            calls.append(items)
+            total = sum(len(item) for item in items)
+            if total > 200:
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": "max_tokens_per_request"}},
+                )
+            if items == inputs[2:] and not rate_limited_once:
+                rate_limited_once = True
+                return httpx.Response(
+                    429,
+                    json={"error": {"message": "rate limited"}},
+                )
+            return self._ok_response(items, total)
+
+        with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir)
+            model = self._make_model(
+                handle,
+                max_retries=1,
+                retry_delay=0.0,
+                embedding_cache=cache,
+            )
+            first = await model(inputs)
+            first_calls = len(calls)
+            second = await model(inputs)
+
+        self.assertEqual(
+            [vec[0] for vec in first.embeddings],
+            [80.0, 80.0, 80.0, 80.0],
+        )
+        self.assertEqual(first.usage.tokens, 320)
+        self.assertEqual(first.source, "api")
+        self.assertTrue(rate_limited_once)
+        # Repeat call hits cache for the full batch without another 400 error.
+        self.assertEqual(len(calls), first_calls)
+        self.assertEqual(second.embeddings, first.embeddings)
+        self.assertEqual(second.source, "cache")
+        self.assertEqual(second.usage.tokens, 0)
+
+    async def test_split_with_oversized_single_item_raises_without_caching(
+        self,
+    ) -> None:
+        """Propagate single-item limit after splitting without caching."""
+        inputs = ["a" * 20, "b" * 300]
+        seen_batches: list[list[str]] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            items = json.loads(request.content)["input"]
+            seen_batches.append(items)
+            total = sum(len(item) for item in items)
+            if total > 150:
+                return httpx.Response(
+                    400,
+                    json={"error": {"code": "max_tokens_per_request"}},
+                )
+            return self._ok_response(items, total)
+
+        with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir)
+            model = self._make_model(
+                handle,
+                max_retries=0,
+                embedding_cache=cache,
+            )
+            with self.assertRaises(openai.BadRequestError) as caught:
+                await model(inputs)
+            self.assertEqual(caught.exception.code, "max_tokens_per_request")
+            self.assertIn([inputs[1]], seen_batches)
+            # Parent 2-item batch must NOT be cached.
+            stored_parent = await cache.retrieve(
+                identifier={
+                    "base_url": str(model.client.base_url),
+                    "api_kwargs": {
+                        "input": inputs,
+                        "model": "text-embedding-3-small",
+                        "encoding_format": "float",
+                        "dimensions": 2,
+                    },
+                },
+            )
+            self.assertIsNone(stored_parent)
