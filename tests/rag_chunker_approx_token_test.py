@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """Unit tests for the ApproxTokenChunker class."""
+import asyncio
 import tracemalloc
+from threading import Event, get_ident
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from utils import AnyString
 
@@ -25,6 +28,36 @@ def _dump_chunks(chunks: list[Chunk]) -> list[dict]:
 
 class ApproxTokenChunkerTest(IsolatedAsyncioTestCase):
     """The test cases for the ApproxTokenChunker class."""
+
+    async def test_event_loop_runs_during_split(self) -> None:
+        """The loop can run a callback before splitting finishes."""
+        loop = asyncio.get_running_loop()
+        loop_thread = get_ident()
+        callback_ran = Event()
+        chunker = ApproxTokenChunker()
+        section = Section(content=TextBlock(text="hello"), source="a.txt")
+
+        def split(text: str) -> list[str]:
+            self.assertNotEqual(get_ident(), loop_thread)
+            loop.call_soon_threadsafe(callback_ran.set)
+            self.assertTrue(callback_ran.wait(timeout=5))
+            return [text]
+
+        with patch.object(chunker, "_split_text", side_effect=split):
+            chunks = await chunker.chunk([section])
+
+        self.assertTrue(callback_ran.is_set())
+        self.assertEqual(chunks[0].content.text, "hello")
+
+    async def test_split_error_propagates(self) -> None:
+        """The caller still receives the original splitting error."""
+        chunker = ApproxTokenChunker()
+        section = Section(content=TextBlock(text="hello"), source="a.txt")
+        error = ValueError("split failed")
+        with patch.object(chunker, "_split_text", side_effect=error):
+            with self.assertRaises(ValueError) as caught:
+                await chunker.chunk([section])
+        self.assertIs(caught.exception, error)
 
     async def test_short_text_single_chunk(self) -> None:
         """Short text should produce a single chunk."""
