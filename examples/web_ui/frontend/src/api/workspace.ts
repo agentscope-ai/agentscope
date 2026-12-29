@@ -1,4 +1,4 @@
-import { ApiError, client, getBaseUrl, getUserId } from './client';
+import { ApiError, client, csrfToken, getBaseUrl, getUserId } from './client';
 import type { UploadProgress } from './knowledgeBase';
 import type {
 	AddFromLibraryResponse,
@@ -55,6 +55,8 @@ function uploadSkillXhr(
 		url.searchParams.set('session_id', sessionId);
 		xhr.open('POST', url.toString(), true);
 		xhr.setRequestHeader('X-User-ID', getUserId());
+		const csrf = csrfToken();
+		if (csrf) xhr.setRequestHeader('X-AgentScope-CSRF', csrf);
 
 		const onAbort = () => xhr.abort();
 		signal?.addEventListener('abort', onAbort, { once: true });

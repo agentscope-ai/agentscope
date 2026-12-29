@@ -3080,6 +3080,60 @@ class TestLocalWorkspaceMCPScoping(IsolatedAsyncioTestCase):
                         (["blocked", "healthy"], "healthy"),
                     )
 
+    async def test_local_requires_connection_rules(self) -> None:
+        """Only a stateful local client needs a connection and a refresh."""
+        ws = await self._workspace(
+            default_mcps=[
+                self._make_mcp("stateless"),
+                self._make_stateful_mcp("stateful"),
+            ],
+        )
+        calls: list[str] = []
+
+        async def connect(client: MCPClient) -> None:
+            calls.append(client.name)
+            client._is_connected = True
+
+        async def close(client: MCPClient, **_kwargs: bool) -> None:
+            client._is_connected = False
+
+        with (
+            patch.object(MCPClient, "connect", connect),
+            patch.object(MCPClient, "close", close),
+        ):
+            stateless, stateful = await ws.list_mcps(session_id="s1")
+            self.assertEqual(calls, ["stateful"])
+            cached = await ws.get_mcp_client(
+                "stateless",
+                session_id="s1",
+                connect_if_missing=False,
+            )
+            self.assertIs(cached, stateless)
+            self.assertEqual(
+                await ws.list_mcps(session_id="s1"),
+                [stateless, stateful],
+            )
+            self.assertEqual(calls, ["stateful"])
+
+            await stateful.close(ignore_errors=False)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Refresh the MCP list and retry.",
+            ):
+                await ws.get_mcp_client(
+                    "stateful",
+                    session_id="s1",
+                    connect_if_missing=False,
+                )
+            first, second = await ws.list_mcps(session_id="s1")
+            self.assertIs(first, stateless)
+            self.assertIs(second, stateful)
+            self.assertTrue(stateful.is_connected)
+            self.assertEqual(calls, ["stateful", "stateful"])
+            self.assertFalse(stateless.requires_connection)
+            self.assertTrue(stateful.requires_connection)
+            await ws.close()
+
 
 class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
     """Per-agent skill partitions under ``skills/``.
@@ -3139,6 +3193,39 @@ class TestLocalWorkspaceSkillPartitions(IsolatedAsyncioTestCase):
         self.assertTrue(
             os.path.isdir(os.path.join(self.skills_dir, "A", "a-skill")),
         )
+
+    async def test_reinstall_after_moving_skill_out_of_partition(self) -> None:
+        """A stale index must not suppress an install or reserve its name."""
+        ws = await self._workspace()
+        source = self._make_skill("source", "orders")
+        for agent_id in (None, "A"):
+            with self.subTest(agent_id=agent_id):
+                await ws.add_skill(source, agent_id=agent_id)
+                (skill,) = await ws.list_skills(agent_id=agent_id)
+                installed = Path(skill.dir)
+                archive = Path(self.temp_dir.name) / f"archive-{agent_id}"
+                installed.rename(archive)
+
+                await ws.add_skill(source, agent_id=agent_id)
+                self.assertTrue((installed / "SKILL.md").is_file())
+                await ws.add_skill(source, agent_id=agent_id)
+                (restored,) = await ws.list_skills(agent_id=agent_id)
+                self.assertEqual(restored.name, "orders")
+                self.assertEqual(Path(restored.dir), installed)
+
+    async def test_reinstall_after_renaming_skill_in_partition(self) -> None:
+        """An existing copy under a new directory still counts as installed."""
+        ws = await self._workspace()
+        source = self._make_skill("source", "orders")
+        await ws.add_skill(source)
+        (skill,) = await ws.list_skills()
+        installed = Path(skill.dir)
+        renamed = installed.rename(installed.with_name("renamed"))
+
+        await ws.add_skill(source)
+        self.assertFalse(installed.exists())
+        (existing,) = await ws.list_skills()
+        self.assertEqual(Path(existing.dir), renamed)
 
     @skipUnless(_CASE_INSENSITIVE_FS, "requires case-insensitive FS")
     async def test_add_skill_case_only_directory_collision(self) -> None:

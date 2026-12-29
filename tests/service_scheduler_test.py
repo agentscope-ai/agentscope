@@ -23,6 +23,7 @@ import json
 import tempfile
 from contextlib import AsyncExitStack
 from datetime import datetime
+from typing import Any, AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
@@ -621,6 +622,110 @@ class TestScheduleDeleteNotification(_SchedulerOwnershipTestBase):
 
         self.assertEqual(result.state, ToolResultState.ERROR)
         publish.assert_not_awaited()
+
+
+class TestSchedulerStartup(_SchedulerFireTestBase):
+    """Startup observes the lifecycle subscription, not only readiness."""
+
+    async def test_subscription_failure_before_ready_fails_startup(
+        self,
+    ) -> None:
+        """A subscription that fails before ``on_ready`` raises from
+        ``__aenter__`` instead of hanging it."""
+
+        class _FailingBus:
+            # pylint: disable=unused-argument,missing-function-docstring
+            async def subscribe(
+                self,
+                key: str,
+                *,
+                on_ready: Callable[[], None] | None = None,
+            ) -> AsyncGenerator[dict[str, Any], None]:
+                raise ConnectionError("subscription failed before on_ready")
+                yield {}  # pylint: disable=unreachable
+
+        manager = SchedulerManager(
+            storage=self.storage,
+            message_bus=_FailingBus(),
+            workspace_manager=FakeWorkspaceManager(),
+        )
+
+        with self.assertRaisesRegex(ConnectionError, "before on_ready"):
+            # pylint: disable=unnecessary-dunder-call
+            await asyncio.wait_for(manager.__aenter__(), timeout=1)
+
+        self.assertListEqual(manager._tasks, [])
+        await asyncio.sleep(0)
+        self.assertFalse(manager._scheduler.running)
+
+    async def test_subscription_ending_before_ready_fails_startup(
+        self,
+    ) -> None:
+        """A subscription that ends without error before ``on_ready`` is
+        a startup failure too, not a successful start."""
+
+        class _EmptyBus:
+            # pylint: disable=unused-argument,missing-function-docstring
+            async def subscribe(
+                self,
+                key: str,
+                *,
+                on_ready: Callable[[], None] | None = None,
+            ) -> AsyncGenerator[dict[str, Any], None]:
+                # An async generator that never calls ``on_ready``.
+                for _ in ():
+                    yield {}
+
+        manager = SchedulerManager(
+            storage=self.storage,
+            message_bus=_EmptyBus(),
+            workspace_manager=FakeWorkspaceManager(),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "before it was ready"):
+            # pylint: disable=unnecessary-dunder-call
+            await asyncio.wait_for(manager.__aenter__(), timeout=1)
+
+        self.assertListEqual(manager._tasks, [])
+        await asyncio.sleep(0)
+        self.assertFalse(manager._scheduler.running)
+
+    async def test_cancelled_startup_stops_the_scheduler(self) -> None:
+        """Cancelling ``__aenter__`` before the subscription is live stops
+        the scheduler and the tasks it started."""
+
+        class _StalledBus:
+            def __init__(self) -> None:
+                self.subscribing = asyncio.Event()
+
+            # pylint: disable=unused-argument,missing-function-docstring
+            async def subscribe(
+                self,
+                key: str,
+                *,
+                on_ready: Callable[[], None] | None = None,
+            ) -> AsyncGenerator[dict[str, Any], None]:
+                self.subscribing.set()
+                await asyncio.Event().wait()
+                yield {}
+
+        bus = _StalledBus()
+        manager = SchedulerManager(
+            storage=self.storage,
+            message_bus=bus,
+            workspace_manager=FakeWorkspaceManager(),
+        )
+        # pylint: disable=unnecessary-dunder-call
+        startup = asyncio.create_task(manager.__aenter__())
+        await bus.subscribing.wait()
+        startup.cancel()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await startup
+
+        self.assertListEqual(manager._tasks, [])
+        await asyncio.sleep(0)
+        self.assertFalse(manager._scheduler.running)
 
 
 class TestSchedulerFlag(TestCase):

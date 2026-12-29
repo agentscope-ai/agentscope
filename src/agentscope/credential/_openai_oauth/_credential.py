@@ -46,6 +46,17 @@ class OpenAIOAuthCredential(CredentialBase):
         pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,63}$",
     )
 
+    @staticmethod
+    def is_available() -> bool:
+        """Check for sign-in dependencies without accessing the keyring."""
+        try:
+            _runtime()
+        except ImportError as exc:
+            if isinstance(exc.__cause__, ModuleNotFoundError):
+                return False
+            raise
+        return True
+
     @classmethod
     async def login(cls, profile: str = "default") -> Self:
         """Sign in via the system browser and verify subscription access."""
