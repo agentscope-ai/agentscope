@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import traceback
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -30,7 +31,11 @@ from agentscope.credential._openai_oauth._credential import (
     ChatOAuthCredential,
     OAuthModel,
 )
-from agentscope.exception import ModelGenerationError
+from agentscope.exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from agentscope.exception._classification import _classify_error
 from agentscope.message import UserMsg
 from agentscope.model import OpenAIChatModel
@@ -473,35 +478,158 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
             [("org/chat", 32768), ("org/unknown", None)],
         )
 
-    async def test_stream_errors(self) -> None:
-        """Classify errors inside a successful HTTP stream without replay."""
+    async def _login_router(self) -> None:
+        """Authorize a temporary OpenRouter grant."""
         with patch.object(
             httpx,
             "post",
             return_value=httpx.Response(200, json={"key": "test"}),
         ):
             await self.router.pending_login().commit(({},))
+
+    def _chat_response(self, body: dict, stream: bool) -> httpx.Response:
+        """Return a completion or a final event following partial output."""
+        request = httpx.Request("POST", self.router.base_url)
+        if not stream:
+            return httpx.Response(200, request=request, json=body)
+        first = {"index": 0, "delta": {"content": "answer"}}
+        start = {"id": "reply", "choices": [first]}
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                f"data: {json.dumps(start)}\n\n"
+                f"data: {json.dumps(body)}\n\n"
+            ),
+        )
+
+    async def test_completion_errors(self) -> None:
+        """Reject errors inside a successful HTTP completion without replay."""
+        await self._login_router()
+        model = OpenAIChatModel(self.router, "org/chat", stream=False)
+        self.addAsyncCleanup(model.client.close)
+        choice = {"index": 0, "finish_reason": "error", "message": {}}
+        error = {"code": 402, "message": "provider detail"}
+        cases: list[tuple[dict, int | None, int | None]] = [
+            ({"choices": [choice], "error": error}, 402, None),
+            ({"choices": [{**choice, "error": error}]}, 402, None),
+            ({"choices": [choice]}, None, None),
+            ({"error": {"code": "provider detail"}}, None, None),
+            ({"error": {"code": "401"}}, 401, 200),
+            ({"error": {"code": 401}}, 401, 401),
+        ]
+        for body, code, check in cases:
+            with (
+                self.subTest(body=body, check=check),
+                patch.object(
+                    httpx.AsyncClient,
+                    "send",
+                    return_value=self._chat_response(body, False),
+                ) as post,
+                patch.object(
+                    httpx.AsyncClient,
+                    "get",
+                    return_value=httpx.Response(check or 200),
+                ) as probe,
+            ):
+                with self.assertRaises(ModelGenerationError) as caught:
+                    await model([UserMsg("user", "hello")])
+                post.assert_awaited_once()
+                self.assertEqual(probe.await_count, int(check is not None))
+                failure = caught.exception
+                self.assertEqual(
+                    (
+                        failure.provider,
+                        failure.reason,
+                        failure.status_code,
+                        failure.fallback_allowed,
+                        failure.partial_output,
+                        (await self.router.status())["signed_in"],
+                    ),
+                    (
+                        "openrouter",
+                        f"http_{code}" if code else "request_failed",
+                        code,
+                        False,
+                        False,
+                        check != 401,
+                    ),
+                )
+                self.assertNotIn(
+                    "provider detail",
+                    "".join(traceback.format_exception(failure)),
+                )
+
+    async def test_content_blocks(self) -> None:
+        """Keep the opt-in block contract without logging refusal text."""
+        await self._login_router()
+        for stream in (True, False):
+            model = OpenAIChatModel(
+                self.router,
+                "org/chat",
+                stream=stream,
+                raise_on_content_filter=True,
+                raise_on_refusal=True,
+            )
+            self.addAsyncCleanup(model.client.close)
+            field = "delta" if stream else "message"
+            for code, reason, content in (
+                ("content_filter", "content_filter", {}),
+                ("refusal", "stop", {"refusal": "provider detail"}),
+            ):
+                choice = {
+                    "index": 0,
+                    "finish_reason": reason,
+                    field: content,
+                }
+                body = {"id": "reply", "choices": [choice]}
+                with (
+                    self.subTest(stream=stream, code=code),
+                    patch.object(
+                        httpx.AsyncClient,
+                        "send",
+                        return_value=self._chat_response(body, stream),
+                    ),
+                ):
+                    with self.assertRaises(ContentBlockedError) as caught:
+                        result = await model([UserMsg("user", "hello")])
+                        if stream:
+                            async for _ in result:
+                                pass
+                    error = caught.exception
+                    self.assertEqual(
+                        (
+                            error.provider,
+                            error.phase,
+                            error.original_code,
+                            error.request_id,
+                            error.partial_output,
+                            error.requires_review,
+                            error.allow_agent_recovery,
+                        ),
+                        (
+                            "openrouter",
+                            ContentBlockedPhase.OUTPUT,
+                            code,
+                            "reply",
+                            stream,
+                            False,
+                            False,
+                        ),
+                    )
+                    self.assertNotIn(
+                        "provider detail",
+                        "".join(traceback.format_exception(error)),
+                    )
+
+    async def test_stream_errors(self) -> None:
+        """Classify errors inside a successful HTTP stream without replay."""
+        await self._login_router()
         model = OpenAIChatModel(self.router, "org/chat")
         self.addAsyncCleanup(model.client.close)
 
-        async def send(
-            request: httpx.Request,
-            **_: object,
-        ) -> httpx.Response:
-            first = {"delta": {"content": "answer"}, "index": 0}
-            final = {"delta": {}, "index": 0, "finish_reason": "error"}
-            error = {"code": code, "message": "provider detail"}
-            data = [
-                {"id": "test", "choices": [first]},
-                {"id": "test", "choices": [final], "error": error},
-            ]
-            return httpx.Response(
-                200,
-                request=request,
-                headers={"content-type": "text/event-stream"},
-                content="".join(f"data: {json.dumps(x)}\n\n" for x in data),
-            )
-
+        final = {"delta": {}, "index": 0, "finish_reason": "error"}
         for code, expected, check in (
             (402, "payment_required", None),
             (429, "rate_limit", None),
@@ -511,11 +639,16 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
             (401, "authentication", httpx.ReadTimeout("unknown")),
             (401, "authentication", httpx.Response(401)),
         ):
+            body = {
+                "id": "reply",
+                "choices": [final],
+                "error": {"code": code, "message": "provider detail"},
+            }
             with (
                 patch.object(
                     httpx.AsyncClient,
                     "send",
-                    side_effect=send,
+                    return_value=self._chat_response(body, True),
                 ) as post,
                 patch.object(
                     httpx.AsyncClient,
@@ -550,6 +683,10 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
                 (f"http_{code}", expected, True, False),
             )
             self.assertNotIn("provider detail", str(error))
+            self.assertNotIn(
+                "provider detail",
+                "".join(traceback.format_exception(error)),
+            )
 
     async def test_stream_rejection_after_rotation(self) -> None:
         """An old stream can only invalidate its own bearer token."""

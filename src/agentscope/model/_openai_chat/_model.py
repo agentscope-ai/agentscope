@@ -21,7 +21,14 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._oauth import client_for, guard_chat_stream, oauth_request
+from .._oauth import (
+    blocked,
+    chat_failure,
+    client_for,
+    completion_failure,
+    guard_chat_stream,
+    oauth_request,
+)
 from .._utils import (
     _chat_choice,
     _chat_finish_reason,
@@ -32,7 +39,11 @@ from .._utils import (
 )
 from ...credential import OpenAICredential
 from ...credential._openai_oauth._credential import ChatOAuthCredential
-from ...exception import ContentBlockedPhase, ModelGenerationError
+from ...exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ...formatter import FormatterBase, OpenAIChatFormatter
 from ...message import (
     Msg,
@@ -247,26 +258,8 @@ class OpenAIChatModel(ChatModelBase):
 
     def _normalize_exception(self, error: Exception) -> Exception:
         """Normalize structured OpenAI content-filter errors."""
-        if isinstance(getattr(self, "credential", None), ChatOAuthCredential):
-            status = getattr(error, "status_code", None)
-            if isinstance(error, PermissionError):
-                status = 401
-            # A stream can report a provider error after HTTP 200.
-            if status is None and isinstance(error, APIError):
-                code = str(error.code)
-                if len(code) == 3 and code.isascii() and code.isdigit():
-                    status = int(code)
-            if not isinstance(status, int) or not 400 <= status < 600:
-                status = None
-            reason = f"http_{status}" if status else "request_failed"
-            failure = ModelGenerationError(
-                f"{self._provider} request failed ({reason}).",
-                provider=self._provider,
-                reason=reason,
-                fallback_allowed=False,
-            )
-            failure.status_code = status
-            return failure
+        if isinstance(error, (ContentBlockedError, ModelGenerationError)):
+            return error
         if not self.raise_on_content_filter:
             return error
         normalized = _normalize_openai_compatible_content_error(
@@ -276,6 +269,18 @@ class OpenAIChatModel(ChatModelBase):
             phase=ContentBlockedPhase.INPUT,
         )
         return normalized or error
+
+    def _oauth_error(self, error: Exception) -> Exception:
+        """Sanitize at the OAuth boundary before the base model sees it."""
+        normalized = self._normalize_exception(error)
+        if isinstance(normalized, ContentBlockedError):
+            return blocked(normalized, self._provider)
+        status = getattr(error, "status_code", None)
+        if isinstance(error, PermissionError):
+            status = 401
+        elif status is None and isinstance(error, APIError):
+            status = error.code
+        return chat_failure(self._provider, status)
 
     def _request_model_name(self, kwargs: dict) -> str:
         """Resolve the model name after SDK overrides."""
@@ -363,6 +368,18 @@ class OpenAIChatModel(ChatModelBase):
             if isinstance(options, Mapping):
                 kwargs["stream_options"] = {"include_usage": True, **options}
 
+        audio_cfg = kwargs.get("audio")
+        extra_body = kwargs.get("extra_body")
+        if isinstance(extra_body, Mapping):
+            # The SDK merges extra_body over the request at the top level.
+            # Decode the format actually sent, including per-call overrides.
+            audio_cfg = extra_body.get("audio", audio_cfg)
+        audio_fmt = (
+            audio_cfg.get("format", "wav")
+            if isinstance(audio_cfg, Mapping)
+            else "wav"
+        )
+
         start_datetime = datetime.now()
         if isinstance(self.credential, ChatOAuthCredential):
             try:
@@ -376,24 +393,22 @@ class OpenAIChatModel(ChatModelBase):
                             ),
                             self.credential,
                             sdk.api_key,
+                            self._oauth_error,
                         )
+                    failure = completion_failure(response, self._provider)
+                    if failure is None:
+                        return self._parse_completion_response(
+                            start_datetime,
+                            response,
+                            audio_fmt,
+                        )
+                    if failure.status_code == 401:
+                        await self.credential.check_rejection(sdk.api_key)
             except Exception as exc:
-                raise self._normalize_exception(exc) from None
-        else:
-            response = await self.client.chat.completions.create(**kwargs)
+                raise self._oauth_error(exc) from None
+            raise failure
 
-        audio_cfg = kwargs.get("audio")
-        extra_body = kwargs.get("extra_body")
-        if isinstance(extra_body, Mapping):
-            # The SDK merges extra_body over the request at the top level.
-            # Decode the format actually sent, including per-call overrides.
-            audio_cfg = extra_body.get("audio", audio_cfg)
-        audio_fmt = (
-            audio_cfg.get("format", "wav")
-            if isinstance(audio_cfg, Mapping)
-            else "wav"
-        )
-
+        response = await self.client.chat.completions.create(**kwargs)
         if self.stream:
             # Streaming wire format is always ``pcm16`` (forced above) and we
             # re-wrap it as WAV before yielding, so downstream sees ``wav``.

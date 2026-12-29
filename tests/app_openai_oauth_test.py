@@ -853,11 +853,53 @@ class AppOAuthTest(_OAuthTestCase):
                     ("openai_chat", router, "org/text"),
                 )
                 self.assertEqual(model.context_size, 32768)
+            await self._check_router_stream_error_log(config)
         self.assertEqual(
             self.client.post(f"{self.url}/logout").json(),
             {"local_signed_out": True, "revocation_confirmed": False},
         )
         self.check_delete(confirmed=False)
+
+    async def _check_router_stream_error_log(
+        self,
+        config: ChatModelConfig,
+    ) -> None:
+        """Log the classified failure without the upstream SSE message."""
+        agent, _ = self._agent_and_config()
+        session = self.client.post(
+            "/sessions/",
+            json={
+                "agent_id": agent,
+                "chat_model_config": config.model_dump(mode="json"),
+            },
+        )
+        message = {
+            "agent_id": agent,
+            "session_id": session.json()["session_id"],
+            "input": UserMsg("user", "hello").model_dump(mode="json"),
+        }
+        stream = httpx.Response(
+            200,
+            request=httpx.Request("POST", "https://openrouter.ai"),
+            headers={"content-type": "text/event-stream"},
+            content=(
+                'data: {"choices":[{"index":0,"delta":{"content":"a"}}]}\n\n'
+                'data: {"error":{"code":429,"message":"private detail"}}\n\n'
+            ),
+        )
+        with (
+            self.assertLogs(_chat.logger, level="ERROR") as logs,
+            patch.object(httpx.AsyncClient, "send", return_value=stream),
+        ):
+            response = self.client.post("/chat/", json=message)
+            self.assertEqual(response.status_code, 200, response.text)
+            for _ in range(150):
+                if logs.output:
+                    break
+                await asyncio.sleep(0.02)
+        output = "\n".join(logs.output)
+        self.assertIn("openrouter request failed (http_429)", output)
+        self.assertNotIn("private detail", output)
 
     async def test_router_reconnect_snapshot(self) -> None:
         """A queued reply cannot charge the replacement account."""

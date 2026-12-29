@@ -9,7 +9,7 @@ import httpx
 import openai
 
 from .._model_response import ChatResponse
-from .._oauth import oauth_request
+from .._oauth import blocked, oauth_request
 from ...credential import OpenAIOAuthCredential
 from ...exception import ContentBlockedError, ModelGenerationError
 from ...message import DataBlock, Msg
@@ -44,21 +44,6 @@ def failure(
     )
 
 
-def _blocked(error: ContentBlockedError) -> ContentBlockedError:
-    """Keep policy metadata while discarding the upstream message."""
-    blocked = ContentBlockedError(
-        "ChatGPT blocked the response.",
-        phase=error.phase,
-        provider=error.provider,
-        original_code=error.original_code,
-        request_id=error.request_id,
-        partial_output=error.partial_output,
-        requires_review=error.requires_review,
-    )
-    blocked.allow_agent_recovery = False
-    return blocked
-
-
 async def create(
     client: openai.AsyncOpenAI,
     credential: OpenAIOAuthCredential,
@@ -72,7 +57,7 @@ async def create(
     except openai.APIStatusError as exc:
         normalized = normalize(exc)
         if isinstance(normalized, ContentBlockedError):
-            raise _blocked(normalized) from None
+            raise blocked(normalized, "openai", name="ChatGPT") from None
         reason = exc.code or f"http_{exc.status_code}"
         raise failure(
             reason,
@@ -100,7 +85,7 @@ async def guarded(
                 emitted |= bool(chunk.content)
                 yield chunk
     except ContentBlockedError as exc:
-        raise _blocked(exc) from None
+        raise blocked(exc, "openai", name="ChatGPT") from None
     except ModelGenerationError as exc:
         error = failure(exc.reason or "failed", exc.request_id)
         error.partial_output = emitted or exc.partial_output

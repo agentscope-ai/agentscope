@@ -1,18 +1,71 @@
 # -*- coding: utf-8 -*-
 """Shared OpenAI SDK transport for browser-authorized models."""
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager
 import os
-from typing import AsyncGenerator
+import re
+from typing import Any, AsyncGenerator
 
 import httpx
 import openai
 
 from ._model_response import ChatResponse
+from ._utils import _chat_choice
 from ..credential._openai_oauth._credential import (
     ChatOAuthCredential,
     OAuthCredential,
 )
+from ..exception import ContentBlockedError, ModelGenerationError
+
+
+def blocked(
+    error: ContentBlockedError,
+    provider: str,
+    *,
+    name: str | None = None,
+) -> ContentBlockedError:
+    """Keep policy metadata while discarding the upstream message."""
+    failure = ContentBlockedError(
+        f"{name or provider} blocked the response.",
+        phase=error.phase,
+        provider=provider,
+        original_code=error.original_code,
+        request_id=error.request_id,
+        partial_output=error.partial_output,
+        requires_review=error.requires_review,
+    )
+    failure.allow_agent_recovery = False
+    return failure
+
+
+def chat_failure(provider: str, code: object) -> ModelGenerationError:
+    """Expose only HTTP error codes, including those inside HTTP 200."""
+    value = str(code)
+    status = int(value) if re.fullmatch(r"[45][0-9]{2}", value) else None
+    reason = f"http_{status}" if status else "request_failed"
+    failure = ModelGenerationError(
+        f"{provider} request failed ({reason}).",
+        provider=provider,
+        reason=reason,
+        fallback_allowed=False,
+    )
+    failure.status_code = status
+    return failure
+
+
+def completion_failure(
+    response: Any,
+    provider: str,
+) -> ModelGenerationError | None:
+    """Check the response and the selected choice before parsing content."""
+    error = getattr(response, "error", None)
+    if error is None:
+        error = getattr(_chat_choice(response), "error", None)
+    if error is None:
+        return None
+    if isinstance(error, Mapping):
+        return chat_failure(provider, error.get("code"))
+    return chat_failure(provider, getattr(error, "code", None))
 
 
 def client_for(
@@ -64,13 +117,14 @@ async def guard_chat_stream(
     stream: AsyncGenerator[ChatResponse, None],
     credential: ChatOAuthCredential,
     token: str,
+    normalize: Callable[[Exception], Exception],
 ) -> AsyncGenerator[ChatResponse, None]:
     """A stream can report a provider's 401 after the gateway accepted us."""
     try:
         async with aclosing(stream):
             async for chunk in stream:
                 yield chunk
-    except openai.APIError as exc:
-        if str(exc.code) == "401":
+    except Exception as exc:
+        if isinstance(exc, openai.APIError) and str(exc.code) == "401":
             await credential.check_rejection(token)
-        raise
+        raise normalize(exc) from None
