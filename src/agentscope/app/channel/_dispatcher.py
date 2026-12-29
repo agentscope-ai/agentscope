@@ -117,6 +117,9 @@ class ChannelLifecycleDispatcher:
             try:
                 await self._stop(cid)
             except asyncio.CancelledError as exc:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
                 # A dependency can cancel its own cleanup. Continue
                 # shutting down the other listeners, then propagate it.
                 if cancellation is None:
@@ -212,10 +215,11 @@ class ChannelLifecycleDispatcher:
         async def drain() -> None:
             try:
                 await inst.task
-            except (
-                asyncio.CancelledError,
-                Exception,
-            ):  # pylint: disable=broad-except
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+            except Exception:  # pylint: disable=broad-except
                 pass
             # Withdraw this node's report rather than leaving it to age out.
             try:
