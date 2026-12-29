@@ -1009,6 +1009,12 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
             return_value=TTSResponse(content=None),
         )
 
+    def _tts_client_factory(self) -> Mock:
+        """Return the mocked ``QwenTtsRealtime`` constructor."""
+        return self.mock_modules[
+            "dashscope.audio.qwen_tts_realtime"
+        ].QwenTtsRealtime
+
     # -- connect / close --
 
     async def test_async_context_manager(self) -> None:
@@ -1018,6 +1024,114 @@ class TestDashScopeRealtimeTTSModel(  # pylint: disable=too-many-public-methods
             async with model:
                 self.assertTrue(model._connected)
             self.assertFalse(model._connected)
+
+    async def test_connect_uses_credential_endpoint(self) -> None:
+        """Regional hosts and standard gateways derive the realtime route."""
+        origins = (
+            (
+                "https://dashscope.aliyuncs.com",
+                "wss://dashscope.aliyuncs.com",
+            ),
+            (
+                "https://dashscope-intl.aliyuncs.com",
+                "wss://dashscope-intl.aliyuncs.com",
+            ),
+            (
+                "https://workspace.ap-southeast-1.maas.aliyuncs.com",
+                "wss://workspace.ap-southeast-1.maas.aliyuncs.com",
+            ),
+            (
+                "https://proxy.example.test:8443/gateway/dashscope",
+                "wss://proxy.example.test:8443/gateway/dashscope",
+            ),
+            (
+                "http://localhost:8080/dashscope",
+                "ws://localhost:8080/dashscope",
+            ),
+        )
+        factory = self._tts_client_factory()
+        for http_origin, ws_origin in origins:
+            for suffix in ("/", "/compatible-mode/v1/", "/api/v1/"):
+                with self.subTest(origin=http_origin, suffix=suffix):
+                    legacy_default = (
+                        http_origin == "https://dashscope.aliyuncs.com"
+                        and suffix == "/compatible-mode/v1/"
+                    ) or (
+                        http_origin.startswith(
+                            ("https://proxy.", "http://localhost"),
+                        )
+                        and suffix == "/"
+                    )
+                    factory.reset_mock()
+                    with patch.dict("sys.modules", self.mock_modules):
+                        model = self._make_model(
+                            credential=DashScopeCredential(
+                                api_key="test",
+                                base_url=http_origin + suffix,
+                            ),
+                        )
+                        async with model:
+                            pass
+                    kwargs = factory.call_args.kwargs
+                    if legacy_default:
+                        self.assertNotIn("url", kwargs)
+                    else:
+                        self.assertEqual(
+                            kwargs["url"],
+                            ws_origin + "/api-ws/v1/realtime",
+                        )
+
+    async def test_explicit_gateway_websocket_overrides_route(
+        self,
+    ) -> None:
+        """An arbitrary gateway route can choose its own WS service."""
+        credential = DashScopeCredential(
+            api_key="test",
+            base_url="https://gateway.test/custom/http",
+            websocket_url="wss://speech.gateway.test/custom/socket",
+        )
+        with patch.dict("sys.modules", self.mock_modules):
+            model = self._make_model(credential=credential)
+            async with model:
+                pass
+        self.assertEqual(
+            self._tts_client_factory().call_args.kwargs["url"],
+            credential.websocket_url,
+        )
+
+    async def test_gateway_query_survives_model_parameter(self) -> None:
+        """A gateway websocket URL keeps its query alongside ``model``."""
+        credential = DashScopeCredential(
+            api_key="test",
+            base_url="https://gateway.test/custom/http",
+            websocket_url="wss://speech.gateway.test/custom/socket?tenant=1",
+        )
+        with patch.dict("sys.modules", self.mock_modules):
+            model = self._make_model(credential=credential)
+            async with model:
+                pass
+        self.assertEqual(
+            self.mock_client.url,
+            "wss://speech.gateway.test/custom/socket"
+            "?tenant=1&model=qwen3-tts-flash-realtime",
+        )
+
+    async def test_credential_query_survives_model_parameter(self) -> None:
+        """A base URL query parameter survives the realtime route rewrite."""
+        credential = DashScopeCredential(
+            api_key="test",
+            base_url="https://proxy.example.test/tts/compatible-mode/v1/"
+            "?tenant=demo",
+        )
+        with patch.dict("sys.modules", self.mock_modules):
+            model = self._make_model(credential=credential)
+            async with model:
+                pass
+        self.assertEqual(
+            self.mock_client.url,
+            "wss://proxy.example.test/tts/api-ws/v1/realtime"
+            "?tenant=demo&model=qwen3-tts-flash-realtime",
+        )
 
     # -- push --
 

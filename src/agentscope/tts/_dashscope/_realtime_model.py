@@ -12,6 +12,7 @@ from .._tts_response import TTSResponse
 from ..._logging import logger
 from ..._utils._audio import _build_streaming_wav_header
 from ...credential import DashScopeCredential
+from ...credential._dashscope_endpoints import _dashscope_websocket_url
 from ...message import DataBlock, Base64Source
 
 if TYPE_CHECKING:
@@ -187,6 +188,12 @@ class DashScopeRealtimeTTSModel(TTSModelBase):
     This model supports streaming input: text can be pushed incrementally
     via :meth:`push`, and :meth:`synthesize` finalizes the current utterance.
 
+    ``credential.websocket_url`` takes precedence. Non-default official
+    endpoints and gateways with an API suffix derive the WebSocket route
+    from ``base_url``. The default base URL and other gateway layouts keep
+    the SDK's default endpoint. For gateways with separate HTTP and
+    WebSocket routes, set both credential URLs explicitly.
+
     For more details see the `official document
     <https://bailian.console.aliyun.com/?tab=doc#/doc/?type=model&url=2938790>`_.
 
@@ -268,10 +275,22 @@ class DashScopeRealtimeTTSModel(TTSModelBase):
 
         callback_cls = _make_callback_class()
         self._callback = callback_cls()
+        url = _dashscope_websocket_url(
+            self.credential,
+            "/api-ws/v1/realtime",
+        )
+        # Omitting url preserves the SDK default for an implicit endpoint.
+        endpoint = {"url": url} if url is not None else {}
         self._tts_client = QwenTtsRealtime(
             model=self.model,
             callback=self._callback,
+            **endpoint,
         )
+        if url is not None and "?" in url:
+            # The SDK always joins with "?model=...", which would fold the
+            # gateway parameters already present in the URL into the model
+            # parameter's value.
+            self._tts_client.url = f"{url}&model={self.model}"
 
     async def connect(self) -> None:
         """Establish the WebSocket connection."""
