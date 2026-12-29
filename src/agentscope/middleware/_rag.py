@@ -342,10 +342,20 @@ class _SearchKnowledgeTool(ToolBase):
                 state=ToolResultState.SUCCESS,
                 is_last=True,
             )
+        # The final ranking (possibly after reranking) is best first.
+        # Keep that order in the output and its numbered citations.
+        image_count = sum(
+            isinstance(block, DataBlock)
+            and block.source.media_type.startswith("image/")
+            for block in blocks
+        )
         return ToolChunk(
             content=blocks,
             state=ToolResultState.SUCCESS,
             is_last=True,
+            metadata={"agentscope.ranked_images": True}
+            if image_count > 1
+            else {},
         )
 
 

@@ -872,11 +872,11 @@ class Agent:
             raise cancellation
 
     async def _limit_context_images(self, cfg: ContextConfig) -> None:
-        """Limit the number of images in the context according to
-        ``cfg.max_image_num``. The oldest images exceeding the limit are
-        offloaded to the workspace (if an offloader is provided) and replaced
-        by a hint recording the offloaded path; otherwise they are dropped and
-        replaced by a hint without path information.
+        """Keep at most ``cfg.max_image_num`` images in the context.
+
+        Evict older images first. Within each ranked tool result, evict
+        lower-ranked images first. An offloader can save evicted images
+        to the workspace and include their paths in the replacement hints.
 
         Image data blocks at the top level of a non-user message are
         replaced by :class:`HintBlock`, while those in user messages or
@@ -897,7 +897,7 @@ class Agent:
                 DataBlock,
             ) and block.source.media_type.startswith("image/")
 
-        # Collect all the image data blocks in chronological order, recorded
+        # Collect all the image data blocks in eviction order, recorded
         # with their container, replacement position and authorization source.
         images: list[tuple[list, int, DataBlock, bool, str, bool]] = []
         for msg in self.state.context:
@@ -917,7 +917,13 @@ class Agent:
                     block.output,
                     list,
                 ):
-                    for j, sub in enumerate(block.output):
+                    # Keep tool calls in chronological order. Within a
+                    # ranked result, evict the least relevant images first.
+                    indices = range(len(block.output))
+                    if block.metadata.get("agentscope.ranked_images") is True:
+                        indices = indices[::-1]
+                    for j in indices:
+                        sub = block.output[j]
                         if _is_image(sub):
                             images.append(
                                 (block.output, j, sub, False, msg.role, False),
@@ -946,7 +952,7 @@ class Agent:
 
         logger.info(
             "[AGENT %s]: The number of images in context (%d) exceeds the "
-            "limit (%d), removing the oldest %d image(s).",
+            "limit (%d), replacing %d image(s) with hints.",
             self.name,
             len(images),
             max_image_num,

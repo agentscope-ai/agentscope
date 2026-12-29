@@ -9,6 +9,7 @@ from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import AnyString, MockModel
 
+from agentscope.agent import Agent, ContextConfig
 from agentscope.embedding import EmbeddingResponse
 from agentscope.event import EventType, HintBlockEvent
 from agentscope.message import (
@@ -28,7 +29,7 @@ from agentscope.middleware._rag import (
     _search_across,
     _wrap_hint,
 )
-from agentscope.model import StructuredResponse
+from agentscope.model import ChatResponse, StructuredResponse
 from agentscope.rag import (
     ApproxTokenChunker,
     Chunk,
@@ -1143,6 +1144,69 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
             "<user-query>\nWhere is Paris?\n</user-query>",
             reranker.structured_calls[0][0].get_text_content(),
         )
+
+    async def test_image_limit_keeps_highest_ranked_results(self) -> None:
+        """Respect final relevance order without rearranging citations."""
+        images = [
+            DataBlock(
+                name=name,
+                source=Base64Source(data="aGk=", media_type="image/png"),
+            )
+            for name in ("first", "second", "third")
+        ]
+        knowledge = _StubKnowledgeBase(
+            [
+                _make_result(images[0], "a", 0.9),
+                _make_result("Instructions", "b", 0.8),
+                _make_result(images[1], "c", 0.7),
+                _make_result(images[2], "d", 0.6),
+            ],
+        )
+        middleware = self._middleware(
+            knowledges=[knowledge],
+            mode="agentic",
+            rerank_model=_RecordingRerankModel(["c4", "c2", "c1", "c3"]),
+        )
+        for limit, expected in (
+            (3, ["third", "first", "second"]),
+            (2, ["third", "first"]),
+            (1, ["third"]),
+            (0, []),
+        ):
+            with self.subTest(limit=limit):
+                model = MockModel(context_size=100000)
+                call = ToolCallBlock(
+                    id="call",
+                    name="search_knowledge",
+                    input='{"query": "Show the installation steps"}',
+                )
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="Done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    name="assistant",
+                    system_prompt="Help with installation.",
+                    model=model,
+                    middlewares=[middleware],
+                    context_config=ContextConfig(max_image_num=limit),
+                )
+                await agent.toolkit.add_tool(await middleware.list_tools())
+                await agent.reply(UserMsg("user", "How do I install it?"))
+                self.assertEqual(model.cnt, 2)
+                msg = agent.state.context[-1]
+                (block,) = msg.get_content_blocks("tool_result")
+                self.assertEqual(
+                    [b.name for b in block.output if isinstance(b, DataBlock)],
+                    expected,
+                )
+                self.assertIn("Instructions", block.output[2].text)
+                self.assertIn("[4] (source: c.txt)", block.output[4].text)
 
     async def test_search_knowledge_tool_input_schema_enum(self) -> None:
         """The tool's ``input_schema`` narrows ``knowledge_bases.items``
