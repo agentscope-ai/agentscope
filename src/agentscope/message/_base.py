@@ -601,6 +601,7 @@ class Msg(BaseModel):
                 else:
                     assert isinstance(block, ToolResultBlock)
                     diagnostic = event.metadata.get("interrupted_tool_call")
+                    truncated = event.metadata.get("truncated_tool_call")
                     if event.external_request_id is not None:
                         self.record_external_receipt(
                             event.tool_call_id,
@@ -609,6 +610,7 @@ class Msg(BaseModel):
                     elif event.state == ToolResultState.INTERRUPTED and (
                         event.metadata.get("content_filter") is True
                         or isinstance(diagnostic, dict)
+                        or isinstance(truncated, dict)
                     ):
                         # This result withdraws a streamed, unexecuted call.
                         if isinstance(diagnostic, dict):
@@ -616,6 +618,11 @@ class Msg(BaseModel):
                                 "interrupted_tool_calls",
                                 [],
                             ).append(diagnostic)
+                        if isinstance(truncated, dict):
+                            self.metadata.setdefault(
+                                "truncated_tool_calls",
+                                [],
+                            ).append(truncated)
                         self.content = [
                             b
                             for b in self.content
