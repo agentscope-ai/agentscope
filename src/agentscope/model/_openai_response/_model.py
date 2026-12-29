@@ -536,10 +536,11 @@ class OpenAIResponseModel(ChatModelBase):
         if fmt_tool_choice is not None:
             api_kwargs["tool_choice"] = fmt_tool_choice
 
+        stream = bool(api_kwargs.get("stream"))
         start_datetime = datetime.now()
         response = await self.client.responses.create(**api_kwargs)
 
-        if self.stream:
+        if stream:
             return self._parse_stream_response(start_datetime, response)
 
         return self._parse_completion_response(start_datetime, response)

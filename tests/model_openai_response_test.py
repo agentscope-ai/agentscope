@@ -1489,6 +1489,40 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_per_call_stream_override(self) -> None:
+        """Honor per-call stream overrides when choosing the parser."""
+        for override in (False, None):
+            with self.subTest(default=True, override=override):
+                create = AsyncMock(return_value=_mock_completion(text="Hello"))
+                self.mock_client.responses.create = create
+
+                res = await self.model([], stream=override)
+
+                self.assertIsInstance(res, ChatResponse)
+                self.assertTrue(res.is_last)
+                self.assertEqual(res.content[0].text, "Hello")
+                self.assertIs(create.await_args.kwargs["stream"], override)
+
+        non_stream_model = _make_model(stream=False)
+        non_stream_model.client = self.mock_client
+        completed = _mock_completion(response_id="resp-2")
+        events = [
+            _make_event("response.created", response=MagicMock(id="resp-2")),
+            _make_event("response.output_text.delta", delta="Hello"),
+            _make_event("response.completed", response=completed),
+        ]
+        stream_obj = _MockAsyncEventStream(events)
+        create = AsyncMock(return_value=stream_obj)
+        self.mock_client.responses.create = create
+
+        gen = await non_stream_model([], stream=True)
+        responses = [r async for r in gen]
+
+        self.assertTrue(stream_obj.exited)
+        self.assertIs(create.await_args.kwargs["stream"], True)
+        self.assertTrue(responses[-1].is_last)
+        self.assertEqual(responses[-1].content[0].text, "Hello")
+
     async def test_stream_response_id_without_usage(self) -> None:
         """Keep the local id until a provider supplies a response id."""
         for upstream_id in ("resp-late", None):

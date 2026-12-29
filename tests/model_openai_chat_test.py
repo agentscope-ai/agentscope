@@ -31,7 +31,7 @@ from agentscope.message import (
     DataBlock,
     Base64Source,
 )
-from agentscope.model import OpenAIChatModel
+from agentscope.model import ChatResponse, OpenAIChatModel
 from agentscope.credential import OpenAICredential
 from agentscope.tool import ToolChoice
 
@@ -752,6 +752,60 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                     expected,
                 )
                 self.assertEqual(kwargs, before)
+
+    async def test_per_call_stream_override(self) -> None:
+        """Honor per-call stream overrides for stream_options and parsing."""
+        for override in (False, None):
+            with self.subTest(default=True, override=override):
+                create = AsyncMock(return_value=_mock_completion(text="Hello"))
+                self.mock_client.chat.completions.create = create
+
+                res = await self.model([], stream=override)
+
+                self.assertIsInstance(res, ChatResponse)
+                self.assertTrue(res.is_last)
+                self.assertEqual(res.content[0].text, "Hello")
+                self.assertIs(create.await_args.kwargs["stream"], override)
+                self.assertNotIn("stream_options", create.await_args.kwargs)
+
+        non_stream_model = _make_model(stream=False)
+        non_stream_model.client = self.mock_client
+        for extra_kwargs, expected_options in [
+            ({}, {"include_usage": True}),
+            ({"stream_options": None}, None),
+            (
+                {"stream_options": {"include_usage": False}},
+                {"include_usage": False},
+            ),
+            (
+                {"stream_options": {"include_obfuscation": True}},
+                {"include_usage": True, "include_obfuscation": True},
+            ),
+        ]:
+            with self.subTest(default=False, extra_kwargs=extra_kwargs):
+                before = copy.deepcopy(extra_kwargs)
+                chunks = [
+                    _make_stream_chunk(delta_text="Hello"),
+                    _make_stream_chunk(finish_reason="stop"),
+                ]
+                create = AsyncMock(return_value=_MockAsyncStream(chunks))
+                self.mock_client.chat.completions.create = create
+
+                stream = await non_stream_model(
+                    [],
+                    stream=True,
+                    **extra_kwargs,
+                )
+                responses = [r async for r in stream]
+
+                self.assertIs(create.await_args.kwargs["stream"], True)
+                self.assertEqual(
+                    create.await_args.kwargs["stream_options"],
+                    expected_options,
+                )
+                self.assertEqual(extra_kwargs, before)
+                self.assertTrue(responses[-1].is_last)
+                self.assertEqual(responses[-1].content[0].text, "Hello")
 
     async def test_first_stream_eof_does_not_emit_a_final_response(
         self,
