@@ -40,6 +40,7 @@ from ...message import (
 )
 from ...message._base import _join_text_blocks
 from ...types import ReplyFinishedReason
+from ._split import split_message
 
 if TYPE_CHECKING:
     from ._credential_binding import CredentialBindingBase
@@ -708,12 +709,13 @@ class ChannelBase(ABC):
         return None
 
     def _split_long_message(self, text: str) -> list[str]:
-        """Split text into chunks within the platform length limit.
+        """Split text into parts within the platform length limit.
 
         Args:
             text (`str`): The text to split.
+
+        Returns:
+            `list[str]`: The parts in order, broken between paragraphs,
+            lines or words where possible.
         """
-        limit = self.capabilities.max_message_length
-        if len(text) <= limit:
-            return [text]
-        return [text[i : i + limit] for i in range(0, len(text), limit)]
+        return split_message(text, self.capabilities.max_message_length)
