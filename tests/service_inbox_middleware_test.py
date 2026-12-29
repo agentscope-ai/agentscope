@@ -78,6 +78,23 @@ class _FakeBus(MessageBus):  # pylint: disable=too-many-public-methods
     ) -> list[tuple[str, dict]]:
         return list(self._queues.get(key, [])[:max_count])
 
+    async def queue_move(
+        self,
+        source: str,
+        target: str,
+        max_count: int = 100,
+        *,
+        ttl_secs: int | None = None,
+    ) -> list[tuple[str, dict]]:
+        moving = self._queues.get(source, [])[:max_count]
+        self._queues[source] = self._queues.get(source, [])[max_count:]
+        moved = []
+        for _entry_id, payload in moving:
+            entry_id = self._alloc_id()
+            self._queues.setdefault(target, []).append((entry_id, payload))
+            moved.append((entry_id, payload))
+        return moved
+
     async def queue_replace(
         self,
         key: str,
@@ -89,6 +106,30 @@ class _FakeBus(MessageBus):  # pylint: disable=too-many-public-methods
 
     async def queue_delete(self, key: str) -> None:
         self._queues.pop(key, None)
+
+    async def queue_remove_if(
+        self,
+        key: str,
+        matches: list[dict[str, str]],
+    ) -> bool:
+        entries = self._queues.get(key, [])
+        removed: set[str] = set()
+        for match in matches:
+            hits = [
+                entry_id
+                for entry_id, payload in entries
+                if entry_id not in removed
+                and all(payload.get(k) == v for k, v in match.items())
+            ]
+            if len(hits) != 1:
+                return False
+            removed.add(hits[0])
+        self._queues[key] = [
+            (entry_id, payload)
+            for entry_id, payload in entries
+            if entry_id not in removed
+        ]
+        return True
 
     # Mode C — log (unused)
     async def log_append(
@@ -137,8 +178,7 @@ class _FakeBus(MessageBus):  # pylint: disable=too-many-public-methods
         *,
         ttl_secs: int = 600,
     ) -> AsyncGenerator[None, None]:
-        raise NotImplementedError
-        yield  # pragma: no cover  # pylint: disable=unreachable
+        yield
 
     async def is_locked(self, key: str) -> bool:
         raise NotImplementedError
