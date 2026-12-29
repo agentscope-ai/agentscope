@@ -312,7 +312,10 @@ class FormatterBase(BaseModel):
         with the LLM API that doesn't support multimodal data in the tool
         result.
 
-        Unsupported media is represented by its URL or a local file path.
+        Adjacent text blocks marked ``continues_text`` are joined without
+        a separator. Independent text items stay on their own lines, and
+        media reminders break a continuation. Unsupported media is
+        represented by its URL or a local file path.
         Within one process, replaying an unchanged Base64 block reuses
         the file, including any edits. If it is missing, a new file is
         created. Exported files survive process exit.
@@ -333,10 +336,15 @@ class FormatterBase(BaseModel):
 
         textual_output = []
         multimodal_data: list = []
+        previous_was_text = False
 
         for block in output:
             if isinstance(block, TextBlock):
-                textual_output.append(block.text)
+                if previous_was_text and block.continues_text:
+                    textual_output[-1] += block.text
+                else:
+                    textual_output.append(block.text)
+                previous_was_text = True
 
             elif isinstance(block, DataBlock):
                 supported = self._get_supported_tool_result_block(block)
@@ -369,6 +377,7 @@ class FormatterBase(BaseModel):
                     textual_output.append(
                         self._convert_unsupported_data_block_to_string(block),
                     )
+                previous_was_text = False
 
         # Add system reminder tags if there is multimodal data to be promoted
         if multimodal_data:
