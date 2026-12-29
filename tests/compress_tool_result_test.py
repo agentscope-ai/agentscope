@@ -3,7 +3,7 @@
 # pylint: disable=protected-access, unused-argument
 from typing import AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from utils import MockModel, AnyString
 
@@ -20,6 +20,7 @@ from agentscope.message import (
     URLSource,
 )
 from agentscope.model import ChatResponse
+from agentscope.model._base import _fit_tool_result_prefix
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, ToolChunk, Toolkit
 
@@ -227,6 +228,125 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
                 self.assertEqual(reserved.output, pages[:count])
                 self.assertIsNotNone(offload)
                 self.assertEqual(offload.output, pages[count:])
+
+    async def test_mixed_result_counts_text_across_blocks_once(self) -> None:
+        """Count digit runs across images without rebuilding every prefix."""
+        blocks: list[DataBlock | TextBlock] = []
+        for i in range(64):
+            source = URLSource(
+                url=f"https://example.com/{i}.png",
+                media_type="image/png",
+            )
+            blocks.extend([DataBlock(source=source), TextBlock(text="1")])
+        result = ToolResultBlock(id="preview", name="preview", output=blocks)
+        # The three digits form one run worth two tokens, not three.
+        self.agent.context_config.tool_result_limit = (
+            await self.mock_model.count_tokens(
+                [AssistantMsg(self.agent.name, content=blocks[:6])],
+                None,
+            )
+        )
+        with patch(
+            "agentscope.agent._agent.AssistantMsg",
+            wraps=AssistantMsg,
+        ) as build_message:
+            (
+                reserved,
+                offload,
+            ) = await self.agent._split_tool_result_for_compression(result)
+
+        self.assertEqual(reserved.output, blocks[:6])
+        self.assertIsNotNone(offload)
+        self.assertEqual(offload.output, blocks[6:])
+        build_message.assert_called_once()
+
+    async def test_dense_report_before_image(self) -> None:
+        """Truncate a CSV report even when its byte estimate fits."""
+        csv = "12,34,56,78,90\n" * 3600
+        image = DataBlock(
+            source=URLSource(
+                url="https://example.com/chart.png",
+                media_type="image/png",
+            ),
+        )
+        result = ToolResultBlock(
+            id="report",
+            name="report",
+            output=[TextBlock(text=csv), image],
+        )
+        self.agent.context_config.tool_result_limit = 50000
+        kept, rest = await self.agent._split_tool_result_for_compression(
+            result,
+        )
+        assert rest is not None
+        self.assertLessEqual(
+            await self.mock_model.count_tokens(
+                [AssistantMsg(self.agent.name, content=kept.output)],
+                None,
+            ),
+            self.agent.context_config.tool_result_limit,
+        )
+        (head,) = kept.output
+        tail, chart = rest.output
+        self.assertEqual((head.text + tail.text, chart), (csv, image))
+
+    async def test_prefix_matches_full_counter(self) -> None:
+        """Compare incremental estimates with counting each joined prefix."""
+        blocks: list[TextBlock | DataBlock] = [
+            TextBlock(text=part)
+            for part in ('{"年":1', "", "23", "月", "4", ",", "56", "}", "ab")
+        ]
+        counts = [
+            await self.mock_model.count_tokens(
+                [AssistantMsg(self.agent.name, content=blocks[:i])],
+                None,
+            )
+            for i in range(len(blocks) + 1)
+        ]
+        for limit in range(counts[-1]):
+            with self.subTest(limit=limit):
+                end = max(i for i, n in enumerate(counts) if n <= limit)
+                self.assertEqual(
+                    _fit_tool_result_prefix(blocks, limit),
+                    (end, end > 0 and counts[end] == limit),
+                )
+
+    async def test_oversized_string_output(self) -> None:
+        """Split a raw string as one text block without mutating it."""
+        text = "a" * 800
+        result = ToolResultBlock(id="log", name="log", output=text)
+        kept, rest = await self.agent._split_tool_result_for_compression(
+            result,
+        )
+        assert rest is not None
+        self.assertEqual(
+            ([b.text for b in kept.output], [b.text for b in rest.output]),
+            ([text[:400]], [text[400:]]),
+        )
+        self.assertEqual(result.output, text)
+
+    async def test_nonmonotonic_token_counter(self) -> None:
+        """A custom tokenizer may fit three blocks even when two overflow."""
+        blocks = [TextBlock(text=part) for part in "abcde"]
+        result = ToolResultBlock(id="logs", name="logs", output=blocks)
+
+        async def mock_count_tokens(
+            messages: list,
+            tools: list | None = None,
+        ) -> int:
+            """Simulate a tokenizer with non-monotonic token counts."""
+            tokens_by_length = (0, 80, 101, 100, 120, 150)
+            return tokens_by_length[len(messages[0].content)]
+
+        self.mock_model.count_tokens = mock_count_tokens
+        (
+            reserved,
+            offload,
+        ) = await self.agent._split_tool_result_for_compression(result)
+
+        self.assertEqual(reserved.output, blocks[:3])
+        self.assertIsNotNone(offload)
+        self.assertEqual(offload.output, blocks[3:])
 
     async def test_boundary_last_block_text(self) -> None:
         """Test when boundary is the last block and it is a TextBlock."""
