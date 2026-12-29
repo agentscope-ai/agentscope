@@ -525,6 +525,7 @@ class DashScopeMultiAgentFormatter(_DashScopeFormatterBase):
             )
             start_index = 1
 
+        has_text = self._has_history_text(msgs[start_index:])
         is_first_agent_message = True
         async for typ, group in self._group_messages(msgs[start_index:]):
             match typ:
@@ -540,7 +541,7 @@ class DashScopeMultiAgentFormatter(_DashScopeFormatterBase):
                         group,
                         is_first_agent_message,
                         self._format_agent_message,
-                        prompt_requires_text=True,
+                        prompt_requires_text=has_text,
                     )
                     formatted_msgs.extend(formatted_group)
                     if has_history:
@@ -629,6 +630,15 @@ class DashScopeMultiAgentFormatter(_DashScopeFormatterBase):
         conversation_blocks_text = "\n".join(
             b.get("text", "") for b in conversation_blocks
         )
+
+        if (
+            not conversation_blocks_text
+            and media_blocks
+            and conversation_history_prompt
+        ):
+            conversation_blocks_text = (
+                f"{conversation_history_prompt}<history>\n</history>"
+            )
 
         content_list: list[dict[str, Any]] = []
         if conversation_blocks_text:

@@ -537,6 +537,7 @@ class OpenAIMultiAgentFormatter(_OpenAIFormatterBase):
             )
             start_index = 1
 
+        has_text = self._has_history_text(msgs[start_index:])
         is_first_agent_message = True
         tool_msgs: list[Msg] = []
         async for typ, group in self._group_messages(msgs[start_index:]):
@@ -551,7 +552,7 @@ class OpenAIMultiAgentFormatter(_OpenAIFormatterBase):
                         group,
                         is_first_agent_message,
                         self._format_agent_message,
-                        prompt_requires_text=True,
+                        prompt_requires_text=has_text,
                     )
                     if formatted_group and tool_msgs:
                         formatted_msgs.extend(
@@ -648,6 +649,15 @@ class OpenAIMultiAgentFormatter(_OpenAIFormatterBase):
         conversation_blocks_text = "\n".join(
             b.get("text", "") for b in conversation_blocks
         )
+
+        if (
+            not conversation_blocks_text
+            and media_blocks
+            and conversation_history_prompt
+        ):
+            conversation_blocks_text = (
+                f"{conversation_history_prompt}<history>\n</history>"
+            )
 
         content_list: list[dict[str, Any]] = []
         if conversation_blocks_text:

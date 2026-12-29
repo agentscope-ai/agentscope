@@ -530,6 +530,15 @@ class FormatterBase(BaseModel):
 
         return segments
 
+    @staticmethod
+    def _has_history_text(msgs: list[Msg]) -> bool:
+        """Check for text outside tool sequences that can carry the prompt."""
+        return any(
+            msg.has_content_blocks("text")
+            and not msg.has_content_blocks(["tool_call", "tool_result"])
+            for msg in msgs
+        )
+
     async def _format_agent_message_with_hints(
         self,
         msgs: list[Msg],
@@ -568,15 +577,15 @@ class FormatterBase(BaseModel):
                 )
                 continue
 
+            eligible = not prompt_requires_text or any(
+                msg.has_content_blocks("text") for msg in segment
+            )
             formatted_history = await format_agent_message(
                 [self._merge_continued_text(msg) for msg in segment],
-                is_first,
+                is_first and eligible,
             )
             formatted_messages.extend(formatted_history)
-            if formatted_history and (
-                not prompt_requires_text
-                or any(msg.has_content_blocks("text") for msg in segment)
-            ):
+            if formatted_history and eligible:
                 is_first = False
                 has_prompt_segment = True
 
