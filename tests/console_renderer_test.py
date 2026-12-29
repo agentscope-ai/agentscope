@@ -8,6 +8,7 @@ from weakref import ref
 from rich.console import Console
 
 from agentscope.console import ConsoleRenderer
+from agentscope.console._renderer import _human_size
 from agentscope.event import (
     HintBlockEvent,
     ModelCallEndEvent,
@@ -631,3 +632,14 @@ class InterleavedTextTest(_RendererTestCase):
             ],
         )
         self.assertEqual(self.output(), "hello\n")
+
+
+class HumanSizeTest(TestCase):
+    """Sizes move up a unit when rounding reaches 1024."""
+
+    def test_human_size_picks_the_unit_after_rounding(self) -> None:
+        self.assertEqual(_human_size(1023), "1023B")
+        self.assertEqual(_human_size(1024), "1KB")
+        self.assertEqual(_human_size(1024 * 1023 + 511), "1023KB")
+        self.assertEqual(_human_size(1024 * 1024 - 1), "1MB")
+        self.assertEqual(_human_size(1024**3 - 1), "1.0GB")
