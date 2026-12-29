@@ -166,6 +166,27 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 self.assertEqual(self.agent.state.context, [seed])
                 offloader.offload_data_block.assert_not_awaited()
 
+    async def test_failed_offload_preserves_authorization(self) -> None:
+        """A failed batch must not invalidate existing review evidence."""
+        block = DataBlock(
+            source=Base64Source(
+                data="YQ==",
+                media_type="application/octet-stream",
+            ),
+        )
+        offloader = AsyncMock()
+        offloader.offload_data_block.side_effect = [block, OSError("failed")]
+        self.agent.offloader = offloader
+        msg = UserMsg("user", [block, block.model_copy(deep=True)])
+        before = self.agent.state.model_dump()
+        with self.assertRaisesRegex(OSError, "failed"):
+            await self.agent.observe(msg)
+        self.assertEqual(self.agent.state.model_dump(), before)
+
+        self.agent.offloader = None
+        await self.agent.observe(msg)
+        self.assertFalse(self.agent.state.authorization_evidence_complete)
+
     async def test_cancelled_observation_keeps_concurrent_input(self) -> None:
         """A retry after offloader cancellation inserts the batch once."""
         entered = asyncio.Event()
@@ -438,6 +459,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             },
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -652,6 +674,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             },
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -863,6 +886,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {
                 **self._get_event_base(self.agent.state.reply_id),
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 100,
                 "output_tokens": 20,
                 "cache_input_tokens": 60,
@@ -933,6 +957,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {
                 **self._get_event_base(self.agent.state.reply_id),
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 10,
                 "output_tokens": 5,
                 # None must be normalized to 0.
@@ -1494,6 +1519,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "TOOL_CALL_END", "tool_call_id": tool_call_id_2},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1540,6 +1566,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1794,6 +1821,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "MODEL_CALL_START", "model_name": "mock-model"},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1848,6 +1876,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -2070,6 +2099,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "MODEL_CALL_START", "model_name": "mock-model"},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -2145,6 +2175,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,

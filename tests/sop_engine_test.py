@@ -5,14 +5,20 @@ Driven with fake executors rather than a model: what is under test is
 the engine's own reasoning — order, attempt budget, parking, and the
 run state it hands out and takes back.
 """
+from itertools import product
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import ANY
 
 from utils import AnyString
 
 from agentscope.event import (
     ConfirmResult,
     CustomEvent,
+    ExternalExecutionResultEvent,
+    HintBlockEvent,
+    ReplyEndEvent,
+    RequireExternalExecutionEvent,
     UserInterruptEvent,
     RequireUserConfirmEvent,
     UserConfirmResultEvent,
@@ -22,6 +28,7 @@ from agentscope.message import (
     Msg,
     TextBlock,
     ToolCallBlock,
+    ToolResultBlock,
     UserMsg,
 )
 from agentscope.sop import (
@@ -74,6 +81,29 @@ def _answer() -> UserConfirmResultEvent:
         reply_id="reply-1",
         confirm_results=[ConfirmResult(confirmed=True, tool_call=call)],
     )
+
+
+def _attempt_events(phase: SOPPhase, *events: Any) -> list[dict]:
+    """Expected stream for one invocation of step A's first attempt."""
+    boundary = {
+        "type": "CUSTOM",
+        "id": AnyString(),
+        "created_at": AnyString(),
+        "metadata": {},
+    }
+    return [
+        {
+            **boundary,
+            "name": "SOP_STEP_STARTED",
+            "value": {"step": "A", "attempt": 1},
+        },
+        *(event.model_dump() for event in events),
+        {
+            **boundary,
+            "name": "SOP_STEP_ENDED",
+            "value": {"step": "A", "phase": phase.value},
+        },
+    ]
 
 
 class _NoteState(SOPStepRunState):
@@ -239,7 +269,9 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
                                 ],
                                 "role": "user",
                                 "id": AnyString(),
-                                "metadata": {},
+                                "metadata": {
+                                    "authorization_source": "generated",
+                                },
                                 "created_at": AnyString(),
                                 "usage": None,
                                 "finished_at": AnyString(),
@@ -500,6 +532,188 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
         self.assertEqual(engine.phase, SOPPhase.COMPLETED)
         self.assertEqual(len(executor.asked), 1)
         self.assertEqual(len(verifier.asked), 2)
+
+    async def test_resumed_reply_can_end_without_a_final_message(self) -> None:
+        """A terminal event settles the attempt after a progress message."""
+        confirm = _park()
+        progress = AssistantMsg(name="ex", content="Still working")
+        end = ReplyEndEvent(
+            session_id="session",
+            reply_id=confirm.reply_id,
+            finished_reason=ReplyFinishedReason.EXCEED_MAX_ITERS,
+        )
+        executor = _Scripted("ex", [[confirm], [progress, end]])
+        step = SOPStep("A", "do a", executor, max_attempts=1)
+        engine = SOPEngine(SOP("demo", [step]))
+        request = UserMsg("user", "go")
+        inputs = [request.model_dump()]
+        await self._drive(engine, request)
+
+        expected = _attempt_events(SOPPhase.FAILED, progress, end)
+        events = await self._drive(engine, _answer())
+        self.assertEqual([e.model_dump() for e in events], expected)
+        self.assertEqual(
+            engine.state.model_dump(),
+            {
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "inputs": inputs,
+                "phase": SOPPhase.FAILED,
+                "steps": [
+                    {
+                        "phase": SOPPhase.FAILED,
+                        "given": inputs,
+                        "submission": None,
+                        "verifications": [
+                            {
+                                "passed": False,
+                                "message": (
+                                    "Your turn ended without a structured "
+                                    "output, so nothing was handed on."
+                                ),
+                                "verifier": "sop",
+                                "created_at": AnyString(),
+                            },
+                        ],
+                    },
+                ],
+            },
+        )
+
+    async def test_parallel_requests_can_be_answered_separately(self) -> None:
+        """A partial answer parks the same attempt on the unanswered call."""
+        self.maxDiff = None
+        confirm = _park()
+        external = RequireExternalExecutionEvent(
+            reply_id=confirm.reply_id,
+            tool_calls=[ToolCallBlock(id="call-2", name="lookup", input="{}")],
+        )
+        result = ExternalExecutionResultEvent(
+            reply_id=confirm.reply_id,
+            execution_results=[
+                ToolResultBlock(id="call-2", name="lookup", output="found"),
+            ],
+        )
+
+        cleanup = CustomEvent(name="tts_error", value={"stage": "cleanup"})
+        hint = HintBlockEvent(
+            reply_id=confirm.reply_id,
+            block_id="hint",
+            hint="More context",
+        )
+        other_end = ReplyEndEvent(session_id="session", reply_id="other")
+        update = CustomEvent(name="state_updated", value={})
+        submission = [
+            {
+                "type": "text",
+                "text": "did A",
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "finished_at": None,
+            },
+        ]
+        tails = ([], [cleanup], [hint], [cleanup, hint, other_end])
+        for role, tail in product(("executor", "verifier"), tails):
+            with self.subTest(role=role, tail=tail):
+                handover = _finished("ex", {"handover": "did A"})
+                verdict = _finished("ve", {"passed": True})
+                waiting = AssistantMsg(name=role, content="Still waiting")
+                progress = AssistantMsg(name=role, content="Still working")
+                participant = _Scripted(
+                    role,
+                    [
+                        [confirm, progress, external, waiting, *tail],
+                        [progress, update, waiting, *tail],
+                        [
+                            progress,
+                            handover if role == "executor" else verdict,
+                            *tail,
+                        ],
+                    ],
+                )
+                executor = (
+                    participant
+                    if role == "executor"
+                    else _Scripted("ex", [[handover]])
+                )
+                verifier = (
+                    participant
+                    if role == "verifier"
+                    else _Scripted("ve", [[verdict]])
+                )
+                engine = SOPEngine(
+                    SOP("demo", [SOPStep("A", "do a", executor, verifier)]),
+                )
+                request = UserMsg("user", "go")
+                answer = _answer()
+                expected_calls: dict[str, list[Any]] = {
+                    "executor": [[ANY, request]],
+                    "verifier": [[ANY, request, ANY]],
+                }
+                expected_calls[role].extend([result, answer])
+                inputs = [request.model_dump()]
+                run = {
+                    "id": engine.state.id,
+                    "created_at": engine.state.created_at,
+                    "inputs": inputs,
+                }
+                parked = {
+                    "phase": SOPPhase.AWAITING,
+                    "given": inputs,
+                    "submission": submission if role == "verifier" else None,
+                    "verifications": [],
+                }
+                expected = _attempt_events(
+                    SOPPhase.AWAITING,
+                    confirm,
+                    progress,
+                    external,
+                    *tail,
+                )
+                events = await self._drive(engine, request)
+                self.assertEqual([e.model_dump() for e in events], expected)
+                checkpoint = engine.state.model_dump()
+                self.assertEqual(
+                    checkpoint,
+                    {**run, "phase": SOPPhase.AWAITING, "steps": [parked]},
+                )
+
+                expected = _attempt_events(
+                    SOPPhase.AWAITING,
+                    progress,
+                    update,
+                    *tail,
+                )
+                events = await self._drive(engine, result)
+                self.assertEqual([e.model_dump() for e in events], expected)
+                self.assertEqual(engine.state.model_dump(), checkpoint)
+
+                expected = _attempt_events(SOPPhase.COMPLETED, progress, *tail)
+                events = await self._drive(engine, answer)
+                self.assertEqual([e.model_dump() for e in events], expected)
+                finished = {
+                    "phase": SOPPhase.COMPLETED,
+                    "given": inputs,
+                    "submission": checkpoint["steps"][0]["submission"]
+                    if role == "verifier"
+                    else submission,
+                    "verifications": [
+                        {
+                            "passed": True,
+                            "message": "",
+                            "verifier": verifier.name,
+                            "created_at": AnyString(),
+                        },
+                    ],
+                }
+                self.assertEqual(
+                    engine.state.model_dump(),
+                    {**run, "phase": SOPPhase.COMPLETED, "steps": [finished]},
+                )
+                self.assertEqual(
+                    {"executor": executor.asked, "verifier": verifier.asked},
+                    expected_calls,
+                )
 
     async def test_the_verifier_sees_what_the_step_was_given(self) -> None:
         """Judging a submission means seeing what was asked for, too."""

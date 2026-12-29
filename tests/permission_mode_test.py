@@ -17,6 +17,7 @@ Specific safety-check triggers (injection, dangerous removal, sed
 constraints, dangerous config paths) are tested separately in
 ``permission_engine_test.py::PermissionEngineSafetyCheckAllowRuleImmuneTest``.
 """
+import json
 import os
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from agentscope.permission import (
     PermissionBehavior,
     AdditionalWorkingDirectory,
 )
+from agentscope.state import AgentState
 from agentscope.tool import (
     Bash,
     Write,
@@ -38,6 +40,7 @@ from agentscope.tool import (
     Edit,
     Glob,
     Grep,
+    LocalBackend,
 )
 
 
@@ -47,7 +50,7 @@ from agentscope.tool import (
 
 
 class PermissionEngineDefaultModeTest(IsolatedAsyncioTestCase):
-    """Tests for :attr:`PermissionMode.DEFAULT`.
+    """Tests for :attr:`PermissionMode.ASK`.
 
     DEFAULT is the most restrictive non-DONT_ASK mode: every operation
     requires explicit permission unless an allow rule matches or the
@@ -56,7 +59,7 @@ class PermissionEngineDefaultModeTest(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self.context = PermissionContext(mode=PermissionMode.DEFAULT)
+        self.context = PermissionContext(mode=PermissionMode.ASK)
         self.engine = PermissionEngine(self.context)
 
     async def test_default_write_with_no_rules_returns_ask(self) -> None:
@@ -212,7 +215,7 @@ class PermissionEngineDefaultModeTest(IsolatedAsyncioTestCase):
 
 
 class PermissionEngineExploreModeTest(IsolatedAsyncioTestCase):
-    """Tests for :attr:`PermissionMode.EXPLORE`.
+    """Tests for :attr:`PermissionMode.ASK`.
 
     EXPLORE is the read-only mode: an invocation is ALLOWed iff
     :meth:`ToolBase.check_read_only` returns True; everything else is
@@ -222,7 +225,7 @@ class PermissionEngineExploreModeTest(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self.context = PermissionContext(mode=PermissionMode.EXPLORE)
+        self.context = PermissionContext(read_only=True)
         self.engine = PermissionEngine(self.context)
 
     async def test_explore_read_tool_allows(self) -> None:
@@ -368,7 +371,7 @@ class PermissionEngineExploreModeTest(IsolatedAsyncioTestCase):
 
 
 class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
-    """Tests for :attr:`PermissionMode.ACCEPT_EDITS`.
+    """Tests for :attr:`PermissionMode.ASK`.
 
     ACCEPT_EDITS auto-allows file edits within configured working
     directories; reads are auto-allowed unconditionally; other
@@ -377,7 +380,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.context = PermissionContext(
-            mode=PermissionMode.ACCEPT_EDITS,
+            allow_workspace_edits=True,
             working_directories={
                 "/tmp/project": AdditionalWorkingDirectory(
                     path="/tmp/project",
@@ -386,6 +389,99 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
             },
         )
         self.engine = PermissionEngine(self.context)
+
+    async def test_workspace_edit_grants(self) -> None:
+        """The backend cwd replaces the launcher cwd for both tools."""
+        launcher = os.getcwd()
+        with tempfile.TemporaryDirectory() as workdir:
+            backend = LocalBackend(workdir=workdir)
+            paths = [
+                os.path.join(launcher, "notes.txt"),
+                os.path.join(workdir, "notes.txt"),
+            ]
+            allow = PermissionBehavior.ALLOW
+            ask = PermissionBehavior.ASK
+            deny = PermissionBehavior.DENY
+            for tool in (Edit(backend=backend), Write(backend=backend)):
+                for grant, interactive, read_only, extra, expected in (
+                    (True, True, False, None, [ask, allow]),
+                    (True, False, False, None, [deny, allow]),
+                    (True, True, False, workdir, [ask, allow]),
+                    (True, False, False, workdir, [deny, allow]),
+                    (True, True, False, launcher, [allow, allow]),
+                    (False, True, False, workdir, [ask, ask]),
+                    (False, False, False, None, [deny, deny]),
+                    (True, True, True, workdir, [deny, deny]),
+                ):
+                    context = PermissionContext(
+                        allow_workspace_edits=grant,
+                        interactive=interactive,
+                        read_only=read_only,
+                    )
+                    if extra:
+                        directory = AdditionalWorkingDirectory(
+                            path=extra,
+                            source="test",
+                        )
+                        context.working_directories[extra] = directory
+                    with self.subTest(tool=tool.name, context=context):
+                        engine = PermissionEngine(context)
+                        decisions = [
+                            await engine.check_permission(
+                                tool,
+                                {"file_path": path},
+                            )
+                            for path in paths
+                        ]
+                        self.assertEqual(
+                            [item.behavior for item in decisions],
+                            expected,
+                        )
+
+    async def test_workspace_sensitive_directory(self) -> None:
+        """Check a relative input against the configured backend cwd."""
+        with tempfile.TemporaryDirectory() as workdir:
+            for tool_type in (Edit, Write):
+                tool = tool_type(
+                    backend=LocalBackend(workdir=workdir),
+                    dangerous_directories=[os.path.basename(workdir)],
+                )
+                decision = await tool.check_permissions(
+                    {"file_path": "notes.txt"},
+                    self.context,
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
+                )
+
+    async def test_workspace_directory_alias(self) -> None:
+        """Resolve a relative alias before matching directory names."""
+        with tempfile.TemporaryDirectory() as workdir:
+            drafts = os.path.join(workdir, "drafts")
+            os.mkdir(drafts)
+            try:
+                os.symlink(
+                    drafts,
+                    os.path.join(workdir, "current"),
+                    target_is_directory=True,
+                )
+            except OSError as error:
+                self.skipTest(f"Directory links unavailable: {error}")
+
+            for tool_type in (Edit, Write):
+                tool = tool_type(
+                    backend=LocalBackend(workdir=workdir),
+                    dangerous_directories=["drafts"],
+                )
+                decision = await tool.check_permissions(
+                    {"file_path": os.path.join("current", "notes.txt")},
+                    self.context,
+                )
+                self.assertEqual(
+                    (decision.behavior, decision.bypass_immune),
+                    (PermissionBehavior.ASK, True),
+                )
 
     async def test_accept_edits_within_working_directory(self) -> None:
         """Write / Read / Edit within a working directory → ALLOW."""
@@ -422,7 +518,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
 
             # Case 1: working_dir given as real path, file via link
             context = PermissionContext(
-                mode=PermissionMode.ACCEPT_EDITS,
+                allow_workspace_edits=True,
                 working_directories={
                     real_dir: AdditionalWorkingDirectory(
                         path=real_dir,
@@ -439,7 +535,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
 
             # Case 2: working_dir given as link, file via real path
             context = PermissionContext(
-                mode=PermissionMode.ACCEPT_EDITS,
+                allow_workspace_edits=True,
                 working_directories={
                     link_dir: AdditionalWorkingDirectory(
                         path=link_dir,
@@ -468,7 +564,7 @@ class PermissionEngineAcceptEditsModeTest(IsolatedAsyncioTestCase):
         """
         root = os.path.abspath(os.sep)
         context = PermissionContext(
-            mode=PermissionMode.ACCEPT_EDITS,
+            allow_workspace_edits=True,
             working_directories={
                 root: AdditionalWorkingDirectory(path=root, source="test"),
             },
@@ -778,8 +874,7 @@ class PermissionEngineBypassModeTest(IsolatedAsyncioTestCase):
         "Bash tool is not supported on Windows",
     )
     async def test_bypass_ask_rule_returns_ask(self) -> None:
-        """A user-configured ask rule represents explicit intent to be
-        prompted; BYPASS must not override it."""
+        """Explicit rules still require confirmation in BYPASS."""
         self.engine.add_rule(
             PermissionRule(
                 tool_name="Bash",
@@ -793,6 +888,39 @@ class PermissionEngineBypassModeTest(IsolatedAsyncioTestCase):
             {"command": "git push origin main"},
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+
+    async def test_persisted_bypass_ask_rule(self) -> None:
+        """A stored ASK rule wins over read-only and bypass grants."""
+        rule = {
+            "tool_name": "Read",
+            "rule_content": None,
+            "behavior": "ask",
+            "source": "userSettings",
+        }
+        state = AgentState.model_validate_json(
+            json.dumps(
+                {
+                    "permission_context": {
+                        "mode": "bypass",
+                        "ask_rules": {"Read": [rule]},
+                    },
+                },
+            ),
+        )
+        engine = PermissionEngine(state.permission_context)
+        args = {"file_path": "report.txt"}
+        pending = await engine.check_permission(Read(), args)
+        approved = await engine.check_permission(Read(), args, confirmed=True)
+        state.permission_context.interactive = False
+        unattended = await engine.check_permission(Read(), args)
+        self.assertEqual(
+            (pending.behavior, approved.behavior, unattended.behavior),
+            (
+                PermissionBehavior.ASK,
+                PermissionBehavior.ALLOW,
+                PermissionBehavior.DENY,
+            ),
+        )
 
     async def test_bypass_skips_dangerous_path_safety(self) -> None:
         """BYPASS skips the Write tool's dangerous-path safety check —
@@ -874,7 +1002,7 @@ class PermissionEngineBypassModeTest(IsolatedAsyncioTestCase):
 
 
 class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
-    """Tests for :attr:`PermissionMode.DONT_ASK`.
+    """Tests for :attr:`PermissionMode.ASK`.
 
     DONT_ASK is used when no user is available to answer prompts
     (scheduled tasks, background runs). The invariant is "never return
@@ -883,7 +1011,10 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self.context = PermissionContext(mode=PermissionMode.DONT_ASK)
+        self.context = PermissionContext(
+            allow_workspace_edits=True,
+            interactive=False,
+        )
         self.engine = PermissionEngine(self.context)
 
     @unittest.skipIf(
@@ -971,7 +1102,8 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
         within a configured working directory are auto-allowed (no user is
         available to grant them interactively)."""
         context = PermissionContext(
-            mode=PermissionMode.DONT_ASK,
+            allow_workspace_edits=True,
+            interactive=False,
             working_directories={
                 "/tmp/project": AdditionalWorkingDirectory(
                     path="/tmp/project",
@@ -997,7 +1129,8 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
         """Edits outside the working directory cannot be granted without a
         user to ask, so they are refused (DONT_ASK never returns ASK)."""
         context = PermissionContext(
-            mode=PermissionMode.DONT_ASK,
+            allow_workspace_edits=True,
+            interactive=False,
             working_directories={
                 "/tmp/project": AdditionalWorkingDirectory(
                     path="/tmp/project",
@@ -1020,7 +1153,8 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
         """DONT_ASK auto-allows filesystem commands whose targets are all
         inside the working directory, and denies those that escape it."""
         context = PermissionContext(
-            mode=PermissionMode.DONT_ASK,
+            allow_workspace_edits=True,
+            interactive=False,
             working_directories={
                 "/tmp/project": AdditionalWorkingDirectory(
                     path="/tmp/project",
@@ -1099,7 +1233,7 @@ class PermissionEngineDontAskModeTest(IsolatedAsyncioTestCase):
         # Conversion records both the original safety reason and the
         # DONT_ASK conversion in the decision_reason.
         reason = (decision.decision_reason or "").lower()
-        self.assertIn("dont_ask", reason)
+        self.assertIn("unattended", reason)
         self.assertIn("safety", reason)
 
     @unittest.skipIf(

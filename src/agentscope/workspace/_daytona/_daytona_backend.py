@@ -100,6 +100,8 @@ class DaytonaBackend(BackendBase):
                 responses. Transport errors yield an ``exit_code`` of
                 ``-1`` with the exception text in ``stderr``.
         """
+        from daytona import DaytonaError
+
         # Fold stderr into stdout at the shell level; the SDK lacks a
         # dedicated stderr field, so without this error output is lost.
         command_line = " ".join(shlex.quote(arg) for arg in command) + " 2>&1"
@@ -115,6 +117,11 @@ class DaytonaBackend(BackendBase):
                 stderr=b"",
             )
         except Exception as e:  # noqa: BLE001
+            if isinstance(e, DaytonaError):
+                # New SDKs expose error_code as a deprecated alias of code.
+                field = "code" if hasattr(e, "code") else "error_code"
+                if getattr(e, field, None) == "PROCESS_EXECUTION_TIMEOUT":
+                    return ExecResult(-1, b"", b"timed out")
             return ExecResult(
                 exit_code=-1,
                 stdout=b"",

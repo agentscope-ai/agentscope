@@ -12,30 +12,38 @@
   loop.
 """
 import asyncio
-import json
 from contextlib import suppress
 from typing import Any, AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.event import (
+    ConfirmResult,
     EventBase,
+    ExternalExecutionResultEvent,
+    ModelCallEndEvent,
     ReplyEndEvent,
     ToolResultEndEvent,
     RequireExternalExecutionEvent,
     RequireUserConfirmEvent,
     ToolResultStartEvent,
+    UserConfirmResultEvent,
     UserInterruptEvent,
 )
+from agentscope.exception import ContentBlockedError
 from agentscope.formatter import AnthropicChatFormatter
 from agentscope.message import (
     AssistantMsg,
+    DataBlock,
+    Msg,
     TextBlock,
     ToolCallBlock,
     ToolResultBlock,
+    ToolResultState,
+    URLSource,
     UserMsg,
 )
 from agentscope.model import ChatResponse
@@ -428,6 +436,182 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             at_end,
         )
 
+    async def test_closing_stream_at_model_call_end_keeps_reply(self) -> None:
+        """Closing at MODEL_CALL_END keeps the reply in context."""
+        for label, responses in (
+            (
+                "non-stream",
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="Hello")],
+                        is_last=True,
+                    ),
+                ],
+            ),
+            (
+                "stream",
+                [
+                    [
+                        ChatResponse(
+                            content=[TextBlock(text="Hello")],
+                            is_last=False,
+                        ),
+                        ChatResponse(
+                            content=[TextBlock(text="Hello")],
+                            is_last=True,
+                        ),
+                    ],
+                ],
+            ),
+        ):
+            with self.subTest(response_kind=label):
+                agent, model = self._make_agent([])
+                model.set_responses(responses)
+
+                stream = agent.reply_stream(UserMsg(name="user", content="Hi"))
+                async for event in stream:
+                    if isinstance(event, ModelCallEndEvent):
+                        reply_id = event.reply_id
+                        await stream.aclose()
+                        break
+                else:
+                    self.fail("Expected a model call end event")
+
+                context_dicts = [
+                    msg.model_dump(mode="json") for msg in agent.state.context
+                ]
+                self.assertEqual(
+                    context_dicts,
+                    [
+                        _user_msg_dict("Hi"),
+                        {
+                            **_msg_base(),
+                            "id": reply_id,
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "id": AnyString(),
+                                    "text": "Hello",
+                                    "created_at": AnyString(),
+                                    "finished_at": None,
+                                },
+                            ],
+                        },
+                    ],
+                )
+                self.assertEqual(
+                    agent.state.get_reply_message(agent.name),
+                    agent.state.context[-1],
+                )
+
+    async def test_closing_stream_at_denied_end_keeps_result(self) -> None:
+        """Closing at END commits a denied confirmation before the event."""
+        tool = _UserConfirmConcurrentTool()
+        agent, model = self._make_agent([tool])
+        call = ToolCallBlock(id="tc", name=tool.name, input="{}")
+        model.set_responses([ChatResponse(content=[call], is_last=True)])
+        async for _ in agent.reply_stream(UserMsg(name="user", content="Run")):
+            pass
+
+        stream = agent.reply_stream(
+            inputs=UserConfirmResultEvent(
+                reply_id=agent.state.reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        request_id=agent.state.confirmation_request(
+                            agent.name,
+                            call.id,
+                        ),
+                        confirmed=False,
+                        tool_call=call,
+                    ),
+                ],
+            ),
+        )
+        async for event in stream:
+            if isinstance(event, ToolResultEndEvent):
+                await stream.aclose()
+                break
+        else:
+            self.fail("Expected a tool result end event")
+
+        msg = agent.state.get_reply_message(agent.name)
+        self.assertIsNotNone(msg)
+        assert msg is not None
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_call")],
+            [("tc", "finished")],
+        )
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_result")],
+            [("tc", "denied")],
+        )
+        self.assertEqual(agent.state.get_awaiting_tool_calls(agent.name), [])
+        self.assertEqual(agent.state.get_unfinished_tool_calls(agent.name), [])
+
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="OK")], is_last=True)],
+        )
+        reply = await agent.reply(UserMsg(name="user", content="Continue"))
+        self.assertEqual(reply.get_text_content(), "OK")
+
+    async def test_closing_stream_at_external_end_keeps_result(self) -> None:
+        """Closing at END commits an external result before the event."""
+        tool = _ExternalConcurrentTool()
+        agent, model = self._make_agent([tool])
+        call = ToolCallBlock(id="tc-ext", name=tool.name, input="{}")
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="Need HITL."), call],
+                        is_last=True,
+                    ),
+                ],
+            ],
+        )
+        async for _ in agent.reply_stream(UserMsg(name="user", content="Hi")):
+            pass
+
+        result = ToolResultBlock(
+            id=call.id,
+            name=tool.name,
+            output=[TextBlock(text="external done")],
+            state=ToolResultState.SUCCESS,
+        )
+        stream = agent.reply_stream(
+            ExternalExecutionResultEvent(
+                reply_id=agent.state.reply_id,
+                execution_results=[result],
+            ),
+        )
+        async for event in stream:
+            if isinstance(event, ToolResultEndEvent):
+                await stream.aclose()
+                break
+        else:
+            self.fail("Expected a tool result end event")
+
+        msg = agent.state.get_reply_message(agent.name)
+        self.assertIsNotNone(msg)
+        assert msg is not None
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_call")],
+            [("tc-ext", "finished")],
+        )
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_result")],
+            [("tc-ext", "success")],
+        )
+        self.assertEqual(agent.state.get_awaiting_tool_calls(agent.name), [])
+        self.assertEqual(agent.state.get_unfinished_tool_calls(agent.name), [])
+
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="OK")], is_last=True)],
+        )
+        reply = await agent.reply(UserMsg(name="user", content="Continue"))
+        self.assertEqual(reply.get_text_content(), "OK")
+
     async def test_retry_after_partial_tool_batch_failure(self) -> None:
         """Keep the successful result and close only the failed call."""
         tool = _TimeoutConcurrentTool()
@@ -438,10 +622,23 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         ]
         model.set_responses([ChatResponse(content=calls, is_last=True)])
 
+        data = DataBlock(
+            source=URLSource(
+                url="https://example.com/a.wav",
+                media_type="audio/wav",
+            ),
+        )
+
         async def act(
             call: ToolCallBlock,
-        ) -> AsyncGenerator[ToolResponse, None]:
+            *,
+            before_call: Callable,
+        ) -> AsyncGenerator[ToolResponse | ToolChunk, None]:
+            # Stream partial output only after the tool has been dispatched.
+            await before_call(tool, {}, (call.name, call.input), None, False)
             if call.id == "failed":
+                yield ToolChunk(content=[TextBlock(text="part")])
+                yield ToolChunk(content=[TextBlock(text=" one"), data])
                 raise RuntimeError("boom")
             yield ToolResponse(id=call.id, content=[TextBlock(text="done")])
 
@@ -457,6 +654,16 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
         self.assertEqual(
             [(r.id, r.state) for r in results],
             [("ok", "success"), ("failed", "interrupted")],
+        )
+        first, audio, last = results[1].output
+        self.assertEqual(
+            (first.text, audio.source, last.text),
+            (
+                "part one",
+                data.source,
+                "<system-reminder>The tool call has been interrupted "
+                "by a failure.</system-reminder>",
+            ),
         )
         model.set_responses(
             [ChatResponse(content=[TextBlock(text="OK")], is_last=True)],
@@ -542,8 +749,8 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_interrupted_partial_tool_input_is_repaired(self) -> None:
-        """Partially streamed tool arguments remain valid in history."""
+    async def test_interrupted_tool_input_is_diagnostic_only(self) -> None:
+        """Close the tool without repairing or replaying partial JSON."""
         agent, model = self._make_agent([])
         model.set_responses(
             [
@@ -579,13 +786,37 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             session_id=agent.state.session_id,
         )
         history_msg = agent.state.context[-1]
-        tool_call = history_msg.content[0]
-        self.assertIsInstance(tool_call, ToolCallBlock)
-        assert isinstance(tool_call, ToolCallBlock)
-        expected = {"file_path": "/tmp/test.py", "content": "unfinished, "}
-        self.assertDictEqual(json.loads(tool_call.input), expected)
-        formatted = await AnthropicChatFormatter().format([history_msg])
-        self.assertDictEqual(formatted[0]["content"][0]["input"], expected)
+        self.assertEqual(
+            history_msg.metadata["interrupted_tool_calls"],
+            [
+                {
+                    "id": "tc-partial",
+                    "name": "write",
+                    "input": (
+                        '{"file_path": "/tmp/test.py", '
+                        '"content": "unfinished, '
+                    ),
+                },
+            ],
+        )
+        self.assertEqual(history_msg.content, [])
+        replay = AssistantMsg(agent.name, [], id=history_msg.id)
+        for event in events:
+            replay.append_event(event)
+        self.assertEqual(
+            (replay.content, replay.metadata),
+            (history_msg.content, history_msg.metadata),
+        )
+        self.assertEqual(
+            [
+                (event.tool_call_id, event.state)
+                for event in events
+                if isinstance(event, ToolResultEndEvent)
+            ],
+            [("tc-partial", "interrupted")],
+        )
+        formatted = await AnthropicChatFormatter().format(agent.state.context)
+        self.assertNotIn("tc-partial", str(formatted))
 
     async def test_cancel_before_toolkit_entry(self) -> None:
         """A concurrent call cancelled in acting middleware is not re-run."""
@@ -832,6 +1063,120 @@ class AgentInterruptCancelTest(IsolatedAsyncioTestCase):
             ],
             ["completed" if after_result else "interrupted"],
         )
+
+    async def test_cancel_during_failure_cleanup(self) -> None:
+        """Cancel token counting or offloading after the tool has failed."""
+        for phase in ("count", "offload", "batch"):
+            for propagate in (False, True):
+                with self.subTest(phase=phase, propagate=propagate):
+                    await self._cancel_failed_tool(phase, propagate)
+
+    async def _cancel_failed_tool(self, phase: str, propagate: bool) -> None:
+        """Wait for an exact cleanup boundary before cancelling the reply."""
+        waiting = asyncio.Event()
+        writes = []
+        events = []
+
+        async def pause(*_args: Any, **_kwargs: Any) -> None:
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def offload(_session_id: str, result: ToolResultBlock) -> str:
+            writes.append(result.id)
+            if phase != "batch" or len(writes) == 2:
+                await pause()
+            return "saved.txt"
+
+        async def lookup() -> AsyncGenerator[ToolChunk, None]:
+            """Fail after sending more output than the history limit."""
+            yield ToolChunk(content=[TextBlock(text="x" * 10000)])
+            if phase == "count":
+                model.count_tokens = AsyncMock(side_effect=pause)
+            raise ContentBlockedError("blocked", requires_review=True)
+
+        tool = FunctionTool(
+            lookup,
+            is_read_only=True,
+            is_concurrency_safe=phase == "batch",
+        )
+        agent, model = self._make_agent(
+            [tool],
+            raise_cancelled_error=propagate,
+        )
+        agent.context_config.tool_result_limit = 50
+        agent.offloader = AsyncMock()
+        agent.offloader.offload_tool_result.side_effect = offload
+        ids = ["a", "b", "c"] if phase == "batch" else ["a"]
+        calls = [ToolCallBlock(id=i, name="lookup", input="{}") for i in ids]
+        model.set_responses([ChatResponse(content=calls, is_last=True)])
+
+        async def drive() -> None:
+            async for event in agent.reply_stream(
+                UserMsg("user", "run"),
+                yield_final_msg=True,
+            ):
+                events.append(event)
+
+        task = asyncio.create_task(drive())
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+        finally:
+            task.cancel()
+            if propagate:
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+            else:
+                await asyncio.wait_for(task, timeout=5)
+
+        self.assertEqual(agent.state.get_unfinished_tool_calls(agent.name), [])
+        self.assertCountEqual(
+            [
+                e.tool_call_id
+                for e in events
+                if isinstance(e, ToolResultStartEvent)
+            ],
+            ids,
+        )
+        self.assertCountEqual(
+            [
+                (e.tool_call_id, e.state)
+                for e in events
+                if isinstance(e, ToolResultEndEvent)
+            ],
+            [(key, "interrupted") for key in ids],
+        )
+        self.assertEqual(
+            [
+                e.finished_reason
+                for e in events
+                if isinstance(e, ReplyEndEvent)
+            ],
+            ["interrupted"],
+        )
+        self.assertIsInstance(events[-1], Msg)
+        self.assertEqual(events[-1].finished_reason, "interrupted")
+        msg = agent.state.get_reply_message(agent.name)
+        self.assertEqual(
+            [(b.id, b.state) for b in msg.get_content_blocks("tool_call")],
+            [(key, "finished") for key in ids],
+        )
+        results = msg.get_content_blocks("tool_result")
+        self.assertCountEqual(
+            [(b.id, b.state) for b in results],
+            [(key, "interrupted") for key in ids],
+        )
+        self.assertEqual(
+            len(writes),
+            {"count": 0, "offload": 1, "batch": 2}[phase],
+        )
+        self.assertEqual(len(set(writes)), len(writes))
+        for result in results:
+            output = result.output
+            text = output if isinstance(output, str) else output[0].text
+            self.assertEqual(
+                (len(text) - len(text.lstrip("x")), "saved.txt" in text),
+                (200 if result.id in writes else 0, result.id in writes[:-1]),
+            )
 
     async def test_cancelled_error_propagates_after_tool_cleanup(self) -> None:
         """With ``interruption_raise_cancelled_error`` the cancellation
@@ -1483,6 +1828,24 @@ class AgentInterruptEventTest(IsolatedAsyncioTestCase):
         )
         reply_id = agent.state.reply_id
         session_id = agent.state.session_id
+
+        parked = agent.state.model_dump()
+        for late in (
+            UserInterruptEvent(reply_id="previous"),
+            ExternalExecutionResultEvent(
+                reply_id="previous",
+                execution_results=[],
+            ),
+        ):
+            self.assertEqual(
+                [evt async for evt in agent.reply_stream(late)],
+                [],
+            )
+            self.assertEqual(
+                await agent.reply(late),
+                agent.state.get_reply_message(agent.name),
+            )
+            self.assertEqual(agent.state.model_dump(), parked)
 
         events = []
         async for evt in agent.reply_stream(

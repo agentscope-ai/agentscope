@@ -9,6 +9,8 @@ from typing import Type, TYPE_CHECKING, Any
 from pydantic import TypeAdapter
 
 from ._lifespan import lifespan
+from ._oauth import OAuthBoundary, OpenAIOAuthConfig
+from ._service._oauth import OAuthService
 from .access import DenyAllResourceAccessPolicy, ResourceAccessPolicyBase
 from .hub import HubBase, HubError, MCPHubBase, SkillHubBase
 from ._service._session import SessionBusyError
@@ -99,8 +101,8 @@ def _load_realtime_ice_servers(
     """Load and validate browser-compatible ICE server dictionaries."""
     servers: Any = configured
     if servers is None:
-        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS")
-        if not raw:
+        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS", "")
+        if not raw.strip():
             return []
         try:
             servers = json.loads(raw)
@@ -131,6 +133,7 @@ def create_app(
     enable_chunker_updates: bool = False,
     enable_channel_worker: bool = True,
     enable_scheduler: bool = True,
+    openai_oauth: OpenAIOAuthConfig | None = None,
     extra_credentials: list[Type[CredentialBase]] | None = None,
     extra_middlewares: list[FastAPIMiddleware] | None = None,
     extra_agent_middlewares: AgentMiddlewareFactory | None = None,
@@ -272,6 +275,9 @@ def create_app(
             ``False`` on all but one. The schedule API and the agent's
             schedule tools stay available either way; those processes
             persist the record and notify the owner over the bus.
+        openai_oauth (OpenAIOAuthConfig | None):
+            Opt-in ChatGPT login. Local profiles may share one trusted
+            desktop. Gateway mode requires a fixed authenticated owner.
         extra_credentials (`list[Type[CredentialBase]] | None`, optional):
             Additional :class:`~agentscope.credential.CredentialBase`
             subclasses to register before the app starts.  Equivalent to
@@ -281,8 +287,12 @@ def create_app(
             Executables that callers may add to a workspace as stdio
             MCPs. A stdio server runs a local process, so unrestricted
             registration can execute code as the service's OS user.
-            Commands match exactly, including any path. Direct
-            registration rejects a disallowed command with HTTP 403.
+            Commands match exactly, including any path. When an
+            allowlist is configured, dangerous loader/path environment
+            overrides (such as ``PATH``, ``LD_PRELOAD``, ``NODE_OPTIONS``,
+            and ``PYTHONPATH``) are also rejected. Direct registration
+            rejects a disallowed command or environment variable with
+            HTTP 403.
             Adding from the library, including from an installed hub
             card, reports each rejected entry in ``failed``.
             ``None`` (the default) allows any command. An empty list
@@ -315,6 +325,10 @@ def create_app(
             availability depends on the caller (per-tenant integrations,
             user-specific credentials).  The returned tools are added to
             the workspace-derived tools in the toolkit's ``"basic"`` group.
+            For a bound method whose instance cannot be weakly referenced,
+            return the same :class:`~agentscope.tool.FunctionTool` instance
+            when resuming a pending approval. Rewrapping the method will
+            prompt the user again.
         custom_subagent_templates (`list[SubAgentTemplate] | None`, optional):
             Reusable blueprints for sub-agent creation within teams.
             Each template defines a sub-agent *type* (e.g. ``"researcher"``,
@@ -379,6 +393,9 @@ def create_app(
     workspace_manager.bind_storage(storage)
     app.state.workspace_manager = workspace_manager
     app.state.knowledge_base_manager = knowledge_base_manager
+    app.state.oauth = (
+        OAuthService(openai_oauth, storage) if openai_oauth else None
+    )
     app.state.extra_agent_middlewares = extra_agent_middlewares
     app.state.extra_agent_tools = extra_agent_tools
     app.state.tool_offload_timeout_secs = tool_offload_timeout_secs
@@ -547,5 +564,7 @@ def create_app(
     # Optional extra middlewares
     for middleware in extra_middlewares or []:
         app.add_middleware(middleware.cls, **middleware.kwargs)
+    if openai_oauth:
+        app.add_middleware(OAuthBoundary, config=openai_oauth)
 
     return app
