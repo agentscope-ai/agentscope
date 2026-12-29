@@ -42,19 +42,38 @@ class RealtimeAgentTranscriptionTest(IsolatedAsyncioTestCase):
                 events.append(("text", event.reply_id, event.delta))
         return events
 
-    def _make_agent(self) -> RealtimeAgent:
+    def _make_agent(self, step: float = 1.0) -> RealtimeAgent:
         """Build an agent with independent, provider-transcribed user turns."""
         # Space transcripts beyond the merge window without changing asyncio.
         self.enterContext(
             patch(
                 "agentscope.agent._realtime._aggregator.time",
-                SimpleNamespace(monotonic=count(step=1.0).__next__),
+                SimpleNamespace(monotonic=count(step=step).__next__),
             ),
         )
         return RealtimeAgent(
             "Friday",
             "be brief",
             ScriptedModel([[]], input_audio_transcription=True),
+        )
+
+    async def test_merged_transcripts_keep_a_word_boundary(self) -> None:
+        """A pause inside one turn must not join adjacent words or numbers."""
+        agent = self._make_agent(step=0.1)
+        for item_id, text in [
+            ("u1", "Lockers 10"),
+            ("u2", "34 and 71 are reserved."),
+        ]:
+            await agent._on_model_event(
+                me.InputTranscriptionEvent(item_id=item_id, text=text),
+            )
+        self.assertEqual(
+            [
+                (msg.id, msg.get_text_content())
+                for msg in agent.state.context
+                if msg.role == "user"
+            ],
+            [("u1", "Lockers 10 34 and 71 are reserved.")],
         )
 
     async def test_text_and_usage_after_transcript_update_existing_reply(

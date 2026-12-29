@@ -2736,7 +2736,7 @@ class RealtimeAgent:
         if previous_turn is not None and previous_turn.partial_transcription:
             return False
         previous = context[position - 1].get_text_content()
-        context[position - 1].content = [TextBlock(text=f"{previous}{text}")]
+        context[position - 1].content = [TextBlock(text=f"{previous} {text}")]
         if reserved is not None:
             context.remove(reserved)
         return True
