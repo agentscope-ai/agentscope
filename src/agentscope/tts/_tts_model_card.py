@@ -134,6 +134,8 @@ class TTSModelCard(BaseModel):
             "properties": properties,
             "required": required,
         }
+        if base_schema.get("additionalProperties") is False:
+            final_schema["additionalProperties"] = False
         if "$defs" in base_schema:
             final_schema["$defs"] = copy.deepcopy(base_schema["$defs"])
 

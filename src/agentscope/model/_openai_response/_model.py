@@ -4,8 +4,15 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, List, TYPE_CHECKING, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
+from . import _oauth
+from .._utils import (
+    _openai_provider,
+    _response_model,
+    _sdk_model_name,
+    _StreamAccumulator,
+)
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import (
@@ -14,7 +21,7 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from ...credential import OpenAICredential
+from ...credential import OpenAICredential, OpenAIOAuthCredential
 from ...exception import (
     ContentBlockedError,
     ContentBlockedPhase,
@@ -233,7 +240,9 @@ class OpenAIResponseModel(ChatModelBase):
     that expose chain-of-thought reasoning (e.g. ``o3``, ``o4-mini``).
     """
 
-    class Parameters(BaseModel):
+    _provider = "openai"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the OpenAI Response API model."""
 
         max_tokens: int | None = Field(
@@ -285,7 +294,7 @@ class OpenAIResponseModel(ChatModelBase):
 
     def __init__(
         self,
-        credential: OpenAICredential,
+        credential: OpenAICredential | OpenAIOAuthCredential,
         model: str,
         parameters: "OpenAIResponseModel.Parameters | None" = None,
         stream: bool = True,
@@ -302,8 +311,8 @@ class OpenAIResponseModel(ChatModelBase):
         """Initialize the OpenAI Responses API chat model.
 
         Args:
-            credential (`OpenAICredential`):
-                The OpenAI credential used to authenticate API calls.
+            credential (`OpenAICredential | OpenAIOAuthCredential`):
+                An API key or a local ChatGPT plan registration.
             model (`str`):
                 The OpenAI model name, e.g. ``o3`` or ``o4-mini``.
             parameters (`OpenAIResponseModel.Parameters | None`, defaults \
@@ -352,12 +361,18 @@ class OpenAIResponseModel(ChatModelBase):
 
         import openai
 
-        self.client: openai.AsyncClient = openai.AsyncClient(
-            api_key=self.credential.api_key.get_secret_value(),
-            organization=self.credential.organization,
-            base_url=self.credential.base_url,
-            **self.client_kwargs,
-        )
+        if isinstance(credential, OpenAIOAuthCredential):
+            self.allow_agent_recovery = False
+            self.client = _oauth.client_for(credential, self.client_kwargs)
+        else:
+            self.client = openai.AsyncClient(
+                api_key=credential.api_key.get_secret_value(),
+                organization=credential.organization,
+                base_url=credential.base_url,
+                **self.client_kwargs,
+            )
+            if self._provider == "openai":
+                self._provider = _openai_provider(str(self.client.base_url))
 
     def _should_skip_continuation(self, kwargs: dict) -> bool:
         """Avoid replaying history into a server-managed conversation."""
@@ -372,6 +387,7 @@ class OpenAIResponseModel(ChatModelBase):
         import openai
 
         return (
+            _oauth.TemporaryFailure,
             openai.APIConnectionError,
             openai.APITimeoutError,
             openai.RateLimitError,
@@ -406,6 +422,10 @@ class OpenAIResponseModel(ChatModelBase):
             return normalized
         return error
 
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs)
+
     async def _call_api(
         self,
         model_name: str,
@@ -434,7 +454,15 @@ class OpenAIResponseModel(ChatModelBase):
                 generator of ``ChatResponse`` objects when streaming is
                 enabled.
         """
-        formatted_messages = await self.formatter.format(messages)
+        oauth = isinstance(self.credential, OpenAIOAuthCredential)
+        if oauth:
+            _oauth.check_inputs(messages)
+        try:
+            formatted_messages = await self.formatter.format(messages)
+        except Exception:
+            if oauth:
+                raise _oauth.failure("invalid_input") from None
+            raise
 
         api_kwargs: dict[str, Any] = {
             "model": model_name,
@@ -468,6 +496,28 @@ class OpenAIResponseModel(ChatModelBase):
             },
         )
 
+        if oauth:
+            try:
+                _oauth.prepare(api_kwargs, generate_kwargs)
+                self._validate_tool_choice(tool_choice, tools)
+                functions, _ = self._format_tools(tools, None)
+                policy = _oauth.ToolPolicy(functions or [], tool_choice)
+            except (ValueError, KeyError, TypeError):
+                raise _oauth.failure("invalid_tool_choice") from None
+            policy.apply(api_kwargs)
+            started = datetime.now()
+            response = await _oauth.create(
+                self.client,
+                api_kwargs,
+                self._normalize_exception,
+            )
+            chunks = _oauth.guarded(
+                self._parse_stream_response(started, response, policy),
+            )
+            if self.stream:
+                return chunks
+            return await _StreamAccumulator.collect(chunks)
+
         fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
         if fmt_tools is not None:
             api_kwargs["tools"] = fmt_tools
@@ -486,6 +536,7 @@ class OpenAIResponseModel(ChatModelBase):
         self,
         start_datetime: datetime,
         response: "AsyncStream[ResponseStreamEvent]",
+        policy: _oauth.ToolPolicy | None = None,
     ) -> AsyncGenerator[ChatResponse, None]:
         """Parse the OpenAI Responses API streaming response.
 
@@ -499,6 +550,8 @@ class OpenAIResponseModel(ChatModelBase):
                 The start datetime of the response generation.
             response (`AsyncStream[ResponseStreamEvent]`):
                 The OpenAI Responses API async stream object.
+            policy (`ToolPolicy`, optional):
+                Validate calls against the subscription request.
 
         Yields:
             `ChatResponse`:
@@ -522,7 +575,7 @@ class OpenAIResponseModel(ChatModelBase):
         def stream_finish_reason(event: ResponseStreamEvent) -> FinishedReason:
             """Preserve the SDK failure details for stream consumers."""
             try:
-                return _response_finish_reason(
+                reason = _response_finish_reason(
                     event.response,
                     event.type,
                     call_status,
@@ -536,8 +589,25 @@ class OpenAIResponseModel(ChatModelBase):
                     request=stream.response.request,
                     body=error.model_dump() if error else None,
                 )
+            if policy:
+                policy.finish(
+                    event.response.output or [],
+                    complete=reason == FinishedReason.COMPLETED,
+                )
+            return reason
 
-        def append_pending_calls(chunk: ChatResponse) -> None:
+        def append_pending_calls(
+            chunk: ChatResponse,
+            output: list | None = None,
+        ) -> None:
+            # Calls can appear only in the terminal snapshot.
+            for item in output or []:
+                if item.type == "function_call":
+                    tool_call_mapping[item.id] = (
+                        item.call_id,
+                        item.name,
+                        item.arguments or "",
+                    )
             for item_id, (call_id, name, args) in tool_call_mapping.items():
                 if item_id not in emitted_tool_calls:
                     chunk.append_tool_call(
@@ -553,6 +623,8 @@ class OpenAIResponseModel(ChatModelBase):
                 event_type = event.type
                 snapshot = getattr(event, "response", None)
                 response_id = getattr(snapshot, "id", None) or response_id
+                if policy:
+                    policy.observe(event)
                 if event_type in {
                     "response.failed",
                     "response.incomplete",
@@ -597,6 +669,7 @@ class OpenAIResponseModel(ChatModelBase):
                     )
 
                 delta_res = ChatResponse(
+                    response_model=_response_model(snapshot),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -698,17 +771,11 @@ class OpenAIResponseModel(ChatModelBase):
                     finished = True
                     resp = event.response
                     delta_res.finished_reason = stream_finish_reason(event)
-                    if delta_res.finished_reason == FinishedReason.LENGTH:
-                        # A call may end before its first argument delta, or
-                        # appear only in the terminal output snapshot.
-                        for item in resp.output or []:
-                            if item.type == "function_call":
-                                tool_call_mapping[item.id] = (
-                                    item.call_id,
-                                    item.name,
-                                    item.arguments or "",
-                                )
-                        append_pending_calls(delta_res)
+                    if (
+                        policy
+                        or delta_res.finished_reason == FinishedReason.LENGTH
+                    ):
+                        append_pending_calls(delta_res, resp.output)
                     if getattr(resp, "usage", None):
                         u = resp.usage
                         details = getattr(u, "input_tokens_details", None)
@@ -760,7 +827,7 @@ class OpenAIResponseModel(ChatModelBase):
                                     )
 
                 # A terminal event may carry only the response id.
-                if delta_res.content or finished:
+                if delta_res.content or delta_res.response_model or finished:
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
                     yield delta_res
@@ -883,6 +950,7 @@ class OpenAIResponseModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(response),
             "finished_reason": finish_reason,
             "content": content_blocks,
             "is_last": True,

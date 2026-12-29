@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Any
 
+from ._context import PermissionContext
 from ._rule import PermissionRule
 from ._review import PermissionReview
 from ._types import PermissionBehavior
@@ -43,3 +44,18 @@ class PermissionDecision:
 
     from_ask_rule: bool = False
     """An explicit ASK rule requires human confirmation even in BYPASS."""
+
+
+@dataclass(kw_only=True)
+class _WorkspaceEditGrant(PermissionDecision):
+    """Remember which configured roots covered the resolved target."""
+
+    roots: tuple[str | None, ...]
+    """Original directory keys, with None for the backend cwd."""
+
+    def is_current(self, context: PermissionContext) -> bool:
+        """Require at least one matching root to remain authorized."""
+        return context.allow_workspace_edits and any(
+            key is None or key in context.working_directories
+            for key in self.roots
+        )

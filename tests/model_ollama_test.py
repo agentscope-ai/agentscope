@@ -267,12 +267,18 @@ class TestOllamaStream(IsolatedAsyncioTestCase):
             _make_stream_chunk(content="Hi"),
             _make_stream_chunk(content=" there", done=True),
         ]
+        chunks[0].model = "llama3:latest"
         self.mock_client.chat = AsyncMock(
             return_value=_MockAsyncStream(chunks),
         )
 
         gen = await self.model([])
         responses = [r async for r in gen]
+
+        self.assertEqual(
+            [(r.provider, r.response_model) for r in responses],
+            [("ollama", "llama3:latest")] * 3,
+        )
 
         self.assertListEqual(
             [(r.is_last, r.content) for r in responses],
