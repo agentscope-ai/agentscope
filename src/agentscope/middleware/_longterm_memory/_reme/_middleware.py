@@ -46,6 +46,7 @@ from pydantic import BaseModel, Field
 from ..._base import MiddlewareBase
 from ...._logging import logger
 from ....embedding import EmbeddingModelBase
+from ....event import ReplyStartEvent
 from ....message import AssistantMsg, HintBlock, Msg
 from ....model import ChatModelBase
 from ._config import _build_reme_app_config
@@ -174,6 +175,7 @@ class ReMeMiddleware(MiddlewareBase):
 
         top_k: int = Field(
             default=5,
+            ge=1,
             title="Top K",
             description=(
                 "Max number of memories retrieved per search, and the "
@@ -212,6 +214,9 @@ class ReMeMiddleware(MiddlewareBase):
         # it builds, so :meth:`close` tears it down.
         self._app: Any | None = None
         self._started = False
+        # Serializes the lazy start so hooks running concurrently on a fresh
+        # middleware start the embedded app exactly once.
+        self._start_lock = asyncio.Lock()
         self._workspace_dir = workspace_dir
         self._parameters = parameters or self.Parameters()
         # In-flight background retrieval per session (started in ``on_reply``,
@@ -265,9 +270,15 @@ class ReMeMiddleware(MiddlewareBase):
         The AgentScope minimal config only creates an embedding component when
         ``embedding_model`` is provided.
         """
-        if self._app is None:
-            self._app = self._build_app()
-        if not self._started:
+        if self._started:
+            return
+        async with self._start_lock:
+            # Checked again under the lock: a concurrent caller may have
+            # finished starting the app while this one waited for it.
+            if self._started:
+                return
+            if self._app is None:
+                self._app = self._build_app()
             if self._parameters.chat_model is not None:
                 await self._app.update_component(
                     _AS_LLM_COMPONENT,
@@ -345,9 +356,22 @@ class ReMeMiddleware(MiddlewareBase):
         # ``state.context`` via ``_save_to_context`` but does not all yield
         # on the stream (only the final answer is yielded).
         pre_ids = {m.id for m in agent.state.context if isinstance(m, Msg)}
+        turn_inputs: list[Msg] = []
 
         try:
             async for item in next_handler(**input_kwargs):
+                if isinstance(item, ReplyStartEvent) and query_text:
+                    # Capture the inputs admitted by the agent before the
+                    # first reasoning step can compress them into a summary.
+                    turn_inputs = [
+                        msg
+                        for msg in agent.state.context
+                        if isinstance(msg, Msg)
+                        and msg.id not in pre_ids
+                        and msg.name != _MEMORY_MSG_NAME
+                    ]
+                    # A split message can keep its ID but lose its prefix.
+                    pre_ids.update(msg.id for msg in turn_inputs)
                 yield item
         finally:
             # Retrieval may still be running (or its hint may never have been
@@ -377,7 +401,7 @@ class ReMeMiddleware(MiddlewareBase):
                 m.role == "assistant" and m.get_text_content()
                 for m in increment
             ):
-                await self._write_back(increment, session_id)
+                await self._write_back(turn_inputs + increment, session_id)
 
     # ------------------------------------------------------------------
     # Hook: on_reasoning (inject retrieved memories once ready)

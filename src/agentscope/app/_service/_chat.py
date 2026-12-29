@@ -12,76 +12,220 @@ that wants them subscribes through the
 ``GET /sessions/{sid}/stream`` SSE endpoint.
 """
 import asyncio
+import base64
 import inspect
 import json
+from collections import deque
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
-from typing import Literal, TYPE_CHECKING
+from typing import Any, Coroutine, Literal, Sequence, TYPE_CHECKING, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from .._bus_ops import (
     abandon_inbox_consumer,
+    bind_chat_submission,
     deliver_to_inbox,
     enqueue_run_trigger,
+    finish_active_chat_reply,
+    finish_cancelled_wait,
+    finish_chat_submission,
     has_pending_inbox_or_release,
+    inbox_consumer_lease,
     publish_session_event,
-    register_inbox_consumer,
+    register_active_chat_reply,
+    session_execution,
 )
 from ..message_bus import MessageBus, MessageBusKeys
+from .._chat_input_store import (
+    INPUT_EXECUTION,
+    REPLY_SUBMISSION,
+    get_submission,
+    is_input_cancelled,
+)
 from ..rag.knowledge_base_manager import KnowledgeBaseManagerBase
+from ..rag.knowledge_base_manager._base import _get_ready_knowledge
 from ..channel import ChatKind
+from ..channel._approval import (
+    prune_session_approvals,
+    remember_reply_requester,
+    requester_for_input,
+)
 from ..storage import (
     StorageBase,
+    TTSModelConfig,
+    ChatModelSnapshot,
     AgentRecord,
     SessionNaming,
     SessionRecord,
     ChannelOrigin,
+    SOPOrigin,
 )
+from ._session_permissions import refresh_session_permissions
 from ..storage._utils import _resolve_team_leader
-from .._manager import BackgroundTaskManager, SchedulerManager
+from .._manager import (
+    BackgroundTaskManager,
+    ChatRunRegistry,
+    SchedulerManager,
+)
 from ..workspace_manager import WorkspaceManagerBase
 from ..middleware import (
     InboxMiddleware,
+    SteeringMiddleware,
+    SOPStepSubmitMiddleware,
     StateChangeMiddleware,
     ToolOffloadMiddleware,
     TeamMemberLoopMiddleware,
 )
-from ...middleware import TTSMiddleware, RAGMiddleware
+from ...middleware import RAGMiddleware
+from ..middleware._chat_tts_middleware import (
+    ChatTTSMiddleware,
+    REPLY_TTS_CONFIG,
+)
 from ...rag import KnowledgeBase
+from ...tts import TTSModelBase
+from ...sop import SOPPhase
 from .._types import (
     AgentMiddlewareFactory,
     AgentToolFactory,
     EventProjector,
     SubAgentTemplate,
 )
+from .._client_external_tool import (
+    ClientBuiltinToolName,
+    ClientExternalToolDefinition,
+)
 from ._access import ResourceAccessService
-from ._model import get_model
-from ._tts_model import get_tts_model
+from .._oauth import OAUTH, check_oauth_input, failure
+from ...tool import Toolkit
+from ...credential import OpenAIOAuthCredential
+from ._model import (
+    check_oauth_history,
+    get_oauth_model,
+    get_model,
+    REPLY_CHAT_CONFIG,
+    REPLY_PIPELINE_VOICE,
+)
+from ._tts_model import (
+    build_reply_tts_model,
+    resolve_tts_voice_profile,
+    validate_tts_model_config,
+)
 from ._toolkit import get_toolkit
 from ._session_projection import SessionProjection
+from ._sop import SOPService
 from ._projectors import SubagentHitlProjector
 
+from ...exception._tool import ExternalToolUnavailableError
 from ..._logging import logger
 from ...agent import Agent, ModelConfig
+from ...state import AgentState
+from ...types import ErrorInfo, ErrorType
 from ...model import ChatModelBase
 from ...event import (
     AgentEvent,
     CustomEvent,
+    DataBlockDeltaEvent,
+    DataBlockEndEvent,
     ReplyStartEvent,
+    ToolResultStartEvent,
+    RequireUserConfirmEvent,
+    RequireExternalExecutionEvent,
     ReplyEndEvent,
     ReplyFinishedReason,
     UserConfirmResultEvent,
     ExternalExecutionResultEvent,
     UserInterruptEvent,
 )
-from ._errors import _classify_error, _classify_setup_error
+from ...event._event import MissingConfirmationIdError
+from ...exception._classification import (
+    _classify_error,
+    _classify_setup_error,
+)
 from ..._utils._common import _generate_id
-from ...message import AssistantMsg, HintBlock, Msg, ToolCallState, UserMsg
+from ...message import (
+    AssistantMsg,
+    Base64Source,
+    HintBlock,
+    Msg,
+    UserMsg,
+)
 from ...permission import AdditionalWorkingDirectory
 
 if TYPE_CHECKING:
     from ..channel import ChannelClients
+
+
+class _ReplyAudioBuffer:
+    """Accumulate audio for the persisted reply while SSE forwards deltas."""
+
+    def __init__(self) -> None:
+        self.blocks: dict[str, tuple[Base64Source, bytearray]] = {}
+
+    def append_event(self, reply: Msg, event: AgentEvent) -> None:
+        """Apply events in order; materialize an audio block when it ends."""
+        if (
+            isinstance(event, DataBlockDeltaEvent)
+            and event.reply_id == reply.id
+        ):
+            if event.data and event.media_type.startswith("audio/"):
+                entry = self.blocks.get(event.block_id)
+                if entry is None:
+                    block = next(
+                        (
+                            b
+                            for b in reply.get_content_blocks("data")
+                            if b.id == event.block_id
+                        ),
+                        None,
+                    )
+                    if block and isinstance(block.source, Base64Source):
+                        entry = (
+                            block.source,
+                            bytearray(base64.b64decode(block.source.data)),
+                        )
+                        self.blocks[event.block_id] = entry
+                if entry is not None:
+                    entry[1].extend(base64.b64decode(event.data))
+                    return
+            self.finish(event.block_id)
+        elif (
+            isinstance(event, DataBlockEndEvent) and event.reply_id == reply.id
+        ):
+            self.finish(event.block_id)
+        reply.append_event(event)
+
+    def finish(self, block_id: str) -> None:
+        """Publish the bytes accumulated for one block on its message."""
+        entry = self.blocks.pop(block_id, None)
+        if entry is not None:
+            source, data = entry
+            source.data = base64.b64encode(data).decode("ascii")
+
+    def flush(self) -> None:
+        """Preserve partial audio on interruption, failure or a parked turn."""
+        for block_id in list(self.blocks):
+            self.finish(block_id)
+
+
+_CHECKPOINT_LOCK_TTL_SECS = (
+    MessageBusKeys.SESSION_EVENT_CHECKPOINT_LOCK_TTL_SECS
+)
+
+
+async def _finish_under_lock(work: Coroutine[Any, Any, None]) -> None:
+    """Finish the write before cancellation releases the session lock."""
+    task = asyncio.create_task(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # A further Stop must not cancel the write through its waiter.
+        while not task.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        task.result()
+        raise
 
 
 @dataclass(frozen=True)
@@ -102,6 +246,9 @@ class _WorkerContext:
 
 
 _TeamContext = _LeaderContext | _WorkerContext
+_ResumeEvent: TypeAlias = (
+    UserConfirmResultEvent | ExternalExecutionResultEvent | UserInterruptEvent
+)
 
 
 class _SessionTitle(BaseModel):
@@ -118,7 +265,7 @@ class _SessionTitle(BaseModel):
 
 _NAMING_PROMPT = (
     "Give the conversation that opens with the following message a "
-    "short title.\n\n{text}"
+    "short title."
 )
 
 # How much of the opening message the naming model sees, and how long
@@ -143,6 +290,8 @@ class ChatService:
     Pub/Sub channel.
     """
 
+    _run_registry: ChatRunRegistry | None = None
+
     def __init__(
         self,
         storage: StorageBase,
@@ -158,6 +307,8 @@ class ChatService:
         custom_agent_cls: type[Agent] | None = None,
         extra_projectors: list[EventProjector] | None = None,
         channel_clients: "ChannelClients | None" = None,
+        tool_offload_timeout_secs: float | None = 10.0,
+        chat_run_registry: ChatRunRegistry | None = None,
     ) -> None:
         """Initialize chat service.
 
@@ -224,8 +375,11 @@ class ChatService:
                 a channel-originated session's agent that channel's
                 platform tools and chat context. Neither needs the long
                 connection, so the run gets them wherever it lands.
+            chat_run_registry (`ChatRunRegistry | None`, optional):
+                Local task registry for reply-scoped interruption.
         """
         self._storage = storage
+        self._run_registry = chat_run_registry
         self._workspace_manager = workspace_manager
         self._scheduler_manager = scheduler_manager
         self._background_task_manager = background_task_manager
@@ -233,6 +387,9 @@ class ChatService:
         self._access = resource_access_service
         self._knowledge_base_manager = knowledge_base_manager
         self._extra_agent_middlewares = extra_agent_middlewares
+        # ``None`` keeps slow tools inside the same reply instead of offloading
+        # them after the default 10 s cut-off (see #3330).
+        self._tool_offload_timeout_secs = tool_offload_timeout_secs
         # Probed once (the service is built once per lifespan) so legacy
         # three-argument factories keep working without the per-turn cost.
         self._middlewares_take_workspace = False
@@ -249,13 +406,28 @@ class ChatService:
                 pass
         self._extra_agent_tools = extra_agent_tools
         self._channel_clients = channel_clients
+        self.sop_service: SOPService | None = None
+        """Carries a procedure on after a turn resumes one of its steps.
+        Set by the lifespan, since a SOP service is built on this one."""
         self._sub_agent_templates = custom_subagent_templates
         self._agent_cls = custom_agent_cls or Agent
         self._projection = SessionProjection(message_bus)
-        self._projectors: list[EventProjector] = [
-            SubagentHitlProjector(storage),
-            *(extra_projectors or []),
-        ]
+        self._subagent_hitl = SubagentHitlProjector(storage)
+        self._projectors = extra_projectors or []
+        # Queue nudges are detached from completed registry tasks so they
+        # run only after the local run slot is released. Keep strong
+        # references until completion; asyncio's loop retains only weak
+        # references to un-awaited tasks.
+        self._queue_nudge_tasks: set[asyncio.Task] = set()
+        self._approval_retries: set[asyncio.Task] = set()
+
+    async def resolve_agent(
+        self,
+        user_id: str,
+        agent_id: str,
+    ) -> AgentRecord:
+        """Resolve an owned or shared agent for execution and queue checks."""
+        return await self._access.resolve_agent(user_id, agent_id)
 
     async def run(
         self,
@@ -268,6 +440,19 @@ class ChatService:
         | ExternalExecutionResultEvent
         | UserInterruptEvent
         | None = None,
+        client_external_tools: list[ClientExternalToolDefinition]
+        | None = None,
+        sop_dispatch: str | None = None,
+        client_builtin_tools: list[ClientBuiltinToolName] | None = None,
+        queue_item_id: str | None = None,
+        input_persisted: bool = False,
+        channel_requester_id: str = "",
+        pipeline_tts_config: TTSModelConfig | None = None,
+        pipeline_chat_config: ChatModelSnapshot | None = None,
+        queued_chat_config: ChatModelSnapshot | None = None,
+        submission_id: str | None = None,
+        wakeup: bool = False,
+        session_generation: str | None = None,
     ) -> None:
         """Drive a chat run to completion.
 
@@ -307,9 +492,52 @@ class ChatService:
                 - ``UserInterruptEvent``: abort a parked reply — the
                   agent closes pending tool calls with interrupted
                   results and ends the reply (Case B, no reasoning).
+            client_external_tools:
+                External tools supported by the active client for this run.
+            client_builtin_tools:
+                Native external tools enabled by this client for this run.
+            sop_dispatch (`str | None`, optional):
+                ``"<run id>:<step index>"`` when a SOP run dispatched
+                this turn, which gives it a submit tool.
+            queue_item_id (`str | None`, optional):
+                Queue identity for terminal failure reporting.
+            submission_id (`str | None`, optional):
+                Submission whose first reply must be durably bound.
+            pipeline_tts_config (`TTSModelConfig | None`, optional):
+                Speech snapshot reserved for the initial pipeline input.
+            pipeline_chat_config (`ChatModelSnapshot | None`, optional):
+                Language models reserved for the initial pipeline input.
+            queued_chat_config (`ChatModelSnapshot | None`, optional):
+                Models selected at admission for a queued interactive turn.
+            input_persisted (`bool`, optional):
+                Internal queue caller already saved this initial input.
+            channel_requester_id:
+                Verified platform sender of an unedited queued channel turn.
+            wakeup (`bool`, optional):
+                A dispatcher wake has no client awaiting a terminal event.
+            session_generation (`str`, optional):
+                Generation observed when accepting a continuation or wake.
         """
         try:
-            await self._run_impl(user_id, session_id, agent_id, input_msg)
+            await self._run_impl(
+                user_id,
+                session_id,
+                agent_id,
+                input_msg,
+                client_external_tools=client_external_tools,
+                client_builtin_tools=client_builtin_tools,
+                sop_dispatch=sop_dispatch,
+                input_persisted=input_persisted,
+                channel_requester_id=channel_requester_id,
+                pipeline_tts_config=pipeline_tts_config,
+                pipeline_chat_config=pipeline_chat_config,
+                queued_chat_config=queued_chat_config,
+                submission_id=submission_id,
+                wakeup=wakeup,
+                session_generation=session_generation,
+            )
+        except MissingConfirmationIdError:
+            raise
         except Exception as e:
             logger.exception(
                 "ChatService.run failed for user_id=%s session_id=%s "
@@ -319,6 +547,88 @@ class ChatService:
                 agent_id,
                 str(e),
             )
+            if queue_item_id is not None and isinstance(
+                input_msg,
+                (Msg, list),
+            ):
+                messages = (
+                    input_msg
+                    if isinstance(input_msg, list)
+                    else [
+                        input_msg,
+                    ]
+                )
+                try:
+                    event = CustomEvent(
+                        name="chat_input_failed",
+                        value={
+                            "queue_item_id": queue_item_id,
+                            "message_ids": [msg.id for msg in messages],
+                            "message": (
+                                "The queued message could not be processed. "
+                                "Check the server log for details."
+                            ),
+                        },
+                    )
+                    await publish_session_event(
+                        self._message_bus,
+                        session_id,
+                        event.model_dump(mode="json"),
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception(
+                        "Failed to publish queued-input failure for "
+                        "session %s.",
+                        session_id,
+                    )
+
+    def schedule_queue_nudge(
+        self,
+        user_id: str,
+        session_id: str,
+        agent_id: str,
+    ) -> None:
+        """Schedule and strongly retain a one-shot pending-queue nudge.
+
+        Args:
+            user_id (`str`):
+                User that owns the session queue.
+            session_id (`str`):
+                Session whose pending/in-flight state should be checked.
+            agent_id (`str`):
+                Agent that owns the session queue.
+        """
+
+        async def _nudge_if_pending() -> None:
+            try:
+                pending = await self._message_bus.queue_read(
+                    MessageBusKeys.chat_inputs(session_id),
+                    max_count=1,
+                )
+                claimed = await self._message_bus.registry_exists(
+                    MessageBusKeys.chat_input_inflight_registry(),
+                    session_id,
+                )
+                if pending or claimed:
+                    await enqueue_run_trigger(
+                        self._message_bus,
+                        user_id=user_id,
+                        session_id=session_id,
+                        agent_id=agent_id,
+                        kind=MessageBusKeys.WAKEUP_KIND_QUEUED_MESSAGE,
+                    )
+            except Exception:  # pylint: disable=broad-except
+                logger.exception(
+                    "Failed to signal queued chat inputs for session %s.",
+                    session_id,
+                )
+
+        task = asyncio.create_task(
+            _nudge_if_pending(),
+            name=f"chat-queue-nudge:{session_id}",
+        )
+        self._queue_nudge_tasks.add(task)
+        task.add_done_callback(self._queue_nudge_tasks.discard)
 
     async def _auto_name_session(
         self,
@@ -361,32 +671,41 @@ class ChatService:
                 background wakeup), in which case naming is skipped and
                 left for a later turn.
         """
-        if not session_record.config.naming.auto or not trigger_text:
+        if not session_record.config.naming.auto or not trigger_text.strip():
             return
 
-        name = trigger_text[:_NAMING_NAME_LIMIT]
-        try:
-            res = await model.generate_structured_output(
-                messages=[
-                    UserMsg(
-                        name="user",
-                        content=_NAMING_PROMPT.format(
-                            text=trigger_text[:_NAMING_INPUT_LIMIT],
+        # The name is shown on one line in the session list, so collapse
+        # the opening message's whitespace just as the model's title is
+        # stripped. A multi-line or whitespace-only turn must not put
+        # newlines or a blank string into the UI.
+        name = " ".join(trigger_text.split())[:_NAMING_NAME_LIMIT]
+        if not isinstance(
+            getattr(model, "credential", None),
+            OpenAIOAuthCredential,
+        ):
+            try:
+                res = await model.generate_structured_output(
+                    messages=[
+                        UserMsg(
+                            name="user",
+                            content=(
+                                f"{_NAMING_PROMPT}\n\n"
+                                f"{trigger_text[:_NAMING_INPUT_LIMIT]}"
+                            ),
                         ),
-                    ),
-                ],
-                structured_model=_SessionTitle,
-            )
-            title = str(res.content.get("title") or "").strip()
-            if title:
-                name = title[:_NAMING_NAME_LIMIT]
-        except Exception as e:  # pylint: disable=broad-except
-            logger.warning(
-                "Auto-naming session %r failed, keeping an excerpt of "
-                "the first message instead: %s",
-                session_record.id,
-                e,
-            )
+                    ],
+                    structured_model=_SessionTitle,
+                )
+                title = str(res.content.get("title") or "").strip()
+                if title:
+                    name = title[:_NAMING_NAME_LIMIT]
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(
+                    "Auto-naming session %r failed, keeping an excerpt of "
+                    "the first message instead: %s",
+                    session_record.id,
+                    e,
+                )
 
         try:
             await self._storage.upsert_session(
@@ -419,7 +738,7 @@ class ChatService:
         session_id: str,
         reply_msg: Msg,
         error: Exception,
-    ) -> None:
+    ) -> str | None:
         """Close a reply that died mid-stream, and say why.
 
         The stream never emitted its terminating ``ReplyEndEvent``, so
@@ -442,11 +761,11 @@ class ChatService:
         """
         if reply_msg.finished_reason is not None:
             logger.exception(
-                "Post-reply failure for session %r; the reply itself "
-                "completed.",
+                "Exception after reply ended for session %r (reason=%s).",
                 session_id,
+                reply_msg.finished_reason,
             )
-            return
+            return None
 
         end_event = ReplyEndEvent(
             session_id=session_id,
@@ -455,7 +774,7 @@ class ChatService:
             error=_classify_error(error),
         )
         reply_msg.append_event(end_event)
-        await publish_session_event(
+        entry_id = await publish_session_event(
             self._message_bus,
             session_id,
             end_event.model_dump(mode="json"),
@@ -465,6 +784,7 @@ class ChatService:
             session_id,
             end_event.error.type if end_event.error else "error",
         )
+        return entry_id
 
     async def _notify_leader_of_failure(
         self,
@@ -476,9 +796,8 @@ class ChatService:
     ) -> None:
         """Tell a worker's team leader that the worker stopped early.
 
-        A member reports through ``TeamSay``; a member that failed or
-        was interrupted never got there, so without this the leader
-        waits forever for an answer that is not coming. Delivered as a
+        Members report through ``TeamSay``. An error, interruption, or
+        output limit can stop a worker before its final report. Delivered as a
         system reminder in the leader's inbox — not as a team message,
         because the member did not say this, the framework did — waking
         the leader when it is idle.
@@ -520,6 +839,12 @@ class ChatService:
                 f"what should happen to the task, or ask the member how "
                 f"far it got. Left unresolved, the member is stranded with "
                 f"work nobody is tracking."
+            )
+        elif finished_reason == ReplyFinishedReason.LENGTH:
+            reminder = (
+                f"Team member {worker_name!r} stopped at the model's output "
+                "limit. Check any earlier reports and follow up with the "
+                "member for the remaining work."
             )
         else:
             reminder = (
@@ -594,15 +919,20 @@ class ChatService:
                 The run's team identity; a worker's leader is told the
                 run never happened.
             worker_name (`str | None`, optional):
-                Display name used in that notification. Defaults to
-                ``agent_id`` when the agent record never loaded.
+                The agent's display name, used for the synthesized
+                reply and for the notification to its leader. Defaults
+                to ``agent_id`` when the agent record never loaded.
         """
         try:
+            # A real reply is named with the agent's display name, so the
+            # synthesized one must be too: it shares the transcript with
+            # them, and an id there reads as a second, unknown participant.
+            name = worker_name or agent_id
             reply_id = _generate_id()
             start_event = ReplyStartEvent(
                 session_id=session_id,
                 reply_id=reply_id,
-                name=agent_id,
+                name=name,
             )
             end_event = ReplyEndEvent(
                 session_id=session_id,
@@ -613,21 +943,31 @@ class ChatService:
 
             reply_msg = AssistantMsg(
                 id=reply_id,
-                name=agent_id,
+                name=name,
                 content=[],
             )
+            checkpoint_cursor = ""
             for event in (start_event, end_event):
                 reply_msg.append_event(event)
-                await publish_session_event(
+                checkpoint_cursor = await publish_session_event(
                     self._message_bus,
                     session_id,
                     event.model_dump(mode="json"),
                 )
-            await self._storage.upsert_message(
-                user_id,
-                session_id,
-                reply_msg,
-            )
+            async with self._message_bus.acquire_lock(
+                MessageBusKeys.session_event_checkpoint_lock(session_id),
+                ttl_secs=_CHECKPOINT_LOCK_TTL_SECS,
+            ):
+                await self._storage.upsert_message(
+                    user_id,
+                    session_id,
+                    reply_msg,
+                )
+                await self._message_bus.registry_set(
+                    MessageBusKeys.session_event_checkpoint(session_id),
+                    MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+                    checkpoint_cursor,
+                )
         except Exception:
             logger.exception(
                 "Failed to report a failure for session %r; the original "
@@ -643,26 +983,230 @@ class ChatService:
             _classify_setup_error(error).message,
         )
 
+    async def check_oauth_connection(
+        self,
+        user_id: str,
+        credential_id: str,
+    ) -> None:
+        """Check local authorization before accepting a queued message."""
+        service = self._access.oauth
+        if not service:
+            raise failure("oauth_disabled", 403)
+        await service.require_connected(user_id, credential_id)
+
+    async def pipeline_snapshot(
+        self,
+        session: SessionRecord,
+    ) -> tuple[ChatModelSnapshot, TTSModelConfig]:
+        """Resolve voice models from the owned session before queuing."""
+        user_id = session.user_id
+        config = session.config.pipeline_voice_config
+        if (
+            config is None
+            or config.asr_model_config is None
+            or config.tts_model_config is None
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Configure pipeline voice ASR and TTS before starting.",
+            )
+        tts, profile = await resolve_tts_voice_profile(
+            user_id,
+            config.tts_model_config,
+            self._storage,
+        )
+        if tts.parameters.get("response_format") == "pcm":
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Pipeline voice requires a container format "
+                    "such as WAV or MP3."
+                ),
+            )
+        await validate_tts_model_config(
+            user_id,
+            tts,
+            self._access,
+            self._storage,
+            resolved_profile=profile,
+        )
+        primary = config.chat_model_config or session.config.chat_model_config
+        if primary is None:
+            raise HTTPException(status_code=422, detail="Select a chat model.")
+        fallback = (
+            session.config.fallback_chat_model_config
+            if config.chat_model_config is None
+            else None
+        )
+        if primary.type == OAUTH or (fallback and fallback.type == OAUTH):
+            raise failure("oauth_requires_interactive_chat", 422)
+        await self._access.resolve_credential(user_id, primary.credential_id)
+        if fallback and fallback.credential_id != primary.credential_id:
+            await self._access.resolve_credential(
+                user_id,
+                fallback.credential_id,
+            )
+        return (
+            ChatModelSnapshot(primary=primary, fallback=fallback).model_copy(
+                deep=True,
+            ),
+            tts.model_copy(deep=True),
+        )
+
+    async def input_result(
+        self,
+        user_id: str,
+        session_id: str,
+        agent_id: str,
+        message_id: str | None,
+        submission_id: str | None = None,
+    ) -> dict:
+        """Resolve an input independently of the trimmed event replay log.
+
+        Read under the persistence checkpoint lock so a terminal reply
+        cannot be observed before its session state has been saved.
+        Missing message receipts are unknown. Collected submission leases
+        are terminal and cannot admit a delayed POST. A submission-only
+        lookup resolves the whole turn when cancelling by submission ID.
+        """
+        async with self._message_bus.acquire_lock(
+            MessageBusKeys.session_event_checkpoint_lock(session_id),
+            ttl_secs=_CHECKPOINT_LOCK_TTL_SECS,
+        ):
+            session = await self._storage.get_session(
+                user_id,
+                agent_id,
+                session_id,
+            )
+            if session is None:
+                raise LookupError(f"Session {session_id!r} not found.")
+            unknown = {"state": "unknown", "reply_id": None}
+            identity = {}
+            reply = None
+            if submission_id is not None:
+                receipt = await get_submission(
+                    self._message_bus,
+                    session_id,
+                    submission_id,
+                    user_id,
+                    agent_id,
+                )
+                if receipt is None:
+                    # A process-local lease can disappear while the current
+                    # reply is parked. Only its exact binding can resume.
+                    reply = await self._storage.get_message(
+                        user_id,
+                        session_id,
+                        session.state.reply_id,
+                    )
+                    binding = (
+                        reply.metadata.get(REPLY_SUBMISSION)
+                        if reply is not None and reply.role == "assistant"
+                        else None
+                    )
+                    if (
+                        binding is None
+                        and session.state.has_awaiting_tool_calls()
+                    ):
+                        # Older parked replies have no submission identity.
+                        # Reused input IDs cannot prove which lease owns one.
+                        if message_id is None:
+                            return unknown
+                        msg = await self._storage.get_message(
+                            user_id,
+                            session_id,
+                            message_id,
+                        )
+                        execution = (
+                            msg.metadata.get(INPUT_EXECUTION) if msg else None
+                        )
+                        if isinstance(execution, dict) and (
+                            execution.get("reply_id") == session.state.reply_id
+                        ):
+                            return unknown
+                    if not isinstance(binding, dict) or (
+                        binding.get("submission_id") != submission_id
+                    ):
+                        return {"state": "finished", "reply_id": None}
+                    receipt = {**binding, "reply_id": reply.id}
+                if message_id is not None and message_id not in receipt.get(
+                    "message_ids",
+                    [],
+                ):
+                    return unknown
+                if queue_id := receipt.get("queue_item_id"):
+                    identity["queue_item_id"] = queue_id
+                state = receipt.get("state")
+                if state in ("cancelled", "finished") or (
+                    state == "queued"
+                    and queue_id
+                    and await is_input_cancelled(
+                        self._message_bus,
+                        session_id,
+                        queue_id,
+                        user_id,
+                        agent_id,
+                    )
+                ):
+                    return {
+                        **identity,
+                        "state": "finished",
+                        "reply_id": receipt.get("reply_id"),
+                    }
+            elif message_id is not None:
+                msg = await self._storage.get_message(
+                    user_id,
+                    session_id,
+                    message_id,
+                )
+                receipt = msg.metadata.get(INPUT_EXECUTION) if msg else None
+            else:
+                return unknown
+            if not isinstance(receipt, dict):
+                return unknown
+            reply_id = receipt.get("reply_id")
+            if not reply_id:
+                return {
+                    **identity,
+                    "state": "finished"
+                    if receipt.get("finished")
+                    else "unknown",
+                    "reply_id": None,
+                }
+            if reply is None:
+                reply = await self._storage.get_message(
+                    user_id,
+                    session_id,
+                    reply_id,
+                )
+            finished = reply is not None and reply.finished_reason is not None
+            if not finished and not await self._message_bus.is_locked(
+                MessageBusKeys.session_lock(session_id),
+            ):
+                # A bound input has already entered execution. Without a
+                # worker, only this exact parked reply can still resume.
+                finished = (
+                    session.state.reply_id != reply_id
+                    or not session.state.has_awaiting_tool_calls()
+                )
+            return {
+                **identity,
+                "state": "finished" if finished else "reply",
+                "reply_id": reply_id,
+            }
+
     async def interrupt(
         self,
         user_id: str,
         session_id: str,
         agent_id: str,
+        reply_id: str | None = None,
     ) -> None:
         """Interrupt an in-progress reply for a session.
 
-        Two paths, chosen by session liveness:
-
-        - **Running** (lock held): publish on the interrupt channel so
-          the local :class:`~agentscope.app._manager.CancelDispatcher`
-          cancels its chat-run task; the agent's ``CancelledError``
-          cleanup runs (fake tool results for pending calls, fallback
-          message, ``ReplyEndEvent(INTERRUPTED)``).
-        - **Not running**: enqueue a ``resume`` trigger carrying a
-          :class:`UserInterruptEvent`. If the session is parked on
-          HITL, the agent short-circuits into the same cleanup path;
-          if it is idle, the agent silently no-ops. Callers do not
-          need to distinguish the two — the operation is idempotent.
+        Broadcast to interrupt a running task. A parked reply also needs a
+        queued interrupt addressed to that reply: configuration writers
+        share the session lock, and a broadcast alone cannot resume it.
 
         Args:
             user_id (`str`):
@@ -671,6 +1215,8 @@ class ChatService:
                 Target session id.
             agent_id (`str`):
                 Agent that owns the session.
+            reply_id (`str | None`, optional):
+                Target this reply instead of whichever reply is current.
 
         Raises:
             LookupError:
@@ -684,14 +1230,27 @@ class ChatService:
         if session is None:
             raise LookupError(f"Session '{session_id}' not found.")
 
+        parked = (
+            reply_id is None or reply_id == session.state.reply_id
+        ) and session.state.has_awaiting_tool_calls(None)
+        if parked:
+            await self._message_bus.registry_set(
+                MessageBusKeys.session_interrupts(session_id),
+                session.state.reply_id,
+                "1",
+            )
         if await self._message_bus.is_locked(
-            MessageBusKeys.session_lock(session_id),
+            MessageBusKeys.session_execution_lock(session_id),
         ):
             await self._message_bus.publish(
                 MessageBusKeys.session_interrupt_channel(),
-                {"session_id": session_id},
+                {
+                    "session_id": session_id,
+                    **({"reply_id": reply_id} if reply_id is not None else {}),
+                },
             )
-            return
+            if not parked:
+                return
 
         await enqueue_run_trigger(
             self._message_bus,
@@ -699,8 +1258,97 @@ class ChatService:
             session_id=session_id,
             agent_id=agent_id,
             kind=MessageBusKeys.WAKEUP_KIND_RESUME,
-            inputs=UserInterruptEvent(reply_id=session.state.reply_id),
+            inputs=UserInterruptEvent(
+                reply_id=(
+                    reply_id
+                    if reply_id is not None
+                    else session.state.reply_id
+                ),
+            ),
         )
+
+    async def _resume_event(
+        self,
+        session_id: str,
+        event: _ResumeEvent,
+    ) -> _ResumeEvent:
+        """Let a stop for this reply supersede a pending continuation."""
+        if not isinstance(
+            event,
+            UserInterruptEvent,
+        ) and await self._message_bus.registry_exists(
+            MessageBusKeys.session_interrupts(session_id),
+            event.reply_id,
+        ):
+            return UserInterruptEvent(reply_id=event.reply_id)
+        return event
+
+    async def _reject_external_results(
+        self,
+        session_id: str,
+        event: ExternalExecutionResultEvent,
+        unavailable: ExternalToolUnavailableError | None = None,
+    ) -> None:
+        """Notify the submitting client while keeping its form open."""
+        rejection = CustomEvent(
+            name="external_execution_result_rejected",
+            value={
+                "request_id": event.id,
+                "reply_id": event.reply_id,
+                "tool_call_ids": [
+                    result.id for result in event.execution_results
+                ],
+                "message": "Please check the submitted result and try again.",
+                **(unavailable.rejection_details() if unavailable else {}),
+            },
+        )
+        await publish_session_event(
+            self._message_bus,
+            session_id,
+            rejection.model_dump(mode="json"),
+        )
+
+    async def _publish_resume_input(
+        self,
+        session_id: str,
+        event: UserConfirmResultEvent | ExternalExecutionResultEvent,
+        reply_msg: Msg | None,
+        agent: Agent,
+    ) -> str:
+        """Commit the accepted input to replay and its message projections."""
+        cursor = await publish_session_event(
+            self._message_bus,
+            session_id,
+            event.model_dump(mode="json"),
+        )
+        if isinstance(event, UserConfirmResultEvent):
+            message = agent.state.get_reply_message(agent.name)
+            if message is not None:
+                for call, result in event.matching_results(message):
+                    if result.confirmed:
+                        # The edit survives cancellation. The agent still
+                        # owns validation, permission rules and execution.
+                        call.name = result.tool_call.name
+                        call.input = result.tool_call.input
+        if reply_msg is not None:
+            if isinstance(event, ExternalExecutionResultEvent):
+                # A restored card may lack the original START placeholder.
+                # Only the agent's result stream commits output and receipt.
+                existing = {
+                    r.id for r in reply_msg.get_content_blocks("tool_result")
+                }
+                for result in event.execution_results:
+                    if result.id not in existing:
+                        reply_msg.append_event(
+                            ToolResultStartEvent(
+                                reply_id=event.reply_id,
+                                tool_call_id=result.id,
+                                tool_call_name=result.name,
+                            ),
+                        )
+            else:
+                reply_msg.append_event(event)
+        return cursor
 
     @staticmethod
     def _skip_parked_wakeup(
@@ -734,18 +1382,10 @@ class ChatService:
             `bool`:
                 ``True`` when the run should be skipped.
         """
-        if input_msg is not None or not agent.state.context:
+        if input_msg is not None:
             return False
 
-        last_msg = agent.state.context[-1]
-        if last_msg.role != "assistant" or last_msg.name != agent.name:
-            return False
-
-        awaiting = [
-            tc
-            for tc in last_msg.get_content_blocks("tool_call")
-            if tc.state in (ToolCallState.ASKING, ToolCallState.SUBMITTED)
-        ]
+        awaiting = agent.state.get_awaiting_tool_calls(agent.name)
         if not awaiting:
             return False
 
@@ -758,7 +1398,7 @@ class ChatService:
         )
         return True
 
-    async def _run_impl(
+    async def _run_impl(  # pylint: disable=too-many-return-statements
         # pylint: disable=too-many-statements,too-many-branches
         self,
         user_id: str,
@@ -770,6 +1410,18 @@ class ChatService:
         | ExternalExecutionResultEvent
         | UserInterruptEvent
         | None,
+        client_external_tools: list[ClientExternalToolDefinition]
+        | None = None,
+        sop_dispatch: str | None = None,
+        client_builtin_tools: list[ClientBuiltinToolName] | None = None,
+        input_persisted: bool = False,
+        channel_requester_id: str = "",
+        pipeline_tts_config: TTSModelConfig | None = None,
+        pipeline_chat_config: ChatModelSnapshot | None = None,
+        queued_chat_config: ChatModelSnapshot | None = None,
+        submission_id: str | None = None,
+        wakeup: bool = False,
+        session_generation: str | None = None,
     ) -> None:
         """The actual chat-run body; wrapped by :meth:`run` for error
         swallowing. Separated so the try/except doesn't bury the
@@ -780,9 +1432,14 @@ class ChatService:
         otherwise a waiter can assemble an agent from a snapshot that the
         preceding holder replaces before releasing the lock."""
 
-        async with self._message_bus.acquire_lock(
-            MessageBusKeys.session_lock(session_id),
-            ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
+        # The run to carry on after the lock, if this turn resumed a step.
+        resumed_sop_run_id: str | None = None
+        interrupted = False
+
+        async with (
+            session_execution(self._message_bus, session_id),
+            AsyncExitStack() as workspace_lease,
+            AsyncExitStack() as inbox_lease,
         ):
             # Bound before the try: an assembly failure reports through
             # them, and may happen before either is resolved.
@@ -799,13 +1456,75 @@ class ChatService:
                 # Reject missing records up front with a clear error so the
                 # downstream assembly code can rely on non-None values.
                 #
+                try:
+                    session_record = await self._storage.get_session(
+                        user_id,
+                        agent_id,
+                        session_id,
+                    )
+                except Exception:
+                    # Name the failure reply without masking the read error.
+                    with suppress(Exception):
+                        agent_record = await self.resolve_agent(
+                            user_id,
+                            agent_id,
+                        )
+                        worker_name = agent_record.data.name
+                    raise
+                if input_msg is None and (
+                    session_record is None
+                    or (
+                        session_generation is not None
+                        and session_record.generation != session_generation
+                    )
+                ):
+                    if wakeup:
+                        return
+                    # A continuation was accepted before deletion. Notify
+                    # live clients without recreating the replay log.
+                    end = ReplyEndEvent(
+                        session_id=session_id,
+                        reply_id="",
+                        finished_reason=ReplyFinishedReason.ERROR,
+                        error=ErrorInfo(
+                            type=ErrorType.INVALID_REQUEST,
+                            message="Session no longer exists.",
+                        ),
+                    )
+                    try:
+                        await self._message_bus.publish(
+                            MessageBusKeys.session_events(session_id),
+                            end.model_dump(mode="json"),
+                        )
+                    except Exception:
+                        # Never fall through to persistent error reporting.
+                        logger.exception(
+                            "Failed to notify deleted session %s.",
+                            session_id,
+                        )
+                    return
+
+                # One run can drain the results of several tool completions.
+                # Never treat an explicit continuation as an empty wake.
+                if wakeup:
+                    if not await self._message_bus.queue_read(
+                        MessageBusKeys.inbox(session_id),
+                        max_count=1,
+                    ):
+                        return
+                    if session_record is not None:
+                        wake_model = session_record.config.chat_model_config
+                        if wake_model is not None and wake_model.type == OAUTH:
+                            # Defer late results to the next interactive turn.
+                            return
+
                 # ``resolve_agent`` covers own agents (including team workers,
                 # which the owner runs directly) and cross-owner shared agents
                 # (viewer runs a shared user-source agent). It raises 404 when
                 # the agent is not visible to the caller.
                 # -------------------------------------------------------------
                 try:
-                    agent_record = await self._access.resolve_agent(
+                    agent_record = await self.resolve_agent(
                         user_id,
                         agent_id,
                     )
@@ -814,11 +1533,7 @@ class ChatService:
                         status_code=404,
                         detail=f"Agent {agent_id!r} not found.",
                     ) from exc
-                session_record = await self._storage.get_session(
-                    user_id,
-                    agent_id,
-                    session_id,
-                )
+                worker_name = agent_record.data.name
                 if session_record is None:
                     raise HTTPException(
                         status_code=404,
@@ -827,7 +1542,66 @@ class ChatService:
                             f"agent {agent_id!r}."
                         ),
                     )
+                if isinstance(input_msg, ExternalExecutionResultEvent):
+                    try:
+                        pending = (
+                            session_record.state.pending_external_results(
+                                agent_record.data.name,
+                                input_msg,
+                            )
+                        )
+                    except ValueError:
+                        await self._reject_external_results(
+                            session_id,
+                            input_msg,
+                        )
+                        return
+                    if pending is None:
+                        return
+                    input_msg = pending
+                if isinstance(input_msg, UserInterruptEvent) and (
+                    input_msg.reply_id != session_record.state.reply_id
+                    or not session_record.state.has_awaiting_tool_calls(
+                        agent_record.data.name,
+                    )
+                ):
+                    await self._message_bus.registry_del(
+                        MessageBusKeys.session_interrupts(session_id),
+                        input_msg.reply_id,
+                    )
+                    return
+                confirmation_status = None
+                if isinstance(input_msg, UserConfirmResultEvent):
+                    confirmation_status = (
+                        session_record.state.confirmation_status(
+                            agent_record.data.name,
+                            input_msg,
+                        )
+                    )
+                    if confirmation_status == "stale":
+                        return
+                team = await refresh_session_permissions(
+                    self._storage,
+                    user_id,
+                    session_record,
+                )
+
                 worker_name = agent_record.data.name
+                if (
+                    isinstance(session_record.origin, SOPOrigin)
+                    and sop_dispatch is None
+                    and isinstance(
+                        input_msg,
+                        (UserConfirmResultEvent, ExternalExecutionResultEvent),
+                    )
+                ):
+                    # Only an answer to the step's parked call resumes it.
+                    sop_dispatch = await self._parked_dispatch(
+                        user_id,
+                        session_id,
+                    )
+                    if sop_dispatch is not None:
+                        resumed_sop_run_id = session_record.origin.sop_run_id
 
                 # -------------------------------------------------------------
                 # 1b. Resolve the team identity ONCE, before anything that
@@ -835,10 +1609,6 @@ class ChatService:
                 # its leader. Downstream consumers reuse this.
                 # -------------------------------------------------------------
                 if session_record.team_id is not None:
-                    team = await self._storage.get_team(
-                        user_id,
-                        session_record.team_id,
-                    )
                     if team is None:
                         # Dissolved concurrently, or a stale team_id:
                         # nothing to be a member of, so run teamless.
@@ -873,11 +1643,54 @@ class ChatService:
                             leader_name=leader.name,
                         )
 
-                workspace = await self._workspace_manager.get_workspace(
-                    user_id,
-                    agent_id,
-                    session_id,
-                    session_record.config.workspace_id,
+                async def _close_inbox(*, hand_off: bool) -> None:
+                    """Stop renewal and hand off pending work under shield."""
+                    await inbox_lease.aclose()
+                    if hand_off:
+                        await abandon_inbox_consumer(
+                            self._message_bus,
+                            user_id=user_id,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            session_generation=session_record.generation,
+                        )
+
+                if isinstance(input_msg, UserInterruptEvent):
+                    await inbox_lease.enter_async_context(
+                        inbox_consumer_lease(
+                            self._message_bus,
+                            user_id=user_id,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            session_generation=session_record.generation,
+                        ),
+                    )
+                    try:
+                        await _finish_under_lock(
+                            self._interrupt_parked_reply(
+                                user_id,
+                                session_record,
+                                agent_record,
+                                team_ctx,
+                            ),
+                        )
+                        await self._message_bus.registry_del(
+                            MessageBusKeys.session_interrupts(session_id),
+                            input_msg.reply_id,
+                        )
+                    finally:
+                        # A fresh run drains pending inbox content with the
+                        # current model after the parked reply is closed.
+                        await _finish_under_lock(_close_inbox(hand_off=True))
+                    return
+
+                workspace = await workspace_lease.enter_async_context(
+                    self._workspace_manager.lease_workspace(
+                        user_id,
+                        agent_id,
+                        session_id,
+                        session_record.config.workspace_id,
+                    ),
                 )
 
                 # Add workspace working directory to the permission context
@@ -930,25 +1743,147 @@ class ChatService:
                 )
 
                 # -------------------------------------------------------------
-                # 2. Middlewares — framework-supplied first, then caller
-                # extras. Background-tool completions deliver their results
-                # via ``message_bus.inbox_push + enqueue_wakeup``, so the
-                # dispatcher (any process) wakes an idle session — no
-                # in-process retrigger plumbing is needed here.
+                # 2. Bind models and speech, including parked resumes.
                 # -------------------------------------------------------------
+                config = session_record.config
+                session_oauth = (
+                    config.chat_model_config is not None
+                    and config.chat_model_config.type == OAUTH
+                )
+                default_tts = config.tts_model_config
+                initial_tts = pipeline_tts_config or default_tts
+                initial_is_snapshot = pipeline_tts_config is not None
+                # Ordinary API-key changes remain live. Only a subscription
+                # on either side binds a text turn to its original models.
+                reply_models = pipeline_chat_config
+                if queued_chat_config is not None and (
+                    session_oauth or queued_chat_config.primary.type == OAUTH
+                ):
+                    reply_models = queued_chat_config
+                previous: Msg | None = None
+                voice_reply = False
+                if isinstance(
+                    input_msg,
+                    (
+                        UserConfirmResultEvent,
+                        ExternalExecutionResultEvent,
+                    ),
+                ):
+                    previous = await self._storage.get_message(
+                        user_id,
+                        session_id,
+                        session_record.state.reply_id,
+                    )
+                    if previous is not None:
+                        voice_reply = (
+                            previous.metadata.get(REPLY_PIPELINE_VOICE)
+                            or REPLY_SUBMISSION in previous.metadata
+                        )
+                        saved_models = previous.metadata.get(REPLY_CHAT_CONFIG)
+                        if saved_models is not None and (
+                            voice_reply
+                            or session_oauth
+                            or saved_models.get("primary", {}).get("type")
+                            == OAUTH
+                            or config.chat_model_config is None
+                        ):
+                            reply_models = ChatModelSnapshot.model_validate(
+                                saved_models,
+                            )
+                        if (
+                            voice_reply
+                            and REPLY_TTS_CONFIG in previous.metadata
+                        ):
+                            initial_is_snapshot = True
+                            saved = previous.metadata[REPLY_TTS_CONFIG]
+                            initial_tts = (
+                                TTSModelConfig.model_validate(saved)
+                                if saved is not None
+                                else None
+                            )
+
+                default_models = (
+                    ChatModelSnapshot(
+                        primary=config.chat_model_config,
+                        fallback=config.fallback_chat_model_config,
+                    )
+                    if config.chat_model_config is not None
+                    else None
+                )
+                selected = reply_models or default_models
+                if selected is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"No model configuration found for agent "
+                            f"{agent_id}"
+                        ),
+                    )
+
+                model_cfg = selected.primary
+                fallback_cfg = selected.fallback
+                oauth_turn = model_cfg.type == OAUTH
+                if oauth_turn:
+                    if (
+                        session_record.origin.type != "user"
+                        or team_ctx is not None
+                        or session_record.team_id
+                        or sop_dispatch is not None
+                        or wakeup
+                    ):
+                        raise failure("oauth_requires_interactive_chat", 400)
+                    if (
+                        pipeline_chat_config
+                        or pipeline_tts_config
+                        or voice_reply
+                    ):
+                        raise failure("oauth_text_only", 422)
+                    # Only HTTP admission and a saved reply can supply
+                    # the subscription snapshot. Recheck edited queue items.
+                    if reply_models is None:
+                        raise failure("oauth_requires_interactive_chat", 400)
+                    if isinstance(input_msg, (Msg, list)):
+                        check_oauth_input(input_msg)
+                    check_oauth_history(session_record.state.context)
+                    # A later session change cannot add paid speech.
+                    default_tts = initial_tts = None
+                    # A prior worker may have left a steering reservation.
+                    await finish_active_chat_reply(
+                        self._message_bus,
+                        session_id,
+                        None,
+                    )
+
+                # Framework middlewares precede caller-supplied extras.
+                inbox = InboxMiddleware(self._message_bus)
                 middlewares: list = [
-                    InboxMiddleware(self._message_bus),
+                    inbox,
                     StateChangeMiddleware(
                         message_bus=self._message_bus,
                         session_id=session_id,
                     ),
-                    ToolOffloadMiddleware(
-                        bg_manager=self._background_task_manager,
-                        message_bus=self._message_bus,
-                        user_id=user_id,
-                        agent_id=agent_id,
-                    ),
                 ]
+                if not oauth_turn:
+                    middlewares.insert(
+                        0,
+                        SteeringMiddleware(self._message_bus),
+                    )
+                # Background completions wake the session without user input.
+                if (
+                    not oauth_turn
+                    and self._tool_offload_timeout_secs is not None
+                ):
+                    middlewares.append(
+                        ToolOffloadMiddleware(
+                            bg_manager=self._background_task_manager,
+                            message_bus=self._message_bus,
+                            user_id=user_id,
+                            agent_id=agent_id,
+                            timeout_secs=self._tool_offload_timeout_secs,
+                            storage=self._storage,
+                            session_generation=session_record.generation,
+                        ),
+                    )
                 # Equip the member middleware for loop control
                 if isinstance(team_ctx, _WorkerContext):
                     middlewares.append(
@@ -956,6 +1891,11 @@ class ChatService:
                             leader_name=team_ctx.leader_name,
                         ),
                     )
+
+                # Only a turn the run asked for must end in a submission;
+                # a person chatting in the same session must not.
+                if sop_dispatch is not None:
+                    middlewares.append(SOPStepSubmitMiddleware())
 
                 if self._extra_agent_middlewares is not None:
                     factory_args: tuple = (user_id, agent_id, session_id)
@@ -965,18 +1905,27 @@ class ChatService:
                         await self._extra_agent_middlewares(*factory_args),
                     )
 
-                # -------------------------------------------------------------
-                # 2b. TTS middleware — inject when the session has a TTS
-                # config.
-                # -------------------------------------------------------------
-                tts_cfg = session_record.config.tts_model_config
-                if tts_cfg is not None:
-                    tts_model = await get_tts_model(
+                async def create_tts(
+                    config: TTSModelConfig,
+                    use_snapshot: bool,
+                ) -> tuple[TTSModelConfig, TTSModelBase | None]:
+                    """Resolve the snapshot with current authorization."""
+                    return await build_reply_tts_model(
                         user_id,
-                        tts_cfg,
+                        config,
                         self._access,
+                        self._storage,
+                        use_snapshot=use_snapshot,
                     )
-                    middlewares.append(TTSMiddleware(tts_model))
+
+                middlewares.append(
+                    ChatTTSMiddleware(
+                        initial_tts,
+                        default_tts,
+                        create_tts,
+                        initial_is_snapshot=initial_is_snapshot,
+                    ),
+                )
 
                 # -------------------------------------------------------------
                 # 2c. Knowledge-base middleware — inject when the session has
@@ -1006,8 +1955,8 @@ class ChatService:
                                     kb_id,
                                 )
                             )
-                            kb_manager = self._knowledge_base_manager
-                            knowledge = await kb_manager.get_knowledge(
+                            knowledge = await _get_ready_knowledge(
+                                self._knowledge_base_manager,
                                 kb_record.user_id,
                                 kb_id,
                             )
@@ -1028,6 +1977,7 @@ class ChatService:
                         middlewares.append(
                             RAGMiddleware(
                                 knowledge_bases=knowledges,
+                                existing_collections_only=True,
                                 parameters=RAGMiddleware.Parameters(
                                     **(kb_cfg.parameters or {}),
                                 ),
@@ -1038,44 +1988,55 @@ class ChatService:
                 # 3. Toolkit (workspace tools + planning + ToolStop +
                 # schedule + team + extras + skills + mcps).
                 # -------------------------------------------------------------
-                toolkit = await get_toolkit(
-                    storage=self._storage,
-                    workspace=workspace,
-                    workspace_manager=self._workspace_manager,
-                    scheduler_manager=self._scheduler_manager,
-                    background_task_manager=self._background_task_manager,
-                    message_bus=self._message_bus,
-                    middlewares=middlewares,
-                    user_id=user_id,
-                    agent_record=agent_record,
-                    session_record=session_record,
-                    resource_access_service=self._access,
-                    extra_factory=self._extra_agent_tools,
-                    sub_agent_templates=self._sub_agent_templates,
-                    team_role=team_ctx.role if team_ctx else None,
-                    channel_tools=channel_tools,
-                )
+                if (
+                    oauth_turn
+                    and self._access.oauth
+                    and self._access.oauth.config.mode == "manual_callback"
+                ):
+                    toolkit = Toolkit()
+                else:
+                    toolkit = await get_toolkit(
+                        storage=self._storage,
+                        workspace=workspace,
+                        workspace_manager=self._workspace_manager,
+                        scheduler_manager=self._scheduler_manager,
+                        background_task_manager=self._background_task_manager,
+                        message_bus=self._message_bus,
+                        middlewares=middlewares,
+                        user_id=user_id,
+                        agent_record=agent_record,
+                        session_record=session_record,
+                        oauth_turn=oauth_turn,
+                        resource_access_service=self._access,
+                        extra_factory=self._extra_agent_tools,
+                        sub_agent_templates=self._sub_agent_templates,
+                        team_role=team_ctx.role if team_ctx else None,
+                        channel_tools=channel_tools,
+                        client_external_tools=client_external_tools,
+                        client_builtin_tools=client_builtin_tools,
+                        sop_dispatch=sop_dispatch,
+                    )
 
                 # -------------------------------------------------------------
                 # 4. Model + fallback (resolved from session's config).
                 # -------------------------------------------------------------
-                model_cfg = session_record.config.chat_model_config
-                if not model_cfg:
-                    raise HTTPException(
-                        status_code=404,
-                        detail=(
-                            f"No model configuration found for agent "
-                            f"{agent_id}"
-                        ),
+                if oauth_turn:
+                    fallback_model = None
+                    model = await get_oauth_model(
+                        user_id,
+                        model_cfg,
+                        fallback_cfg,
+                        self._access,
+                        workspace_lease,
                     )
-                model = await get_model(user_id, model_cfg, self._access)
-
-                fallback_cfg = session_record.config.fallback_chat_model_config
-                fallback_model = (
-                    await get_model(user_id, fallback_cfg, self._access)
-                    if fallback_cfg is not None
-                    else None
-                )
+                else:
+                    model = await get_model(user_id, model_cfg, self._access)
+                    fallback_model = (
+                        await get_model(user_id, fallback_cfg, self._access)
+                        if fallback_cfg is not None
+                        else None
+                    )
+                reply_models = selected
 
                 # -------------------------------------------------------------
                 # 5. Assemble the Agent.
@@ -1124,21 +2085,37 @@ class ChatService:
 
                 agent_state = session_record.state
                 agent_state.session_id = session_id
+                chat_config = agent_record.data.chat_config
                 agent = self._agent_cls(
                     name=agent_record.data.name,
                     system_prompt=system_prompt,
                     model=model,
                     toolkit=toolkit,
                     model_config=ModelConfig(fallback_model=fallback_model),
-                    context_config=agent_record.data.context_config,
-                    react_config=agent_record.data.react_config,
+                    context_config=chat_config.context_config,
+                    react_config=chat_config.react_config,
                     state=agent_state,
                     middlewares=middlewares,
                     offloader=workspace,
                 )
 
+                if isinstance(input_msg, ExternalExecutionResultEvent):
+                    try:
+                        await agent.prepare_external_results(input_msg)
+                    except Exception as exc:  # pylint: disable=broad-except
+                        await self._reject_external_results(
+                            session_id,
+                            input_msg,
+                            exc
+                            if isinstance(exc, ExternalToolUnavailableError)
+                            else None,
+                        )
+                        return
+
                 if self._skip_parked_wakeup(session_id, agent, input_msg):
                     return
+            except MissingConfirmationIdError:
+                raise
             except Exception as e:  # pylint: disable=broad-except
                 # Under the session lock, like the reply this run never got
                 # to make: these events share a channel with a live reply's,
@@ -1157,25 +2134,88 @@ class ChatService:
             # ----------------------------------------------------------------
             # 7. Run the agent (still under the session lock)
             # -----------------------------------------------------------------
-            events_key = MessageBusKeys.session_events(session_id)
+            # Resolve before input_msg changes during inbox draining. Persist
+            # only if the run pauses, independently of platform delivery.
+            requester_id = (
+                await requester_for_input(
+                    self._message_bus,
+                    session_id,
+                    input_msg,
+                    channel_requester_id,
+                )
+                if isinstance(session_record.origin, ChannelOrigin)
+                else ""
+            )
             # Channel-bound run: start streaming the reply back to the
             # platform chat. Delivery is plain REST, so this node does it
             # rather than handing the run to whichever one holds the
             # channel's connection. Covers scheduled / background wakes,
             # not just inbound channel messages.
-            if (
-                isinstance(session_record.origin, ChannelOrigin)
-                and self._channel_clients is not None
-            ):
-                await self._channel_clients.deliver(
-                    session_id=session_id,
-                    channel_id=session_record.origin.channel_id,
-                    chat_id=session_record.origin.chat_id,
-                    agent_id=agent_id,
-                )
+            await self._start_channel_delivery(session_record)
             reply_msg: Msg | None = None
+            active_reply_id: str | None = None
             reply_msgs: list[Msg] = []
+            previous_request_ids = (
+                self._subagent_hitl.pending_request_ids(agent.state)
+                if isinstance(team_ctx, _WorkerContext)
+                else []
+            )
+            member_requests: list[
+                RequireUserConfirmEvent | RequireExternalExecutionEvent
+            ] = []
+            checkpoint_cursor: str | None = None
+            interrupted_reply: Msg | None = None
+            terminal_cancel: asyncio.CancelledError | None = None
             released = False
+
+            async def _register_steering(reply_id: str) -> None:
+                nonlocal active_reply_id
+                if oauth_turn:
+                    return
+                if active_reply_id is not None and active_reply_id != reply_id:
+                    await finish_active_chat_reply(
+                        self._message_bus,
+                        session_id,
+                        active_reply_id,
+                    )
+                active_reply_id = reply_id
+                await register_active_chat_reply(
+                    self._message_bus,
+                    session_id,
+                    reply_id,
+                )
+
+            async def _publish(event: AgentEvent) -> None:
+                # Record the cursor inside the write so cancellation of
+                # the caller cannot separate it from the published event.
+                nonlocal checkpoint_cursor
+                checkpoint_cursor = await publish_session_event(
+                    self._message_bus,
+                    session_id,
+                    event.model_dump(mode="json"),
+                )
+                await self._project_event(
+                    user_id,
+                    session_record,
+                    agent_record,
+                    event,
+                )
+
+            async def _deliver(event: AgentEvent) -> None:
+                nonlocal terminal_cancel
+                if not isinstance(event, ReplyEndEvent):
+                    await _publish(event)
+                    return
+                if self._run_registry is not None:
+                    self._run_registry.set_reply(session_id, None)
+                # The message already has its final reason. Finish the
+                # original log append and live delivery even if Stop races.
+                try:
+                    await _finish_under_lock(_publish(event))
+                except asyncio.CancelledError as exc:
+                    # Let the completed stream unwind. Re-arming cancellation
+                    # here could deliver it to the next inbox turn instead.
+                    terminal_cancel = exc
 
             # Text of the user turn that opened this run, captured
             # before the loop reassigns ``input_msg``; auto-naming
@@ -1186,25 +2226,61 @@ class ChatService:
             elif isinstance(input_msg, list):
                 trigger_msgs = input_msg
             trigger_text = "\n".join(
-                msg.get_text_content() or "" for msg in trigger_msgs
+                msg.get_text_content() for msg in trigger_msgs
             ).strip()
-            await register_inbox_consumer(self._message_bus, session_id)
+            pending_bindings: deque[Msg] = deque()
+            restore_chat_models = False
+            pipeline_reply = (
+                pipeline_chat_config is not None
+                or pipeline_tts_config is not None
+            )
+            await inbox_lease.enter_async_context(
+                inbox_consumer_lease(
+                    self._message_bus,
+                    user_id=user_id,
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    session_generation=session_record.generation,
+                ),
+            )
             try:
                 while True:
                     reply_msg = None
+                    audio = _ReplyAudioBuffer()
                     try:
+                        if restore_chat_models:
+                            # An inbox continuation stays on the active model
+                            # when the session has no ordinary chat model.
+                            defaults = default_models or reply_models
+                            if reply_models != defaults:
+                                agent.model = await get_model(
+                                    user_id,
+                                    defaults.primary,
+                                    self._access,
+                                )
+                                agent.model_config.fallback_model = (
+                                    await get_model(
+                                        user_id,
+                                        defaults.fallback,
+                                        self._access,
+                                    )
+                                    if defaults.fallback is not None
+                                    else None
+                                )
+                            reply_models = defaults
+                            restore_chat_models = False
                         if input_msg is None or isinstance(
                             input_msg,
                             (Msg, list),
                         ):
                             # Case A: new reply (user message(s), or
                             # retrigger with empty input)
-                            if isinstance(input_msg, (Msg, list)):
-                                input_msgs = (
-                                    [input_msg]
-                                    if isinstance(input_msg, Msg)
-                                    else input_msg
-                                )
+                            input_msgs = (
+                                [input_msg]
+                                if isinstance(input_msg, Msg)
+                                else input_msg or []
+                            )
+                            if not input_persisted:
                                 for msg in input_msgs:
                                     await self._storage.upsert_message(
                                         user_id,
@@ -1212,6 +2288,8 @@ class ChatService:
                                         msg,
                                     )
 
+                            # Only the initial queued input was pre-saved.
+                            input_persisted = False
                             async for event in agent.reply_stream(
                                 inputs=input_msg,
                             ):
@@ -1219,25 +2297,91 @@ class ChatService:
                                 # interrupted), so an interrupt in the
                                 # awaits below can't lose this event.
                                 if isinstance(event, ReplyStartEvent):
+                                    if self._run_registry is not None:
+                                        self._run_registry.set_reply(
+                                            session_id,
+                                            event.reply_id,
+                                        )
+                                    audio.flush()
                                     reply_msg = AssistantMsg(
                                         id=event.reply_id,
                                         name=event.name,
                                         content=[],
                                     )
+                                    # Inbox replies may borrow the active LLM
+                                    # when no ordinary model is configured.
+                                    metadata = reply_msg.metadata
+                                    if oauth_turn:
+                                        event.metadata["steerable"] = False
+                                        metadata["steerable"] = False
+                                    if (
+                                        pipeline_reply
+                                        or oauth_turn
+                                        or default_models is None
+                                    ):
+                                        metadata[
+                                            REPLY_CHAT_CONFIG
+                                        ] = reply_models.model_dump(
+                                            mode="json",
+                                        )
+                                    if pipeline_reply:
+                                        metadata[REPLY_PIPELINE_VOICE] = True
+                                        metadata[
+                                            REPLY_TTS_CONFIG
+                                        ] = event.metadata.get(
+                                            REPLY_TTS_CONFIG,
+                                        )
+                                    if submission_id is not None:
+                                        reply_msg.metadata[
+                                            REPLY_SUBMISSION
+                                        ] = {
+                                            "submission_id": submission_id,
+                                            "message_ids": [
+                                                msg.id for msg in input_msgs
+                                            ],
+                                        }
+                                    for msg in input_msgs:
+                                        msg.metadata[INPUT_EXECUTION] = {
+                                            "reply_id": event.reply_id,
+                                            "finished": False,
+                                        }
+                                        pending_bindings.append(msg)
                                 elif reply_msg is not None:
-                                    reply_msg.append_event(event)
+                                    audio.append_event(reply_msg, event)
+                                if isinstance(
+                                    team_ctx,
+                                    _WorkerContext,
+                                ) and isinstance(
+                                    event,
+                                    (
+                                        RequireUserConfirmEvent,
+                                        RequireExternalExecutionEvent,
+                                    ),
+                                ):
+                                    member_requests.append(event)
                                 try:
-                                    await publish_session_event(
-                                        self._message_bus,
-                                        session_id,
-                                        event.model_dump(mode="json"),
-                                    )
-                                    await self._project_event(
-                                        user_id,
-                                        session_record,
-                                        agent_record,
-                                        event,
-                                    )
+                                    if isinstance(event, ReplyStartEvent):
+                                        if submission_id is not None:
+                                            await bind_chat_submission(
+                                                self._message_bus,
+                                                user_id,
+                                                session_id,
+                                                agent_id,
+                                                submission_id,
+                                                event.reply_id,
+                                            )
+                                            submission_id = None
+                                        while pending_bindings:
+                                            await self._storage.upsert_message(
+                                                user_id,
+                                                session_id,
+                                                pending_bindings[0],
+                                            )
+                                            pending_bindings.popleft()
+                                        await _register_steering(
+                                            event.reply_id,
+                                        )
+                                    await _deliver(event)
                                 except asyncio.CancelledError:
                                     # Interrupt landed here, not at
                                     # ``__anext__``. Re-arm it so it is
@@ -1253,11 +2397,22 @@ class ChatService:
                         else:
                             # Case B: continuation (UserConfirmResult
                             #  / ExternalExecResult)
-                            reply_msg = await self._storage.get_message(
-                                user_id,
-                                session_id,
-                                agent.state.reply_id,
+                            resume_reply = confirmation_status in (
+                                None,
+                                "ready",
                             )
+                            continuation_reply_id = agent.state.reply_id
+                            if (
+                                previous is not None
+                                and previous.id == continuation_reply_id
+                            ):
+                                reply_msg = previous
+                            else:
+                                reply_msg = await self._storage.get_message(
+                                    user_id,
+                                    session_id,
+                                    continuation_reply_id,
+                                )
 
                             if reply_msg is None:
                                 logger.warning(
@@ -1268,45 +2423,79 @@ class ChatService:
                                     agent.state.reply_id,
                                     session_id,
                                 )
-                            elif input_msg:
-                                reply_msg.append_event(input_msg)
 
-                            # Broadcast the applied decision so
-                            # observers that didn't make it (other tabs,
-                            # the channel card) close it.
-                            if isinstance(
-                                input_msg,
-                                (
-                                    UserConfirmResultEvent,
-                                    ExternalExecutionResultEvent,
-                                ),
-                            ):
-                                await publish_session_event(
-                                    self._message_bus,
+                            if self._run_registry is not None:
+                                self._run_registry.set_reply(
                                     session_id,
-                                    input_msg.model_dump(mode="json"),
+                                    continuation_reply_id,
                                 )
-
-                            # Emit a synthetic REPLY_START so SSE subscribers
-                            # (frontend, channel gateway) can detect the
-                            # continuation without requiring special handling.
-                            #
-                            # IMPORTANT: The frontend SSE handler must
-                            # NOT clear its accumulated message buffer
-                            # upon receiving a
-                            # REPLY_START with the same reply_id as the current
-                            # message. This event signals a continuation (e.g.
-                            # after an approval flow), not a fresh reply.
-                            continuation_start = ReplyStartEvent(
-                                session_id=session_id,
-                                reply_id=agent.state.reply_id,
-                                name=agent_record.data.name,
-                            )
-                            await publish_session_event(
-                                self._message_bus,
-                                session_id,
-                                continuation_start.model_dump(mode="json"),
-                            )
+                            try:
+                                await _register_steering(continuation_reply_id)
+                                input_msg = await self._resume_event(
+                                    session_id,
+                                    input_msg,
+                                )
+                                if isinstance(input_msg, UserInterruptEvent):
+                                    confirmation_status = None
+                                    resume_reply = True
+                                # Close the answered card on other clients.
+                                if (
+                                    confirmation_status == "ready"
+                                    or isinstance(
+                                        input_msg,
+                                        ExternalExecutionResultEvent,
+                                    )
+                                ):
+                                    receipt = asyncio.create_task(
+                                        self._publish_resume_input(
+                                            session_id,
+                                            input_msg,
+                                            reply_msg,
+                                            agent,
+                                        ),
+                                    )
+                                    try:
+                                        checkpoint_cursor = (
+                                            await asyncio.shield(receipt)
+                                        )
+                                    except asyncio.CancelledError:
+                                        checkpoint_cursor = (
+                                            await finish_cancelled_wait(
+                                                receipt,
+                                            )
+                                        )
+                                        raise
+                                if resume_reply:
+                                    # Signal continuation of the same reply.
+                                    continuation_start = ReplyStartEvent(
+                                        session_id=session_id,
+                                        reply_id=continuation_reply_id,
+                                        name=agent_record.data.name,
+                                        metadata={"steerable": False}
+                                        if oauth_turn
+                                        else {},
+                                    )
+                                    checkpoint_cursor = (
+                                        await publish_session_event(
+                                            self._message_bus,
+                                            session_id,
+                                            continuation_start.model_dump(
+                                                mode="json",
+                                            ),
+                                        )
+                                    )
+                                # Check after the last setup or broadcast
+                                # await, before the agent applies the receipt.
+                                input_msg = await self._resume_event(
+                                    session_id,
+                                    input_msg,
+                                )
+                            except asyncio.CancelledError:
+                                # Resume the Agent so it closes pending tools
+                                # and emits the interrupted terminal event.
+                                current = asyncio.current_task()
+                                if current is not None:
+                                    current.cancel()
 
                             async for event in agent.reply_stream(
                                 inputs=input_msg,
@@ -1315,19 +2504,20 @@ class ChatService:
                                 # (synchronous), then publish/project —
                                 # see Case A above.
                                 if reply_msg is not None:
-                                    reply_msg.append_event(event)
+                                    audio.append_event(reply_msg, event)
+                                if isinstance(
+                                    team_ctx,
+                                    _WorkerContext,
+                                ) and isinstance(
+                                    event,
+                                    (
+                                        RequireUserConfirmEvent,
+                                        RequireExternalExecutionEvent,
+                                    ),
+                                ):
+                                    member_requests.append(event)
                                 try:
-                                    await publish_session_event(
-                                        self._message_bus,
-                                        session_id,
-                                        event.model_dump(mode="json"),
-                                    )
-                                    await self._project_event(
-                                        user_id,
-                                        session_record,
-                                        agent_record,
-                                        event,
-                                    )
+                                    await _deliver(event)
                                 except asyncio.CancelledError:
                                     # See Case A: redirect an interrupt
                                     # landing here back into the agent
@@ -1336,10 +2526,19 @@ class ChatService:
                                     if current is not None:
                                         current.cancel()
 
+                    except asyncio.CancelledError:
+                        # Cancellation during TTS can bypass the suspended
+                        # agent loop and its normal interruption cleanup.
+                        if (
+                            reply_msg is not None
+                            and reply_msg.finished_reason is None
+                            and reply_msg.id == agent.state.reply_id
+                        ):
+                            interrupted_reply = reply_msg
+                        raise
                     except Exception as e:  # pylint: disable=broad-except
-                        # CancelledError is a BaseException, so interrupts are
-                        # unaffected. The lock is already held here, so the
-                        # reporter is called directly.
+                        # The lock is already held here, so the reporter
+                        # is called directly.
                         if reply_msg is None:
                             # Failed before REPLY_START: nothing to close, so a
                             # fresh reply carries the failure instead.
@@ -1352,11 +2551,13 @@ class ChatService:
                                 worker_name,
                             )
                         else:
-                            await self._close_failed_reply(
+                            failure_cursor = await self._close_failed_reply(
                                 session_id,
                                 reply_msg,
                                 e,
                             )
+                            if failure_cursor is not None:
+                                checkpoint_cursor = failure_cursor
 
                         # A failed turn stops the run; whatever is still
                         # queued is handed to a fresh one by the
@@ -1364,9 +2565,25 @@ class ChatService:
                         if reply_msg is not None:
                             reply_msgs.append(reply_msg)
                         break
+                    finally:
+                        audio.flush()
 
                     if reply_msg is not None:
+                        # A parked API-key reply can resume after a switch
+                        # to OAuth. Remember its last effective model pair.
+                        if reply_msg.finished_reason is None:
+                            reply_msg.metadata[
+                                REPLY_CHAT_CONFIG
+                            ] = reply_models.model_dump(mode="json")
                         reply_msgs.append(reply_msg)
+
+                    if terminal_cancel is not None:
+                        raise terminal_cancel
+
+                    # Inbox work cannot inherit a subscription or switch
+                    # back to one after a queued API-key turn.
+                    if oauth_turn or session_oauth or inbox.needs_refresh:
+                        break
 
                     # Still holding the session lock: anything that
                     # landed in the inbox after this turn's last drain
@@ -1379,21 +2596,18 @@ class ChatService:
                     ):
                         released = True
                         break
+
+                    # A parked agent can't take a ``None`` turn; the queued
+                    # payloads are drained once it resumes.
+                    if agent.state.has_awaiting_tool_calls(agent.name):
+                        break
                     input_msg = None
+                    pipeline_reply = False
+                    restore_chat_models = True
 
             finally:
-                # An interrupt unwinds past the loop's own exit check, so
-                # the run may still be registered as the inbox consumer.
-                # Hand the registration back and wake the session when
-                # payloads are still queued, otherwise they would wait
-                # for an unrelated trigger.
-                if not released:
-                    await abandon_inbox_consumer(
-                        self._message_bus,
-                        user_id=user_id,
-                        session_id=session_id,
-                        agent_id=agent_id,
-                    )
+                if self._run_registry is not None:
+                    self._run_registry.set_reply(session_id, None)
 
                 # The last turn's reply is only in ``reply_msgs`` when the
                 # loop reached its own bookkeeping — an interrupt lands
@@ -1403,61 +2617,131 @@ class ChatService:
                 ):
                     reply_msgs.append(reply_msg)
 
-                # All persistence in a single coroutine, shielded from
-                # outer cancellation.  Must complete BEFORE the session
-                # lock is released — otherwise another worker could
-                # acquire the lock and load a stale state from storage
-                # before this write lands.
-                async def _persist() -> None:
+                async def _persist(cursor: str | None) -> None:
                     try:
-                        for msg in reply_msgs:
-                            await self._storage.upsert_message(
-                                user_id,
-                                session_id,
-                                msg,
-                            )
-                        await self._storage.update_session_state(
-                            user_id=user_id,
-                            agent_id=agent_id,
-                            session_id=session_id,
-                            state=agent.state,
+                        await self._save_checkpoint(
+                            user_id,
+                            session_record,
+                            reply_msgs,
+                            agent.state,
+                            cursor,
+                            agent_name=agent_record.data.name,
+                            requester_id=requester_id,
+                            pending_bindings=pending_bindings,
                         )
-                        await self._message_bus.log_trim(events_key)
-                    finally:
-                        # A worker whose turn died never reached
-                        # ``TeamSay``. Sent from inside the shielded
-                        # write so an interrupt cannot drop it, and from
-                        # a ``finally`` so a storage failure cannot
-                        # either — the leader has to learn about the
-                        # dead turn even when recording it went wrong.
-                        # COMPLETED / EXCEED_MAX_ITERS stay silent:
-                        # those only escape the member middleware after
-                        # a successful report.
-                        for msg in reply_msgs:
-                            if msg.finished_reason in (
-                                ReplyFinishedReason.ERROR,
-                                ReplyFinishedReason.INTERRUPTED,
-                            ):
-                                await self._notify_leader_of_failure(
-                                    user_id,
-                                    team_ctx,
-                                    worker_name,
-                                    msg.finished_reason,
-                                    msg.error.message
-                                    if msg.error
-                                    else "The turn stopped before it "
-                                    "finished.",
+                        # Only live subscribers need this refresh hint.
+                        # Replaying it would restart searches on every visit.
+                        try:
+                            await self._message_bus.publish(
+                                MessageBusKeys.session_events(session_id),
+                                CustomEvent(
+                                    name="messages_saved",
+                                    value={},
+                                ).model_dump(mode="json"),
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Could not announce saved messages for %s.",
+                                session_id,
+                            )
+                        if interrupted and isinstance(
+                            input_msg,
+                            UserInterruptEvent,
+                        ):
+                            await self._message_bus.registry_del(
+                                MessageBusKeys.session_interrupts(
+                                    session_id,
+                                ),
+                                input_msg.reply_id,
+                            )
+                        if isinstance(team_ctx, _WorkerContext):
+                            try:
+                                await self._subagent_hitl.sync(
+                                    team_ctx.leader_session_id,
+                                    session_id,
+                                    agent_record,
+                                    agent.state,
+                                    member_requests,
+                                    self._projection,
+                                    previous_request_ids,
                                 )
+                            except Exception:  # pylint: disable=broad-except
+                                logger.exception(
+                                    "Failed to project approvals for %s",
+                                    session_id,
+                                )
+                                retry = asyncio.create_task(
+                                    self._retry_member_approvals(
+                                        user_id,
+                                        session_id,
+                                        team_ctx.leader_session_id,
+                                        agent_record,
+                                        previous_request_ids,
+                                    ),
+                                )
+                                self._approval_retries.add(retry)
+                                retry.add_done_callback(
+                                    self._approval_retries.discard,
+                                )
+                    finally:
+                        try:
+                            if active_reply_id is not None:
+                                await finish_active_chat_reply(
+                                    self._message_bus,
+                                    session_id,
+                                    active_reply_id,
+                                )
+                        finally:
+                            # A worker can stop before its final report.
+                            # Send the notification from inside the shielded
+                            # write so an interrupt cannot drop it, and from
+                            # a ``finally`` so a storage failure cannot
+                            # either — the leader has to learn about the
+                            # dead turn even when recording it went wrong.
+                            # COMPLETED / EXCEED_MAX_ITERS stay silent:
+                            # those only escape the member middleware after
+                            # a successful report.
+                            for msg in reply_msgs:
+                                if msg.finished_reason in (
+                                    ReplyFinishedReason.ERROR,
+                                    ReplyFinishedReason.INTERRUPTED,
+                                    ReplyFinishedReason.LENGTH,
+                                ):
+                                    await self._notify_leader_of_failure(
+                                        user_id,
+                                        team_ctx,
+                                        worker_name,
+                                        msg.finished_reason,
+                                        msg.error.message
+                                        if msg.error
+                                        else "The turn stopped before it "
+                                        "finished.",
+                                    )
 
-                persist_task = asyncio.create_task(_persist())
-                try:
-                    await asyncio.shield(persist_task)
-                except asyncio.CancelledError:
-                    # Await the shielded task so the lock is only
-                    # released after storage is consistent, then
-                    # propagate to honour asyncio semantics.
-                    await persist_task
-                    raise
+                async def _finalize() -> None:
+                    # Keep publication and its checkpoint in the same
+                    # protected task, including the inbox handoff between them.
+                    cursor = checkpoint_cursor
+                    try:
+                        if interrupted_reply is not None:
+                            cursor = await self._interrupt_reply(
+                                user_id,
+                                session_record,
+                                agent_record,
+                                agent.state,
+                                interrupted_reply,
+                            )
+                    finally:
+                        try:
+                            await _close_inbox(hand_off=not released)
+                        finally:
+                            await _persist(cursor)
+
+                await _finish_under_lock(_finalize())
+                interrupted = any(
+                    msg.finished_reason is ReplyFinishedReason.INTERRUPTED
+                    for msg in reply_msgs
+                )
 
                 # Still under the session lock, so this config write
                 # cannot race the next turn's snapshot of it. Skipped on
@@ -1470,6 +2754,272 @@ class ChatService:
                     model,
                     trigger_text,
                 )
+
+        # Detached, since the rest of the run can be many turns; an
+        # interrupted turn leaves the run where it is.
+        if (
+            resumed_sop_run_id is not None
+            and not interrupted
+            and self.sop_service is not None
+        ):
+            self.sop_service.advance_later(user_id, resumed_sop_run_id)
+
+    async def _retry_member_approvals(
+        self,
+        user_id: str,
+        worker_sid: str,
+        leader_sid: str,
+        agent: AgentRecord,
+        previous_request_ids: list[tuple[str, str]],
+    ) -> None:
+        """Retry from committed state without waking the parked agent."""
+        for delay in (1, 2, 4):
+            await asyncio.sleep(delay)
+            try:
+                async with self._message_bus.acquire_lock(
+                    MessageBusKeys.session_lock(worker_sid),
+                ):
+                    worker = await self._storage.get_session(
+                        user_id,
+                        agent.id,
+                        worker_sid,
+                    )
+                    if worker is None or worker.team_id is None:
+                        return
+                    team = await self._storage.get_team(
+                        user_id,
+                        worker.team_id,
+                    )
+                    if team is None or team.session_id != leader_sid:
+                        return
+                    await self._subagent_hitl.sync(
+                        leader_sid,
+                        worker_sid,
+                        agent,
+                        worker.state,
+                        [],
+                        self._projection,
+                        previous_request_ids,
+                    )
+                return
+            except Exception:  # pylint: disable=broad-except
+                logger.exception(
+                    "Approval sync for %s failed after %ss backoff",
+                    worker_sid,
+                    delay,
+                )
+
+    async def _start_channel_delivery(self, session: SessionRecord) -> None:
+        """Start delivery for a channel-bound reply or continuation."""
+        if (
+            isinstance(session.origin, ChannelOrigin)
+            and self._channel_clients is not None
+        ):
+            await self._channel_clients.deliver(
+                session_id=session.id,
+                channel_id=session.origin.channel_id,
+                chat_id=session.origin.chat_id,
+                agent_id=session.agent_id,
+            )
+
+    async def _interrupt_parked_reply(
+        self,
+        user_id: str,
+        session: SessionRecord,
+        agent: AgentRecord,
+        team_ctx: _TeamContext | None,
+    ) -> None:
+        """Close a verified parked reply using only its persisted state."""
+        state = session.state
+        state.session_id = session.id
+        reply = await self._storage.get_message(
+            user_id,
+            session.id,
+            state.reply_id,
+        )
+        await self._start_channel_delivery(session)
+        start_cursor = await publish_session_event(
+            self._message_bus,
+            session.id,
+            ReplyStartEvent(
+                session_id=session.id,
+                reply_id=state.reply_id,
+                name=agent.data.name,
+            ).model_dump(mode="json"),
+            require_live_delivery=False,
+        )
+        cursor = await self._interrupt_reply(
+            user_id,
+            session,
+            agent,
+            state,
+            reply,
+        )
+        await self._save_checkpoint(
+            user_id,
+            session,
+            [reply] if reply is not None else [],
+            state,
+            cursor,
+            agent_name=agent.data.name,
+            replay_from=start_cursor,
+        )
+        await self._notify_leader_of_failure(
+            user_id,
+            team_ctx,
+            agent.data.name,
+            ReplyFinishedReason.INTERRUPTED,
+            "The turn stopped before it finished.",
+        )
+
+    async def _interrupt_reply(
+        self,
+        user_id: str,
+        session: SessionRecord,
+        agent: AgentRecord,
+        state: AgentState,
+        reply: Msg | None,
+    ) -> str:
+        """Close pending tools and publish the interrupted reply end."""
+        for event in Agent.interrupt_reply(state, agent.data.name):
+            if reply is not None:
+                reply.append_event(event)
+            cursor = await publish_session_event(
+                self._message_bus,
+                session.id,
+                event.model_dump(mode="json"),
+                require_live_delivery=False,
+            )
+            await self._project_event(user_id, session, agent, event)
+        return cursor
+
+    async def _save_checkpoint(
+        self,
+        user_id: str,
+        session: SessionRecord,
+        reply_msgs: list[Msg],
+        state: AgentState,
+        cursor: str | None,
+        *,
+        agent_name: str,
+        requester_id: str = "",
+        pending_bindings: Sequence[Msg] = (),
+        replay_from: str | None = None,
+    ) -> None:
+        """Commit reply messages and state before advancing the SSE cursor."""
+        async with self._message_bus.acquire_lock(
+            MessageBusKeys.session_event_checkpoint_lock(session.id),
+            ttl_secs=_CHECKPOINT_LOCK_TTL_SECS,
+        ):
+            for msg in (*reply_msgs, *pending_bindings):
+                await self._storage.upsert_message(user_id, session.id, msg)
+            await self._storage.update_session_state(
+                user_id=user_id,
+                agent_id=session.agent_id,
+                session_id=session.id,
+                state=state,
+            )
+            if isinstance(session.origin, ChannelOrigin):
+                if state.has_awaiting_tool_calls(agent_name):
+                    await remember_reply_requester(
+                        self._message_bus,
+                        session_id=session.id,
+                        reply_id=state.reply_id,
+                        requester_id=requester_id,
+                    )
+                try:
+                    await prune_session_approvals(
+                        self._message_bus,
+                        session.id,
+                        state,
+                        agent_name,
+                        completed_reply_ids=(
+                            msg.id
+                            for msg in reply_msgs
+                            if msg.finished_reason is not None
+                        ),
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception(
+                        "Failed to clean up channel approvals "
+                        "for session '%s'",
+                        session.id,
+                    )
+            if cursor is not None:
+                await self._message_bus.registry_set(
+                    MessageBusKeys.session_event_checkpoint(session.id),
+                    MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+                    cursor,
+                )
+                # A reconnecting subscriber can replay missed live events.
+                await self._message_bus.log_trim(
+                    MessageBusKeys.session_events(session.id),
+                    before_id=replay_from or cursor,
+                )
+        # The collector can hold the queue lock while reading a checkpoint.
+        # Acquire that lock only after releasing the checkpoint lock.
+        for msg in reply_msgs:
+            binding = msg.metadata.get(REPLY_SUBMISSION)
+            if isinstance(binding, dict) and msg.finished_reason is not None:
+                try:
+                    await finish_chat_submission(
+                        self._message_bus,
+                        user_id,
+                        session.id,
+                        session.agent_id,
+                        binding["submission_id"],
+                        msg.id,
+                    )
+                except Exception:
+                    # The collector can recover from the durable reply.
+                    logger.exception(
+                        "Could not retire the submission for reply %s.",
+                        msg.id,
+                    )
+
+    async def _parked_dispatch(
+        self,
+        user_id: str,
+        session_id: str,
+    ) -> str | None:
+        """The claim of a step parked on this session, if still valid.
+
+        Valid only while the step is parked on this session's half.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            session_id (`str`):
+                The session whose claim to read.
+
+        Returns:
+            `str | None`:
+                ``"<run id>:<step index>"``, or ``None``.
+        """
+        claim = await self._message_bus.registry_get(
+            MessageBusKeys.sop_dispatch(session_id),
+            MessageBusKeys.SOP_DISPATCH_FIELD,
+        )
+        if claim is None:
+            return None
+        sop_run_id, _, step_index = claim.rpartition(":")
+        run = await self._storage.get_sop_run(user_id, sop_run_id)
+        index = int(step_index)
+        if (
+            run is None
+            or index >= len(run.state.steps)
+            or run.state.steps[index].phase is not SOPPhase.AWAITING
+        ):
+            return None
+        step = run.definition.steps[index]
+        ref = (
+            step.executor
+            if run.state.steps[index].submission is None
+            else getattr(step.verifier, "agent", None)
+        )
+        if ref is None or run.sessions.get(ref.session_key) != session_id:
+            return None
+        return claim
 
     async def _project_event(
         self,

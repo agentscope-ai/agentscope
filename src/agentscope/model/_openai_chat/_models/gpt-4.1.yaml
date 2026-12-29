@@ -1,6 +1,10 @@
 name: gpt-4.1
 label: GPT-4.1
-status: active
+# https://developers.openai.com/api/docs/deprecations
+status: deprecated
+deprecated_at: "2027-01-14T00:00:00"
+# Release date source: https://developers.openai.com/api/docs/changelog
+release_date: 2025-04-14
 
 input_types:
   - text/plain
@@ -17,6 +21,11 @@ context_size: 1047576
 output_size: 32768
 
 parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [none, minimal, low, medium, high, xhigh]
+        type: string
+      - type: "null"
   max_tokens:
     maximum: 32768
   thinking_enable:

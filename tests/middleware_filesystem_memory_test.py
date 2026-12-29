@@ -1,21 +1,26 @@
 # -*- coding: utf-8 -*-
 """Unit tests for AgenticMemoryMiddleware with real Agent execution."""
+import asyncio
 import os
 import shutil
 import tempfile
-from typing import Any, Type
+from typing import Any, AsyncGenerator, Type
+from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, call, patch
 
 from pydantic import BaseModel
 from utils import AnyString, AnyValue, MockModel
 
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.message import (
+    DataBlock,
     HintBlock,
     Msg,
     TextBlock,
     ToolCallBlock,
     UserMsg,
+    URLSource,
 )
 from agentscope.middleware import AgenticMemoryMiddleware
 from agentscope.model import ChatResponse, StructuredResponse
@@ -111,6 +116,11 @@ class _DummyTool(ToolBase):
     is_external_tool: bool = False
     is_mcp: bool = False
 
+    def __init__(self, memory: AgenticMemoryMiddleware) -> None:
+        """Keep the middleware whose retrieval the call waits for."""
+        super().__init__()
+        self.memory = memory
+
     async def check_permissions(
         self,
         tool_input: dict[str, Any],
@@ -145,6 +155,15 @@ class _DummyTool(ToolBase):
             `ToolChunk`:
                 The fixed tool output.
         """
+        # Let retrieval land before the next reasoning step polls it.
+        tasks = list(  # pylint: disable=protected-access
+            self.memory._retrieval_tasks.values(),
+        )
+        if tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks),
+                timeout=10,
+            )
         return ToolChunk(content=[TextBlock(text="tool result")])
 
 
@@ -346,7 +365,7 @@ def _write_memory_file(
     """
     path = os.path.join(memory_dir, filename)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(
             "---\n"
             f"name: {filename}\n"
@@ -367,6 +386,306 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         """Remove the temporary workspace after each test."""
         shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    async def test_discovery_caps_metadata_after_parsing(self) -> None:
+        """Recover complete fields before sharing the manifest byte budget."""
+        euro = "\u20ac"
+        mixed = f"{euro}a"
+        cases = [
+            (256, "user", "x" * 2000, "user", "x" * 1020),
+            (4, "user", euro * 1000, "user", euro * 4),
+            (5, "user", euro * 1000, "user", euro * 5),
+            (4, "user", mixed * 1000, "user", mixed * 3),
+            (4, "user", euro * 3 + "abcde", "user", euro * 3 + "abc"),
+            (4, "user", "Tea", "user", "Tea"),
+            (4, "project", "", "project", None),
+            (4, "", "x" * 2000, None, "x" * 16),
+            (1, "user", "x" * 2000, "user", None),
+            (0, "user", "x" * 2000, None, None),
+            (4, "x" * 2000, "Tea", "x" * 16, None),
+        ]
+        for cap, kind, desc, expected_kind, expected_desc in cases:
+            with self.subTest(cap=cap, kind=kind[:10], desc=desc[:10]):
+                middleware = AgenticMemoryMiddleware(
+                    workdir=self.temp_dir,
+                    parameters=AgenticMemoryMiddleware.Parameters(
+                        retrieval_max_tokens_per_frontmatter=cap,
+                    ),
+                )
+                memory_dir = os.path.join(self.temp_dir, "Memory")
+                _write_memory_file(memory_dir, "tea.md", desc, kind, "Body")
+                # pylint: disable-next=protected-access
+                headers = await middleware._list_md_files()
+                self.assertEqual(
+                    [(h.filename, h.description, h.type) for h in headers],
+                    [("tea.md", expected_desc, expected_kind)],
+                )
+                headers[0].mtime = None
+                tag = f"[{expected_kind}] " if expected_kind else ""
+                detail = f": {expected_desc}" if expected_desc else ""
+                # pylint: disable-next=protected-access
+                manifest = middleware._format_manifest(headers)
+                self.assertEqual(manifest, f"- {tag}tea.md (unknown){detail}")
+
+    async def test_discovery_resolves_entries_under_a_relative_workdir(
+        self,
+    ) -> None:
+        """A relative workdir finds the memory files just like an absolute
+        one does."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        _write_memory_file(memory_dir, "tea.md", "desc", "user", "Body")
+        _write_memory_file(memory_dir, "sub/deep.md", "deep", "project", "B")
+
+        previous = os.getcwd()
+        os.chdir(self.temp_dir)
+        try:
+            middleware = AgenticMemoryMiddleware(workdir=".")
+            # pylint: disable-next=protected-access
+            headers = await middleware._list_md_files()
+        finally:
+            os.chdir(previous)
+
+        self.assertEqual(
+            sorted((h.filename, h.description, h.type) for h in headers),
+            [
+                (os.path.join("sub", "deep.md"), "deep", "project"),
+                ("tea.md", "desc", "user"),
+            ],
+        )
+
+    async def test_list_md_files_handles_utf8_bom(self) -> None:
+        """Topic files with a UTF-8 BOM expose the same manifest fields."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        _write_memory_file(
+            memory_dir,
+            "plain.md",
+            "User likes tea",
+            "user",
+            "Body.",
+        )
+        _write_memory_file(
+            memory_dir,
+            "bom.md",
+            "User likes tea",
+            "user",
+            "Body.",
+        )
+        bom_path = os.path.join(memory_dir, "bom.md")
+        with open(bom_path, "rb") as f:
+            content = f.read()
+        with open(bom_path, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + content)
+
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        # pylint: disable-next=protected-access
+        headers = await middleware._list_md_files()
+        self.assertDictEqual(
+            {h.filename: (h.description, h.type) for h in headers},
+            {
+                "plain.md": ("User likes tea", "user"),
+                "bom.md": ("User likes tea", "user"),
+            },
+        )
+
+    async def test_retrieval_input_skips_messages_without_text_blocks(
+        self,
+    ) -> None:
+        """Keep text-block presence distinct from empty text content."""
+        textless = [
+            UserMsg(name="empty", content=[]),
+            UserMsg(
+                name="image",
+                content=[
+                    DataBlock(
+                        source=URLSource(
+                            url="https://example.com/image.png",
+                            media_type="image/png",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        cases = [
+            (textless, []),
+            (
+                [
+                    *textless,
+                    UserMsg(name="blank", content=""),
+                    UserMsg(name="user", content="hello"),
+                ],
+                ["blank: \nuser: hello"],
+            ),
+        ]
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(_RecordingMockModel(), middleware)
+
+        async def next_handler(**_kwargs: Any) -> AsyncGenerator:
+            await asyncio.sleep(0)
+            yield "done"
+
+        for inputs, expected in cases:
+            with self.subTest(inputs=inputs), patch.object(
+                middleware,
+                "_retrieve_relevant_files",
+                new_callable=AsyncMock,
+            ) as retrieve:
+                actual = [
+                    item
+                    async for item in middleware.on_reply(
+                        agent,
+                        {"inputs": inputs},
+                        next_handler,
+                    )
+                ]
+                self.assertEqual(actual, ["done"])
+                self.assertEqual(
+                    retrieve.await_args_list,
+                    [call(agent, text) for text in expected],
+                )
+
+    async def test_shared_retrieval_is_isolated_per_agent(self) -> None:
+        """A shared middleware must not give one agent another's retrieval."""
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent_a = self._make_agent(_RecordingMockModel(), middleware)
+        agent_b = self._make_agent(_RecordingMockModel(), middleware)
+        agent_a.name = "agent-a"
+        agent_b.name = "agent-b"
+        gates = {
+            "query a": asyncio.Event(),
+            "query b": asyncio.Event(),
+        }
+        finished = {
+            "query a": asyncio.Event(),
+            "query b": asyncio.Event(),
+        }
+
+        async def retrieve(_agent: Agent, query: str) -> str:
+            key = query.rsplit(": ", 1)[-1]
+            await gates[key].wait()
+            finished[key].set()
+            return f"memory for {key}"
+
+        async def empty_reasoning(**_kwargs: Any) -> AsyncGenerator:
+            for item in ():
+                yield item
+
+        async def collect(stream: AsyncGenerator) -> list[Any]:
+            return [item async for item in stream]
+
+        release_reply = asyncio.Event()
+
+        async def hold_reply(**_kwargs: Any) -> AsyncGenerator:
+            await release_reply.wait()
+            yield "done"
+
+        with patch.object(
+            middleware,
+            "_retrieve_relevant_files",
+            new=retrieve,
+        ):
+            reply_a = asyncio.create_task(
+                collect(
+                    middleware.on_reply(
+                        agent_a,
+                        {"inputs": UserMsg("user", "query a")},
+                        hold_reply,
+                    ),
+                ),
+            )
+            await asyncio.sleep(0)
+            reply_b = asyncio.create_task(
+                collect(
+                    middleware.on_reply(
+                        agent_b,
+                        {"inputs": UserMsg("user", "query b")},
+                        hold_reply,
+                    ),
+                ),
+            )
+            await asyncio.sleep(0)
+
+            gates["query b"].set()
+            await finished["query b"].wait()
+            await collect(
+                middleware.on_reasoning(
+                    agent_a,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            self.assertEqual(_hint_texts(agent_a), [])
+
+            gates["query a"].set()
+            await finished["query a"].wait()
+            await collect(
+                middleware.on_reasoning(
+                    agent_a,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            await collect(
+                middleware.on_reasoning(
+                    agent_b,
+                    {},
+                    empty_reasoning,
+                ),
+            )
+            self.assertEqual(
+                _hint_texts(agent_a),
+                ["memory for query a"],
+            )
+            self.assertEqual(
+                _hint_texts(agent_b),
+                ["memory for query b"],
+            )
+
+            release_reply.set()
+            self.assertEqual(await reply_a, ["done"])
+            self.assertEqual(await reply_b, ["done"])
+
+    async def test_overlapping_replies_only_cancel_their_own_lookup(
+        self,
+    ) -> None:
+        """An older reply ending must leave the newer lookup available."""
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(_RecordingMockModel(), middleware)
+        pending: dict[str, asyncio.Future] = {}
+
+        async def retrieve(_agent: Agent, query: str) -> str:
+            lookup = asyncio.get_running_loop().create_future()
+            pending[query] = lookup
+            return await lookup
+
+        async def pause(**_kwargs: Any) -> AsyncGenerator:
+            await asyncio.sleep(0)
+            yield "paused"
+
+        def reply(text: str) -> AsyncGenerator:
+            return middleware.on_reply(
+                agent,
+                {"inputs": UserMsg("user", text)},
+                pause,
+            )
+
+        with patch.object(middleware, "_retrieve_relevant_files", retrieve):
+            first, second = reply("a"), reply("b")
+            try:
+                await anext(first)
+                await anext(second)
+                await first.aclose()
+                self.assertFalse(pending["user: b"].cancelled())
+                self.assertTrue(pending["user: a"].cancelled())
+                pending["user: b"].set_result("memory for b")
+                await asyncio.sleep(0)
+                async for _ in middleware.on_reasoning(agent, {}, pause):
+                    pass
+                self.assertEqual(_hint_texts(agent), ["memory for b"])
+            finally:
+                await first.aclose()
+                await second.aclose()
+                for lookup in pending.values():
+                    lookup.cancel()
 
     def _make_agent(
         self,
@@ -507,7 +826,7 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
         agent = self._make_agent(
             model,
             middleware,
-            toolkit=Toolkit(tools=[_DummyTool()]),
+            toolkit=Toolkit(tools=[_DummyTool(middleware)]),
         )
 
         reply = await agent.reply(UserMsg("user", "what do you remember?"))
@@ -624,7 +943,7 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
         agent = self._make_agent(
             model,
             middleware,
-            toolkit=Toolkit(tools=[_DummyTool()]),
+            toolkit=Toolkit(tools=[_DummyTool(middleware)]),
         )
 
         await agent.reply(UserMsg("user", "recall memory"))
@@ -647,6 +966,93 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_agent_deduplicates_selected_memory_filenames(self) -> None:
+        """Duplicate selections should not consume the retrieval budget."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        os.makedirs(memory_dir)
+        for name in ["a", "b"]:
+            _write_memory_file(
+                memory_dir,
+                f"{name}.md",
+                f"Memory {name}",
+                "project",
+                f"Fact {name}.",
+            )
+
+        model = _RecordingMockModel()
+        model.set_structured_response(
+            _structured_response(["a.md"] * 5 + ["b.md"]),
+        )
+        model.set_responses([_tool_response(), _text_response("done")])
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(
+            model,
+            middleware,
+            toolkit=Toolkit(tools=[_DummyTool(middleware)]),
+        )
+
+        await agent.reply(UserMsg("user", "recall my project"))
+        a_path, b_path = (
+            os.path.join(memory_dir, _) for _ in ["a.md", "b.md"]
+        )
+        self.assertListEqual(
+            _hint_texts(agent),
+            [
+                f"Memory (saved today): {a_path}:\n\n"
+                "---\nname: a.md\ndescription: Memory a\ntype: project\n"
+                "---\n\nFact a.\n\n\n---\n\n"
+                f"Memory (saved today): {b_path}:\n\n"
+                "---\nname: b.md\ndescription: Memory b\ntype: project\n"
+                "---\n\nFact b.\n",
+            ],
+        )
+
+    async def test_agent_strips_utf8_bom_from_recalled_memory(self) -> None:
+        """Recall drops a leading UTF-8 BOM and keeps manifest metadata."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        os.makedirs(memory_dir)
+        _write_memory_file(
+            memory_dir,
+            "user_profile.md",
+            "User profile details",
+            "user",
+            "The user prefers concise Chinese answers.",
+        )
+        memory_path = os.path.join(memory_dir, "user_profile.md")
+        with open(memory_path, "rb") as f:
+            content = f.read()
+        with open(memory_path, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + content)
+
+        model = _RecordingMockModel()
+        model.set_structured_response(
+            _structured_response(["user_profile.md"]),
+        )
+        model.set_responses([_tool_response(), _text_response("recalled")])
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        agent = self._make_agent(
+            model,
+            middleware,
+            toolkit=Toolkit(tools=[_DummyTool(middleware)]),
+        )
+
+        await agent.reply(UserMsg("user", "what do you remember?"))
+
+        self.assertEqual(
+            _hint_texts(agent),
+            [
+                f"Memory (saved today): {memory_path}:\n\n"
+                "---\nname: user_profile.md\n"
+                "description: User profile details\n"
+                "type: user\n"
+                "---\n\n"
+                "The user prefers concise Chinese answers.\n",
+            ],
+        )
+        manifest = model.structured_messages[0][1].get_text_content()
+        self.assertIn("[user] user_profile.md (", manifest)
+        self.assertIn("): User profile details", manifest)
 
     async def test_agent_does_not_inject_hint_when_no_file_selected(
         self,
@@ -675,7 +1081,7 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
         agent = self._make_agent(
             model,
             middleware,
-            toolkit=Toolkit(tools=[_DummyTool()]),
+            toolkit=Toolkit(tools=[_DummyTool(middleware)]),
         )
 
         reply = await agent.reply(UserMsg("user", "ignore memories"))
@@ -717,7 +1123,7 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
         agent = self._make_agent(
             model,
             middleware,
-            toolkit=Toolkit(tools=[_DummyTool()]),
+            toolkit=Toolkit(tools=[_DummyTool(middleware)]),
         )
 
         reply = await agent.reply(UserMsg("user", "hello"))
@@ -793,6 +1199,25 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_get_memory_md_content_strips_utf8_bom(self) -> None:
+        """Read ``MEMORY.md`` without a leading UTF-8 BOM."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        os.makedirs(memory_dir)
+        expected = "- [User profile](user_profile.md) — User profile.\n"
+        with open(
+            os.path.join(memory_dir, "MEMORY.md"),
+            "w",
+            encoding="utf-8-sig",
+            newline="\n",
+        ) as f:
+            f.write(expected)
+
+        middleware = AgenticMemoryMiddleware(workdir=self.temp_dir)
+        # pylint: disable-next=protected-access
+        content = await middleware._get_memory_md_content()
+        self.assertEqual(content, expected)
+        self.assertNotIn("\ufeff", content)
+
     async def test_agent_skips_retrieval_when_async_retrieval_disabled(
         self,
     ) -> None:
@@ -827,7 +1252,7 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
         agent = self._make_agent(
             model,
             middleware,
-            toolkit=Toolkit(tools=[_DummyTool()]),
+            toolkit=Toolkit(tools=[_DummyTool(middleware)]),
         )
 
         reply = await agent.reply(UserMsg("user", "remember?"))
@@ -854,5 +1279,185 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 },
                 "hints": [],
                 "structured_call_count": 0,
+            },
+        )
+
+
+class FrontmatterParseTest(TestCase):
+    """Parsing of memory-file frontmatter."""
+
+    def test_overlong_frontmatter_with_leading_whitespace(self) -> None:
+        """Find the closing fence after the actual opening fence."""
+        description = "Tea " * 400
+        for prefix in ("", "\n", "\n\n", "\r\n", " \n"):
+            for newline in ("\n", "\r\n"):
+                for ending in ("", newline):
+                    with self.subTest(
+                        prefix=prefix,
+                        newline=newline,
+                        ending=ending,
+                    ):
+                        content = (
+                            prefix
+                            + newline.join(
+                                [
+                                    "---",
+                                    f"description: {description}",
+                                    "type: user",
+                                    "---",
+                                ],
+                            )
+                            + ending
+                        )
+                        # pylint: disable-next=protected-access
+                        snippet = AgenticMemoryMiddleware._frontmatter_snippet(
+                            content.encode(),
+                            1024,
+                        )
+                        fields = (
+                            # pylint: disable-next=protected-access
+                            AgenticMemoryMiddleware._parse_frontmatter_fields(
+                                snippet,
+                            )
+                        )
+                        self.assertEqual(
+                            fields,
+                            {
+                                "description": description.strip(),
+                                "type": "user",
+                            },
+                        )
+
+    def test_fence_prefix_is_not_a_closing_fence(self) -> None:
+        """Skip lines that only start with the fence marker."""
+        raw = (
+            b"---\n---not-a-fence\ndescription: "
+            + b"x" * 2000
+            + b"\ntype: user\n---\n"
+        )
+        # pylint: disable-next=protected-access
+        snippet = AgenticMemoryMiddleware._frontmatter_snippet(raw, 1024)
+        # pylint: disable-next=protected-access
+        fields = AgenticMemoryMiddleware._parse_frontmatter_fields(snippet)
+        self.assertEqual(fields, {"description": "x" * 2000, "type": "user"})
+
+    def test_non_frontmatter_fences_keep_capped_prefix(self) -> None:
+        """Do not extend for body fences or incomplete frontmatter."""
+        cases = [
+            b"# Body\n" + b"x" * 2000 + b"\n---\n",
+            b"---\ndescription: " + b"x" * 2000 + b"\n---invalid\n",
+        ]
+        for raw in cases:
+            with self.subTest(start=raw[:20]):
+                # pylint: disable-next=protected-access
+                snippet = AgenticMemoryMiddleware._frontmatter_snippet(
+                    raw,
+                    1024,
+                )
+                self.assertEqual(snippet, raw[:1024].decode())
+
+    def test_closing_fence_at_end_of_text_keeps_fields(self) -> None:
+        """Keep fields when the closing fence is the last line.
+
+        Discovery reads a byte-capped prefix, and that prefix often ends
+        on the closing ``---``. A file can end there too. Both must still
+        expose ``description`` and ``type``.
+        """
+        fields = {
+            "name": "tea.md",
+            "description": "User likes tea",
+            "type": "user",
+        }
+        ending_on_fence = (
+            "---\n"
+            "name: tea.md\n"
+            "description: User likes tea\n"
+            "type: user\n"
+            "---"
+        )
+        # pylint: disable-next=protected-access
+        parse = AgenticMemoryMiddleware._parse_frontmatter_fields
+        self.assertDictEqual(parse(ending_on_fence), fields)
+        self.assertDictEqual(
+            parse(ending_on_fence + "\n\nThey drink tea daily.\n"),
+            fields,
+        )
+
+    def test_overlong_frontmatter_extends_read_to_closing_fence(self) -> None:
+        """Recover fields when the frontmatter outgrows the byte cap and
+        the closing fence sits beyond it."""
+        description = "Cumulative notes about the billing migration. " * 40
+        raw = (
+            "---\n"
+            f"description: {description}\n"
+            "type: procedure\n"
+            "---\n"
+            "\n# Body\n\nirrelevant"
+        ).encode()
+        cap = 256 * 4  # default retrieval_max_tokens_per_frontmatter
+        # pylint: disable-next=protected-access
+        snippet = AgenticMemoryMiddleware._frontmatter_snippet(raw, cap)
+        self.assertIn("\n---", snippet)
+        # pylint: disable-next=protected-access
+        fields = AgenticMemoryMiddleware._parse_frontmatter_fields(snippet)
+        self.assertEqual(
+            fields,
+            {"description": description.strip(), "type": "procedure"},
+        )
+
+    def test_unclosed_frontmatter_keeps_capped_prefix(self) -> None:
+        """A file without a closing fence keeps today's capped prefix."""
+        raw = b"---\ndescription: " + b"x" * 2000
+        # pylint: disable-next=protected-access
+        snippet = AgenticMemoryMiddleware._frontmatter_snippet(raw, 1024)
+        self.assertEqual(snippet, raw[:1024].decode("utf-8", errors="replace"))
+
+    def test_short_frontmatter_unchanged(self) -> None:
+        """A frontmatter inside the cap is passed through verbatim."""
+        raw = b"---\nname: tea.md\ntype: user\n---\n\n# Body\n"
+        # pylint: disable-next=protected-access
+        snippet = AgenticMemoryMiddleware._frontmatter_snippet(raw, 1024)
+        self.assertEqual(snippet, raw.decode())
+
+    def test_overlong_frontmatter_with_utf8_bom(self) -> None:
+        """Recover fields from BOM-prefixed frontmatter past the byte cap."""
+        description = "Cumulative notes about the billing migration. " * 40
+        raw = (
+            "\ufeff---\n"
+            f"description: {description}\n"
+            "type: project\n"
+            "---\n"
+            "\n# Body\n\nirrelevant"
+        ).encode("utf-8")
+        cap = 256 * 4  # default retrieval_max_tokens_per_frontmatter
+        # pylint: disable-next=protected-access
+        snippet = AgenticMemoryMiddleware._frontmatter_snippet(raw, cap)
+        self.assertNotIn("\ufeff", snippet)
+        self.assertIn("\n---", snippet)
+        # pylint: disable-next=protected-access
+        fields = AgenticMemoryMiddleware._parse_frontmatter_fields(snippet)
+        self.assertEqual(
+            fields,
+            {"description": description.strip(), "type": "project"},
+        )
+
+    def test_parse_frontmatter_fields_strips_utf8_bom(self) -> None:
+        """Direct parsing accepts a frontmatter string with a UTF-8 BOM."""
+        content = (
+            "\ufeff---\n"
+            "name: tea.md\n"
+            "description: User likes tea\n"
+            "type: user\n"
+            "---\n"
+            "\nThey drink tea daily.\n"
+        )
+        # pylint: disable-next=protected-access
+        fields = AgenticMemoryMiddleware._parse_frontmatter_fields(content)
+        self.assertDictEqual(
+            fields,
+            {
+                "name": "tea.md",
+                "description": "User likes tea",
+                "type": "user",
             },
         )

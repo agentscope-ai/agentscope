@@ -63,11 +63,6 @@ def _dream_steps() -> list[dict[str, Any]]:
         },
         {"backend": "dream_integrate_step"},
         {
-            "backend": "dream_topics_step",
-            "topic_count": 3,
-            "topic_diversity_days": 7,
-        },
-        {
             "backend": "dream_finish_step",
             "file_catalog": "dream",
         },
@@ -159,8 +154,7 @@ def _memory_jobs() -> dict[str, Any]:
         "auto_dream": {
             "backend": "base",
             "description": (
-                "Consolidate daily conversation memory into digest nodes "
-                "and interest topics."
+                "Consolidate daily conversation memory into digest nodes."
             ),
             "parameters": _object_schema(
                 {
@@ -272,6 +266,8 @@ def _memory_components(
     embedding_dimensions: int | None,
 ) -> dict[str, Any]:
     """Return components required by the minimal memory jobs."""
+    backend = os.getenv("LLM_BACKEND", "")
+    model = os.getenv("LLM_MODEL_NAME", "")
     components: dict[str, Any] = {
         "tokenizer": {"default": {"backend": "regex"}},
         # The AgentScope model is injected before ReMe starts in the usual
@@ -279,8 +275,8 @@ def _memory_components(
         # no-injection escape hatch without loading ReMe's default config.
         "as_llm": {
             "default": {
-                "backend": os.getenv("LLM_BACKEND", "openai"),
-                "model": os.getenv("LLM_MODEL_NAME", "qwen3.7-plus"),
+                "backend": backend if backend.strip() else "openai",
+                "model": model if model.strip() else "qwen3.7-plus",
                 "stream": True,
                 "context_size": 200_000,
                 "max_retries": 3,
@@ -290,7 +286,9 @@ def _memory_components(
                 },
                 "parameters": {
                     "max_tokens": 65_536,
-                    "thinking_enable": False,
+                    # Preserve the pre-tristate fallback behavior: omit
+                    # thinking controls and use the provider default.
+                    "thinking_enable": None,
                 },
             },
         },

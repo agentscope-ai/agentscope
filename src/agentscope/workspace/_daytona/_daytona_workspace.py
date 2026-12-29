@@ -43,6 +43,7 @@ runtime sandbox handle.
 
 from __future__ import annotations
 
+import asyncio
 import posixpath
 import shlex
 from typing import Any
@@ -50,7 +51,11 @@ from typing import Any
 from ..._logging import logger
 from ...mcp import MCPClient
 from .._sandboxed_base import SandboxedWorkspaceBase
-from .._utils import _GATEWAY_BASE_REQUIREMENTS, DEFAULT_WORKSPACE_INSTRUCTIONS
+from .._utils import (
+    UV_VERSION,
+    _GATEWAY_BASE_REQUIREMENTS,
+    DEFAULT_WORKSPACE_INSTRUCTIONS,
+)
 from ._constants import (
     DEFAULT_GATEWAY_PORT,
     DEFAULT_TIMEOUT,
@@ -92,6 +97,7 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         default_mcps: list[MCPClient] | None = None,
         skill_paths: list[str] | None = None,
         os_user: str | None = None,
+        auto_stop_interval: int | None = None,
     ) -> None:
         """Construct a :class:`DaytonaWorkspace`.
 
@@ -112,8 +118,8 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
                 Optional Daytona target / region. Empty string defers
                 to SDK defaults.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Timeout forwarded to Daytona create/start/recover/stop
-                calls.
+                Timeout for create, start, recover, stop, waiting for a pause,
+                and applying the auto-stop interval on reattachment.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -135,7 +141,23 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
             os_user (`str | None`, optional):
                 Optional Daytona OS user. ``None`` means AgentScope
                 lets Daytona and the selected snapshot decide.
+            auto_stop_interval (`int | None`, optional):
+                Minutes of inactivity before Daytona automatically stops
+                the sandbox. ``None`` preserves the provider's policy;
+                ``0`` disables auto-stop and a positive integer sets the
+                interval. Applies to newly created and reattached
+                sandboxes. Initialization fails if the requested policy
+                cannot be applied. For long-running tasks, set this to
+                ``0`` to disable provider auto-stop.
+
+        Raises:
+            TypeError:
+                If ``auto_stop_interval`` is not ``None`` or an integer
+                (booleans are not accepted).
+            ValueError:
+                If ``auto_stop_interval`` is negative.
         """
+        _validate_auto_stop_interval(auto_stop_interval)
         super().__init__(
             workspace_id=workspace_id,
             default_mcps=default_mcps,
@@ -154,6 +176,7 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         self.extra_pip: list[str] = list(extra_pip or [])
         self.instructions = instructions
         self.os_user = os_user
+        self.auto_stop_interval = auto_stop_interval
 
         # ── SDK-derived paths ───────────────────────────────────
         self._user_home: str
@@ -162,6 +185,7 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         # ── runtime state (Daytona-only) ────────────────────────
         self._daytona: Any = None
         self._sandbox: Any = None
+        self._sandbox_created = False
         self._backend: DaytonaBackend | None = None
 
     # ── lifecycle hooks ─────────────────────────────────────────
@@ -257,32 +281,44 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
     async def _attach_or_create_sandbox(self) -> None:
         """Reattach to an existing sandbox by label, or create one.
 
-        Resolution rule: a single sandbox is expected per
-        ``workspace_id``. If multiple usable candidates are returned
-        (for example after an unclean shutdown), attach to the newest
-        one by provider timestamps and log a warning — manual cleanup
-        is left to the operator.
-
-        Existing candidates are normalized to a ready state before the
-        caller derives paths or starts the gateway. New sandboxes are
-        created from the constructor config captured during
-        ``__init__``.
+        Try matching candidates in order of provider timestamp, newest
+        first. Track the current candidate during readiness and policy
+        updates so the manager can stop it if initialization fails.
+        Skip confirmed deletions and create a sandbox if none remain.
         """
-        existing = await self._find_existing_sandbox()
+        # Only resources created by this attempt may be deleted on failure.
+        self._sandbox_created = False
+        candidates = await self._find_existing_sandboxes()
         client = await self._get_daytona_client()
 
-        if existing is not None:
-            self._sandbox = existing
-            await self._ensure_existing_sandbox_ready()
-            return
+        for candidate in candidates:
+            self._sandbox = candidate
+            if await self._ensure_existing_sandbox_ready(candidate):
+                if self.auto_stop_interval is not None:
+                    await self._apply_auto_stop(candidate)
+                return
+            self._sandbox = None
 
         self._sandbox = await client.create(
             self._create_params(),
             timeout=self.timeout_seconds,
         )
+        self._sandbox_created = True
 
-    async def _find_existing_sandbox(self) -> Any:
-        """Find the most recent usable Daytona sandbox for this workspace.
+    async def _apply_auto_stop(self, sandbox: Any) -> None:
+        """Apply an explicit policy within the workspace timeout."""
+        try:
+            async with asyncio.timeout(self.timeout_seconds or None):
+                await sandbox.set_autostop_interval(self.auto_stop_interval)
+        except Exception as exc:
+            exc.add_note(
+                f"Applying auto_stop_interval={self.auto_stop_interval} "
+                f"to Daytona sandbox {sandbox.id!r} during reattachment.",
+            )
+            raise
+
+    async def _find_existing_sandboxes(self) -> list[Any]:
+        """List usable Daytona sandboxes for this workspace, newest first.
 
         Daytona may return started, stopped, paused, transitional, or
         error-state sandboxes. Candidate filtering is intentionally
@@ -290,8 +326,7 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         paused and pausing sandboxes can be resumed again.
 
         Returns:
-            The most recent usable Daytona sandbox object, or ``None``
-            if no matching sandbox exists.
+            Matching sandbox objects ordered by provider timestamp.
         """
         from daytona import ListSandboxesQuery, SandboxState
 
@@ -310,30 +345,20 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
             ],
         )
 
-        candidates: list[Any] = []
-        try:
-            async for sandbox in client.list(query):
-                candidates.append(sandbox)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("DaytonaWorkspace: list sandboxes failed: %s", e)
-            return None
-
         usable = [
             sandbox
-            for sandbox in candidates
+            async for sandbox in client.list(query)
             if self._is_candidate_usable(sandbox)
         ]
-        if not usable:
-            return None
         if len(usable) > 1:
             logger.warning(
                 "DaytonaWorkspace: %d sandboxes match workspace_id=%r; "
-                "attaching to most recent",
+                "will try newest first",
                 len(usable),
                 self.workspace_id,
             )
         usable.sort(key=_candidate_sort_key, reverse=True)
-        return usable[0]
+        return usable
 
     def _is_candidate_usable(self, sandbox: Any) -> bool:
         """Return whether a listed sandbox can be attached.
@@ -354,38 +379,76 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
             "resuming",
         }
 
-    async def _ensure_existing_sandbox_ready(self) -> None:
-        """Start or recover an existing sandbox when needed.
+    async def _ensure_existing_sandbox_ready(self, sandbox: Any) -> bool:
+        """Start or recover the candidate, returning False if it was deleted.
 
         Daytona exposes different state transitions for stopped,
         paused, pausing, stopping, starting, resuming and recoverable error
         sandboxes. This method normalizes those states into a running
         sandbox before bootstrap / gateway setup continues.
         """
-        state = _state_value(self._sandbox.state)
+        from daytona import DaytonaNotFoundError
+
+        state = _state_value(sandbox.state)
+        if state == "pausing":
+            state = await self._wait_for_pause(sandbox)
+            if state == "destroyed":
+                return False
+            if not self._is_candidate_usable(sandbox):
+                raise RuntimeError(
+                    f"Cannot reattach Daytona sandbox in state {state!r}.",
+                )
+
         if state == "error":
-            await self._sandbox.recover(timeout=self.timeout_seconds)
+            await sandbox.recover(timeout=self.timeout_seconds)
         elif state in {"stopped", "paused"}:
-            await self._sandbox.start(timeout=self.timeout_seconds)
-        elif state in {"stopping", "pausing"}:
-            await self._sandbox.wait_for_sandbox_stop(
+            await sandbox.start(timeout=self.timeout_seconds)
+        elif state == "stopping":
+            await sandbox.wait_for_sandbox_stop(
                 timeout=self.timeout_seconds,
             )
-            await self._sandbox.start(timeout=self.timeout_seconds)
+            if _state_value(sandbox.state) == "destroyed":
+                return False
+            await sandbox.start(timeout=self.timeout_seconds)
         elif state in {"starting", "resuming"}:
-            await self._sandbox.wait_for_sandbox_start(
+            await sandbox.wait_for_sandbox_start(
                 timeout=self.timeout_seconds,
             )
 
-        await self._sandbox.refresh_data()
+        try:
+            await sandbox.refresh_data()
+        except DaytonaNotFoundError:
+            return False
+        return _state_value(sandbox.state) != "destroyed"
+
+    async def _wait_for_pause(self, sandbox: Any) -> str:
+        """Poll until pausing finishes or the workspace timeout expires."""
+        from daytona import DaytonaError, DaytonaNotFoundError
+
+        delay = 0.2
+        async with asyncio.timeout(self.timeout_seconds or None):
+            while True:
+                try:
+                    await sandbox.refresh_data()
+                except DaytonaNotFoundError:
+                    return "destroyed"
+                except DaytonaError as exc:
+                    if exc.status_code not in (429, 502, 503, 504):
+                        raise
+                else:
+                    state = _state_value(sandbox.state)
+                    if state != "pausing":
+                        return state
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 2.0)
 
     def _create_params(self) -> Any:
         """Build Daytona create params from initialized workspace config.
 
-        The first release keeps the config surface intentionally
-        minimal and aligned with E2B. Snapshot/image/language/TTL are
-        not exposed here; Daytona defaults apply. AgentScope sets
-        ``public=False`` explicitly and uses its own manager TTL.
+        Snapshot/image/language/TTL are not exposed here; Daytona
+        defaults apply. Auto-stop is forwarded only when explicitly
+        configured. AgentScope sets ``public=False`` explicitly and
+        uses its own manager TTL.
         """
         from daytona import CreateSandboxFromSnapshotParams
 
@@ -401,6 +464,8 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
             kwargs["env_vars"] = self.env
         if self.os_user is not None:
             kwargs["os_user"] = self.os_user
+        if self.auto_stop_interval is not None:
+            kwargs["auto_stop_interval"] = self.auto_stop_interval
         return CreateSandboxFromSnapshotParams(**kwargs)
 
     # ── internals: SDK paths / bootstrap ────────────────────────
@@ -450,16 +515,18 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
         uv_install_dir = f"{self._user_home}/.local/bin"
 
         return [
-            # 1. Install ripgrep for the Grep builtin tool. Daytona
+            # 1. Refresh system CAs and install curl and ripgrep. Daytona
             #    snapshots may run as non-root users, so use sudo here
             #    and avoid assuming the SDK-selected OS user is root.
             "sudo apt-get update -qq "
-            "&& sudo apt-get install -y --no-install-recommends ripgrep "
+            "&& sudo apt-get install -y --no-install-recommends "
+            "curl ca-certificates ripgrep "
+            "&& sudo update-ca-certificates "
             "&& sudo rm -rf /var/lib/apt/lists/*",
             # 2. Astral uv — same shell installer as Docker/E2B. The
             #    SDK-reported user home is the install root so we do not
             #    assume /home/daytona or any fixed OS user.
-            f"curl -LsSf https://astral.sh/uv/install.sh "
+            f"curl -LsSf https://astral.sh/uv/{UV_VERSION}/install.sh "
             f"| env UV_INSTALL_DIR={shlex.quote(uv_install_dir)} "
             f"INSTALLER_NO_MODIFY_PATH=1 sh",
             # 3. Gateway venv + base requirements.
@@ -474,6 +541,16 @@ class DaytonaWorkspace(SandboxedWorkspaceBase):
 
 
 # ── SDK response helpers ──────────────────────────────────────────
+
+
+def _validate_auto_stop_interval(interval: int | None) -> None:
+    """Validate the provider policy before provisioning a sandbox."""
+    if interval is None:
+        return
+    if isinstance(interval, bool) or not isinstance(interval, int):
+        raise TypeError("auto_stop_interval must be None or an integer.")
+    if interval < 0:
+        raise ValueError("auto_stop_interval must be non-negative.")
 
 
 def _state_value(state: Any) -> str:

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Unit tests for the knowledge base persistence layer of RedisStorage."""
+import json
 from unittest.async_case import IsolatedAsyncioTestCase
 
 import fakeredis.aioredis
@@ -42,6 +43,102 @@ def make_record(user_id: str, name: str = "kb") -> KnowledgeBaseRecord:
 
 class KnowledgeBaseStorageTest(IsolatedAsyncioTestCase):
     """Tests for the KnowledgeBaseRecord CRUD methods on RedisStorage."""
+
+    async def test_conditional_completion_preserves_live_kb(self) -> None:
+        """An older batch cannot consume a new dispatch or extend its TTL."""
+        storage = make_storage()
+        self.addAsyncCleanup(storage._client.aclose)
+        storage.key_ttl = 60
+        kb = make_record("owner", "renamed")
+        kb.data.reindex_id = "current"
+        kb.data.reindex_pending = True
+        await storage.upsert_knowledge_base("owner", kb)
+        key = storage._key(
+            storage.key_config.knowledge_base,
+            user_id="owner",
+            knowledge_base_id=kb.id,
+        )
+        raw = json.loads(await storage._client.get(key))
+        raw["extra"] = {"items": [], "value": 12345678901234567890}
+        await storage._client.set(key, json.dumps(raw), ex=15)
+        complete = storage.complete_reindex_batch
+        self.assertFalse(await complete("other", kb.id, "current"))
+        self.assertFalse(await complete("owner", kb.id, "stale"))
+        self.assertEqual(
+            await storage.list_pending_knowledge_base_reindexes(),
+            [kb],
+        )
+        self.assertTrue(await complete("owner", kb.id, "current"))
+        self.assertFalse(await complete("owner", kb.id, "current"))
+        raw["data"]["reindex_pending"] = False
+        self.assertEqual(json.loads(await storage._client.get(key)), raw)
+        kb.data.reindex_pending = False
+        self.assertEqual(
+            (
+                await storage.get_knowledge_base("owner", kb.id),
+                await storage.list_pending_knowledge_base_reindexes(),
+            ),
+            (kb, []),
+        )
+        self.assertTrue(0 < await storage._client.ttl(key) <= 15)
+
+    async def test_pending_reindex_index_tracks_record_state(self) -> None:
+        """Batch intent is discoverable across owners and clears on delete."""
+        storage = make_storage()
+        try:
+            pending = make_record("user-1")
+            pending.data.reindex_id = "batch-1"
+            pending.data.reindex_pending = True
+            other = make_record("user-2")
+            await storage.upsert_knowledge_base("user-1", pending)
+            await storage.upsert_knowledge_base("user-2", other)
+            self.assertEqual(
+                await storage.list_pending_knowledge_base_reindexes(),
+                [pending],
+            )
+            pending.data.reindex_pending = False
+            await storage.upsert_knowledge_base("user-1", pending)
+            self.assertEqual(
+                await storage.list_pending_knowledge_base_reindexes(),
+                [],
+            )
+            pending.data.reindex_pending = True
+            await storage.upsert_knowledge_base("user-1", pending)
+            await storage.delete_knowledge_base("user-1", pending.id)
+            self.assertEqual(
+                await storage.list_pending_knowledge_base_reindexes(),
+                [],
+            )
+        finally:
+            await storage._client.aclose()
+
+    async def test_expired_parent_cannot_complete_dispatch(self) -> None:
+        """An expired parent leaves only a removable index entry."""
+        storage = make_storage()
+        redis = storage._client
+        self.addAsyncCleanup(redis.aclose)
+        kb = make_record("owner")
+        kb.data.reindex_pending = True
+        kb.data.reindex_id = "batch"
+        await storage.upsert_knowledge_base("owner", kb)
+        key = storage._key(
+            storage.key_config.knowledge_base,
+            user_id="owner",
+            knowledge_base_id=kb.id,
+        )
+        index = storage.key_config.knowledge_base_reindex_index
+        await redis.expire(key, 0)
+        self.assertFalse(
+            await storage.complete_reindex_batch("owner", kb.id, "batch"),
+        )
+        self.assertEqual(
+            (
+                await storage.list_pending_knowledge_base_reindexes(),
+                await redis.exists(key),
+                await redis.scard(index),
+            ),
+            ([], 0, 0),
+        )
 
     async def test_upsert_get_list_delete(self) -> None:
         """Round-trip and isolation across users."""

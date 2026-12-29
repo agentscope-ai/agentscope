@@ -1,6 +1,10 @@
 name: claude-opus-4-5
 label: Claude Opus 4.5
-status: active
+# https://platform.claude.com/docs/en/about-claude/model-deprecations
+status: deprecated
+deprecated_at: "2027-01-22T00:00:00"
+# Release date source: https://platform.claude.com/docs/en/release-notes/overview
+release_date: 2025-11-24
 
 input_types:
   - text/plain

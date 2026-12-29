@@ -23,7 +23,9 @@ import json
 import tempfile
 from contextlib import AsyncExitStack
 from datetime import datetime
+from typing import Any, AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
 
 import fakeredis.aioredis
 from fastapi.testclient import TestClient
@@ -41,7 +43,7 @@ from agentscope.app.storage import (
     ScheduleOrigin,
 )
 from agentscope.app.workspace_manager import LocalWorkspaceManager
-from agentscope.permission import PermissionMode
+from agentscope.message import ToolResultState
 
 
 def _make_storage(
@@ -103,7 +105,7 @@ def _make_record(
                 parameters={},
             ),
             stateful=stateful,
-            permission_mode=PermissionMode.DONT_ASK,
+            permission_mode="dont_ask",
         ),
     )
 
@@ -139,6 +141,7 @@ class TestSchedulerFireDelivery(_SchedulerFireTestBase):
         """A fire creates a session, pushes the wrapped HintBlock to its
         inbox, and enqueues one wakeup pointing at that session."""
         record = _make_record(description="please summarise the news")
+        await self.storage.upsert_schedule(record.user_id, record)
         trigger = self.manager._build_trigger(record)
         await trigger()
 
@@ -162,6 +165,8 @@ class TestSchedulerFireDelivery(_SchedulerFireTestBase):
             hint,
             {
                 "type": "hint",
+                "_schedule_policy_id": record.policy_id(),
+                "_schedule_trigger_id": record.trigger_id(),
                 "id": AnyString(),
                 "created_at": AnyString(),
                 "finished_at": AnyString(),
@@ -195,6 +200,7 @@ class TestSchedulerFireDisabled(_SchedulerFireTestBase):
     async def test_disabled_fire_does_nothing(self) -> None:
         """A fire on a disabled schedule creates no session and no wakeup."""
         record = _make_record(enabled=False)
+        await self.storage.upsert_schedule(record.user_id, record)
         trigger = self.manager._build_trigger(record)
         await trigger()
 
@@ -214,6 +220,7 @@ class TestSchedulerFireStatefulMode(_SchedulerFireTestBase):
     async def test_stateful_fires_share_one_session(self) -> None:
         """Two fires of a stateful schedule reuse the same session id."""
         record = _make_record(stateful=True)
+        await self.storage.upsert_schedule(record.user_id, record)
         trigger = self.manager._build_trigger(record)
         await trigger()
         await trigger()
@@ -261,6 +268,7 @@ class TestSchedulerFireNonStatefulMode(_SchedulerFireTestBase):
     ) -> None:
         """Two fires of a non-stateful schedule create distinct sessions."""
         record = _make_record(stateful=False)
+        await self.storage.upsert_schedule(record.user_id, record)
         trigger = self.manager._build_trigger(record)
         await trigger()
         await trigger()
@@ -282,8 +290,10 @@ class TestSchedulerFireWorkspaceBinding(_SchedulerFireTestBase):
     async def test_two_users_do_not_share_one_workspace(self) -> None:
         """Two users scheduling the same agent land on distinct
         workspaces — an unbound session would pool them into one."""
-        await self.manager._build_trigger(_make_record(user_id="alice"))()
-        await self.manager._build_trigger(_make_record(user_id="bob"))()
+        for user in ("alice", "bob"):
+            record = _make_record(user_id=user)
+            await self.storage.upsert_schedule(user, record)
+            await self.manager._build_trigger(record)()
 
         self.assertListEqual(
             [
@@ -301,8 +311,10 @@ class TestSchedulerFireWorkspaceBinding(_SchedulerFireTestBase):
 
     async def test_both_trigger_branches_bind_a_workspace(self) -> None:
         """The stateful and the fresh-session branch both resolve an id."""
-        await self.manager._build_trigger(_make_record(stateful=True))()
-        await self.manager._build_trigger(_make_record(stateful=False))()
+        for stateful in (True, False):
+            record = _make_record(stateful=stateful)
+            await self.storage.upsert_schedule(record.user_id, record)
+            await self.manager._build_trigger(record)()
 
         sessions = await self.storage.list_sessions("u", "a")
         self.assertListEqual(
@@ -396,6 +408,99 @@ class TestSchedulerReconcile(_SchedulerOwnershipTestBase):
 
         self.assertListEqual(self.job_ids(), [good.id])
 
+    async def _race_stale_and_fresh_reconcile(
+        self,
+        change: str,
+    ) -> ScheduleRecord:
+        """Pause the first read, apply *change*, then start a second run.
+
+        The first reconcile captures the old records and waits; the second
+        one sees the new storage state. The returned record is the one
+        storage now holds.
+        """
+        record = _make_record()
+        await self.storage.upsert_schedule(record.user_id, record)
+        # ``_add_job`` needs a started scheduler to compute next_run_time.
+        self.manager._scheduler.start(paused=True)
+        self.addCleanup(
+            self.manager._scheduler.shutdown,
+            wait=False,
+        )
+        self.manager._add_job(record)
+
+        original_list = self.storage.list_all_schedules
+        first_read_captured = asyncio.Event()
+        release_first_read = asyncio.Event()
+        second_read_returned = asyncio.Event()
+        calls = 0
+
+        async def controlled_list() -> list[ScheduleRecord]:
+            nonlocal calls
+            calls += 1
+            snapshot = await original_list()
+            if calls == 1:
+                first_read_captured.set()
+                await release_first_read.wait()
+            else:
+                second_read_returned.set()
+            return snapshot
+
+        with patch.object(
+            self.storage,
+            "list_all_schedules",
+            controlled_list,
+        ):
+            stale = asyncio.create_task(self.manager.reconcile())
+            await first_read_captured.wait()
+
+            if change == "disable":
+                record.data.enabled = False
+            else:
+                record.data.cron_expression = "30 3 * * *"
+            record.updated_at = datetime(2025, 6, 1)
+            await self.storage.upsert_schedule(record.user_id, record)
+
+            fresh = asyncio.create_task(self.manager.reconcile())
+            try:
+                # A serialised reconcile blocks the second read behind the
+                # first one, so this wait times out. Without that ordering
+                # the second read returns and applies immediately.
+                await asyncio.wait_for(
+                    second_read_returned.wait(),
+                    timeout=0.2,
+                )
+            except asyncio.TimeoutError:
+                pass
+            else:
+                # Let the fresh reconcile apply the new snapshot before the
+                # stale one resumes.
+                await asyncio.wait({fresh}, timeout=0.2)
+            finally:
+                release_first_read.set()
+                await asyncio.gather(stale, fresh)
+
+        return record
+
+    async def test_a_stale_reconcile_cannot_restore_a_disabled_job(
+        self,
+    ) -> None:
+        """A slow read that captured an enabled record must not re-add it."""
+        await self._race_stale_and_fresh_reconcile("disable")
+
+        self.assertListEqual(self.job_ids(), [])
+
+    async def test_a_stale_reconcile_cannot_rewrite_an_edited_job(
+        self,
+    ) -> None:
+        """A slow read must not restore the previous cron configuration."""
+        record = await self._race_stale_and_fresh_reconcile("edit")
+
+        self.assertListEqual(self.job_ids(), [record.id])
+        self.assertEqual(
+            self.manager._versions[record.id],
+            record.updated_at,
+        )
+
 
 class TestSchedulerOwnership(_SchedulerOwnershipTestBase):
     """Only the enabled node holds timers; every node can notify."""
@@ -436,6 +541,191 @@ class TestSchedulerOwnership(_SchedulerOwnershipTestBase):
                 if self.job_ids(owner):
                     break
             self.assertListEqual(self.job_ids(owner), [record.id])
+
+
+class TestScheduleView(_SchedulerFireTestBase):
+    """Schedule details expose the configured access settings."""
+
+    async def test_permission_settings(self) -> None:
+        """The same approval mode can have different workspace grants."""
+        record = _make_record()
+        tools = await self.manager.list_tools(
+            record.user_id,
+            record.agent_id,
+            record.data.chat_model_config,
+        )
+        view = next(tool for tool in tools if tool.name == "ScheduleView")
+        for read_only in (False, True):
+            for edits in (False, True):
+                with self.subTest(read_only=read_only, edits=edits):
+                    record.data.read_only = read_only
+                    record.data.allow_workspace_edits = edits
+                    await self.storage.upsert_schedule(record.user_id, record)
+                    result = await view(schedule_id=record.id)
+                    self.assertEqual(result.state, ToolResultState.SUCCESS)
+                    self.assertIn(
+                        "Permission mode: ask\n"
+                        f"Read only:       {read_only}\n"
+                        f"Workspace edits: {edits}\n",
+                        result.content[0].text,
+                    )
+
+
+class TestScheduleDeleteNotification(_SchedulerOwnershipTestBase):
+    """Agent-facing deletes notify the node that owns the timers."""
+
+    async def asyncSetUp(self) -> None:
+        """Create a writer that does not own the timers."""
+        await super().asyncSetUp()
+        self.writer = SchedulerManager(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=FakeWorkspaceManager(),
+            enabled=False,
+        )
+        self.delete_tool = next(
+            tool
+            for tool in await self.writer.list_tools(
+                user_id="u",
+                agent_id="a",
+                chat_model_config=_make_record().data.chat_model_config,
+            )
+            if tool.name == "ScheduleDelete"
+        )
+
+    async def test_non_owner_delete_removes_owner_job(self) -> None:
+        """Subscription removes the owner's job before the periodic pass."""
+        record = _make_record()
+        await self.storage.upsert_schedule("u", record)
+        async with self.writer, self.manager:
+            self.assertListEqual(self.job_ids(self.writer), [])
+            self.assertListEqual(self.job_ids(), [record.id])
+
+            result = await self.delete_tool(schedule_id=record.id)
+
+            self.assertEqual(result.state, ToolResultState.SUCCESS)
+            self.assertIsNone(await self.storage.get_schedule("u", record.id))
+            for _ in range(50):
+                if not self.job_ids():
+                    break
+                await asyncio.sleep(0.02)
+            self.assertListEqual(self.job_ids(), [])
+
+    async def test_missing_delete_does_not_notify(self) -> None:
+        """A missing record returns an error without a lifecycle event."""
+        with patch.object(
+            self.bus,
+            "publish",
+            wraps=self.bus.publish,
+        ) as publish:
+            result = await self.delete_tool(schedule_id="missing")
+
+        self.assertEqual(result.state, ToolResultState.ERROR)
+        publish.assert_not_awaited()
+
+
+class TestSchedulerStartup(_SchedulerFireTestBase):
+    """Startup observes the lifecycle subscription, not only readiness."""
+
+    async def test_subscription_failure_before_ready_fails_startup(
+        self,
+    ) -> None:
+        """A subscription that fails before ``on_ready`` raises from
+        ``__aenter__`` instead of hanging it."""
+
+        class _FailingBus:
+            # pylint: disable=unused-argument,missing-function-docstring
+            async def subscribe(
+                self,
+                key: str,
+                *,
+                on_ready: Callable[[], None] | None = None,
+            ) -> AsyncGenerator[dict[str, Any], None]:
+                raise ConnectionError("subscription failed before on_ready")
+                yield {}  # pylint: disable=unreachable
+
+        manager = SchedulerManager(
+            storage=self.storage,
+            message_bus=_FailingBus(),
+            workspace_manager=FakeWorkspaceManager(),
+        )
+
+        with self.assertRaisesRegex(ConnectionError, "before on_ready"):
+            # pylint: disable=unnecessary-dunder-call
+            await asyncio.wait_for(manager.__aenter__(), timeout=1)
+
+        self.assertListEqual(manager._tasks, [])
+        await asyncio.sleep(0)
+        self.assertFalse(manager._scheduler.running)
+
+    async def test_subscription_ending_before_ready_fails_startup(
+        self,
+    ) -> None:
+        """A subscription that ends without error before ``on_ready`` is
+        a startup failure too, not a successful start."""
+
+        class _EmptyBus:
+            # pylint: disable=unused-argument,missing-function-docstring
+            async def subscribe(
+                self,
+                key: str,
+                *,
+                on_ready: Callable[[], None] | None = None,
+            ) -> AsyncGenerator[dict[str, Any], None]:
+                # An async generator that never calls ``on_ready``.
+                for _ in ():
+                    yield {}
+
+        manager = SchedulerManager(
+            storage=self.storage,
+            message_bus=_EmptyBus(),
+            workspace_manager=FakeWorkspaceManager(),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "before it was ready"):
+            # pylint: disable=unnecessary-dunder-call
+            await asyncio.wait_for(manager.__aenter__(), timeout=1)
+
+        self.assertListEqual(manager._tasks, [])
+        await asyncio.sleep(0)
+        self.assertFalse(manager._scheduler.running)
+
+    async def test_cancelled_startup_stops_the_scheduler(self) -> None:
+        """Cancelling ``__aenter__`` before the subscription is live stops
+        the scheduler and the tasks it started."""
+
+        class _StalledBus:
+            def __init__(self) -> None:
+                self.subscribing = asyncio.Event()
+
+            # pylint: disable=unused-argument,missing-function-docstring
+            async def subscribe(
+                self,
+                key: str,
+                *,
+                on_ready: Callable[[], None] | None = None,
+            ) -> AsyncGenerator[dict[str, Any], None]:
+                self.subscribing.set()
+                await asyncio.Event().wait()
+                yield {}
+
+        bus = _StalledBus()
+        manager = SchedulerManager(
+            storage=self.storage,
+            message_bus=bus,
+            workspace_manager=FakeWorkspaceManager(),
+        )
+        # pylint: disable=unnecessary-dunder-call
+        startup = asyncio.create_task(manager.__aenter__())
+        await bus.subscribing.wait()
+        startup.cancel()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await startup
+
+        self.assertListEqual(manager._tasks, [])
+        await asyncio.sleep(0)
+        self.assertFalse(manager._scheduler.running)
 
 
 class TestSchedulerFlag(TestCase):

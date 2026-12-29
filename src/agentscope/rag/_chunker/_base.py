@@ -6,11 +6,11 @@ produced by a :class:`~agentscope.rag.ParserBase` and splits the
 content into final :class:`Chunk` objects suitable for embedding and
 storage in a vector database.
 
-Chunkers are **format-agnostic** — they operate on the unified
+Chunkers operate on the unified
 ``TextBlock | DataBlock`` content carried in each Section.  Long
 :class:`TextBlock` content is sliced according to a chunking strategy
-(by character count, by tokens, by semantic boundaries, etc.); short
-text and :class:`DataBlock` content are passed through unchanged.
+(by character count, by tokens, by semantic boundaries, etc.).
+:class:`DataBlock` content is passed through unchanged.
 
 Chunkers **never combine content across Section boundaries**.  This
 guarantee preserves the structural metadata attached by the Parser
@@ -41,6 +41,9 @@ class ChunkerBase(ABC):
     - **DataBlock pass-through**: a Section whose content is a
       :class:`~agentscope.message.DataBlock` becomes a single Chunk
       with the same content; multimodal data is never sliced.
+    - **No empty-text chunks**: a Section whose text content is
+      empty or whitespace-only produces no Chunk, so blank pages
+      never reach the embedding step.
     - **Continuous indexing**: ``chunk_index`` runs from ``0`` to
       ``total_chunks - 1`` across the entire output list, even
       when the input contains many Sections.

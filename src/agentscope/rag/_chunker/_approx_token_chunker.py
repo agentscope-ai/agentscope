@@ -5,8 +5,6 @@ The token count is approximated as ``len(text.encode("utf-8")) // 4``,
 which avoids a hard dependency on any tokenizer library while staying
 within the right order of magnitude for most LLM tokenizers.
 """
-from bisect import bisect_right
-from itertools import accumulate
 from typing import Any
 
 from pydantic import Field, model_validator
@@ -28,7 +26,7 @@ class ApproxTokenChunker(ChunkerBase):
 
     Sections carrying a :class:`~agentscope.message.DataBlock`
     (images, video, etc.) are passed through unchanged as a single
-    chunk.
+    chunk. Empty or whitespace-only text produces no chunk.
 
     .. note:: Chunks never span across two input Sections, as
         required by :class:`ChunkerBase`.
@@ -144,9 +142,11 @@ class ApproxTokenChunker(ChunkerBase):
         for section in sections:
             contents: list[TextBlock | DataBlock]
             if isinstance(section.content, TextBlock):
+                # Blank pieces (e.g. empty scanned pages) are dropped
                 contents = [
                     TextBlock(text=piece)
                     for piece in self._split_text(section.content.text)
+                    if piece.strip()
                 ]
             else:
                 # DataBlock pass-through: never slice multimodal data
@@ -182,57 +182,46 @@ class ApproxTokenChunker(ChunkerBase):
             `list[str]`:
                 The text pieces, in document order.
         """
-        if self._approx_count_tokens(text) <= self.chunk_size:
+        encoded = text.encode("utf-8")
+        if len(encoded) // 4 <= self.chunk_size:
             return [text]
-
-        # Cumulative UTF-8 byte length after each character, so that
-        # the byte length of text[i:j] == byte_offsets[j] - byte_offsets[i]
-        byte_offsets = [0, *accumulate(len(c.encode("utf-8")) for c in text)]
 
         chunk_bytes = self.chunk_size * 4
         overlap_bytes = self.overlap * 4
 
-        pieces: list[str] = []
-        start = 0
-        while start < len(text):
-            # The largest end such that the slice fits the byte budget
-            end = (
-                bisect_right(
-                    byte_offsets,
-                    byte_offsets[start] + chunk_bytes,
-                )
-                - 1
-            )
-            # Always make progress, even for characters whose UTF-8
-            # encoding exceeds the budget on their own
-            end = max(end, start + 1)
-            pieces.append(text[start:end])
-
-            if end >= len(text):
-                break
-
-            # Step back by the overlap budget, ensuring forward progress
-            next_start = (
-                bisect_right(
-                    byte_offsets,
-                    byte_offsets[end] - overlap_bytes,
-                )
-                - 1
-            )
-            start = max(next_start, start + 1)
-
-        return pieces
+        return self._split_utf8_windows(encoded, chunk_bytes, overlap_bytes)
 
     @staticmethod
-    def _approx_count_tokens(text: str) -> int:
-        """The approx count of tokens.
+    def _split_utf8_windows(
+        encoded: bytes,
+        chunk_bytes: int,
+        overlap_bytes: int,
+        *,
+        round_overlap_up: bool = True,
+    ) -> list[str]:
+        """Round the overlap up or down to the nearest UTF-8 boundary."""
+        pieces: list[str] = []
+        start = 0
+        while start < len(encoded):
+            end = min(start + chunk_bytes, len(encoded))
+            if end == len(encoded):
+                pieces.append(encoded[start:end].decode("utf-8"))
+                break
 
-        Args:
-            text (`str`):
-                The text to be counted.
+            # A continuation byte (10xxxxxx) is inside a code point.
+            # A window of at least four bytes always fits one whole point.
+            while encoded[end] & 0xC0 == 0x80:
+                end -= 1
+            pieces.append(encoded[start:end].decode("utf-8"))
 
-        Returns:
-            `int`:
-                The approx count of tokens.
-        """
-        return len(text.encode("utf-8")) // 4
+            next_start = max(start, end - overlap_bytes)
+            while encoded[next_start] & 0xC0 == 0x80:
+                next_start += -1 if round_overlap_up else 1
+            if next_start == start:
+                # Rounding the overlap back can leave us at the same point.
+                next_start += 1
+                while encoded[next_start] & 0xC0 == 0x80:
+                    next_start += 1
+            start = next_start
+
+        return pieces
