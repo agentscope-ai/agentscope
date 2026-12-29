@@ -171,7 +171,8 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             the elapsed time is still recorded.
 
         Raises:
-            `ValueError`: An input has no non-empty embedding vector.
+            `ValueError`: The API returned more rows than inputs or an
+                input has no non-empty embedding vector.
         """
         api_kwargs: dict[str, Any] = {
             "input": inputs,
@@ -200,6 +201,13 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         start_time = datetime.now()
         response = await self.client.embeddings.create(**api_kwargs)
         time = (datetime.now() - start_time).total_seconds()
+
+        # An extra row can overwrite a valid vector without leaving a gap.
+        if len(response.data) > len(inputs):
+            raise ValueError(
+                f"The embedding API returned {len(response.data)} "
+                f"embeddings for {len(inputs)} inputs.",
+            )
 
         embeddings: list[Any] = [None] * len(inputs)
         for pos, item in enumerate(response.data):
