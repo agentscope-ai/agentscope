@@ -16,7 +16,13 @@ from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
 )
-from agentscope.message import TextBlock, ToolCallBlock, UserMsg
+from agentscope.message import (
+    HintBlock,
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    UserMsg,
+)
 from agentscope.event import UserConfirmResultEvent, ConfirmResult
 
 
@@ -693,4 +699,263 @@ class AgentStructuredOutputTest(IsolatedAsyncioTestCase):
         self.assertDictEqual(
             res.structured_output,
             {"city": "Hangzhou", "temperature": 25.0},
+        )
+
+    def _structured_output_reminders(self) -> list[str]:
+        """Collect structured-output reminder texts from the context."""
+        reminders: list[str] = []
+        for msg in self.agent.state.context:
+            for block in msg.get_content_blocks("hint"):
+                hint = block.hint
+                texts = (
+                    [hint]
+                    if isinstance(hint, str)
+                    else [
+                        item.text
+                        for item in hint
+                        if isinstance(item, TextBlock)
+                    ]
+                )
+                reminders.extend(
+                    text
+                    for text in texts
+                    if "You're required to generate structured output" in text
+                )
+        return reminders
+
+    def _record_model_calls(self) -> list[dict[str, Any]]:
+        """Record the messages and tools of each model call."""
+        recorded: list[dict[str, Any]] = []
+        original = self.agent._call_model  # pylint: disable=protected-access
+
+        async def _record(
+            messages: list[Msg],
+            tools: list[dict],
+            tool_choice: Any = None,
+        ) -> Any:
+            recorded.append(
+                {
+                    "messages": [msg.model_dump() for msg in messages],
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                },
+            )
+            return await original(messages, tools, tool_choice)
+
+        # pylint: disable=protected-access
+        self.agent._call_model = _record  # type: ignore[method-assign]
+        return recorded
+
+    def _request_text(self, call: dict[str, Any]) -> str:
+        """Serialize one recorded model request for reminder checks."""
+        return str(call["messages"])
+
+    async def test_plain_reply_drops_previous_structured_reminder(
+        self,
+    ) -> None:
+        """A plain reply after a structured reply must not keep the
+        previous turn's GenerateStructuredOutput instruction."""
+        recorded = self._record_model_calls()
+        self.model.set_responses(
+            [
+                deepcopy(self.structured_tool_call),
+                ChatResponse(
+                    content=[TextBlock(text="It is sunny in Hangzhou.")],
+                    is_last=True,
+                ),
+            ],
+        )
+
+        await self.agent.reply(
+            UserMsg(name="user", content="Weather in Hangzhou?"),
+            structured_schema=WeatherReport,
+        )
+        self.assertTrue(self._structured_output_reminders())
+        self.assertIn(
+            "You're required to generate structured output",
+            self._request_text(recorded[0]),
+        )
+
+        unrelated = HintBlock(
+            hint="<system-reminder>Keep the station log.</system-reminder>",
+            source='{"label": "System", "sublabel": "Station Log"}',
+        )
+        self.agent.state.context[-1].content.append(unrelated)
+
+        recorded.clear()
+        res = await self.agent.reply(
+            UserMsg(name="user", content="Summarize the weather."),
+        )
+
+        self.assertEqual(res.get_text_content(), "It is sunny in Hangzhou.")
+        self.assertEqual(self._structured_output_reminders(), [])
+        self.assertNotIn(
+            "You're required to generate structured output",
+            self._request_text(recorded[0]),
+        )
+        self.assertNotIn(
+            "GenerateStructuredOutput",
+            [tool["function"]["name"] for tool in recorded[0]["tools"]],
+        )
+        context_text = str(
+            [msg.model_dump() for msg in self.agent.state.context],
+        )
+        self.assertIn("Weather in Hangzhou?", context_text)
+        self.assertIn("Summarize the weather.", context_text)
+        self.assertIn("Keep the station log.", context_text)
+        self.assertIn("GenerateStructuredOutput", context_text)
+
+    async def test_plain_then_structured_reply_injects_reminder(
+        self,
+    ) -> None:
+        """A structured reply after a plain reply still injects the
+        structured-output requirement."""
+        recorded = self._record_model_calls()
+        self.model.set_responses(
+            [
+                ChatResponse(
+                    content=[TextBlock(text="Hello!")],
+                    is_last=True,
+                ),
+                deepcopy(self.structured_tool_call),
+            ],
+        )
+
+        await self.agent.reply(UserMsg(name="user", content="Hi"))
+        self.assertEqual(self._structured_output_reminders(), [])
+
+        recorded.clear()
+        res = await self.agent.reply(
+            UserMsg(name="user", content="Weather in Hangzhou?"),
+            structured_schema=WeatherReport,
+        )
+
+        self.assertDictEqual(
+            res.structured_output,
+            {"city": "Hangzhou", "temperature": 25.0},
+        )
+        self.assertTrue(self._structured_output_reminders())
+        self.assertIn(
+            "You're required to generate structured output",
+            self._request_text(recorded[0]),
+        )
+        self.assertIn(
+            "GenerateStructuredOutput",
+            [tool["function"]["name"] for tool in recorded[0]["tools"]],
+        )
+
+    async def test_consecutive_structured_replies_refresh_reminder(
+        self,
+    ) -> None:
+        """Each structured reply injects its own reminder and does not
+        keep the previous reply's copy."""
+        recorded = self._record_model_calls()
+        self.model.set_responses(
+            [
+                deepcopy(self.structured_tool_call),
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="structured_call_2",
+                            name="GenerateStructuredOutput",
+                            input='{"city": "Shanghai", "temperature": 28.0}',
+                        ),
+                    ],
+                    is_last=True,
+                ),
+            ],
+        )
+
+        await self.agent.reply(
+            UserMsg(name="user", content="Weather in Hangzhou?"),
+            structured_schema=WeatherReport,
+        )
+        recorded.clear()
+        res = await self.agent.reply(
+            UserMsg(name="user", content="Weather in Shanghai?"),
+            structured_schema=WeatherReport,
+        )
+
+        self.assertDictEqual(
+            res.structured_output,
+            {"city": "Shanghai", "temperature": 28.0},
+        )
+        self.assertEqual(len(self._structured_output_reminders()), 1)
+        self.assertIn(
+            "You're required to generate structured output",
+            self._request_text(recorded[0]),
+        )
+        self.assertIn("Weather in Hangzhou?", self._request_text(recorded[0]))
+        self.assertIn(
+            "GenerateStructuredOutput",
+            [tool["function"]["name"] for tool in recorded[0]["tools"]],
+        )
+
+    async def test_hitl_resume_keeps_structured_reminder(self) -> None:
+        """A parked structured reply keeps its reminder, and a later
+        plain reply still drops it."""
+        self.agent.toolkit = Toolkit(tools=[MockConfirmTool()])
+        recorded = self._record_model_calls()
+        self.model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="confirm_call_1",
+                            name="mock_confirm_tool",
+                            input='{"input": "test"}',
+                        ),
+                    ],
+                    is_last=True,
+                ),
+                deepcopy(self.structured_tool_call),
+                ChatResponse(
+                    content=[TextBlock(text="Noted.")],
+                    is_last=True,
+                ),
+            ],
+        )
+
+        res = await self.agent.reply(
+            UserMsg(name="user", content="Weather in Hangzhou?"),
+            structured_schema=WeatherReport,
+        )
+        self.assertIsNone(res.finished_reason)
+        self.assertTrue(self._structured_output_reminders())
+
+        recorded.clear()
+        res = await self.agent.reply(
+            UserConfirmResultEvent(
+                reply_id=self.agent.state.reply_id,
+                confirm_results=[
+                    ConfirmResult(
+                        request_id=self.agent.state.confirmation_request(
+                            "Friday",
+                            "confirm_call_1",
+                        ),
+                        confirmed=True,
+                        tool_call=self.agent.state.get_awaiting_tool_calls(
+                            self.agent.name,
+                        )[0],
+                    ),
+                ],
+            ),
+        )
+        self.assertEqual(res.finished_reason, "completed")
+        self.assertDictEqual(
+            res.structured_output,
+            {"city": "Hangzhou", "temperature": 25.0},
+        )
+        self.assertTrue(self._structured_output_reminders())
+        self.assertIn(
+            "You're required to generate structured output",
+            self._request_text(recorded[0]),
+        )
+
+        recorded.clear()
+        await self.agent.reply(UserMsg(name="user", content="Thanks"))
+        self.assertEqual(self._structured_output_reminders(), [])
+        self.assertNotIn(
+            "You're required to generate structured output",
+            self._request_text(recorded[0]),
         )
