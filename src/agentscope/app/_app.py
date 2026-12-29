@@ -139,6 +139,7 @@ def create_app(
     extra_agent_middlewares: AgentMiddlewareFactory | None = None,
     extra_agent_tools: AgentToolFactory | None = None,
     tool_offload_timeout_secs: float | None = 10.0,
+    tool_offload_timeouts: dict[str, float | None] | None = None,
     custom_subagent_templates: list[SubAgentTemplate] | None = None,
     custom_agent_cls: Type[Agent] | None = None,
     resource_access_policy: ResourceAccessPolicyBase | None = None,
@@ -329,6 +330,15 @@ def create_app(
             return the same :class:`~agentscope.tool.FunctionTool` instance
             when resuming a pending approval. Rewrapping the method will
             prompt the user again.
+        tool_offload_timeout_secs (`float | None`, defaults to ``10.0``):
+            Seconds to wait before moving a tool call to the background.
+            Set to ``None`` to disable offloading for all tools, including
+            those with individual timeouts.
+        tool_offload_timeouts (`dict[str, float | None] | None`, optional):
+            Override the wait in seconds by tool name. For example,
+            ``{"Bash": 60.0, "Submit": None}`` waits up to a minute for
+            Bash and always waits for Submit. Tools that forbid background
+            execution always stay in the foreground.
         custom_subagent_templates (`list[SubAgentTemplate] | None`, optional):
             Reusable blueprints for sub-agent creation within teams.
             Each template defines a sub-agent *type* (e.g. ``"researcher"``,
@@ -399,6 +409,7 @@ def create_app(
     app.state.extra_agent_middlewares = extra_agent_middlewares
     app.state.extra_agent_tools = extra_agent_tools
     app.state.tool_offload_timeout_secs = tool_offload_timeout_secs
+    app.state.tool_offload_timeouts = tool_offload_timeouts
     app.state.custom_agent_cls = custom_agent_cls
     app.state.resource_access_policy = (
         resource_access_policy or DenyAllResourceAccessPolicy()

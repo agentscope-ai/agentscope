@@ -309,6 +309,7 @@ class ChatService:
         channel_clients: "ChannelClients | None" = None,
         tool_offload_timeout_secs: float | None = 10.0,
         chat_run_registry: ChatRunRegistry | None = None,
+        tool_offload_timeouts: dict[str, float | None] | None = None,
     ) -> None:
         """Initialize chat service.
 
@@ -375,8 +376,13 @@ class ChatService:
                 a channel-originated session's agent that channel's
                 platform tools and chat context. Neither needs the long
                 connection, so the run gets them wherever it lands.
+            tool_offload_timeout_secs (`float | None`, defaults to ``10.0``):
+                Default wait in seconds. ``None`` disables all offloading.
             chat_run_registry (`ChatRunRegistry | None`, optional):
                 Local task registry for reply-scoped interruption.
+            tool_offload_timeouts (`dict[str, float | None] | None`, optional):
+                Wait in seconds by tool name when offloading is enabled.
+                A ``None`` entry keeps that tool in the foreground.
         """
         self._storage = storage
         self._run_registry = chat_run_registry
@@ -390,6 +396,7 @@ class ChatService:
         # ``None`` keeps slow tools inside the same reply instead of offloading
         # them after the default 10 s cut-off (see #3330).
         self._tool_offload_timeout_secs = tool_offload_timeout_secs
+        self._tool_offload_timeouts = tool_offload_timeouts
         # Probed once (the service is built once per lifespan) so legacy
         # three-argument factories keep working without the per-turn cost.
         self._middlewares_take_workspace = False
@@ -1880,6 +1887,7 @@ class ChatService:
                             user_id=user_id,
                             agent_id=agent_id,
                             timeout_secs=self._tool_offload_timeout_secs,
+                            tool_timeouts=self._tool_offload_timeouts,
                             storage=self._storage,
                             session_generation=session_record.generation,
                         ),

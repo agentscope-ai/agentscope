@@ -31,6 +31,7 @@ from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
 from .._manager import BackgroundTaskManager
 from ...middleware import MiddlewareBase
+from ...exception import ToolGroupInactiveError, ToolNotFoundError
 from ...tool import ToolChunk, ToolResponse
 from ...message import (
     DataBlock,
@@ -199,6 +200,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         timeout_secs (`float`, defaults to ``10.0``):
             Maximum seconds to wait for a tool execution before
             offloading it to the background.
+        tool_timeouts (`dict[str, float | None] | None`, optional):
+            Override ``timeout_secs`` by tool name. A ``None`` entry keeps
+            the tool in the foreground. A timeout cannot override a tool's
+            ``is_offloadable=False`` setting.
         storage (`StorageBase | None`, optional):
             Session storage used to discard results after deletion.
         session_generation (`str | None`, optional):
@@ -213,6 +218,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         agent_id: str,
         timeout_secs: float = 10.0,
         *,
+        tool_timeouts: dict[str, float | None] | None = None,
         storage: "StorageBase | None" = None,
         session_generation: str | None = None,
     ) -> None:
@@ -229,6 +235,9 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 Agent record id (not the display name).
             timeout_secs (`float`, defaults to ``10.0``):
                 Tool execution timeout before offloading to background.
+            tool_timeouts (`dict[str, float | None] | None`, optional):
+                Seconds to wait by tool name. A ``None`` entry disables
+                offloading for that name.
             storage (`StorageBase | None`, optional):
                 Session storage used to discard results after deletion.
             session_generation (`str | None`, optional):
@@ -239,6 +248,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         self._user_id = user_id
         self._agent_id = agent_id
         self._timeout_secs = timeout_secs
+        self._tool_timeouts = tool_timeouts or {}
         self._storage = storage
         self._session_generation = session_generation
 
@@ -328,8 +338,8 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         within the cleanup grace period, otherwise propagate cancellation.
 
         .. note::
-            Tools with ``is_state_injected=True`` or ``is_external_tool=True``
-            bypass this logic and are always executed synchronously.
+            State-injected tools, external tools and tools with
+            ``is_offloadable=False`` always stay in the foreground.
 
         Args:
             agent (`Agent`):
@@ -347,7 +357,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         tool_call = input_kwargs["tool_call"]
 
         # ----------------------------------------------------------------
-        # Guard: state-injected tools and external tools are never offloaded.
+        # Tool constraints take precedence over application timeouts.
         # - is_state_injected: the tool receives the live agent.state object;
         #   running it concurrently in a background task could cause race
         #   conditions on agent.state. For now, we fall back to synchronous
@@ -356,9 +366,25 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         # - is_external_tool: external tools wait for a human/external system
         #   to push a result back; offloading them makes no sense because the
         #   agent would lose track of the pending confirmation.
-        tool = await agent.toolkit.get_tool(tool_call.name)
-        if tool is not None and (
-            tool.is_state_injected or tool.is_external_tool
+        # Match dispatch even when an inactive group has a namesake.
+        try:
+            tool = await agent.toolkit.check_tool_available(
+                tool_call.name,
+                agent.state.tool_context.activated_groups,
+            )
+        except (ToolGroupInactiveError, ToolNotFoundError):
+            # Let the toolkit report unavailable tools in the foreground.
+            tool = None
+        timeout_secs = self._tool_timeouts.get(
+            tool_call.name,
+            self._timeout_secs,
+        )
+        if (
+            timeout_secs is None
+            or tool is None
+            or tool.is_state_injected
+            or tool.is_external_tool
+            or not tool.is_offloadable
         ):
             async for item in next_handler(**input_kwargs):
                 yield item
@@ -370,6 +396,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 input_kwargs,
                 next_handler,
                 foreground,
+                timeout_secs,
             )
             async with aclosing(stream):
                 async for item in stream:
@@ -381,6 +408,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         input_kwargs: dict,
         next_handler: Callable[..., AsyncGenerator],
         foreground: AsyncExitStack,
+        timeout_secs: float,
     ) -> AsyncGenerator:
         """Keep the foreground responsible until registration succeeds."""
         tool_call = input_kwargs["tool_call"]
@@ -433,7 +461,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             items = await _collect_foreground(
                 drain_task,
                 queue,
-                self._timeout_secs,
+                timeout_secs,
             )
         finally:
             # Offloaded tools and slow cancellation cleanup have no queue
@@ -452,10 +480,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         tool_name = tool_call.name
 
         logger.info(
-            "Tool '%s' timed out after %.1fs, offloading to background: "
+            "Tool '%s' timed out after %s seconds, offloading to background: "
             "session_id=%s, agent_id=%s",
             tool_name,
-            self._timeout_secs,
+            timeout_secs,
             session_id,
             agent.name,
         )
@@ -605,7 +633,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         )
 
         placeholder_text = f"""<system-reminder>Tool '{tool_name}' is \
-running in background (id={task_id}) for over {self._timeout_secs}s. \
+running in background (id={task_id}) for over {timeout_secs}s. \
 You will be notified automatically when it finishes, so **DO NOT** poll, \
 query, or wait for the result yourself. **DO NOT** call any waiting tool \
 such as `bash sleep`. You have exactly two valid options:
