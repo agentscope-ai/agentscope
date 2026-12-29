@@ -432,19 +432,14 @@ class FormatterBase(BaseModel):
 
     @staticmethod
     def _hint_sender_prefix(source: str | None) -> str:
-        """Return ``"{sublabel}: "`` from HintBlock ``source`` JSON.
-
-        Channel and team gateways store ``source`` as
-        ``{"label": "channel", "sublabel": "Dana"}``. Empty, missing,
-        or non-JSON sources produce no prefix.
-        """
+        """Only channel hints use the source sublabel as a sender prefix."""
         if not source:
             return ""
         try:
             parsed = json.loads(source)
         except json.JSONDecodeError:
             return ""
-        if not isinstance(parsed, dict):
+        if not isinstance(parsed, dict) or parsed.get("label") != "channel":
             return ""
         sublabel = parsed.get("sublabel")
         if not isinstance(sublabel, str):
@@ -458,29 +453,22 @@ class FormatterBase(BaseModel):
     def _hint_content_with_sender(
         block: HintBlock,
     ) -> str | list[TextBlock | DataBlock]:
-        """Prefix hint content with the sender name from ``source``.
-
-        A non-empty JSON ``sublabel`` is prepended as ``"Dana: "``.
-        Missing, empty, or non-JSON sources leave the hint unchanged.
-        """
+        """Prefix the first non-empty text or label a media-only hint."""
         prefix = FormatterBase._hint_sender_prefix(block.source)
-        if not prefix:
+        if not prefix or not block.hint:
             return block.hint
         if isinstance(block.hint, str):
             return prefix + block.hint
-        prefixed: list[TextBlock | DataBlock] = []
-        applied = False
-        for sub in block.hint:
-            if not applied and isinstance(sub, TextBlock):
-                prefixed.append(
-                    sub.model_copy(update={"text": prefix + sub.text}),
+        for index, sub in enumerate(block.hint):
+            if isinstance(sub, TextBlock) and sub.text:
+                prefixed = block.hint.copy()
+                prefixed[index] = sub.model_copy(
+                    update={"text": prefix + sub.text},
                 )
-                applied = True
-            else:
-                prefixed.append(sub)
-        if not applied:
-            prefixed.insert(0, TextBlock(text=prefix))
-        return prefixed
+                return prefixed
+        if any(isinstance(sub, DataBlock) for sub in block.hint):
+            return [TextBlock(text=prefix), *block.hint]
+        return block.hint
 
     @staticmethod
     def _split_agent_messages_at_hints(

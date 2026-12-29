@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Regression tests for HintBlock handling in multi-agent formatters."""
 import json
-from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from agentscope.formatter import (
@@ -68,21 +67,12 @@ _SOURCE_WITHOUT_SENDER = (
     json.dumps({"label": "channel", "sublabel": ""}),
     json.dumps({"label": "channel", "sublabel": "   "}),
     json.dumps(["Dana"]),
+    json.dumps({"sublabel": "Dana"}),
+    json.dumps({"label": "System", "sublabel": "Runtime State"}),
+    json.dumps({"label": "team", "sublabel": "Dana"}),
+    json.dumps({"label": "tool_output", "sublabel": "search · call_1"}),
+    json.dumps({"label": "schedule", "sublabel": "Daily report"}),
 )
-
-
-def _formatted_text(obj: Any) -> str:
-    """Flatten a provider payload into concatenated text."""
-    if isinstance(obj, str):
-        return obj
-    if isinstance(obj, dict):
-        return "".join(_formatted_text(value) for value in obj.values())
-    if isinstance(obj, (list, tuple)):
-        return "".join(_formatted_text(item) for item in obj)
-    args = getattr(obj, "args", None)
-    if args is not None:
-        return _formatted_text(list(args))
-    return ""
 
 
 def _channel_hint_msg(
@@ -245,16 +235,55 @@ class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
                     hint=hint_kind,
                 ):
                     msg = _channel_hint_msg(hint, _CHANNEL_SOURCE)
+                    expected = _channel_hint_msg(_CHANNEL_PREFIXED, None)
                     for formatter in (multi_agent_cls(), chat_cls()):
-                        text = _formatted_text(await formatter.format([msg]))
-                        self.assertIn(_CHANNEL_PREFIXED, text)
-                        self.assertNotIn(
-                            f": {_CHANNEL_PREFIXED}",
-                            text,
+                        self.assertEqual(
+                            await formatter.format([msg]),
+                            await formatter.format([expected]),
                         )
 
+    async def test_empty_channel_hints_do_not_split_content(self) -> None:
+        """A sender alone must not introduce a user turn."""
+        before = TextBlock(text="Before")
+        after = TextBlock(text="After")
+        expected = AssistantMsg("assistant", [before, after])
+        hints: tuple[str | list[TextBlock | DataBlock], ...] = (
+            "",
+            [],
+            [TextBlock(text="")],
+        )
+        for hint in hints:
+            block = HintBlock(hint=hint, source=_CHANNEL_SOURCE)
+            msg = AssistantMsg("assistant", [before, block, after])
+            for formatter in (AnthropicChatFormatter(), GeminiChatFormatter()):
+                with self.subTest(hint=hint, formatter=type(formatter)):
+                    self.assertEqual(
+                        await formatter.format([msg]),
+                        await formatter.format([expected]),
+                    )
+
+    async def test_channel_hint_with_media(self) -> None:
+        """Keep media order and prefix the first non-empty caption once."""
+        image = DataBlock(
+            source=Base64Source(media_type="image/png", data="YQ=="),
+        )
+        empty = TextBlock(text="")
+        caption = TextBlock(text="Look")
+        formatter = AnthropicChatFormatter()
+        for hint, expected in (
+            ([image], [TextBlock(text="Dana: "), image]),
+            ([image, empty, caption], [image, TextBlock(text="Dana: Look")]),
+        ):
+            with self.subTest(hint=hint):
+                msg = _channel_hint_msg(hint, _CHANNEL_SOURCE)
+                baseline = _channel_hint_msg(expected, None)
+                self.assertEqual(
+                    await formatter.format([msg]),
+                    await formatter.format([baseline]),
+                )
+
     async def test_hint_source_without_sender_is_unchanged(self) -> None:
-        """Missing or invalid source metadata must not add a prefix."""
+        """Only a channel sender can change the formatted hint."""
         hints: tuple[str | list[TextBlock | DataBlock], ...] = (
             _CHANNEL_HINT_TEXT,
             [TextBlock(text=_CHANNEL_HINT_TEXT)],
@@ -275,10 +304,3 @@ class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
                             baseline = await formatter.format([baseline_msg])
                             actual = await formatter.format([sourced_msg])
                             self.assertEqual(baseline, actual)
-                            text = _formatted_text(actual)
-                            self.assertIn(_CHANNEL_HINT_TEXT, text)
-                            self.assertNotIn("Dana:", text)
-                            self.assertNotIn(
-                                f": {_CHANNEL_HINT_TEXT}",
-                                text,
-                            )
