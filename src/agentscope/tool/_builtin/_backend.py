@@ -76,12 +76,16 @@ class ExecResult:
         exit_code: Process exit code.  ``-1`` conventionally indicates
             an internal failure (timeout, connection error, …).
         stdout: Raw bytes captured from standard output.
-        stderr: Raw bytes captured from standard error.
+        stderr: Raw bytes captured from standard error, or the marker
+            ``b"timed out"`` after a timeout.
+        timeout_stderr: Standard error captured before a timeout, when
+            the backend keeps it.
     """
 
     exit_code: int
     stdout: bytes
     stderr: bytes
+    timeout_stderr: bytes = b""
 
     def ok(self) -> bool:
         """Whether the command exited successfully.
@@ -158,9 +162,10 @@ def _format_command_failure(
     stdout: str,
     stderr: str,
     max_chars: int | None,
+    reason: str = "Command failed",
 ) -> str:
     """Bound the entire failure message, including the echoed command."""
-    message = f"Command failed: {command}\n"
+    message = f"{reason}: {command}\n"
     if stdout:
         message += f"\nStdout:\n{stdout}"
     if stderr:
@@ -1186,7 +1191,8 @@ class LocalBackend(BackendBase):
                 current process working directory is used.
             timeout (`float | None`, optional):
                 Maximum number of seconds to wait before the process is
-                killed and an ``exit_code`` of ``-1`` is returned.
+                killed and an ``exit_code`` of ``-1`` is returned with
+                the output captured so far.
 
         Returns:
             `ExecResult`:
@@ -1230,11 +1236,26 @@ class LocalBackend(BackendBase):
                 stderr=str(exc).encode("utf-8"),
             )
 
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=timeout,
+        stdout, stderr = bytearray(), bytearray()
+
+        async def collect(
+            stream: asyncio.StreamReader | None,
+            output: bytearray,
+        ) -> None:
+            """Keep each piece as it arrives, so a timeout loses nothing."""
+            assert stream is not None
+            while data := await stream.read(64 * 1024):
+                output.extend(data)
+
+        async def finish() -> None:
+            await asyncio.gather(
+                collect(process.stdout, stdout),
+                collect(process.stderr, stderr),
             )
+            await process.wait()
+
+        try:
+            await asyncio.wait_for(finish(), timeout=timeout)
         except asyncio.TimeoutError:
             cleanup = asyncio.create_task(_terminate_process_tree(process))
             try:
@@ -1243,7 +1264,12 @@ class LocalBackend(BackendBase):
                 # Finish reaping the process before propagating cancellation.
                 await asyncio.shield(cleanup)
                 raise
-            return ExecResult(exit_code=-1, stdout=b"", stderr=b"timed out")
+            return ExecResult(
+                exit_code=-1,
+                stdout=bytes(stdout),
+                stderr=b"timed out",
+                timeout_stderr=bytes(stderr),
+            )
         except BaseException:
             # Cancelled (the reply was stopped) or failed: don't leave the
             # command running
@@ -1252,8 +1278,8 @@ class LocalBackend(BackendBase):
 
         return ExecResult(
             exit_code=process.returncode or 0,
-            stdout=stdout,
-            stderr=stderr,
+            stdout=bytes(stdout),
+            stderr=bytes(stderr),
         )
 
     async def read_file(self, path: str) -> bytes:

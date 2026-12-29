@@ -296,9 +296,8 @@ class TestLocalBackendExec(IsolatedAsyncioTestCase):
         process = mock.Mock(
             pid=123,
             returncode=None,
-            stdout=None,
-            stderr=None,
-            communicate=mock.AsyncMock(side_effect=TimeoutError),
+            stdout=mock.Mock(read=mock.AsyncMock(side_effect=TimeoutError)),
+            stderr=mock.Mock(read=mock.AsyncMock(return_value=b"")),
             wait=mock.AsyncMock(return_value=1),
             kill=mock.Mock(side_effect=PermissionError("denied")),
         )
@@ -751,6 +750,17 @@ class TestLocalBackendShellWrapping(IsolatedAsyncioTestCase):
         self.assertEqual(
             (result.exit_code, result.stdout, result.stderr),
             (-1, b"", b"timed out"),
+        )
+
+    async def test_timeout_keeps_what_was_printed(self) -> None:
+        """Output from before the deadline survives, from both streams."""
+        result = await self.backend.exec_shell(
+            ["/bin/sh", "-c", "echo out; echo err >&2; sleep 8"],
+            timeout=0.5,
+        )
+        self.assertEqual(
+            result,
+            ExecResult(-1, b"out\n", b"timed out", b"err\n"),
         )
 
     async def test_redirected_child_gets_shutdown_grace(self) -> None:

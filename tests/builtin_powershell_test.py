@@ -294,28 +294,46 @@ class PowerShellExecutionTest(IsolatedAsyncioTestCase):
         )
 
     async def test_timeout_returns_specific_error(self) -> None:
-        """Translate the backend timeout sentinel into a clear message."""
-        backend = AsyncMock()
-        backend.exec_shell.return_value = ExecResult(
-            -1,
-            b"",
-            b"timed out",
-        )
-        tool = PowerShell(backend=backend)
+        """Report the timeout with the output captured before it."""
+        clixml = (
+            "#< CLIXML\r\n"
+            '<Objs Version="1.1.0.1" '
+            'xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+            '<S S="Error">boom_x000D__x000A_</S>'
+            "</Objs>"
+        ).encode("utf-8")
+        for stdout, stderr, output in (
+            (b"", b"", ""),
+            (
+                b"partial\r\n",
+                clixml,
+                "\n\nStdout:\npartial\n\nStderr:\nboom",
+            ),
+        ):
+            with self.subTest(stdout=stdout):
+                backend = AsyncMock()
+                backend.exec_shell.return_value = ExecResult(
+                    -1,
+                    stdout,
+                    b"timed out",
+                    stderr,
+                )
+                tool = PowerShell(backend=backend)
 
-        chunks = [
-            chunk
-            async for chunk in await tool(
-                command="Start-Sleep -Seconds 5",
-                timeout=100,
-            )
-        ]
+                chunks = [
+                    chunk
+                    async for chunk in await tool(
+                        command="Start-Sleep -Seconds 5",
+                        timeout=100,
+                    )
+                ]
 
-        self.assertEqual(chunks[0].state, "error")
-        self.assertEqual(
-            chunks[0].content[0].text,
-            "Command timed out after 100ms: Start-Sleep -Seconds 5",
-        )
+                self.assertEqual(chunks[0].state, "error")
+                self.assertEqual(
+                    chunks[0].content[0].text,
+                    "Command timed out after 100ms: Start-Sleep -Seconds 5"
+                    + output,
+                )
 
     async def test_success_preserves_unicode_and_normalizes_newlines(
         self,

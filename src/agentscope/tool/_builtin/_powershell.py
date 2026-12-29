@@ -386,10 +386,15 @@ are easier for the user to review and authorize:
             yield ToolChunk(
                 content=[
                     TextBlock(
-                        text=(
-                            f"Command timed out after {timeout_ms}ms: "
-                            f"{command}"
-                        ),
+                        text=_format_command_failure(
+                            command,
+                            stdout,
+                            _normalize_newlines(
+                                _decode_clixml(result.timeout_stderr),
+                            ),
+                            self.max_output_chars,
+                            reason=f"Command timed out after {timeout_ms}ms",
+                        ).removesuffix("\n"),
                     ),
                 ],
                 state=ToolResultState.ERROR,
