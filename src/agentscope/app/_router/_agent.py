@@ -252,49 +252,62 @@ async def update_agent(
             403 if visible but only readable; 422 if the merged settings
             violate configuration constraints.
     """
-    owner_id, existing = await access.resolve_for_edit(
+    owner_id, _ = await access.resolve_for_edit(
         user_id,
         ResourceKind.AGENT,
         agent_id,
     )
 
     updates = body.model_dump(exclude_none=True, exclude_unset=True)
-    current_data = existing.data.model_dump()
-    chat_updates = updates.pop("chat_config", None)
-    if chat_updates is not None:
-        updates["chat_config"] = {
-            **current_data["chat_config"],
-            **chat_updates,
-        }
-    # ``model_copy(update=...)`` skips validators; re-run
-    # ``AgentData.model_validate`` on the merged shape so the
-    # ``invite_config`` sub-model's ``invitable ⇒ non-empty description``
-    # invariant enforced by ``@model_validator(mode="after")`` produces
-    # an HTTP 422 instead of a stored-but-invalid record. Nested updates
-    # replace only the supplied sub-configs. A body still using the
-    # pre-``chat_config`` field names is folded in there too, on top of
-    # the stored block rather than over it.
-    try:
-        updated_data = AgentData.model_validate(
-            {**current_data, **updates},
+
+    def _apply_update(existing: AgentRecord) -> AgentRecord:
+        current_data = existing.data.model_dump()
+        merged_updates = dict(updates)
+        chat_updates = merged_updates.pop("chat_config", None)
+        if chat_updates is not None:
+            merged_updates["chat_config"] = {
+                **current_data["chat_config"],
+                **chat_updates,
+            }
+        # ``model_copy(update=...)`` skips validators; re-run
+        # ``AgentData.model_validate`` on the merged shape so the
+        # ``invite_config`` sub-model's ``invitable ⇒ non-empty description``
+        # invariant enforced by ``@model_validator(mode="after")`` produces
+        # an HTTP 422 instead of a stored-but-invalid record. Nested updates
+        # replace only the supplied sub-configs. A body still using the
+        # pre-``chat_config`` field names is folded in there too, on top of
+        # the stored block rather than over it.
+        try:
+            updated_data = AgentData.model_validate(
+                {**current_data, **merged_updates},
+            )
+            _validate_context_config_ratios(
+                updated_data.chat_config.context_config,
+                inject_runtime_state=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    exc.errors(include_context=False)
+                    if isinstance(exc, ValidationError)
+                    else str(exc)
+                ),
+            ) from exc
+        return existing.model_copy(
+            update={"data": updated_data, "updated_at": datetime.now()},
         )
-        _validate_context_config_ratios(
-            updated_data.chat_config.context_config,
-            inject_runtime_state=True,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                exc.errors(include_context=False)
-                if isinstance(exc, ValidationError)
-                else str(exc)
-            ),
-        ) from exc
-    updated_agent = existing.model_copy(
-        update={"data": updated_data, "updated_at": datetime.now()},
+
+    updated_agent = await storage.update_agent(
+        owner_id,
+        agent_id,
+        _apply_update,
     )
-    await storage.upsert_agent(owner_id, updated_agent)
+    if updated_agent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent '{agent_id}' not found.",
+        )
     # Only reachable via ``resolve_for_edit``, so the caller has edit
     # permission by construction.
     return AgentView.model_validate(
