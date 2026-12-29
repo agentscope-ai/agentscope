@@ -498,6 +498,51 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_trailing_thinking_is_followed_by_a_user_turn(self) -> None:
+        """A request may not end with a thinking block: a reply holding only
+        thinking, after a tool result, gets a user turn after it."""
+        msgs = [
+            UserMsg(name="user", content="What is the capital of Japan?"),
+            AssistantMsg(
+                name="assistant",
+                content=[
+                    ToolCallBlock(id="call_1", name="get_capital", input="{}"),
+                    ToolResultBlock(
+                        id="call_1",
+                        name="get_capital",
+                        output=[TextBlock(text="Tokyo")],
+                        state=ToolResultState.SUCCESS,
+                    ),
+                    ThinkingBlock(
+                        thinking="so it is Tokyo",
+                        signature="sig_1",
+                    ),
+                ],
+            ),
+        ]
+        for fmt in (AnthropicChatFormatter(), AnthropicMultiAgentFormatter()):
+            with self.subTest(formatter=type(fmt).__name__):
+                res = await fmt.format(msgs)
+                self.assertEqual(res[-2]["role"], "assistant")
+                self.assertEqual(res[-2]["content"][-1]["type"], "thinking")
+                self.assertEqual(
+                    res[-1],
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Continue."}],
+                    },
+                )
+                done = msgs[:1] + [
+                    AssistantMsg(
+                        name="assistant",
+                        content=[*msgs[1].content, TextBlock(text="Tokyo.")],
+                    ),
+                ]
+                self.assertEqual(
+                    (await fmt.format(done))[-1]["role"],
+                    "assistant",
+                )
+
     async def test_chat_formatter_redacted_thinking_preserved(
         self,
     ) -> None:
