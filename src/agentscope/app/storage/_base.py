@@ -383,6 +383,7 @@ class StorageBase(ABC):
         state: AgentState | None = None,
         session_id: str | None = None,
         origin: SessionOrigin | None = None,
+        team_id: str | None = None,
         source: str | None = None,
         source_schedule_id: str | None = None,
         source_chat_id: str | None = None,
@@ -405,6 +406,11 @@ class StorageBase(ABC):
             origin (`SessionOrigin | None`, optional): How the session came
                 to exist — a :class:`ScheduleOrigin` also indexes it under
                 its schedule. Defaults to :class:`UserOrigin`.
+            team_id (`str | None`, optional): Initial team id to persist
+                atomically on new session creation (e.g. invited or
+                created team member sessions). Ignored when updating an
+                existing session; use :meth:`set_session_team_id` to
+                mutate ``team_id`` on an existing session.
             source / source_schedule_id / source_chat_id /
                 source_chat_name / source_channel_id: **Deprecated** —
                 the flat shape ``origin`` replaced. Passing any of them
@@ -424,9 +430,10 @@ class StorageBase(ABC):
     ) -> None:
         """Set or clear ``team_id`` on an existing session record.
 
-        Bypasses :meth:`upsert_session` because that method does not
-        write ``team_id``. Used by team operations (create/dissolve/
-        leave) to keep the leader/worker → team relationship consistent.
+        Bypasses :meth:`upsert_session` for updates because that method
+        only writes ``team_id`` on initial creation. Used by team
+        operations (create/dissolve/leave) to keep the leader/worker →
+        team relationship consistent.
         Idempotent: a no-op if the session does not exist or already
         holds the given value.
 

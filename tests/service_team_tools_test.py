@@ -15,6 +15,7 @@ backed by ``fakeredis``. They assert:
   of raising.
 """
 from contextlib import AsyncExitStack
+from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 import fakeredis.aioredis
@@ -2466,3 +2467,156 @@ class TestResolveTeamLeader(_TeamToolsTestBase):
         self.assertIsNone(
             await _resolve_team_leader(self.storage, self.user_id, team),
         )
+
+
+class TestTeamOriginAtomicTeamId(_AgentInviteTestBase):
+    """Regression tests for #5209: invited/created team sessions must carry
+    ``team_id`` atomically at creation and never be allowed to lead a team."""
+
+    async def test_agent_invite_sets_team_id_atomically_on_upsert(
+        self,
+    ) -> None:
+        """The invited session has ``team_id`` populated on the initial
+        ``upsert_session`` write, before any follow-up storage call runs."""
+        leader_sess = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        team_id = leader_sess.team_id
+        self.assertIsNotNone(team_id)
+
+        observed_on_upsert: list[str | None] = []
+        concurrent_create_states: list[ToolResultState] = []
+        orig_upsert = self.storage.upsert_session
+
+        async def _observing_upsert(*args: Any, **kwargs: Any) -> Any:
+            record = await orig_upsert(*args, **kwargs)
+            if kwargs.get("agent_id") == self.monday_agent.id:
+                persisted = await self.storage.get_session(
+                    self.user_id,
+                    self.monday_agent.id,
+                    record.id,
+                )
+                observed_on_upsert.append(persisted.team_id)
+                # Even if a chat/TeamCreate races right after upsert_session,
+                # it must be rejected and cannot create a second team.
+                racer = TeamCreate(
+                    storage=self.storage,
+                    message_bus=self.bus,
+                    workspace_manager=self.workspace_manager,
+                    user_id=self.user_id,
+                    session_id=record.id,
+                    agent_id=self.monday_agent.id,
+                )
+                chunk = await racer(name="Rogue", description="Should fail")
+                concurrent_create_states.append(chunk.state)
+            return record
+
+        self.storage.upsert_session = (  # type: ignore[method-assign]
+            _observing_upsert
+        )
+        try:
+            invite = AgentInvite(
+                storage=self.storage,
+                message_bus=self.bus,
+                workspace_manager=self.workspace_manager,
+                user_id=self.user_id,
+                session_id=self.leader_session.id,
+                agent_id=self.leader_agent.id,
+                invitable_pool=[self.monday_agent],
+            )
+            target = f"Monday@{self.monday_agent.id[:8]}"
+            chunk = await invite(
+                target=target,
+                prompt="please look up X",
+            )
+        finally:
+            self.storage.upsert_session = (  # type: ignore[method-assign]
+                orig_upsert
+            )
+
+        self.assertNotEqual(chunk.state, ToolResultState.ERROR)
+        self.assertEqual(observed_on_upsert, [team_id])
+        self.assertEqual(concurrent_create_states, [ToolResultState.ERROR])
+        teams = await self.storage.list_teams(self.user_id)
+        self.assertEqual([t.id for t in teams], [team_id])
+
+    async def test_agent_create_sets_team_id_atomically_on_upsert(
+        self,
+    ) -> None:
+        """``AgentCreate`` also persists ``team_id`` on the initial
+        ``upsert_session`` write."""
+        leader_sess = await self.storage.get_session(
+            self.user_id,
+            self.leader_agent.id,
+            self.leader_session.id,
+        )
+        team_id = leader_sess.team_id
+        self.assertIsNotNone(team_id)
+
+        observed_on_upsert: list[str | None] = []
+        orig_upsert = self.storage.upsert_session
+
+        async def _observing_upsert(*args: Any, **kwargs: Any) -> Any:
+            record = await orig_upsert(*args, **kwargs)
+            if isinstance(record.origin, TeamOrigin):
+                persisted = await self.storage.get_session(
+                    self.user_id,
+                    record.agent_id,
+                    record.id,
+                )
+                observed_on_upsert.append(persisted.team_id)
+            return record
+
+        self.storage.upsert_session = (  # type: ignore[method-assign]
+            _observing_upsert
+        )
+        try:
+            create_tool = AgentCreate(
+                storage=self.storage,
+                message_bus=self.bus,
+                workspace_manager=self.workspace_manager,
+                user_id=self.user_id,
+                session_id=self.leader_session.id,
+                agent_id=self.leader_agent.id,
+            )
+            chunk = await create_tool(
+                name="worker-a",
+                description="Helper",
+                prompt="do work",
+            )
+        finally:
+            self.storage.upsert_session = (  # type: ignore[method-assign]
+                orig_upsert
+            )
+
+        self.assertNotEqual(chunk.state, ToolResultState.ERROR)
+        self.assertEqual(observed_on_upsert, [team_id])
+
+    async def test_team_create_rejects_team_origin_even_without_team_id(
+        self,
+    ) -> None:
+        """Defense-in-depth: a ``TeamOrigin`` session cannot call
+        ``TeamCreate`` even if ``team_id`` is ``None``."""
+        orphan_team_session = await self.storage.upsert_session(
+            user_id=self.user_id,
+            agent_id=self.monday_agent.id,
+            config=SessionConfig(workspace_id="ws-monday"),
+            origin=TeamOrigin(),
+        )
+        self.assertIsNone(orphan_team_session.team_id)
+
+        tool = TeamCreate(
+            storage=self.storage,
+            message_bus=self.bus,
+            workspace_manager=self.workspace_manager,
+            user_id=self.user_id,
+            session_id=orphan_team_session.id,
+            agent_id=self.monday_agent.id,
+        )
+        chunk = await tool(name="SecondTeam", description="Should fail")
+        self.assertEqual(chunk.state, ToolResultState.ERROR)
+        self.assertIn("team member session", chunk.content[0].text)
+        teams = await self.storage.list_teams(self.user_id)
+        self.assertEqual(len(teams), 1)

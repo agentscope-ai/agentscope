@@ -919,6 +919,7 @@ class RedisStorage(StorageBase):
         state: AgentState | None = None,
         session_id: str | None = None,
         origin: SessionOrigin | None = None,
+        team_id: str | None = None,
         source: str | None = None,
         source_schedule_id: str | None = None,
         source_chat_id: str | None = None,
@@ -955,6 +956,7 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             agent_id=agent_id,
             config=config,
+            team_id=team_id,
             **_origin_kwargs(
                 origin,
                 source,
