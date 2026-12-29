@@ -7,10 +7,17 @@ boundaries.  Each section's :attr:`Section.metadata` carries the
 page number (starting at 1) for later citation.
 """
 import io
+import re
 
 from ...message import TextBlock
 from .._document import Section
+
 from ._base import ParserBase
+
+# Matches UTF-16 surrogate code points. In a Python ``str`` a valid
+# non-BMP character is a single code point, so any surrogate left in
+# extracted text is unpaired and cannot be encoded as UTF-8.
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
 class PDFParser(ParserBase):
@@ -79,6 +86,10 @@ class PDFParser(ParserBase):
             sections: list[Section] = []
             for page_idx, page in enumerate(reader.pages, start=1):
                 text = page.extract_text() or ""
+                # A broken ToUnicode map can decode a glyph to half of a
+                # surrogate pair. Replace such characters so downstream
+                # chunkers can encode the text as UTF-8.
+                text = _LONE_SURROGATE_RE.sub("\ufffd", text)
                 sections.append(
                     Section(
                         content=TextBlock(text=text),
