@@ -328,7 +328,8 @@ class OpenAIChatModel(ChatModelBase):
         if fmt_tool_choice is not None:
             kwargs["tool_choice"] = fmt_tool_choice
 
-        if self.stream:
+        stream = bool(kwargs.get("stream"))
+        if stream:
             options = kwargs.get("stream_options", {})
             if isinstance(options, Mapping):
                 kwargs["stream_options"] = {"include_usage": True, **options}
@@ -348,7 +349,7 @@ class OpenAIChatModel(ChatModelBase):
             else "wav"
         )
 
-        if self.stream:
+        if stream:
             # Streaming wire format is always ``pcm16`` (forced above) and we
             # re-wrap it as WAV before yielding, so downstream sees ``wav``.
             return self._parse_stream_response(

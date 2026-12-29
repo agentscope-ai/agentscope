@@ -360,10 +360,11 @@ class ZhipuChatModel(ChatModelBase):
         if fmt_tool_choice is not None:
             kwargs["tool_choice"] = fmt_tool_choice
 
+        stream = bool(kwargs.get("stream"))
         start_datetime = datetime.now()
         response = await self.client.chat.completions.create(**kwargs)
 
-        if self.stream:
+        if stream:
             return self._parse_stream_response(start_datetime, response)
 
         return self._parse_completion_response(start_datetime, response)

@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from agentscope.credential import ZhipuCredential
 from agentscope.exception import ContentBlockedError
 from agentscope.message import UserMsg
-from agentscope.model import ZhipuChatModel
+from agentscope.model import ChatResponse, ZhipuChatModel
 from agentscope.tool import ToolChoice
 
 
@@ -352,6 +352,75 @@ class TestZhipuContentFilter(unittest.IsolatedAsyncioTestCase):
             vars(raised.exception),
             {**self.expected_error, "partial_output": True},
         )
+
+
+class TestZhipuStreamOverride(unittest.IsolatedAsyncioTestCase):
+    """Per-call ``stream`` overrides select the matching response parser."""
+
+    async def test_per_call_stream_override(self) -> None:
+        """Honor per-call stream overrides when choosing the parser."""
+        completion = SimpleNamespace(
+            id="req-1",
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason="stop",
+                    message=SimpleNamespace(
+                        reasoning_content=None,
+                        content="Hello",
+                        tool_calls=None,
+                    ),
+                ),
+            ],
+        )
+        for override in (False, None):
+            with self.subTest(default=True, override=override):
+                model = _model("glm-4.6", stream=True)
+                with patch.object(
+                    model.client.chat.completions,
+                    "create",
+                    new_callable=AsyncMock,
+                    return_value=completion,
+                ) as create:
+                    res = await model(
+                        [UserMsg(name="user", content="Hi")],
+                        stream=override,
+                    )
+
+                self.assertIsInstance(res, ChatResponse)
+                self.assertTrue(res.is_last)
+                self.assertEqual(res.content[0].text, "Hello")
+                self.assertIs(create.await_args.kwargs["stream"], override)
+
+        async def chunks() -> AsyncGenerator[SimpleNamespace, None]:
+            for text, reason in [("Hello", None), ("", "stop")]:
+                yield SimpleNamespace(
+                    id="req-2",
+                    usage=None,
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason=reason,
+                            delta=SimpleNamespace(content=text),
+                        ),
+                    ],
+                )
+
+        model = _model("glm-4.6", stream=False)
+        with patch.object(
+            model.client.chat.completions,
+            "create",
+            new_callable=AsyncMock,
+            return_value=_FakeStream(chunks()),
+        ) as create:
+            gen = await model(
+                [UserMsg(name="user", content="Hi")],
+                stream=True,
+            )
+            responses = [chunk async for chunk in gen]
+
+        self.assertIs(create.await_args.kwargs["stream"], True)
+        self.assertTrue(responses[-1].is_last)
+        self.assertEqual(responses[-1].content[0].text, "Hello")
 
 
 class _FakeStream:

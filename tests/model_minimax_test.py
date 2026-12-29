@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Unit tests for the MiniMax chat model and formatter."""
+from typing import AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,7 +16,7 @@ from agentscope.message import (
     TextBlock,
     URLSource,
 )
-from agentscope.model import MiniMaxChatModel
+from agentscope.model import ChatResponse, MiniMaxChatModel
 
 
 class MiniMaxTest(IsolatedAsyncioTestCase):
@@ -338,3 +339,92 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             MiniMaxCredential(api_key="test").base_url,
             "https://api.minimax.io/anthropic",
         )
+
+    async def test_per_call_stream_override(self) -> None:
+        """MiniMax inherits per-call stream override handling."""
+        text_block = MagicMock(type="text", text="Hello")
+        completion = MagicMock(
+            id="msg-1",
+            model="MiniMax-M3",
+            content=[text_block],
+            stop_reason="end_turn",
+            usage=MagicMock(
+                input_tokens=1,
+                output_tokens=1,
+                cache_creation_input_tokens=0,
+                cache_read_input_tokens=0,
+            ),
+        )
+        for override in (False, None):
+            with self.subTest(default=True, override=override):
+                model = MiniMaxChatModel(
+                    credential=MiniMaxCredential(api_key="test"),
+                    model="MiniMax-M3",
+                    stream=True,
+                )
+                model.client = MagicMock()
+                create = AsyncMock(return_value=completion)
+                model.client.messages.create = create
+
+                res = await model([], stream=override)
+
+                self.assertIsInstance(res, ChatResponse)
+                self.assertTrue(res.is_last)
+                self.assertEqual(res.provider, "minimax")
+                self.assertEqual(res.content[0].text, "Hello")
+                self.assertIs(create.await_args.kwargs["stream"], override)
+
+        async def _events() -> AsyncGenerator[MagicMock, None]:
+            msg_usage = MagicMock(
+                input_tokens=1,
+                output_tokens=0,
+                cache_creation_input_tokens=0,
+                cache_read_input_tokens=0,
+            )
+            yield MagicMock(
+                type="message_start",
+                message=MagicMock(
+                    id="msg-2",
+                    model="MiniMax-M3",
+                    usage=msg_usage,
+                ),
+            )
+            yield MagicMock(
+                type="content_block_start",
+                index=0,
+                content_block=MagicMock(type="text"),
+            )
+            yield MagicMock(
+                type="content_block_delta",
+                index=0,
+                delta=MagicMock(type="text_delta", text="Hello"),
+            )
+            yield MagicMock(
+                type="message_delta",
+                delta=MagicMock(stop_reason="end_turn"),
+                usage=MagicMock(output_tokens=1),
+            )
+
+        class _FakeStream:
+            async def __aenter__(self) -> AsyncGenerator[MagicMock, None]:
+                return _events()
+
+            async def __aexit__(self, *args: object) -> bool:
+                return False
+
+        model = MiniMaxChatModel(
+            credential=MiniMaxCredential(api_key="test"),
+            model="MiniMax-M3",
+            stream=False,
+        )
+        model.client = MagicMock()
+        create = AsyncMock(return_value=_FakeStream())
+        model.client.messages.create = create
+
+        gen = await model([], stream=True)
+        responses = [r async for r in gen]
+
+        self.assertIs(create.await_args.kwargs["stream"], True)
+        self.assertTrue(responses[-1].is_last)
+        self.assertEqual(responses[-1].provider, "minimax")
+        self.assertEqual(responses[-1].content[0].text, "Hello")

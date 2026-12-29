@@ -1172,6 +1172,47 @@ class TestAnthropicStream(IsolatedAsyncioTestCase):
         )
         self.assertEqual(responses[-1].id, "msg-1")
 
+    async def test_per_call_stream_override(self) -> None:
+        """Honor per-call stream overrides when choosing the parser."""
+        for override in (False, None):
+            with self.subTest(default=True, override=override):
+                create = AsyncMock(return_value=_mock_completion(text="Hello"))
+                self.mock_client.messages.create = create
+
+                res = await self.model([], stream=override)
+
+                self.assertIsInstance(res, ChatResponse)
+                self.assertTrue(res.is_last)
+                self.assertEqual(res.content[0].text, "Hello")
+                self.assertIs(create.await_args.kwargs["stream"], override)
+
+        non_stream_model = _make_model(stream=False)
+        non_stream_model.client = self.mock_client
+        completion = anthropic_types.Message.model_validate(
+            {
+                "id": "msg-override",
+                "type": "message",
+                "role": "assistant",
+                "model": non_stream_model.model,
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+        create = AsyncMock(
+            return_value=_MockAsyncEventStream(_completion_events(completion)),
+        )
+        self.mock_client.messages.create = create
+
+        gen = await non_stream_model([], stream=True)
+        responses = [r async for r in gen]
+
+        self.assertIs(create.await_args.kwargs["stream"], True)
+        self.assertTrue(responses[-1].is_last)
+        self.assertEqual(responses[-1].content[0].text, "Hello")
+        self.assertEqual(responses[-1].id, "msg-override")
+
     async def test_stream_takes_cumulative_message_delta_usage(self) -> None:
         """Merge cumulative counters and include cache tokens exactly once."""
         completion = anthropic_types.Message.model_validate(

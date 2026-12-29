@@ -421,11 +421,12 @@ class AnthropicChatModel(ChatModelBase):
 
         kwargs["messages"] = formatted_messages
 
+        stream = bool(kwargs.get("stream"))
         start_datetime = datetime.now()
 
         response = await self.client.messages.create(**kwargs)
 
-        if self.stream:
+        if stream:
             return self._parse_anthropic_stream_completion_response(
                 start_datetime,
                 response,
