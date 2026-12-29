@@ -19,7 +19,12 @@ from ..storage import (
     TeamMember,
     TeamOrigin,
 )
-from ..storage._utils import _ensure_team_members, _resolve_team_leader
+from ..storage._utils import (
+    _TeamMutationAborted,
+    _append_team_member,
+    _ensure_team_members,
+    _resolve_team_leader,
+)
 from ...message import HintBlock, TextBlock, ToolResultState
 from ...permission import PermissionContext
 from ...state import AgentState
@@ -467,28 +472,32 @@ optional):
                 team.id,
             )
 
-            # 3. Append worker to the team roster. Write both the
-            #    legacy ``member_ids`` (for backwards-compatible
-            #    readers) and the new ``members`` entry with
-            #    ``role="created"`` — the two must stay in sync so
-            #    ``ensure_team_members`` and any legacy reader agree
-            #    on membership. ``members`` above was materialised via
-            #    the same helper, so it includes any prior migration.
-            team.data.member_ids = [
-                *team.data.member_ids,
-                worker_agent.id,
-            ]
-            team.data.members = [
-                *members,
-                TeamMember(
-                    owner_id=self._user_id,
-                    agent_id=worker_agent.id,
-                    session_id=worker_session.id,
-                    role="created",
-                    override_leader_mode=template.override_leader_mode,
-                ),
-            ]
-            await self._storage.upsert_team(self._user_id, team)
+            # 3. Append to the current roster; a concurrent deletion of
+            #    another member must not be overwritten by our snapshot.
+            try:
+                if not await _append_team_member(
+                    self._storage,
+                    self._user_id,
+                    team.id,
+                    TeamMember(
+                        owner_id=self._user_id,
+                        agent_id=worker_agent.id,
+                        session_id=worker_session.id,
+                        role="created",
+                        override_leader_mode=template.override_leader_mode,
+                    ),
+                    created_name=name,
+                    checked_sessions={m.session_id for m in members},
+                ):
+                    raise _TeamMutationAborted(
+                        "team no longer exists or roster changed.",
+                    )
+            except _TeamMutationAborted:
+                await self._storage.delete_agent(
+                    self._user_id,
+                    worker_agent.id,
+                )
+                raise
 
             # 4. Deliver the initial task to the worker's inbox + wakeup.
             hint = HintBlock(

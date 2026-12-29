@@ -17,7 +17,7 @@ timezone, while staying tz-naive so the plain ``DateTime`` columns
 need no dialect-specific timezone handling.
 """
 import sqlite3
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
@@ -46,7 +46,7 @@ from .._model import (
     TeamRecord,
     VoiceProfileRecord,
 )
-from .._utils import _dump_with_secrets
+from .._utils import _dump_with_secrets, _remove_team_member
 from ._mappers import _from_record, _to_record
 from ._session_list import read_session_list_batch, read_sqlite_session_page
 from ._tables import (
@@ -584,7 +584,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
         agent_id: str,
     ) -> bool:
         """Delete an agent + cascade sessions/schedules/team refs on *sess*."""
-        from sqlalchemy import delete, select, update
+        from sqlalchemy import delete, select
 
         # Cascade: sessions owned by this agent.
         sessions = (
@@ -623,7 +623,9 @@ class AsyncSQLAlchemyStorage(StorageBase):
         teams = (
             (
                 await sess.execute(
-                    select(TeamRow).where(TeamRow.user_id == user_id),
+                    select(TeamRow)
+                    .where(TeamRow.user_id == user_id)
+                    .order_by(TeamRow.id),
                 )
             )
             .scalars()
@@ -631,28 +633,12 @@ class AsyncSQLAlchemyStorage(StorageBase):
         )
         for team_row in teams:
             team_rec = _to_record(team_row, TeamRecord)
-            dirty = False
-            if agent_id in team_rec.data.member_ids:
-                team_rec.data.member_ids = [
-                    m for m in team_rec.data.member_ids if m != agent_id
-                ]
-                dirty = True
-            filtered = [
-                m for m in team_rec.data.members if m.agent_id != agent_id
-            ]
-            if len(filtered) != len(team_rec.data.members):
-                team_rec.data.members = filtered
-                dirty = True
-            if dirty:
-                team_rec.updated_at = _utcnow()
-                new_row = _from_record(TeamRow, team_rec)
-                await sess.execute(
-                    update(TeamRow)
-                    .where(TeamRow.id == team_rec.id)
-                    .values(
-                        payload=new_row.payload,
-                        updated_at=new_row.updated_at,
-                    ),
+            if _remove_team_member(team_rec, agent_id):
+                await self._mutate_team_impl(
+                    sess,
+                    user_id,
+                    team_rec.id,
+                    lambda current: _remove_team_member(current, agent_id),
                 )
 
         result = await sess.execute(
@@ -2170,6 +2156,70 @@ class AsyncSQLAlchemyStorage(StorageBase):
         _ = user_id
         await self._write_row(TeamRow, record)
         return record
+
+    async def _mutate_team(
+        self,
+        user_id: str,
+        team_id: str,
+        mutate: Callable[[TeamRecord], bool],
+    ) -> TeamRecord | None:
+        """Apply a team change in a single transaction."""
+        async with self._session() as sess:
+            team = await self._mutate_team_impl(
+                sess,
+                user_id,
+                team_id,
+                mutate,
+            )
+            await sess.commit()
+            return team
+
+    async def _mutate_team_impl(
+        self,
+        sess: "AsyncSession",
+        user_id: str,
+        team_id: str,
+        mutate: Callable[[TeamRecord], bool],
+    ) -> TeamRecord | None:
+        """Read and change a locked team within the caller's transaction.
+
+        Like the existing compound-delete operations, this needs a
+        transactional engine with independent connections. AUTOCOMMIT
+        and SQLite's shared single-connection StaticPool do not isolate
+        concurrent AsyncSessions.
+        """
+        if sess.bind.dialect.name == "sqlite":
+            # SQLite ignores FOR UPDATE. Start a write transaction before
+            # reading the roster without changing any rows (or timestamps).
+            await sess.execute(
+                sa.update(TeamRow)
+                .where(sa.false())
+                .values(payload=TeamRow.payload),
+            )
+        filters = (TeamRow.user_id == user_id, TeamRow.id == team_id)
+        row = (
+            await sess.execute(
+                sa.select(TeamRow)
+                .where(*filters)
+                .with_for_update()
+                .execution_options(populate_existing=True),
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        team = _to_record(row, TeamRecord)
+        if mutate(team):
+            team.updated_at = _utcnow()
+            new_row = _from_record(TeamRow, team)
+            await sess.execute(
+                sa.update(TeamRow)
+                .where(*filters)
+                .values(
+                    payload=new_row.payload,
+                    updated_at=new_row.updated_at,
+                ),
+            )
+        return team
 
     async def get_team(
         self,

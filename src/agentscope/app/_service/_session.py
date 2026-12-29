@@ -48,13 +48,14 @@ imports the bus; bus code never imports storage.
 import asyncio
 from contextlib import AsyncExitStack
 from enum import StrEnum
+from functools import partial
 
 from .._chat_input_store import cleanup_session
 from ..channel._approval import purge_session_approvals
 from ..message_bus import MessageBus, MessageBusKeys
 from ..storage import StorageBase
 from ..workspace_manager import WorkspaceManagerBase
-from ..storage._utils import _ensure_team_members
+from ..storage._utils import _ensure_team_members, _remove_team_member
 from ._session_projection import SessionProjection
 from ._projectors import SubagentHitlProjector
 from ..._logging import logger
@@ -578,22 +579,21 @@ class SessionService:
                 # session dropping its team is handled by
                 # ``storage.delete_session -> delete_team`` further down.
                 if team is not None and team.session_id != session.id:
-                    members = await _ensure_team_members(
+                    await _ensure_team_members(
                         self._storage,
                         user_id,
                         team,
                     )
-                    filtered = [
-                        m for m in members if m.session_id != session.id
-                    ]
-                    if len(filtered) != len(members):
-                        team.data.members = filtered
-                        team.data.member_ids = [
-                            mid
-                            for mid in team.data.member_ids
-                            if mid != agent_id
-                        ]
-                        await self._storage.upsert_team(user_id, team)
+                    # pylint: disable-next=protected-access
+                    await self._storage._mutate_team(
+                        user_id,
+                        team.id,
+                        partial(
+                            _remove_team_member,
+                            agent_id=agent_id,
+                            session_id=session.id,
+                        ),
+                    )
             await self.delete_session(user_id, agent_id, session.id)
 
         for schedule in await self._storage.list_schedules(user_id):
