@@ -8,6 +8,7 @@ and bypass-immune safety checks.
 """
 import asyncio
 import functools
+import ntpath
 import os
 import shutil
 import sys
@@ -31,6 +32,7 @@ from agentscope.tool import (
     Bash,
     Write,
     Edit,
+    Read,
     FunctionTool,
     LocalBackend,
     ToolBase,
@@ -519,6 +521,24 @@ class PermissionEngineFileRuleTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
 
+    async def test_directory_rule_matches_normalized_paths(self) -> None:
+        """Match only paths that remain inside the approved directory."""
+        pattern = "/project/src/**"
+        paths = (
+            "/project/src/main.py",
+            "/project/src/sub/../main.py",
+            "/project/src/../outside/app.conf",
+        )
+        for tool in (Write(), Edit(), Read()):
+            with self.subTest(tool=tool.name):
+                self.assertEqual(
+                    [
+                        await tool.match_rule(pattern, {"file_path": path})
+                        for path in paths
+                    ],
+                    [True, True, False],
+                )
+
     async def test_file_directory_pattern_matching(self) -> None:
         """Test file path directory pattern matching."""
         self.engine.add_rule(
@@ -751,8 +771,36 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         self.context = None
 
 
+class _WindowsBackend(LocalBackend):
+    """Use Windows path operations without doing any file I/O."""
+
+    os_name = "nt"
+    _path_module = ntpath
+
+
 class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
     """Exercise Windows comparisons independently of the host filesystem."""
+
+    async def test_windows_backend_paths(self) -> None:
+        """Use the backend's separator and case conventions on any host."""
+        backend = _WindowsBackend()
+        data = {"file_path": r"C:\Project\src\sub\..\main.py"}
+        for cls in (Write, Edit, Read):
+            with self.subTest(tool=cls.name):
+                tool = cls(backend=backend)
+                (rule,) = await tool.generate_suggestions(data)
+                self.assertEqual(rule.rule_content, "C:/Project/src/**")
+                self.assertTrue(
+                    await tool.match_rule("c:/project/src/**", data),
+                )
+
+    async def test_normalized_drive_root_suggests_only_the_file(self) -> None:
+        """A file at the drive root should not suggest the whole drive."""
+        tool = Write(backend=_WindowsBackend())
+        data = {"file_path": r"C:\Project\..\main.py"}
+        (rule,) = await tool.generate_suggestions(data)
+        self.assertEqual(rule.rule_content, "C:/main.py")
+        self.assertTrue(await tool.match_rule(rule.rule_content, data))
 
     async def test_unresolved_names(self) -> None:
         """Preserve literal names and skip Windows aliases for POSIX."""
@@ -921,6 +969,40 @@ class PermissionEngineSuggestionTest(IsolatedAsyncioTestCase):
         ]
         # git commit should generate "git commit:*"
         self.assertIn("git commit:*", suggestion_contents)
+
+    async def test_confirmed_suggestion_is_reused(self) -> None:
+        """An approved suggestion covers the same call and its short form."""
+        with tempfile.TemporaryDirectory() as project:
+            src = os.path.join(project, "src")
+            os.makedirs(os.path.join(src, "sub"))
+            os.mkdir(os.path.join(project, "outside"))
+            nested = os.path.join(src, "sub", "..", "main.py")
+            paths = (
+                nested,
+                os.path.join(src, "main.py"),
+                os.path.join(src, "..", "outside", "app.conf"),
+            )
+            check = self.engine.check_permission
+            for tool in (Write(), Edit()):
+                with self.subTest(tool=tool.name):
+                    first = await check(tool, {"file_path": nested})
+                    self.engine.add_confirmed_rules(
+                        tool,
+                        first.suggested_rules or [],
+                    )
+                    results = [
+                        await check(tool, {"file_path": path})
+                        for path in paths
+                    ]
+                    self.assertEqual(
+                        [r.behavior for r in [first, *results]],
+                        [
+                            PermissionBehavior.ASK,
+                            PermissionBehavior.ALLOW,
+                            PermissionBehavior.ALLOW,
+                            PermissionBehavior.ASK,
+                        ],
+                    )
 
     async def test_file_suggestions(self) -> None:
         """Test suggestion generation for file operations.
