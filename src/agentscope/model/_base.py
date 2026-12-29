@@ -53,6 +53,36 @@ from ..tool import ToolChoice
 
 _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
+_STRUCTURAL_ASCII = b"""{}[]():,;=<>"'_+-*/%\n"""
+_DIGIT_MASK = bytes(i in b"0123456789" for i in range(256))
+
+
+def _estimate_text_tokens(text: str) -> int:
+    """Estimate text using local weights, independent of total density."""
+    ascii_text = text.encode("ascii", errors="ignore")
+    non_ascii = len(text) - len(ascii_text)
+    non_digits = ascii_text.translate(None, b"0123456789")
+    digits = len(ascii_text) - len(non_digits)
+    ordinary = len(non_digits.translate(None, _STRUCTURAL_ASCII))
+    punctuation = len(non_digits) - ordinary
+
+    # Keep four characters per token for prose. Discount indentation and
+    # allow for tokenizers that merge adjacent punctuation in JSON and code.
+    prose = (ordinary - text.count("  ")) / 4
+    structured = 0.65 * punctuation
+
+    # Qwen splits individual digits, while other tokenizers group them.
+    # Separate fields in CSV and JSON break up otherwise mergeable runs.
+    numeric = 0.8 * digits
+    if digits:
+        # Count starts of digit runs without allocating a list of matches.
+        # Keep non-ASCII separators so "1年2月" still has two runs.
+        if non_ascii:
+            ascii_text = text.encode("ascii", errors="replace")
+        mask = ascii_text.translate(_DIGIT_MASK)
+        runs = mask[0] + mask.count(b"\x00\x01")
+        numeric += 0.7 * (runs - 1)
+    return int(non_ascii + prose + structured + numeric + 0.5)
 
 
 def _skip_model_retry(
@@ -815,12 +845,11 @@ class ChatModelBase:
         messages: list[Msg],
         tools: list[dict] | None,
     ) -> int:
-        """A quick and unified method to estimate the token count of the
-        model input by dividing the total input size in bytes by 4.
+        """Estimate input tokens without a model-specific tokenizer.
 
-        Note a standard way to count the tokens is first formatting the input
-        messages into the API required format, then use the tokenizer of the
-        underlying API to count the tokens.
+        The fallback gives extra weight to digits, structural punctuation,
+        line breaks and non-ASCII characters. It does not include provider
+        chat templates.
 
         Subclasses may override this method to provide a more accurate
         implementation tailored to their specific tokenizer.
@@ -893,8 +922,7 @@ class ChatModelBase:
         cnt += len(data_blocks) * _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE
 
         # Count the text tokens
-        acc_text = "".join(acc_texts)
-        cnt += int(len(acc_text.encode("utf-8")) / 4 + 0.5)
+        cnt += _estimate_text_tokens("".join(acc_texts))
 
         return cnt
 
