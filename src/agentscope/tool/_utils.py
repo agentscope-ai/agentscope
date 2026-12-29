@@ -18,6 +18,23 @@ from pydantic import (
 from typing_extensions import TypeAliasType
 
 
+def _get_tool_signature(tool_func: Callable) -> inspect.Signature:
+    """Keep a partial's bindings when update_wrapper copied metadata."""
+    if (
+        isinstance(tool_func, partial)
+        and getattr(tool_func, "__wrapped__", None) is tool_func.func
+        and not hasattr(tool_func, "__signature__")
+    ):
+        # Inspect the same bindings without the outer __wrapped__ link.
+        # Decorators on the underlying callable still supply its signature.
+        tool_func = partial(
+            tool_func.func,
+            *tool_func.args,
+            **tool_func.keywords,
+        )
+    return inspect.signature(tool_func)
+
+
 def _get_callable_name(tool_func: Callable) -> str:
     """Get the effective name of a callable."""
     named_func = tool_func
@@ -342,7 +359,7 @@ def _build_input_model(
     type_hints = _resolve_type_hints(tool_func)
 
     # Create a dynamic model with the function signature
-    signature = inspect.signature(tool_func)
+    signature = _get_tool_signature(tool_func)
     all_names = set(signature.parameters)
     fields = {}
     parameter_names = {}

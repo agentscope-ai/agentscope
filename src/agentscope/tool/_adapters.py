@@ -35,6 +35,7 @@ from ._utils import (
     _extract_func_description,
     _get_callable_docstring,
     _get_callable_name,
+    _get_tool_signature,
     _remove_title_field,
 )
 from ..mcp._mcp_client import _StatelessToolConnection
@@ -275,7 +276,7 @@ class FunctionTool(ToolBase):
     def _cache_call_parameters(self) -> None:
         """Track how named tool inputs bind to the wrapped callable."""
         try:
-            parameters = inspect.signature(self._func).parameters.values()
+            parameters = _get_tool_signature(self._func).parameters.values()
         except (TypeError, ValueError):
             parameters = []
         self._positional_only_params = [

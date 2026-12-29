@@ -9,11 +9,12 @@ resolved back to real types before being handed to pydantic.
 from __future__ import annotations
 
 from functools import lru_cache, partial, update_wrapper
+from inspect import signature
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal
 from unittest import IsolatedAsyncioTestCase, TestCase
 
 from pydantic import AliasChoices, AliasPath, BaseModel, Field
-from utils import AnyString
+from utils import AnyString, expected_tool_results, tool_results
 
 from agentscope.tool import FunctionTool
 from agentscope.tool._utils import _extract_input_schema
@@ -189,6 +190,56 @@ def state_injected_tool(
 ) -> str:
     """Search with the injected agent state."""
     return query
+
+
+class WrappedPartialTest(IsolatedAsyncioTestCase):
+    """Keep bound arguments out of a wrapped partial's call signature."""
+
+    def test_bound_catalog_is_not_required(self) -> None:
+        """Copying metadata should not expose a bound argument."""
+        bound = partial(documented_search, "docs")
+        expected = FunctionTool(bound).input_schema
+        update_wrapper(bound, documented_search)
+        self.assertEqual(FunctionTool(bound).input_schema, expected)
+
+    def test_bound_keyword_default(self) -> None:
+        """A keyword binding replaces the original default."""
+        bound = partial(catalog_search, "docs", limit=3)
+        update_wrapper(bound, catalog_search)
+        schema = FunctionTool(bound).input_schema
+        self.assertEqual(schema["properties"]["limit"]["default"], 3)
+
+    def test_decorated_search(self) -> None:
+        """Preserve the signature of a decorator below the partial."""
+        cached = lru_cache()(documented_search)
+        bound = partial(cached, "docs")
+        update_wrapper(bound, cached)
+        self.assertEqual(
+            FunctionTool(bound).input_schema["required"],
+            ["query"],
+        )
+
+    def test_explicit_signature(self) -> None:
+        """An explicit signature still takes precedence over bindings."""
+        bound = partial(documented_search, "docs")
+        update_wrapper(bound, documented_search)
+        custom = signature(partial(documented_search, "docs", query="all"))
+        bound.__signature__ = custom
+        schema = FunctionTool(bound).input_schema
+        self.assertEqual(schema["properties"]["query"]["default"], "all")
+
+    async def test_positional_only_dispatch(self) -> None:
+        """Use the remaining positional parameters for JSON dispatch."""
+
+        def lookup(catalog: str, query: str, /) -> str:
+            return f"{catalog}:{query}"
+
+        bound = partial(lookup, "docs")
+        update_wrapper(bound, lookup)
+        self.assertEqual(
+            await tool_results(FunctionTool(bound), query="pdf"),
+            expected_tool_results("1", "docs:pdf"),
+        )
 
 
 class UnderscoreParametersTest(IsolatedAsyncioTestCase):
