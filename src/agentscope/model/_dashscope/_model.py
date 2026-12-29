@@ -22,6 +22,7 @@ from .._utils import (
     _chat_choice,
     _chat_finish_reason,
     _iter_chat_choices,
+    _resolve_stream_options,
     _response_model,
     _sdk_model_name,
 )
@@ -371,13 +372,12 @@ class DashScopeChatModel(ChatModelBase):
         if self.parameters.top_k is not None:
             eb.setdefault("top_k", self.parameters.top_k)
 
-        if self.stream:
-            request_kwargs["stream_options"] = {"include_usage": True}
+        stream = _resolve_stream_options(request_kwargs)
 
         start_datetime = datetime.now()
         response = await self.client.chat.completions.create(**request_kwargs)
 
-        if self.stream:
+        if stream:
             return self._parse_stream_response(start_datetime, response)
 
         return self._parse_completion_response(start_datetime, response)

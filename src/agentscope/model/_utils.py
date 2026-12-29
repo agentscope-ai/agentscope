@@ -76,6 +76,26 @@ def _sdk_model_name(
     return model if isinstance(model, str) else configured
 
 
+def _resolve_stream_options(kwargs: dict[str, Any]) -> bool:
+    """Resolve effective ``stream`` and default ``stream_options``.
+
+    Call after merging per-call overrides into ``kwargs``. When streaming is
+    enabled, default ``include_usage`` to ``True`` while preserving caller
+    overrides, explicit ``None``, and non-mapping values without mutating the
+    caller's mapping.
+    """
+    stream = bool(kwargs.get("stream"))
+    if stream:
+        if "stream_options" not in kwargs:
+            kwargs["stream_options"] = {"include_usage": True}
+        elif isinstance(kwargs["stream_options"], Mapping):
+            kwargs["stream_options"] = {
+                "include_usage": True,
+                **kwargs["stream_options"],
+            }
+    return stream
+
+
 def _response_model(response: Any, field: str = "model") -> str | None:
     """Read a provider-reported model without inferring it from the alias."""
     value = getattr(response, field, None)
