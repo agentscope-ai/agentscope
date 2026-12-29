@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
 """Offline tests for Zhipu credentials, model requests and responses."""
+import json
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from pydantic import ValidationError
 
 from agentscope.credential import ZhipuCredential
 from agentscope.exception import ContentBlockedError
-from agentscope.message import UserMsg
+from agentscope.message import ToolCallBlock, UserMsg
 from agentscope.model import ZhipuChatModel
 from agentscope.tool import ToolChoice
 
@@ -351,6 +352,69 @@ class TestZhipuContentFilter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             vars(raised.exception),
             {**self.expected_error, "partial_output": True},
+        )
+
+
+class TestZhipuStreamingToolCalls(unittest.IsolatedAsyncioTestCase):
+    """Index-less streaming tool call deltas must stay separate calls."""
+
+    async def test_stream_tool_calls_without_index(self) -> None:
+        """A new id starts a new call; an id-less delta continues the last."""
+
+        def tool_call(
+            tc_id: str | None,
+            name: str | None,
+            arguments: str,
+        ) -> SimpleNamespace:
+            call = SimpleNamespace(
+                id=tc_id,
+                index=None,
+                function=SimpleNamespace(name=name, arguments=arguments),
+            )
+            return call
+
+        def chunk(
+            tool_calls: list[SimpleNamespace],
+            finish_reason: str | None = None,
+        ) -> SimpleNamespace:
+            delta = SimpleNamespace(
+                content=None,
+                reasoning_content=None,
+                tool_calls=tool_calls,
+            )
+            return SimpleNamespace(
+                id="req-1",
+                usage=None,
+                choices=[
+                    SimpleNamespace(finish_reason=finish_reason, delta=delta),
+                ],
+            )
+
+        async def chunks() -> AsyncGenerator[SimpleNamespace, None]:
+            yield chunk([tool_call("call-1", "get_weather", '{"ci')])
+            yield chunk([tool_call(None, None, 'ty":"BJ"}')])
+            yield chunk([tool_call("call-2", "get_time", '{"zone')])
+            yield chunk([tool_call(None, None, '":"UTC"}')])
+            yield chunk([], finish_reason="tool_calls")
+
+        model = _model()
+        model.client.chat.completions.create = AsyncMock(
+            return_value=_FakeStream(chunks()),
+        )
+
+        responses = [response async for response in await model([])]
+        final = responses[-1]
+        self.assertTrue(final.is_last)
+        self.assertEqual(
+            [
+                (block.id, block.name, json.loads(block.input))
+                for block in final.content
+                if isinstance(block, ToolCallBlock)
+            ],
+            [
+                ("call-1", "get_weather", {"city": "BJ"}),
+                ("call-2", "get_time", {"zone": "UTC"}),
+            ],
         )
 
 
