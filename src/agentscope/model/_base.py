@@ -212,6 +212,45 @@ def _fit_tool_result_prefix(
     return boundary_index, budget_exhausted
 
 
+def _fit_tool_result_text(
+    blocks: list[TextBlock | DataBlock],
+    text: str,
+    estimate: int,
+    limit: int,
+) -> str:
+    """Fit the boundary text after the whole blocks already retained.
+
+    A dense tail can make the proportional cut too short. Keep exact
+    fits and search in either direction with the monotonic built-in
+    counter. Each probe counts only the text beyond the accepted prefix.
+    """
+    counter = _TokenEstimate()
+    data_blocks = 0
+    for block in blocks:
+        if isinstance(block, TextBlock):
+            counter.add_text(block.text)
+        else:
+            data_blocks += 1
+
+    # The whole block overflows. The UTF-8 floor (bytes + 2) // 4 also
+    # bounds the search when a tool returns a very large tail.
+    start, stop = 0, min(len(text), 4 * limit + 2)
+    middle = estimate
+    while start + 1 < stop:
+        # Count only the new text, including digit runs across the cut.
+        trial = copy(counter)
+        trial.add_text(text[start:middle])
+        tokens = trial.count(data_blocks)
+        if tokens == limit and middle == estimate:
+            return text[:middle]
+        if tokens <= limit:
+            start, counter = middle, trial
+        else:
+            stop = middle
+        middle = (start + stop) // 2
+    return text[:start]
+
+
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
     """Repair incomplete tool arguments in a final model response."""
     if not response.is_last or (

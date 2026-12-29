@@ -126,7 +126,7 @@ from ..model import (
     ChatModelBase,
     FinishedReason,
 )
-from ..model._base import _fit_tool_result_prefix
+from ..model._base import _fit_tool_result_prefix, _fit_tool_result_text
 from ..state._state import ActingRewrite
 from ..message import (
     Msg,
@@ -3961,28 +3961,36 @@ class Agent:
                 ],
                 None,
             )
-            # Truncate the text by proportion of tokens
+            # Estimate the character cut from the whole block's token cost.
             token_delta = cur_tokens_plus - cur_tokens
             remaining_token_budget = limit - cur_tokens
             if token_delta <= 0:
-                reserved_tokens = (
+                estimated_chars = (
                     len(truncated_text) if remaining_token_budget > 0 else 0
                 )
             else:
-                reserved_tokens = int(
+                estimated_chars = int(
                     remaining_token_budget / token_delta * len(truncated_text),
                 )
-            reserved_tokens = max(
+            estimated_chars = max(
                 0,
-                min(len(truncated_text), reserved_tokens),
+                min(len(truncated_text), estimated_chars),
             )
 
-            reserved_text = await self._fit_text_prefix_to_token_limit(
-                reserved_blocks=reserved_blocks,
-                text=truncated_text,
-                upper_bound=reserved_tokens,
-                text_block_id=boundary_block.id,
-            )
+            if counter is _DEFAULT_COUNT_TOKENS:
+                reserved_text = _fit_tool_result_text(
+                    reserved_blocks,
+                    truncated_text,
+                    estimated_chars,
+                    limit,
+                )
+            else:
+                reserved_text = await self._fit_text_prefix_to_token_limit(
+                    reserved_blocks=reserved_blocks,
+                    text=truncated_text,
+                    upper_bound=estimated_chars,
+                    text_block_id=boundary_block.id,
+                )
             offload_text = truncated_text[len(reserved_text) :]
 
             if reserved_text:
@@ -4048,7 +4056,7 @@ class Agent:
         upper_bound: int,
         text_block_id: str,
     ) -> str:
-        """Return the longest prefix of ``text`` that stays within the limit.
+        """Shrink an oversized estimate using the model's custom counter.
 
         The proportional estimate uses the block's average token density,
         which breaks when the prefix has a different script mix: a Chinese
