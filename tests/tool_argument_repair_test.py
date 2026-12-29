@@ -10,10 +10,11 @@ from unittest.mock import patch
 from utils import AnyString, MockModel
 
 from agentscope._utils._common import _json_loads_with_repair
-from agentscope.agent import Agent, InjectionConfig
+from agentscope.agent import Agent, ContextConfig, InjectionConfig
+from agentscope.event import ToolResultTextDeltaEvent
 from agentscope.exception import ToolJSONDecodeError
 from agentscope.formatter._formatter_base import _parse_tool_call_dict
-from agentscope.message import TextBlock, ToolCallBlock, UserMsg
+from agentscope.message import AssistantMsg, TextBlock, ToolCallBlock, UserMsg
 from agentscope.model import ChatResponse
 from agentscope.permission import (
     PermissionBehavior,
@@ -551,6 +552,69 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_validation_error_budget_only_limits_history(self) -> None:
+        """Keep the full error on the stream and bound the next model input."""
+        choices = [f"region{i:03d}" for i in range(128)]
+        expected = (
+            "Input validation failed for tool 'record': "
+            f"'region999' is not one of {choices} (at $.value)"
+        )
+        for limit in (64, 0):
+            with self.subTest(limit=limit):
+                tool = _RecordTool({"type": "string", "enum": choices})
+                call = ToolCallBlock(
+                    id="bad",
+                    name="record",
+                    input='{"value": "region999"}',
+                )
+                model = MockModel(context_size=16384)
+                model.set_responses(
+                    [
+                        ChatResponse(content=[call], is_last=True),
+                        ChatResponse(
+                            content=[TextBlock(text="Done")],
+                            is_last=True,
+                        ),
+                    ],
+                )
+                agent = Agent(
+                    name="Friday",
+                    system_prompt="Record the value.",
+                    model=model,
+                    toolkit=Toolkit(tools=[tool]),
+                    context_config=ContextConfig(tool_result_limit=limit),
+                )
+                deltas = []
+                with patch.object(
+                    model,
+                    "_call_api",
+                    wraps=model._call_api,  # pylint: disable=protected-access
+                ) as api:
+                    async for event in agent.reply_stream(UserMsg("u", "go")):
+                        if isinstance(event, ToolResultTextDeltaEvent):
+                            deltas.append(event.delta)
+
+                self.assertEqual("".join(deltas), expected)
+                self.assertEqual(tool.executed, [])
+                self.assertEqual(tool.permission_inputs, [])
+                self.assertEqual(api.await_count, 2)
+                messages = api.await_args.kwargs["messages"]
+                (result,) = messages[-1].get_content_blocks("tool_result")
+                self.assertEqual((result.id, result.state), ("bad", "error"))
+                rows = await model.formatter.format(messages)
+                (text,) = [r["content"] for r in rows if r["role"] == "tool"]
+                body, marker, _ = text.partition("\n<<<TRUNCATED>>>")
+                self.assertTrue(marker)
+                if limit:
+                    self.assertIn("$.value", body)
+                    tokens = await model.count_tokens(
+                        [AssistantMsg("Friday", body)],
+                        None,
+                    )
+                    self.assertLessEqual(tokens, limit)
+                else:
+                    self.assertEqual(body, "")
 
     async def test_nested_validation_errors_include_instance_paths(
         self,

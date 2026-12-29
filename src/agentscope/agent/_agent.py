@@ -3006,6 +3006,7 @@ class Agent:
                 tool_call,
                 e.message,
                 state=ToolResultState.ERROR,
+                cause=e.__cause__,
             ):
                 yield evt
 
@@ -3607,6 +3608,7 @@ class Agent:
         *,
         rewritten_input: str | None = None,
         result_started: bool = False,
+        cause: BaseException | None = None,
     ) -> AsyncGenerator[
         ToolResultStartEvent
         | ToolResultTextDeltaEvent
@@ -3623,16 +3625,30 @@ class Agent:
                 tool_call_input=rewritten_input,
             )
 
-        self._save_to_context(
-            [
-                ToolResultBlock(
-                    id=tool_call.id,
-                    name=tool_call.name,
-                    output=message,
-                    state=state,
-                ),
-            ],
+        result = ToolResultBlock(
+            id=tool_call.id,
+            name=tool_call.name,
+            output=message,
+            state=state,
         )
+        if isinstance(cause, jsonschema.ValidationError):
+            path = cause.json_path
+            limit = self.context_config.tool_result_limit
+
+            async def count(text: str) -> int:
+                return await self.model.count_tokens(
+                    [AssistantMsg(self.name, text)],
+                    None,
+                )
+
+            if await count(message) > limit >= await count(path):
+                result.output = [
+                    TextBlock(text=path),
+                    TextBlock(text=f": {message}"),
+                ]
+            await self._save_tool_result(result)
+        else:
+            self._save_to_context([result])
 
         yield ToolResultTextDeltaEvent(
             reply_id=self.state.reply_id,
