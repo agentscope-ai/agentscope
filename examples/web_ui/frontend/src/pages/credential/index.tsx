@@ -9,11 +9,17 @@ import type {
 	ModelCard,
 	TTSModelCard,
 } from '@/api';
-import { oauthType, useOAuthMode } from '@/api/oauth';
-import { ChatGPTConnection } from '@/components/dialog/ChatGPTConnection';
+import {
+	connectionState,
+	isOAuth,
+	oauthProviders,
+	useOAuthProviders,
+	useOAuthStatus,
+} from '@/api/oauth';
 import { CreateCredentialDialog } from '@/components/dialog/CreateCredentialDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
 import { EditCredentialDialog } from '@/components/dialog/EditCredentialDialog';
+import { OAuthConnection } from '@/components/dialog/OAuthConnection';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
@@ -42,7 +48,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useCredentials } from '@/hooks/useCredentials';
 import { useTranslation } from '@/i18n/useI18n';
 import { cn } from '@/lib/utils';
-import { formatNumber } from '@/utils/common.ts';
+import { credentialLabel, formatNumber } from '@/utils/common.ts';
 
 /** Which model list the detail panel is showing. */
 type ModelTab = 'llm' | 'tts' | 'embedding';
@@ -459,10 +465,21 @@ function DetailPanel({ credential, schema, onEdit, onDelete }: DetailPanelProps)
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
+function OAuthStatusBadge({ id }: { id: string }) {
+	const { t } = useTranslation();
+	const status = useOAuthStatus(id, true);
+	if (status.isPending) return null;
+	return (
+		<Badge variant="secondary" className="shrink-0 text-[10px]">
+			{t(status.isError ? 'oauth.unavailable' : 'oauth.' + connectionState(status.data))}
+		</Badge>
+	);
+}
+
 export const CredentialPage = () => {
 	const { t } = useTranslation();
 	const { credentials, loading, remove, refetch } = useCredentials();
-	const mode = useOAuthMode();
+	const providers = useOAuthProviders();
 	const [schemas, setSchemas] = useState<CredentialSchema[]>([]);
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const [createOpen, setCreateOpen] = useState(false);
@@ -501,9 +518,11 @@ export const CredentialPage = () => {
 			};
 		});
 
-	const connections = credentials.filter((c) => c.data.type === oauthType);
-	if (mode !== 'disabled' || connections.length)
-		groupedByType.unshift({ type: oauthType, title: 'ChatGPT OAuth', records: connections });
+	for (const type of Object.keys(oauthProviders).filter(isOAuth).reverse()) {
+		const records = credentials.filter((c) => c.data.type === type);
+		if (providers.includes(type) || records.length)
+			groupedByType.unshift({ type, title: oauthProviders[type].label + ' OAuth', records });
+	}
 
 	// Split providers so the user's actual configuration leads, and the
 	// (mostly empty) "add a provider" entries don't drown it out.
@@ -566,10 +585,11 @@ export const CredentialPage = () => {
 												<SidebarGroupContent>
 													<SidebarMenu>
 														{records.map((rec) => {
-															const name =
-																(rec.data.name as
-																	| string
-																	| undefined) ?? rec.id;
+															const name = isOAuth(type)
+																? credentialLabel(rec, records)
+																: ((rec.data.name as
+																		| string
+																		| undefined) ?? rec.id);
 															return (
 																<SidebarMenuItem key={rec.id}>
 																	<SidebarMenuButton
@@ -580,9 +600,17 @@ export const CredentialPage = () => {
 																			setSelectedId(rec.id)
 																		}
 																	>
-																		<span className="min-w-0 flex-1 truncate">
+																		<span
+																			className="min-w-0 flex-1 truncate"
+																			title={name}
+																		>
 																			{name}
 																		</span>
+																		{isOAuth(type) && (
+																			<OAuthStatusBadge
+																				id={rec.id}
+																			/>
+																		)}
 																		{!rec.editable && (
 																			<Badge
 																				variant="secondary"
@@ -616,7 +644,8 @@ export const CredentialPage = () => {
 									<SidebarMenu>
 										{groupedByType
 											.filter(
-												(g) => g.type !== oauthType || mode !== 'disabled',
+												(g) =>
+													!isOAuth(g.type) || providers.includes(g.type),
 											)
 											.map(({ type, title }) => (
 												<SidebarMenuItem key={type}>
@@ -640,15 +669,19 @@ export const CredentialPage = () => {
 
 			{/* Right detail */}
 			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
-				{selectedCredential?.data.type === oauthType ? (
+				{selectedCredential && isOAuth(selectedCredential.data.type) ? (
 					<div className="h-full overflow-y-auto px-4 py-6 sm:px-7">
 						<div className="max-w-xl space-y-4">
 							<h2 className="text-xl font-medium break-words">
-								{String(selectedCredential.data.name)}
+								{credentialLabel(selectedCredential, credentials)}
 							</h2>
-							<ChatGPTConnection
+							<OAuthConnection
+								provider={selectedCredential.data.type}
 								key={selectedCredential.id}
 								credentialId={selectedCredential.id}
+								onCreate={() =>
+									handleOpenCreate(String(selectedCredential.data.type))
+								}
 								onChange={(id) => {
 									setSelectedId(id ?? null);
 									void refetch();

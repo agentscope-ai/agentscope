@@ -4,22 +4,35 @@ import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 
 import { ApiError, getBaseUrl, getUserId } from '@/api/client';
-import { oauthApi, useOAuthStatus, useOAuthMode, useOAuthModels } from '@/api/oauth';
+import {
+	catalogErrorKey,
+	connectionState,
+	resetOAuthModels,
+	oauthApi,
+	oauthProviders,
+	type OAuthType,
+	useOAuthStatus,
+	useOAuthMode,
+	useOAuthModels,
+} from '@/api/oauth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { AVAILABLE_MODELS_KEY } from '@/hooks/useAvailableModels';
 import { useTranslation } from '@/i18n/useI18n';
 
 interface Props {
+	provider: OAuthType;
 	credentialId?: string;
+	onCreate?: () => void;
 	onChange?: (id?: string) => void;
 }
 
-export function ChatGPTConnection({ credentialId, onChange }: Props) {
+export function OAuthConnection({ provider, credentialId, onCreate, onChange }: Props) {
+	const info = oauthProviders[provider];
 	const { t } = useTranslation();
 	const mode = useOAuthMode();
 	const [id, setId] = useState(credentialId);
-	const [name, setName] = useState('ChatGPT');
+	const [name, setName] = useState<string>(info.label);
 	const [busy, setBusy] = useState(false);
 	const [notice, setNotice] = useState('');
 	const [link, setLink] = useState('');
@@ -30,18 +43,16 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 	const attempt = status.data?.attempt;
 	const active = attempt?.phase === 'waiting' || attempt?.phase === 'committing';
 	const connected = status.data?.connection === 'connected';
-	const catalog = useOAuthModels(id ?? '', false);
+	const needsNewProfile = status.data?.new_profile_required;
+	const catalog = useOAuthModels(id ?? '', 'manual');
 	const [now, setNow] = useState(Date.now);
 	const manual = mode === 'manual_callback';
 	const finish = useRef('');
 
-	async function refresh(next?: string) {
-		const scope = [getBaseUrl(), getUserId(), next ?? id];
-		await Promise.all([
-			cache.invalidateQueries({ queryKey: ['oauth-status', ...scope] }),
-			cache.resetQueries({ queryKey: ['oauth-models', ...scope] }),
-			cache.invalidateQueries({ queryKey: AVAILABLE_MODELS_KEY }),
-		]);
+	async function refreshList(next?: string) {
+		await cache.invalidateQueries({
+			queryKey: [...AVAILABLE_MODELS_KEY, getBaseUrl(), getUserId()],
+		});
 		onChange?.(next);
 	}
 
@@ -56,16 +67,15 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 			return;
 		finish.current = expected;
 		setLink('');
-		if (attempt.phase === 'succeeded' && connected) {
+		if (attempt.phase === 'succeeded' && connected && provider === 'openai_oauth_credential') {
 			const key = ['chatgpt-welcome', getBaseUrl(), getUserId()].join(':');
 			if (!localStorage.getItem(key)) {
 				toast.success(t('oauth.welcome'), { duration: 10000 });
 				localStorage.setItem(key, '1');
 			}
 		}
-		void cache.resetQueries({ queryKey: ['oauth-models', getBaseUrl(), getUserId(), id] });
-		void cache.invalidateQueries({ queryKey: AVAILABLE_MODELS_KEY });
-	}, [attempt, active, expected, connected, t, cache, id]);
+		if (id && attempt.phase === 'succeeded') void resetOAuthModels(cache, id);
+	}, [attempt, active, expected, connected, t, cache, id, provider]);
 
 	async function run(action: () => Promise<void>) {
 		setBusy(true);
@@ -95,7 +105,7 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 		void run(async () => {
 			try {
 				const result = await oauthApi.start(
-					id ? { credential_id: id } : { name: name.trim() },
+					id ? { credential_id: id } : { name: name.trim(), provider },
 				);
 				setId(result.credential_id);
 				setExpected(result.attempt_id);
@@ -103,8 +113,9 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 				if (result.authorization_url) {
 					const url = new URL(result.authorization_url);
 					if (
-						url.origin !== 'https://auth.openai.com' ||
-						url.pathname !== '/api/accounts/authorize'
+						url.username ||
+						url.password ||
+						url.origin + url.pathname !== info.authorize
 					)
 						throw new Error();
 					setLink(url.href);
@@ -115,7 +126,8 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 						anchor.click();
 					}
 				} else tab?.close();
-				await refresh(result.credential_id);
+				if (id === result.credential_id) await status.refetch();
+				else await refreshList(result.credential_id);
 			} catch (e) {
 				tab?.close();
 				throw e;
@@ -148,15 +160,16 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 				</label>
 			)}
 			<div className="space-y-2 rounded-xl bg-muted/50 p-4 leading-relaxed">
-				<p>{t('oauth.usage')}</p>
+				<p>{t(info.usage)}</p>
+				{needsNewProfile && <p>{t('oauth.routerReconnect')}</p>}
 				{manual && <p className="break-all font-medium">{location.origin}</p>}
 				<a
 					className="inline-flex items-center gap-1 underline underline-offset-4"
-					href="https://chatgpt.com/settings/usage"
+					href={info.manage}
 					target="_blank"
 					rel="noreferrer"
 				>
-					{t('oauth.manage')}
+					{t(info.manageLabel)}
 					<ExternalLink className="size-3.5" />
 				</a>
 			</div>
@@ -164,7 +177,7 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 				{id && (
 					<p className="font-medium">
 						{status.data
-							? t('oauth.' + status.data.connection)
+							? t('oauth.' + connectionState(status.data))
 							: status.isError
 								? t('oauth.unavailable')
 								: t('common.loading')}{' '}
@@ -253,10 +266,12 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 					{!connected && (
 						<Button
 							disabled={busy || !name.trim() || (!!id && status.isPending)}
-							onClick={start}
+							onClick={needsNewProfile && onCreate ? onCreate : start}
 						>
 							{busy && <Loader2 className="size-4 animate-spin" />}
-							{t('oauth.continue')}
+							{needsNewProfile
+								? t('oauth.newConnection')
+								: t('oauth.continue', { provider: info.label })}
 						</Button>
 					)}
 					{id && connected && (
@@ -275,12 +290,24 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 							disabled={busy}
 							onClick={() =>
 								void run(async () => {
-									if (!window.confirm(t('oauth.confirmLogout'))) return;
+									if (
+										!window.confirm(
+											t(
+												provider === 'openrouter_oauth_credential'
+													? 'oauth.confirmRouterLogout'
+													: 'oauth.confirmLogout',
+											),
+										)
+									)
+										return;
 									const result = await oauthApi.logout(id);
 									if (!result.revocation_confirmed)
-										setNotice(t('oauth.unconfirmed'));
+										setNotice(t('oauth.unconfirmed', { provider: info.label }));
 									setExpected('');
-									await refresh(id);
+									await Promise.all([
+										status.refetch(),
+										resetOAuthModels(cache, id),
+									]);
 								})
 							}
 						>
@@ -297,10 +324,13 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 									if (!window.confirm(t('oauth.confirmRemove'))) return;
 									const result = await oauthApi.remove(id);
 									if (!result.revocation_confirmed)
-										toast.warning(t('oauth.unconfirmed'));
+										toast.warning(
+											t('oauth.unconfirmed', { provider: info.label }),
+										);
 									setId(undefined);
 									setExpected('');
-									await refresh();
+									await resetOAuthModels(cache, id);
+									await refreshList();
 								})
 							}
 						>
@@ -315,7 +345,7 @@ export function ChatGPTConnection({ credentialId, onChange }: Props) {
 					)}
 				</div>
 			)}
-			{connected && !active && catalog.isError && <p>{t('oauth.catalogError')}</p>}
+			{connected && !active && catalog.isError && <p>{t(catalogErrorKey(catalog.error))}</p>}
 			{connected && !active && !catalog.isError && catalog.data && (
 				<div className="divide-y">
 					{catalog.data.models.length === 0 && t('oauth.empty')}

@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Dedicated session-bound ChatGPT routes. Do not echo submitted URLs."""
+"""Dedicated session-bound model OAuth routes. Do not echo submitted URLs."""
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .._service._oauth import OAuthService, failure
+from .._service._oauth import OAUTH, OAuthService, failure
 from ..deps import get_current_user_id
 
 
@@ -47,6 +47,7 @@ class _Login(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str | None = Field(None, min_length=1, max_length=100)
     credential_id: str | None = Field(None, min_length=1)
+    provider: str | None = None
 
 
 class _Cancel(BaseModel):
@@ -65,6 +66,12 @@ async def capabilities(request: Request) -> dict:
     return {"mode": service.config.mode if service else "disabled"}
 
 
+@router.get("/providers")
+async def providers(service: Service) -> dict:
+    """List configured model credential types."""
+    return {"providers": service.providers}
+
+
 @router.post("/login", status_code=202)
 async def login(
     body: _Login,
@@ -75,11 +82,14 @@ async def login(
     """Start a new connection or reconnect an owned credential."""
     if bool(body.name) == bool(body.credential_id):
         raise failure("invalid_login", 400)
+    if body.credential_id and body.provider is not None:
+        raise failure("invalid_login", 400)
     return await service.start(
         user_id,
         session,
         body.name,
         body.credential_id,
+        body.provider if body.provider is not None else OAUTH,
     )
 
 
@@ -149,6 +159,11 @@ async def status(
         "connection": connection,
         "account_hint": info.get("account_hint"),
         "can_refresh": info.get("can_refresh", False),
+        **(
+            {"new_profile_required": True}
+            if info.get("new_profile_required")
+            else {}
+        ),
         "attempt": summary,
     }
 
@@ -169,22 +184,32 @@ async def cancel(
 
 
 @router.get("/{cid}/models")
-async def models(cid: str, service: Service, user_id: User) -> dict:
+async def models(
+    cid: str,
+    service: Service,
+    user_id: User,
+    refresh: bool = False,
+) -> dict:
     """Return only the account's visible models, in upstream order."""
     async with service.use(user_id, cid) as credential:
-        try:
-            entries = await credential.fetch_models()
-        except PermissionError:
-            raise failure("login_required", 409) from None
-        except Exception:
-            raise failure("catalog_unavailable", 502) from None
+        entries = await service.catalog(
+            user_id,
+            credential,
+            login_status=409,
+            refresh=refresh,
+        )
         return {
             "models": [
                 {
                     "name": item.name,
                     "label": item.label,
-                    "model_class": "openai_response",
+                    "model_class": credential.model_class,
                     "card": item.card,
+                    **(
+                        {"supports_tools": item.supports_tools}
+                        if item.supports_tools is not None
+                        else {}
+                    ),
                 }
                 for item in entries
             ],

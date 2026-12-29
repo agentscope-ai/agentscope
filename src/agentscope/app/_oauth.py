@@ -11,9 +11,22 @@ from starlette.datastructures import Headers, MutableHeaders, QueryParams
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ..credential import (
+    HuggingFaceOAuthCredential,
+    OpenAIOAuthCredential,
+    OpenRouterOAuthCredential,
+)
 from ..message import Msg
 
 OAUTH = "openai_oauth_credential"
+OAUTH_TYPES = {
+    cls.model_fields["type"].default: cls
+    for cls in (
+        OpenAIOAuthCredential,
+        OpenRouterOAuthCredential,
+        HuggingFaceOAuthCredential,
+    )
+}
 
 
 def failure(code: str, status: int = 409) -> HTTPException:

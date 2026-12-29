@@ -4,7 +4,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from .._service._oauth import OAUTH, failure
+from .._service._oauth import OAUTH_TYPES, failure
 from ..access import ResourceKind
 from .._manager import SchedulerManager
 from ..deps import (
@@ -111,8 +111,8 @@ async def create_schedule(
         ResourceKind.CREDENTIAL,
         body.chat_model_config.credential_id,
     )
-    if body.chat_model_config.type == OAUTH or (
-        credential is not None and credential.data.get("type") == OAUTH
+    if body.chat_model_config.type in OAUTH_TYPES or (
+        credential is not None and credential.data.get("type") in OAUTH_TYPES
     ):
         raise failure("oauth_requires_interactive_chat", 422)
 

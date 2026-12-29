@@ -11,7 +11,12 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
 
 from agentscope.app import OpenAIOAuthConfig
-from agentscope.credential import OpenAICredential, OpenAIOAuthCredential
+from agentscope.credential import (
+    HuggingFaceOAuthCredential,
+    OpenAICredential,
+    OpenAIOAuthCredential,
+    OpenRouterOAuthCredential,
+)
 from agentscope.message import UserMsg
 from agentscope.tool import LocalBackend
 
@@ -107,8 +112,13 @@ class ExampleOAuthTest(IsolatedAsyncioTestCase):
             yield inputs.get_text_content()
 
         key = OpenAICredential(api_key="test")
-        plan = OpenAIOAuthCredential()
-        for credential, calls in ((key, 1), (plan, 0), (key, 1)):
+        for credential, calls in (
+            (key, 1),
+            (OpenAIOAuthCredential(), 0),
+            (OpenRouterOAuthCredential(), 0),
+            (HuggingFaceOAuthCredential(), 0),
+            (key, 1),
+        ):
             agent.model.credential = credential
             with patch.object(memory, "_retrieve_relevant_files") as lookup:
                 stream = memory.on_reply(agent, {"inputs": message}, reply)

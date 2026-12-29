@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 
 import { credentialApi, realtimeModelApi } from '@/api';
 import type { CredentialView, RealtimeModelCard } from '@/api';
-import { oauthType } from '@/api/oauth';
+import { isOAuth } from '@/api/oauth';
 
 interface CredentialWithRealtimeModels {
 	credential: CredentialView;
@@ -15,7 +15,7 @@ async function fetchGroups(): Promise<Record<string, CredentialWithRealtimeModel
 	const credentialsByProvider: Record<string, CredentialView[]> = {};
 
 	for (const credential of credentials) {
-		if (credential.data.type === oauthType) continue;
+		if (isOAuth(credential.data.type)) continue;
 		const provider = credential.data.type as string | undefined;
 		if (!provider) continue;
 		(credentialsByProvider[provider] ??= []).push(credential);
