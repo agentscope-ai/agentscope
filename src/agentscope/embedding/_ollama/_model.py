@@ -117,8 +117,8 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             `EmbeddingResponse`: Embedding vectors and usage info.
 
         Raises:
-            `RuntimeError`: The API returned a different number of vectors
-                than the number of inputs in this batch.
+            `RuntimeError`: The API returned an empty vector or a different
+                number of vectors than the number of inputs in this batch.
         """
         api_kwargs: dict[str, Any] = {
             "input": inputs,
@@ -140,7 +140,11 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             cached = await self.embedding_cache.retrieve(
                 identifier=cache_identifier,
             )
-            if cached is not None and len(cached) == len(inputs):
+            if (
+                cached is not None
+                and len(cached) == len(inputs)
+                and all(cached)
+            ):
                 return EmbeddingResponse(
                     embeddings=cached,
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -157,6 +161,8 @@ class OllamaEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 f"Ollama returned {len(embeddings)} embedding vectors "
                 f"for {len(inputs)} inputs.",
             )
+        if not all(embeddings):
+            raise RuntimeError("Ollama returned an empty embedding vector.")
 
         if self.embedding_cache:
             await self.embedding_cache.store(

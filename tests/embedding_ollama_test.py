@@ -371,10 +371,20 @@ class OllamaEmbeddingCacheHostTest(IsolatedAsyncioTestCase):
                 model_b.client.embed.await_args.kwargs,
             )
 
-    async def test_invalid_cached_count_is_replaced(self) -> None:
-        """Refetch old entries with a short or overlong vector list."""
-        for count in (1, 3):
-            with self.subTest(count=count):
+    async def test_empty_vector_is_not_cached(self) -> None:
+        """Reject the entire batch before writing any empty vector."""
+        with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            model = self._make_model(cache, "http://localhost:11434", [])
+            with patch.object(cache, "store", wraps=cache.store) as store:
+                with self.assertRaisesRegex(RuntimeError, "empty embedding"):
+                    await model(["one"])
+                store.assert_not_awaited()
+
+    async def test_invalid_cached_batch_is_replaced(self) -> None:
+        """Refetch batches with the wrong count or empty vectors."""
+        for cached in ([[9.0, 9.0]], [[9.0, 9.0]] * 3, [[], []]):
+            with self.subTest(cached=cached):
                 with TemporaryDirectory() as cache_dir:
                     cache = FileEmbeddingCache(cache_dir=cache_dir)
                     model = self._make_model(
@@ -392,9 +402,9 @@ class OllamaEmbeddingCacheHostTest(IsolatedAsyncioTestCase):
                                 "dimensions": model.dimensions,
                             },
                         },
-                        embeddings=[[9.0, 9.0]] * count,
+                        embeddings=cached,
                     )
-                    vectors = [[1.0, 0.0], [0.0, 1.0]]
+                    vectors = [[1.0, 0.0], [0.0, 0.0]]
                     model.client.embed.return_value = SimpleNamespace(
                         embeddings=vectors,
                     )
