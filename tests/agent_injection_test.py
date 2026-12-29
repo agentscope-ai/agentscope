@@ -442,6 +442,32 @@ class AgentInjectionTest(IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             InjectionConfig(template="<system-reminder></system-reminder>")
 
+    async def test_time_only_format_is_rejected(self) -> None:
+        """A time-only format loses the date and must be rejected, otherwise
+        the parsed time falls back to 1900 and is re-injected each round."""
+        with self.assertRaises(ValidationError):
+            InjectionConfig(time_format="%H:%M:%S")
+        with self.assertRaises(ValidationError):
+            InjectionConfig(time_format="%m-%d %H:%M:%S")
+
+    async def test_valid_time_formats_are_accepted(self) -> None:
+        """Formats that round-trip the date, including the default and a
+        minute-resolution one, should keep working."""
+        self.assertEqual(
+            "%Y-%m-%dT%H:%M:%S",
+            InjectionConfig().time_format,
+        )
+        self.assertEqual(
+            "%Y-%m-%d %H:%M",
+            InjectionConfig(time_format="%Y-%m-%d %H:%M").time_format,
+        )
+
+    async def test_invalid_time_format_is_rejected(self) -> None:
+        """A format that fails to format/parse should be rejected at config
+        validation time."""
+        with self.assertRaises(ValidationError):
+            InjectionConfig(time_format="%Q")
+
     async def test_template_with_curly_braces_is_kept(self) -> None:
         """The curly braces other than the placeholder should survive."""
         self.agent.injection_config = InjectionConfig(
