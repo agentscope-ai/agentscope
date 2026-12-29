@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """The common utilities for agentscope library."""
 import base64
+import binascii
 import copy
 import inspect
 import json
@@ -332,6 +333,21 @@ async def _execute_async_or_sync_func(
     if inspect.isawaitable(result):
         result = await result
     return result
+
+
+def _merge_base64_chunks(existing: str, incoming: str) -> str:
+    """Merge independently encoded base64 chunks without corrupting padding."""
+    try:
+        merged = base64.b64decode(
+            existing,
+            validate=True,
+        ) + base64.b64decode(incoming, validate=True)
+    except (binascii.Error, ValueError):
+        # Keep compatibility with callers/tests that used placeholder strings
+        # instead of valid base64 payloads.
+        return existing + incoming
+
+    return base64.b64encode(merged).decode("ascii")
 
 
 def _get_bytes_from_web_url(
