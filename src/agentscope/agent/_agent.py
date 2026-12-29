@@ -2460,6 +2460,12 @@ class Agent:
                         },
                     )
 
+                # A failed offload must leave the replay prefix untouched.
+                (
+                    reserved,
+                    remainder,
+                ) = await self._split_tool_result_for_compression(tool_result)
+                await self._offload_tool_result(reserved, remainder)
                 async for evt in self._convert_tool_chunk_to_event(
                     tool_result.id,
                     remaining.get(tool_result.id, tool_result.output),
@@ -2468,9 +2474,9 @@ class Agent:
 
                 if tool_result.id in running:
                     index, _ = running[tool_result.id]
-                    last_msg.content[index] = tool_result
+                    last_msg.content[index] = reserved
                 else:
-                    self._save_to_context([tool_result])
+                    self._save_to_context([reserved])
                 self._update_tool_call_state(
                     tool_result.id,
                     ToolCallState.FINISHED,
@@ -3831,23 +3837,34 @@ class Agent:
             reserved_file_paths=reserved_paths,
         )
 
+    async def _offload_tool_result(
+        self,
+        reserved: ToolResultBlock,
+        remainder: ToolResultBlock | None,
+    ) -> None:
+        """Store omitted output and mark the prefix kept in context."""
+        if remainder is None:
+            return
+        path = None
+        if self.offloader:
+            if remainder.state == ToolResultState.RUNNING:
+                # The history prefix stays open until the closing events.
+                remainder.state = ToolResultState.INTERRUPTED
+            path = await self.offloader.offload_tool_result(
+                self.state.session_id,
+                remainder,
+            )
+        _append_truncation_notice(reserved, path)
+
     async def _save_tool_result(self, result: ToolResultBlock) -> None:
         """Save the bounded output before the reply adds failure notices."""
         reserved = None
-        path = None
         try:
             (
                 reserved,
                 remainder,
             ) = await self._split_tool_result_for_compression(result)
-            if remainder is not None and self.offloader:
-                if remainder.state == ToolResultState.RUNNING:
-                    # The history prefix stays open until the closing events.
-                    remainder.state = ToolResultState.INTERRUPTED
-                path = await self.offloader.offload_tool_result(
-                    self.state.session_id,
-                    remainder,
-                )
+            await self._offload_tool_result(reserved, remainder)
         except (Exception, asyncio.CancelledError):
             # Close this result in the reply's error handler. If counting
             # failed there is no known safe prefix.
@@ -3857,9 +3874,6 @@ class Agent:
             _append_truncation_notice(reserved, None)
             self._save_to_context([reserved])
             raise
-
-        if remainder is not None:
-            _append_truncation_notice(reserved, path)
         self._save_to_context([reserved])
 
     async def _split_tool_result_for_compression(
