@@ -15,7 +15,7 @@ from typing import Any, AsyncIterator
 
 import jsonschema
 
-from ...realtime import _events as me
+from ...realtime import PlayoutPosition, _events as me
 from ._aggregator import TurnAggregator
 from ...realtime._base import (
     InteractionMode,
@@ -1184,7 +1184,8 @@ class RealtimeAgent:
         if self._transport is not None and self._audio_pending:
             # Clearing resets the transport's playout counters.
             self._capture_first_playback()
-            await self._transport.clear_audio()
+            cleared = await self._transport.clear_audio()
+            self._capture_first_playback(cleared)
             self._audio_pending = False
 
         if (
@@ -2791,7 +2792,10 @@ class RealtimeAgent:
         )
         return self._reply
 
-    def _capture_first_playback(self) -> None:
+    def _capture_first_playback(
+        self,
+        position: PlayoutPosition | None = None,
+    ) -> None:
         """Record the open reply's first playback time, if it has played.
 
         One reply can span several provider responses (tool calls in
@@ -2807,7 +2811,8 @@ class RealtimeAgent:
             or self._metrics.first_audio_played_at is not None
         ):
             return
-        position = self._transport.playout()
+        if position is None:
+            position = self._transport.playout()
         if (
             position.item_id in self._reply_item_ids
             and position.first_played_at is not None
