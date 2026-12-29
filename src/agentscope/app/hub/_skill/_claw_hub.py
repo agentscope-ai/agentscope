@@ -24,6 +24,7 @@ from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from ._base import SkillArchive, SkillHubBase
+from .._base import _encode_path_segment
 from .._error import HubError
 from ._card import SkillCard, SkillHubPage
 
@@ -621,12 +622,17 @@ class ClawSkillHub(SkillHubBase):
         import frontmatter
 
         slug, owner_params = self._split_card_id(card_id)
+        encoded_slug = _encode_path_segment(slug, card_id)
         try:
             detail, markdown = await asyncio.gather(
-                self._request("GET", f"/api/v1/skills/{slug}", owner_params),
                 self._request(
                     "GET",
-                    f"/api/v1/skills/{slug}/file",
+                    f"/api/v1/skills/{encoded_slug}",
+                    owner_params,
+                ),
+                self._request(
+                    "GET",
+                    f"/api/v1/skills/{encoded_slug}/file",
                     {"path": "SKILL.md", **owner_params},
                 ),
             )

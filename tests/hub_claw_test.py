@@ -220,3 +220,97 @@ class ClawErrorTest(TestCase):
         self.assertEqual(ClawSkillHub._describe_error(500, "boom"), "boom")
         self.assertEqual(ClawSkillHub._describe_error(409, "plain"), "plain")
         self.assertEqual(ClawSkillHub._describe_error(409, "{}"), "{}")
+
+
+class ClawGetSkillPathTest(IsolatedAsyncioTestCase):
+    """Ensuring ``get_skill`` encodes slugs as a single path segment."""
+
+    async def test_get_skill_percent_encodes_reserved_slug_characters(
+        self,
+    ) -> None:
+        """Reserved characters cannot inject queries or strip ``/file``."""
+        cases = (
+            ("alice/demo?extra=1#frag", "demo%3Fextra%3D1%23frag"),
+            ("alice/a%2Fb", "a%252Fb"),
+        )
+        for card_id, encoded_slug in cases:
+            with self.subTest(card_id=card_id):
+                requests: list[httpx.Request] = []
+                slug = card_id.split("/", 1)[1]
+
+                def respond(
+                    request: httpx.Request,
+                    captured: list[httpx.Request] = requests,
+                    skill_slug: str = slug,
+                ) -> httpx.Response:
+                    captured.append(request)
+                    if request.url.path.endswith("/file"):
+                        return httpx.Response(
+                            200,
+                            text=(
+                                "---\n"
+                                "name: demo\n"
+                                "description: Desc\n"
+                                "---\n"
+                                "Body"
+                            ),
+                        )
+                    return httpx.Response(
+                        200,
+                        json={
+                            "skill": {"slug": skill_slug},
+                            "owner": {"handle": "alice"},
+                            "latestVersion": {"version": "1.0.0"},
+                        },
+                    )
+
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(respond),
+                )
+                with patch("httpx.AsyncClient", return_value=client):
+                    async with ClawSkillHub() as hub:
+                        card = await hub.get_skill("user", card_id)
+
+                self.assertEqual(card.id, card_id)
+                self.assertEqual(card.markdown, "Body")
+                raw_paths = sorted(req.url.raw_path for req in requests)
+                self.assertEqual(
+                    raw_paths,
+                    sorted(
+                        [
+                            (
+                                f"/api/v1/skills/{encoded_slug}"
+                                "?ownerHandle=alice"
+                            ).encode("ascii"),
+                            (
+                                f"/api/v1/skills/{encoded_slug}/file"
+                                "?path=SKILL.md&ownerHandle=alice"
+                            ).encode("ascii"),
+                        ],
+                    ),
+                )
+                for req in requests:
+                    self.assertEqual(req.url.fragment, "")
+
+    async def test_get_skill_rejects_empty_and_dot_segments(self) -> None:
+        """Empty and RFC 3986 dot slugs fail before any request is sent."""
+        for card_id in ("", ".", "..", "alice/", "alice/.", "alice/.."):
+            with self.subTest(card_id=card_id):
+                requests: list[httpx.Request] = []
+
+                def respond(
+                    request: httpx.Request,
+                    captured: list[httpx.Request] = requests,
+                ) -> httpx.Response:
+                    captured.append(request)
+                    return httpx.Response(404)
+
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(respond),
+                )
+                with patch("httpx.AsyncClient", return_value=client):
+                    async with ClawSkillHub() as hub:
+                        with self.assertRaises(KeyError):
+                            await hub.get_skill("user", card_id)
+
+                self.assertEqual(requests, [])

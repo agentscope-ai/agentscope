@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """GitHub MCP registry card-building test case, without any network."""
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
+
+import httpx
 
 from agentscope.app._service import MCPRenderError, render_mcp
 from agentscope.app.hub import GitHubMCPHub
@@ -463,3 +466,78 @@ class GitHubCardTest(TestCase):
         card = self._card({"remotes": [{"url": "u"}], "updated_at": "soon"})
 
         self.assertIsNone(card.updated_at)
+
+
+class GitHubGetMCPPathTest(IsolatedAsyncioTestCase):
+    """Ensuring ``get_mcp`` encodes card IDs as a single path segment."""
+
+    async def test_get_mcp_percent_encodes_reserved_and_slash_card_ids(
+        self,
+    ) -> None:
+        """Slash and reserved chars stay inside the server segment."""
+        cases = (
+            (
+                "io.github.upstash/context7",
+                b"/v0/servers/io.github.upstash%2Fcontext7",
+            ),
+            ("../../admin", b"/v0/servers/..%2F..%2Fadmin"),
+            ("abc?limit=99#frag", b"/v0/servers/abc%3Flimit%3D99%23frag"),
+            ("a%2Fb", b"/v0/servers/a%252Fb"),
+        )
+        for card_id, expected_raw_path in cases:
+            with self.subTest(card_id=card_id):
+                requests: list[httpx.Request] = []
+
+                def respond(
+                    request: httpx.Request,
+                    captured: list[httpx.Request] = requests,
+                    returned_id: str = card_id,
+                ) -> httpx.Response:
+                    captured.append(request)
+                    return httpx.Response(
+                        200,
+                        json={
+                            "server": {
+                                "id": returned_id,
+                                "name": "acme/thing",
+                                "remotes": [{"url": "https://example.com"}],
+                            },
+                            "x-github": {},
+                        },
+                    )
+
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(respond),
+                )
+                with patch("httpx.AsyncClient", return_value=client):
+                    async with GitHubMCPHub() as hub:
+                        card = await hub.get_mcp("user", card_id)
+
+                self.assertEqual(card.id, card_id)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0].url.raw_path, expected_raw_path)
+                self.assertEqual(requests[0].url.query, b"")
+                self.assertEqual(requests[0].url.fragment, "")
+
+    async def test_get_mcp_rejects_empty_and_dot_segments(self) -> None:
+        """Empty and RFC 3986 dot segments fail before any request is sent."""
+        for card_id in ("", ".", ".."):
+            with self.subTest(card_id=card_id):
+                requests: list[httpx.Request] = []
+
+                def respond(
+                    request: httpx.Request,
+                    captured: list[httpx.Request] = requests,
+                ) -> httpx.Response:
+                    captured.append(request)
+                    return httpx.Response(404)
+
+                client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(respond),
+                )
+                with patch("httpx.AsyncClient", return_value=client):
+                    async with GitHubMCPHub() as hub:
+                        with self.assertRaises(KeyError):
+                            await hub.get_mcp("user", card_id)
+
+                self.assertEqual(requests, [])
