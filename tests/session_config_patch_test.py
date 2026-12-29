@@ -15,9 +15,10 @@ import asyncio
 import json
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from functools import partial
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -30,11 +31,12 @@ from agentscope.app._bus_ops import session_execution
 from agentscope.app._service._session_permissions import (
     refresh_session_permissions,
 )
-from agentscope.app.message_bus import MessageBusKeys
+from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
 from agentscope.app.storage import (
     AgentData,
     AgentRecord,
     ASRModelConfig,
+    AsyncSQLAlchemyStorage,
     RealtimeModelConfig,
     RedisStorage,
     ScheduleOrigin,
@@ -65,6 +67,63 @@ from agentscope.state import AgentState, Task
 from agentscope.state._state import ReadCacheEntry
 
 HEADERS = {"X-User-ID": "alice"}
+
+
+class SqlSessionTimestampTest(TestCase):
+    """Check that SQL session dates carry UTC on the wire."""
+
+    def test_session_dates_are_utc_in_list_and_patch(self) -> None:
+        """Keep stored datetimes naive while serializing a known offset."""
+        with tempfile.TemporaryDirectory() as workdir:
+            storage = AsyncSQLAlchemyStorage(
+                "sqlite+aiosqlite:///:memory:",
+                create_tables=True,
+            )
+            app = create_app(
+                storage=storage,
+                message_bus=InMemoryMessageBus(),
+                workspace_manager=LocalWorkspaceManager(workdir),
+                enable_index_worker=False,
+            )
+            with TestClient(app, headers=HEADERS) as client:
+                agent = client.post(
+                    "/agent/",
+                    json={"name": "tester", "system_prompt": "hi"},
+                )
+                agent.raise_for_status()
+                agent_id = agent.json()["agent_id"]
+                ses = client.post("/sessions/", json={"agent_id": agent_id})
+                ses.raise_for_status()
+                session_id = ses.json()["session_id"]
+                params = {"agent_id": agent_id}
+                listed = client.get("/sessions/", params=params)
+                listed.raise_for_status()
+                patched = client.patch(
+                    f"/sessions/{session_id}",
+                    params=params,
+                    json={"name": "renamed"},
+                )
+                patched.raise_for_status()
+                assert client.portal is not None
+                stored = client.portal.call(
+                    storage.get_session,
+                    HEADERS["X-User-ID"],
+                    agent_id,
+                    session_id,
+                )
+                assert stored is not None
+
+        listed_session = listed.json()["sessions"][0]["session"]
+        updated_session = patched.json()
+        for field in ("created_at", "updated_at"):
+            with self.subTest(field=field):
+                self.assertIsNone(getattr(stored, field).tzinfo)
+                self.assertTrue(listed_session[field].endswith("Z"))
+                self.assertTrue(updated_session[field].endswith("Z"))
+                self.assertEqual(
+                    datetime.fromisoformat(updated_session[field]),
+                    getattr(stored, field).replace(tzinfo=timezone.utc),
+                )
 
 
 class _SessionConfigTestCase(IsolatedAsyncioTestCase):
@@ -264,6 +323,10 @@ class SessionConfigPatchTest(_SessionConfigTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["config"]["name"], "after")
+        # Legacy Redis timestamps carry no reliable timezone information.
+        for field in ("created_at", "updated_at"):
+            value = datetime.fromisoformat(response.json()[field])
+            self.assertIsNone(value.tzinfo)
         # The load-bearing assertion: not merely "state came back
         # unchanged" (it would, since upsert re-reads) but "the handler
         # never offered a state to write".

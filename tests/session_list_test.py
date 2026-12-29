@@ -347,6 +347,8 @@ class SessionListTest(IsolatedAsyncioTestCase):
                 {
                     "session": {
                         **record.model_dump(mode="json", exclude={"state"}),
+                        "created_at": f"{record.created_at.isoformat()}Z",
+                        "updated_at": f"{record.updated_at.isoformat()}Z",
                         "state": record.state.model_dump(
                             mode="json",
                             include={"permission_context", "tasks_context"},

@@ -6,6 +6,7 @@ import json
 import re
 from collections import OrderedDict
 from contextlib import AsyncExitStack
+from datetime import timezone
 from typing import AsyncGenerator, Awaitable, Callable
 from uuid import uuid4
 
@@ -66,6 +67,7 @@ from ..storage import (
     SessionConfig,
     SessionNaming,
     ScheduleOrigin,
+    ScheduleRecord,
     SessionRecord,
     StorageBase,
     TeamRecord,
@@ -331,6 +333,21 @@ async def _validate_session_config(
     return primary
 
 
+def _session_for_response(
+    session: SessionRecord,
+    storage: StorageBase,
+    schedule: ScheduleRecord | None,
+) -> ListedSession:
+    """Label naive UTC dates on the public projection only."""
+    listed = ListedSession.from_record(session, schedule)
+    if getattr(storage, "session_timestamps_are_utc", False) is True:
+        if listed.created_at.tzinfo is None:
+            listed.created_at = listed.created_at.replace(tzinfo=timezone.utc)
+        if listed.updated_at.tzinfo is None:
+            listed.updated_at = listed.updated_at.replace(tzinfo=timezone.utc)
+    return listed
+
+
 @session_router.get(
     "/",
     response_model=ListSessionsResponse,
@@ -433,7 +450,7 @@ async def list_sessions(
         )
         views.append(
             SessionView(
-                session=ListedSession.from_record(session, schedule),
+                session=_session_for_response(session, storage, schedule),
                 is_running=is_running,
                 status=session_status,
                 team=team_detail,
@@ -899,8 +916,9 @@ async def _apply_session_patch(
         state=updated_state,
         session_id=existing.id,
     )
-    return ListedSession.from_record(
+    return _session_for_response(
         saved,
+        storage,
         schedule if updated_state is None else None,
     )
 

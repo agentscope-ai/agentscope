@@ -152,6 +152,7 @@ class AsyncSQLAlchemyStorage(StorageBase):
     """
 
     supports_reindex_recovery = True
+    session_timestamps_are_utc = True
 
     def __init__(
         self,

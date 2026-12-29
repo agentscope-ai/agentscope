@@ -374,6 +374,9 @@ class StorageBase(ABC):
                 True if deleted, False if not found.
         """
 
+    session_timestamps_are_utc: bool = False
+    """Whether naive session timestamps represent UTC."""
+
     @abstractmethod
     async def upsert_session(
         self,
