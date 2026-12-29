@@ -14,6 +14,7 @@ from permission_review_test import _review
 from utils import MockModel
 
 from agentscope.agent import Agent
+from agentscope.app._manager import BackgroundTaskManager
 from agentscope.app.message_bus import InMemoryMessageBus
 from agentscope.app.middleware import ToolOffloadMiddleware
 from agentscope.event import (
@@ -1047,7 +1048,7 @@ class DispatchTest(IsolatedAsyncioTestCase):
         """Only an offloaded tool survives closing the result stream."""
         for offload in (False, True):
             with self.subTest(offload=offload):
-                manager = AsyncMock()
+                manager = AsyncMock(spec=BackgroundTaskManager)
                 manager.register_task.return_value = "background"
                 bus = await self.enterAsyncContext(InMemoryMessageBus())
                 finish, stopped = asyncio.Event(), asyncio.Event()

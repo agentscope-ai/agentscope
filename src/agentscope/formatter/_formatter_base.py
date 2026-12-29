@@ -2,6 +2,7 @@
 """The formatter module."""
 import base64
 import hashlib
+import json
 import mimetypes
 import os
 import tempfile
@@ -428,6 +429,46 @@ class FormatterBase(BaseModel):
 
         if group_type:
             yield group_type, group
+
+    @staticmethod
+    def _hint_sender_prefix(source: str | None) -> str:
+        """Only channel hints use the source sublabel as a sender prefix."""
+        if not source:
+            return ""
+        try:
+            parsed = json.loads(source)
+        except json.JSONDecodeError:
+            return ""
+        if not isinstance(parsed, dict) or parsed.get("label") != "channel":
+            return ""
+        sublabel = parsed.get("sublabel")
+        if not isinstance(sublabel, str):
+            return ""
+        sublabel = sublabel.strip()
+        if not sublabel:
+            return ""
+        return f"{sublabel}: "
+
+    @staticmethod
+    def _hint_content_with_sender(
+        block: HintBlock,
+    ) -> str | list[TextBlock | DataBlock]:
+        """Prefix the first non-empty text or label a media-only hint."""
+        prefix = FormatterBase._hint_sender_prefix(block.source)
+        if not prefix or not block.hint:
+            return block.hint
+        if isinstance(block.hint, str):
+            return prefix + block.hint
+        for index, sub in enumerate(block.hint):
+            if isinstance(sub, TextBlock) and sub.text:
+                prefixed = block.hint.copy()
+                prefixed[index] = sub.model_copy(
+                    update={"text": prefix + sub.text},
+                )
+                return prefixed
+        if any(isinstance(sub, DataBlock) for sub in block.hint):
+            return [TextBlock(text=prefix), *block.hint]
+        return block.hint
 
     @staticmethod
     def _split_agent_messages_at_hints(

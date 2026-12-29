@@ -29,7 +29,15 @@ from agentscope.permission import (
     PermissionContext,
     PermissionDecision,
 )
-from agentscope.tool import ToolBase, ToolChunk, Toolkit
+from agentscope.tool import (
+    BackendBase,
+    ExecResult,
+    LocalBackend,
+    ToolBase,
+    ToolChunk,
+    Toolkit,
+)
+from agentscope.workspace import SandboxLeaseLost
 
 
 class _RecordingMockModel(MockModel):
@@ -159,6 +167,53 @@ class _DummyTool(ToolBase):
                 timeout=10,
             )
         return ToolChunk(content=[TextBlock(text="tool result")])
+
+
+class _UnreachableBackend(BackendBase):
+    """An E2B transport failure reported as a failed shell result."""
+
+    async def exec_shell(
+        self,
+        command: list[str],
+        *,
+        cwd: str | None = None,
+        timeout: float | None = None,
+    ) -> ExecResult:
+        """Report the failure as a normal, non-raising result.
+
+        Args:
+            command (`list[str]`):
+                Ignored; every call reports the backend as unreachable.
+            cwd (`str | None`, optional):
+                Ignored.
+            timeout (`float | None`, optional):
+                Ignored.
+
+        Returns:
+            `ExecResult`:
+                ``exit_code=-1``, matching a transport failure.
+        """
+        return ExecResult(exit_code=-1, stdout=b"", stderr=b"gone")
+
+    async def read_file(self, path: str) -> bytes:
+        """Raise the raw transport failure.
+
+        Args:
+            path (`str`):
+                Ignored.
+        """
+        raise TimeoutError("the sandbox was not found: timed out")
+
+    async def write_file(self, path: str, data: bytes) -> None:
+        """Raise the raw transport failure.
+
+        Args:
+            path (`str`):
+                Ignored.
+            data (`bytes`):
+                Ignored.
+        """
+        raise TimeoutError("the sandbox was not found: timed out")
 
 
 def _text_response(text: str) -> ChatResponse:
@@ -367,6 +422,32 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 # pylint: disable-next=protected-access
                 manifest = middleware._format_manifest(headers)
                 self.assertEqual(manifest, f"- {tag}tea.md (unknown){detail}")
+
+    async def test_discovery_resolves_entries_under_a_relative_workdir(
+        self,
+    ) -> None:
+        """A relative workdir finds the memory files just like an absolute
+        one does."""
+        memory_dir = os.path.join(self.temp_dir, "Memory")
+        _write_memory_file(memory_dir, "tea.md", "desc", "user", "Body")
+        _write_memory_file(memory_dir, "sub/deep.md", "deep", "project", "B")
+
+        previous = os.getcwd()
+        os.chdir(self.temp_dir)
+        try:
+            middleware = AgenticMemoryMiddleware(workdir=".")
+            # pylint: disable-next=protected-access
+            headers = await middleware._list_md_files()
+        finally:
+            os.chdir(previous)
+
+        self.assertEqual(
+            sorted((h.filename, h.description, h.type) for h in headers),
+            [
+                (os.path.join("sub", "deep.md"), "deep", "project"),
+                ("tea.md", "desc", "user"),
+            ],
+        )
 
     async def test_list_md_files_handles_utf8_bom(self) -> None:
         """Topic files with a UTF-8 BOM expose the same manifest fields."""
@@ -687,6 +768,77 @@ class AgenticMemoryMiddlewareTest(IsolatedAsyncioTestCase):
                 },
             },
         )
+
+    async def test_agent_reply_survives_unreachable_backend(self) -> None:
+        """A failed index write must not advertise an empty memory store."""
+        model = _RecordingMockModel()
+        model.set_responses([_text_response("done")])
+        backend = _UnreachableBackend()
+        middleware = AgenticMemoryMiddleware(
+            workdir=self.temp_dir,
+            backend=backend,
+        )
+        agent = self._make_agent(model, middleware)
+
+        with patch.object(backend, "list_dir") as list_dir:
+            reply = await agent.reply(UserMsg("user", "hello"))
+            list_dir.assert_not_awaited()
+
+        self.assertEqual(
+            (
+                reply.get_text_content(),
+                model.chat_messages[0][0].get_text_content(),
+            ),
+            ("done", "You are helpful."),
+        )
+
+    async def test_memory_prompts_recover_after_backend_failure(self) -> None:
+        """Preserve saved memory across failed probes and reads."""
+        backend = LocalBackend()
+        middleware = AgenticMemoryMiddleware(
+            workdir=self.temp_dir,
+            backend=backend,
+        )
+        agent = self._make_agent(_RecordingMockModel(), middleware)
+        path = os.path.join(self.temp_dir, "Memory", "MEMORY.md")
+        await backend.write_file(path, b"saved memory")
+        # Only the shell probe times out. File I/O still works.
+        with (
+            self.subTest(method="exec_shell"),
+            patch.object(LocalBackend, "file_exists", BackendBase.file_exists),
+            patch.object(
+                backend,
+                "exec_shell",
+                return_value=ExecResult(-1, b"", b"timeout"),
+            ),
+        ):
+            prompt = await middleware.on_system_prompt(agent, "base")
+            self.assertEqual(
+                (await backend.read_file(path), "saved memory" in prompt),
+                (b"saved memory", True),
+            )
+
+        for method, error in (
+            ("file_exists", SandboxLeaseLost("sandbox gone")),
+            ("read_file", PermissionError("cannot read index")),
+        ):
+            with self.subTest(method=method):
+                context = ["previous context"]
+                with patch.object(backend, method, side_effect=error):
+                    system = await middleware.on_system_prompt(agent, "base")
+                    policy = await middleware.on_permission_prompt(
+                        agent,
+                        "policy",
+                        context,
+                    )
+                self.assertEqual(
+                    (system, policy, context),
+                    ("base", "policy", ["previous context"]),
+                )
+                self.assertIn(
+                    "saved memory",
+                    await middleware.on_system_prompt(agent, "base"),
+                )
 
     async def test_agent_reasoning_injects_selected_memory_hint(
         self,

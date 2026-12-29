@@ -533,7 +533,10 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             `str`:
                 The prompt with filesystem memory instructions appended.
         """
-        instructions, snapshot = await self._memory_prompt_parts()
+        parts = await self._memory_prompt_parts()
+        if parts is None:
+            return current_prompt
+        instructions, snapshot = parts
         return f"{current_prompt}\n\n{instructions}\n## MEMORY.md\n{snapshot}"
 
     async def on_permission_prompt(
@@ -543,14 +546,20 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         untrusted_context: list[str],
     ) -> str:
         """Expose only configured memory instructions as application policy."""
-        instructions, snapshot = await self._memory_prompt_parts()
+        parts = await self._memory_prompt_parts()
+        if parts is None:
+            return current_prompt
+        instructions, snapshot = parts
         untrusted_context.append(snapshot)
         return f"{current_prompt}\n\n{instructions}"
 
-    async def _memory_prompt_parts(self) -> tuple[str, str]:
-        """Read the configured instructions and the bounded file separately."""
-        await self._ensure_layout()
-        memory_md_content = await self._get_memory_md_content() or ""
+    async def _memory_prompt_parts(self) -> tuple[str, str] | None:
+        """Return instructions and a snapshot only if memory is available."""
+        if not await self._ensure_layout():
+            return None
+        memory_md_content = await self._get_memory_md_content()
+        if memory_md_content is None:
+            return None
 
         # Truncated by config
         memory_md_truncated = self._truncate_if_needed(
@@ -750,7 +759,8 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 The formatted retrieval result ready to be injected into the
                 context, or ``None`` when nothing relevant was found.
         """
-        await self._ensure_layout()
+        if not await self._ensure_layout():
+            return None
 
         # 1. Scan available memory files (frontmatter only, cheap).
         headers = await self._list_md_files()
@@ -827,25 +837,29 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         return "\n\n---\n\n".join(parts)
 
-    async def _ensure_layout(self) -> None:
+    async def _ensure_layout(self) -> bool:
         """Create the memory directory and initial files idempotently.
 
-        Existing human-edited documents are never replaced. The index file is
-        created only when absent so manual edits survive restarts. The memory
-        directory itself is materialized as a side effect of writing
-        ``MEMORY.md`` — :meth:`BackendBase.write_file` creates parent
-        directories — which avoids a platform-specific ``mkdir -p`` shell
-        invocation that is not portable on Windows.
+        A failed remote probe can look like a missing file. Use exclusive
+        creation so neither a false negative nor a concurrent writer can
+        cause an existing index to be truncated.
+
+        Returns:
+            `bool`:
+                Whether the index exists or was successfully created.
         """
-        if not await self._backend.file_exists(self._get_memory_md_path()):
-            logger.info(
-                "Creating 'MEMORY.md' file in '%s'",
+        try:
+            path = self._get_memory_md_path()
+            if not await self._backend.file_exists(path):
+                await self._backend.create_file_if_absent(path)
+        except Exception as exc:
+            logger.warning(
+                "Could not initialize memory in '%s' (%s).",
                 self._workdir,
+                type(exc).__name__,
             )
-            await self._backend.write_file(
-                self._get_memory_md_path(),
-                b"",
-            )
+            return False
+        return True
 
     def _get_memory_dir(self) -> str:
         """Get the memory directory.
@@ -873,18 +887,18 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         Returns:
             `str | None`:
-                The decoded index file content, or ``None`` when the file does
-                not exist.
+                The decoded index, or ``None`` if it could not be read.
         """
-        if not await self._backend.file_exists(self._get_memory_md_path()):
+        try:
+            data = await self._backend.read_file(self._get_memory_md_path())
+        except Exception as exc:
+            logger.warning(
+                "Could not read MEMORY.md in '%s' (%s).",
+                self._workdir,
+                type(exc).__name__,
+            )
             return None
-
-        return (
-            await self._backend.read_file(self._get_memory_md_path())
-        ).decode(
-            "utf-8-sig",
-            errors="replace",
-        )
+        return data.decode("utf-8-sig", errors="replace")
 
     # ``$`` covers a fence that ends the string. The discovery scan only
     # reads a byte-capped prefix, so the newline after ``---`` is often
@@ -980,14 +994,18 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         memory_dir_prefix = self._backend.join_path(memory_dir_norm, "")
         for entry in all_entries:
             entry_path = self._backend.normpath(entry)
-            if self._backend.isabs(entry_path):
-                if not entry_path.startswith(memory_dir_prefix):
-                    continue
+            # A recursive listing prefixes its entries with the directory
+            # that was listed, whether that directory is absolute or
+            # relative, so strip it to get the name inside the memory
+            # directory. Backends returning bare names are kept as they are.
+            if entry_path.startswith(memory_dir_prefix):
                 filename = entry_path[len(memory_dir_prefix) :]
-                full_path = entry_path
+            elif self._backend.isabs(entry_path):
+                # Outside the memory directory, so not a memory file
+                continue
             else:
                 filename = entry_path
-                full_path = self._backend.join_path(memory_dir, filename)
+            full_path = self._backend.join_path(memory_dir, filename)
 
             if not filename.endswith(".md") or filename in system_files:
                 continue

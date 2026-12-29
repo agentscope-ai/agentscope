@@ -344,6 +344,25 @@ class Msg(BaseModel):
                 self.error = event.error
 
             case EventType.MODEL_CALL_END:
+                # Replay only extras. A provider cannot replace block fields
+                # or change the display order by sending late metadata.
+                items = event.metadata.get("agentscope.thinking_replay")
+                if isinstance(items, dict):
+                    for block in self.content:
+                        if not isinstance(block, ThinkingBlock):
+                            continue
+                        item = items.get(block.id)
+                        extras = block.model_extra
+                        if not isinstance(item, dict) or extras is None:
+                            continue
+                        for key, value in item.items():
+                            if (
+                                isinstance(key, str)
+                                and key not in ThinkingBlock.model_fields
+                                and not key.startswith("_")
+                                and not hasattr(ThinkingBlock, key)
+                            ):
+                                extras[key] = value
                 if event.finished_reason == "content_filter":
                     # A streamed call remains pending until tool dispatch.
                     self.content = [

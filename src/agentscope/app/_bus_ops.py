@@ -1895,6 +1895,7 @@ async def deliver_to_inbox(
     agent_id: str,
     payload: dict,
     session_generation: str | None = None,
+    push_started: asyncio.Event | None = None,
 ) -> None:
     """Push a payload to a session inbox and wake the session if no run
     is currently consuming it.
@@ -1913,6 +1914,9 @@ async def deliver_to_inbox(
             :class:`~agentscope.message.HintBlock`.
         session_generation:
             Bind the wake to the session that produced this payload.
+        push_started:
+            Signal before the first write. A failed push may already have
+            committed, so callers must not replay delivery after this point.
     """
     payload = dict(payload)
     payload.pop(CHANNEL_USER_INBOX_SOURCE, None)
@@ -1922,6 +1926,8 @@ async def deliver_to_inbox(
         MessageBusKeys.inbox_lock(session_id),
         ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
     ):
+        if push_started is not None:
+            push_started.set()
         await bus.queue_push(MessageBusKeys.inbox(session_id), payload)
         consumer = await bus.registry_get(
             MessageBusKeys.inbox_consumer(session_id),

@@ -32,6 +32,7 @@ import jsonschema
 from pydantic import BaseModel, ValidationError
 
 from ._compression import (
+    _adjust_compression_split_index,
     _append_offload_reminder,
     _append_truncation_notice,
     _messages_to_offload,
@@ -64,13 +65,14 @@ from ..permission._evidence import contains_authorization_media
 from ..permission._engine import ApprovalRecheck
 from ..permission._review import ReviewInstructions
 from ..permission.reviewer import ChatPermissionReviewer
-from ._utils import _ToolCallBatch, Acting, Exit, Reasoning
+from ._utils import _apply_reply_end, _ToolCallBatch, Acting, Exit, Reasoning
 from ._utils import (
     _ModelAttempts,
     _model_retry_action,
     _recover_model_stream,
     _resolve_timezone,
     _stream_through_middleware,
+    _thinking_events,
 )
 from .._logging import logger
 from .._utils._common import (
@@ -123,6 +125,7 @@ from ..model import (
     ChatModelBase,
     FinishedReason,
 )
+from ..model._base import _fit_tool_result_prefix
 from ..state._state import ActingRewrite
 from ..message import (
     Msg,
@@ -165,6 +168,8 @@ from ..workspace import Offloader, WorkspaceBase
 _COMPRESSION_TOOL_NAME = "CompressContext"
 _EXTERNAL_REQUEST_ID = "_agentscope_external_request_id"
 _ToolProgress = list[ToolResultStartEvent | ToolResultDataDeltaEvent | str]
+# Keep the original counter to detect runtime overrides on the base class.
+_DEFAULT_COUNT_TOKENS = ChatModelBase.count_tokens
 
 if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
@@ -326,7 +331,7 @@ class Agent:
 
         # Set when a `ReplyEndEvent` escapes the reply middleware chain; the
         # reply loop only exits after the event is delivered (not swallowed)
-        self._receive_reply_end: bool = False
+        self._released_reply_end: ReplyEndEvent | None = None
 
     def _validate_configs(self) -> None:
         """Validate the config combinations that a single config class cannot
@@ -631,9 +636,9 @@ class Agent:
                 tools,
             )
 
-            # The msgs to be compressed cannot be empty here, unless the
-            # system prompt and summary (if any) already exceed the context
-            # length, which we have handled before.
+            # An unfinished call and its thinking can pin the whole reply.
+            if not msgs_to_compress:
+                return
 
         # Prepare the messages to compress
         msgs_system = [
@@ -1082,9 +1087,13 @@ class Agent:
                                     )
                                 else:
                                     open_tools[item.tool_call_id].append(item)
+                        elif isinstance(item, Msg):
+                            _apply_reply_end(item, self._released_reply_end)
                         yield item
             except asyncio.CancelledError:
                 for item in self._interruption_events(open_tools.keys()):
+                    if isinstance(item, Msg):
+                        _apply_reply_end(item, self._released_reply_end)
                     yield item
                 if self.react_config.interruption_raise_cancelled_error:
                     raise
@@ -1134,12 +1143,12 @@ class Agent:
 
             agen = execute_chain()
 
-        self._receive_reply_end = False
+        self._released_reply_end = None
         async with aclosing(agen):
             async for item in agen:
                 # Set before yielding so the suspended loop can observe it.
                 if isinstance(item, ReplyEndEvent):
-                    self._receive_reply_end = True
+                    self._released_reply_end = item
                     # A rejected tool result ends this attempt, but the
                     # parked reply still needs its inputs for a retry.
                     if (
@@ -1360,7 +1369,7 @@ class Agent:
 
                         # Exit unless a middleware swallowed the ReplyEndEvent
                         # to force another reasoning-acting round
-                        if self._receive_reply_end:
+                        if self._released_reply_end:
                             yield exit_msg
                             return
 
@@ -1469,7 +1478,7 @@ class Agent:
                     self.state.cur_iter += 1
 
         except Exception as exc:
-            if (reply_active or is_awaiting) and not self._receive_reply_end:
+            if (reply_active or is_awaiting) and not self._released_reply_end:
                 if reply_active:
                     for cleanup_event in await self._close_failed_tool_calls(
                         open_tools,
@@ -1915,7 +1924,9 @@ class Agent:
 
         block_ids: dict = {
             "text": {},
-            "thinking": None,
+            "thinking": {},
+            "closed_thinking": {},
+            "end_metadata": {},
             "tools": [],
             "data": [],
         }
@@ -2017,10 +2028,10 @@ class Agent:
                 reply_id=self.state.reply_id,
                 block_id=text_id,
             )
-        if block_ids["thinking"] is not None:
+        for thinking_id in block_ids["thinking"].values():
             yield ThinkingBlockEndEvent(
                 reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
+                block_id=thinking_id,
             )
         for tool_call_id in block_ids["tools"]:
             yield ToolCallEndEvent(
@@ -2068,6 +2079,7 @@ class Agent:
         usage = completed_response.usage
         yield ModelCallEndEvent(
             reply_id=self.state.reply_id,
+            metadata=block_ids["end_metadata"],
             model_name=(
                 None
                 if completed_response.has_mixed_model_usage
@@ -2448,15 +2460,23 @@ class Agent:
                         },
                     )
 
+                # A failed offload must leave the replay prefix untouched.
+                (
+                    reserved,
+                    remainder,
+                ) = await self._split_tool_result_for_compression(tool_result)
+                await self._offload_tool_result(reserved, remainder)
                 async for evt in self._convert_tool_chunk_to_event(
                     tool_result.id,
                     remaining.get(tool_result.id, tool_result.output),
                 ):
                     yield evt
 
-                slot = running.get(tool_result.id)
-                idx = slot[0] if slot else None
-                await self._save_tool_result(tool_result, idx)
+                if tool_result.id in running:
+                    index, _ = running[tool_result.id]
+                    last_msg.content[index] = reserved
+                else:
+                    self._save_to_context([reserved])
                 self._update_tool_call_state(
                     tool_result.id,
                     ToolCallState.FINISHED,
@@ -3736,48 +3756,11 @@ class Agent:
         if unfinished_block_indexes:
             block_index = min(block_index, min(unfinished_block_indexes) - 1)
 
-        # Adjust the block_index to avoid splitting tool call and result pairs.
-        # Moving the boundary can bring another tool call into the compressed
-        # part while leaving its result reserved, so repeat until it is stable.
-        while True:
-            # Check if the reserved part has tool results that don't have the
-            # corresponding tool calls
-            remain_result_ids = {}
-            for i in range(
-                len(boundary_msg_content) - 1,
-                block_index,
-                -1,
-            ):
-                block = boundary_msg_content[i]
-                if isinstance(block, ToolResultBlock):
-                    remain_result_ids[block.id] = i
-                elif isinstance(block, ToolCallBlock):
-                    remain_result_ids.pop(block.id, None)
-
-            # All tool result blocks in the reserved part are paired.
-            if not remain_result_ids:
-                break
-
-            # Move unmatched results into the compressed part and recheck,
-            # because this move can split another tool call/result pair.
-            new_block_index = max(remain_result_ids.values())
-
-            if unfinished_block_indexes and new_block_index >= min(
-                unfinished_block_indexes,
-            ):
-                # The move would compress an unfinished tool call, so reserve
-                # the calls of the unmatched results instead
-                block_index = (
-                    min(
-                        index
-                        for index, block in enumerate(boundary_msg_content)
-                        if isinstance(block, ToolCallBlock)
-                        and block.id in remain_result_ids
-                    )
-                    - 1
-                )
-            else:
-                block_index = new_block_index
+        block_index = _adjust_compression_split_index(
+            boundary_msg_content,
+            block_index,
+            unfinished_block_indexes,
+        )
 
         # Split the boundary msg content
         boundary_msg_to_compress.content = boundary_msg_content[
@@ -3799,7 +3782,9 @@ class Agent:
         self,
         msgs_to_reserve: list[Msg],
     ) -> None:
-        """Keep caches referenced by reserved Reads or successful Writes."""
+        """Keep caches for retained Reads without a known failure and for
+        successful Writes.
+        """
         successful_writes = {
             result.id
             for msg in msgs_to_reserve
@@ -3807,11 +3792,35 @@ class Agent:
             if result.name == "Write"
             and result.state == ToolResultState.SUCCESS
         }
+        failed_read_states = (
+            ToolResultState.ERROR,
+            ToolResultState.DENIED,
+            ToolResultState.INTERRUPTED,
+        )
         reserved_paths: set[str] = set()
-        for msg in msgs_to_reserve:
-            for block in msg.get_content_blocks("tool_call"):
-                if block.name != "Read" and not (
-                    block.name == "Write" and block.id in successful_writes
+        # A Read result can follow its call in a later assistant message.
+        # Match backwards once per result, within the same turn and agent.
+        read_results: dict[tuple[str, str], ToolResultState] = {}
+        for msg in reversed(msgs_to_reserve):
+            if msg.role != "assistant":
+                read_results.clear()
+                continue
+
+            for block in reversed(msg.get_content_blocks()):
+                if isinstance(block, ToolResultBlock):
+                    if block.name == "Read":
+                        read_results[msg.name, block.id] = block.state
+                    continue
+
+                if not isinstance(block, ToolCallBlock):
+                    continue
+
+                if block.name == "Read":
+                    result_state = read_results.pop((msg.name, block.id), None)
+                    if result_state in failed_read_states:
+                        continue
+                elif (
+                    block.name != "Write" or block.id not in successful_writes
                 ):
                     continue
 
@@ -3828,29 +3837,34 @@ class Agent:
             reserved_file_paths=reserved_paths,
         )
 
-    async def _save_tool_result(
+    async def _offload_tool_result(
         self,
-        result: ToolResultBlock,
-        index: int | None = None,
+        reserved: ToolResultBlock,
+        remainder: ToolResultBlock | None,
     ) -> None:
+        """Store omitted output and mark the prefix kept in context."""
+        if remainder is None:
+            return
+        path = None
+        if self.offloader:
+            if remainder.state == ToolResultState.RUNNING:
+                # The history prefix stays open until the closing events.
+                remainder.state = ToolResultState.INTERRUPTED
+            path = await self.offloader.offload_tool_result(
+                self.state.session_id,
+                remainder,
+            )
+        _append_truncation_notice(reserved, path)
+
+    async def _save_tool_result(self, result: ToolResultBlock) -> None:
         """Save the bounded output before the reply adds failure notices."""
         reserved = None
-        path = None
         try:
             (
                 reserved,
                 remainder,
             ) = await self._split_tool_result_for_compression(result)
-            if remainder is not None and self.offloader:
-                if remainder.state == ToolResultState.RUNNING:
-                    # The history prefix stays open until the closing events.
-                    remainder.state = ToolResultState.INTERRUPTED
-                path = await self.offloader.offload_tool_result(
-                    self.state.session_id,
-                    remainder,
-                )
-            if remainder is not None:
-                _append_truncation_notice(reserved, path)
+            await self._offload_tool_result(reserved, remainder)
         except (Exception, asyncio.CancelledError):
             # Close this result in the reply's error handler. If counting
             # failed there is no known safe prefix.
@@ -3858,14 +3872,9 @@ class Agent:
                 reserved = result.model_copy(update={"output": []})
             reserved.state = ToolResultState.RUNNING
             _append_truncation_notice(reserved, None)
+            self._save_to_context([reserved])
             raise
-        finally:
-            if reserved is not None:
-                msg = self.state.get_reply_message(self.name)
-                if index is not None and msg is not None:
-                    msg.content[index] = reserved
-                else:
-                    self._save_to_context([reserved])
+        self._save_to_context([reserved])
 
     async def _split_tool_result_for_compression(
         self,
@@ -3892,45 +3901,44 @@ class Agent:
         if n_tokens <= limit:
             return tool_result, None
 
-        # Use a copied block for token counting
-        copied_tool_result = deepcopy(tool_result)
-
-        output_blocks = (
-            [TextBlock(text=copied_tool_result.output)]
-            if isinstance(copied_tool_result.output, str)
-            else copied_tool_result.output
-        )
+        blocks = tool_result.output
+        if isinstance(blocks, str):
+            blocks = [TextBlock(text=blocks)]
 
         # Keep the longest prefix of whole blocks that fits the limit.
-        boundary_index = 0
-        budget_exhausted = False
-        for i in range(len(output_blocks) - 1, 0, -1):
-            copied_tool_result.output = output_blocks[:i]
-            cur_tokens = await self.model.count_tokens(
-                [
-                    AssistantMsg(
-                        self.name,
-                        content=copied_tool_result.output,
-                    ),
-                ],
-                None,
+        counter = getattr(self.model.count_tokens, "__func__", None)
+        if counter is _DEFAULT_COUNT_TOKENS:
+            # Adding blocks never lowers the built-in estimate, so we can
+            # stop as soon as a prefix exceeds the limit.
+            boundary_index, budget_exhausted = _fit_tool_result_prefix(
+                blocks,
+                limit,
             )
-            if cur_tokens <= limit:
-                boundary_index = i
-                budget_exhausted = cur_tokens == limit
-                break
+        else:
+            # With a custom counter, a longer prefix may fit even when a
+            # shorter one exceeds the limit. Search backwards so the first
+            # prefix that fits is the longest.
+            boundary_index = 0
+            budget_exhausted = False
+            for i in range(len(blocks) - 1, 0, -1):
+                cur_tokens = await self.model.count_tokens(
+                    [AssistantMsg(self.name, content=blocks[:i])],
+                    None,
+                )
+                if cur_tokens <= limit:
+                    boundary_index = i
+                    budget_exhausted = cur_tokens == limit
+                    break
 
         # The blocks to reserve and offload (deep copy to avoid
         # modifying original)
-        reserved_blocks: list = [
-            deepcopy(b) for b in output_blocks[:boundary_index]
-        ]
+        reserved_blocks: list = [deepcopy(b) for b in blocks[:boundary_index]]
         offload_blocks: list = [
-            deepcopy(b) for b in output_blocks[boundary_index + 1 :]
+            deepcopy(b) for b in blocks[boundary_index + 1 :]
         ]
 
         # Only split the next text block if there is still room for it.
-        boundary_block = output_blocks[boundary_index]
+        boundary_block = blocks[boundary_index]
         if isinstance(boundary_block, TextBlock) and not budget_exhausted:
             # Truncate it
             truncated_text = boundary_block.text
@@ -4843,10 +4851,20 @@ class Agent:
             elif isinstance(block, DataBlock):
                 data_blocks.append(block)
 
-        # A continued reply can alternate text and thinking in one frame.
-        if thinking_blocks and any(b.continues_text for b in text_blocks):
+        # Process interleaved blocks in their original order.
+        fields = chunk.metadata.get("agentscope.thinking_replay_fields")
+        if not isinstance(fields, list):
+            fields = []
+        if thinking_blocks and (
+            (fields and len(thinking_blocks) != len(chunk.content))
+            or any(b.continues_text for b in text_blocks)
+        ):
             for _, group in groupby(chunk.content, key=type):
-                part = ChatResponse(content=list(group), is_last=False)
+                part = ChatResponse(
+                    content=list(group),
+                    is_last=False,
+                    metadata=chunk.metadata,
+                )
                 async for event in self._convert_chat_response_to_event(
                     block_ids,
                     part,
@@ -4854,29 +4872,14 @@ class Agent:
                     yield event
             return
 
-        # Handle the thinking stream: continue/open or close.
-        # A data-only chunk can arrive between deltas of the same thought.
-        if thinking_blocks:
-            # Generate a new thinking block id and start event
-            if not block_ids.get("thinking"):
-                block_ids["thinking"] = _generate_id()
-                yield ThinkingBlockStartEvent(
-                    reply_id=self.state.reply_id,
-                    block_id=block_ids["thinking"],
-                )
-            # Generate the thinking delta event with the existing id
-            yield ThinkingBlockDeltaEvent(
-                reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
-                delta="".join([_.thinking for _ in thinking_blocks]),
-            )
-
-        elif block_ids.get("thinking") and not data_blocks:
-            yield ThinkingBlockEndEvent(
-                reply_id=self.state.reply_id,
-                block_id=block_ids["thinking"],
-            )
-            block_ids["thinking"] = None
+        for event in _thinking_events(
+            self.state.reply_id,
+            block_ids,
+            thinking_blocks,
+            fields,
+            has_data=bool(data_blocks),
+        ):
+            yield event
 
         # Deltas for a source block can arrive in separate frames.
         # Scope event IDs to this call in case a provider reuses its IDs.

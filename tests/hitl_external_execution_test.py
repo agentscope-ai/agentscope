@@ -2,6 +2,8 @@
 # pylint: disable=redefined-builtin
 """Test the external execution events in the agent class."""
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -12,6 +14,7 @@ from utils import AnyString, MockModel
 
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.model import ChatResponse
+from agentscope.workspace import LocalWorkspace
 from agentscope.tool import (
     ToolBase,
     Toolkit,
@@ -2191,78 +2194,85 @@ class AgentExternalExecutionTest(IsolatedAsyncioTestCase):
     async def test_external_result_is_truncated_like_an_internal_one(
         self,
     ) -> None:
-        """A huge external execution result obeys ``tool_result_limit``."""
-        model = MockModel(context_size=200_000)
-        agent = Agent(
+        """Limit external results and allow retry after a failed offload."""
+        for offload, replay in ((False, False), (True, False), (True, True)):
+            with self.subTest(offload=offload, replay=replay):
+                await self._check_external_result_limit(offload, replay)
+
+    async def _check_external_result_limit(
+        self,
+        offload: bool,
+        replay: bool,
+    ) -> None:
+        self.model = MockModel(context_size=200_000)
+        self.agent = Agent(
             name="Friday",
             system_prompt="You are a helpful assistant.",
-            model=model,
-            toolkit=Toolkit(tools=[MockExternalSequentialTool()]),
+            model=self.model,
+            toolkit=Toolkit(),
             context_config=ContextConfig(tool_result_limit=50),
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
-        model.set_responses(
-            [
-                [
-                    ChatResponse(
-                        content=[
-                            ToolCallBlock(
-                                id=self.tool_call_id_1,
-                                name=self.sequential_tool_name,
-                                input=self.tool_input_1,
-                            ),
-                        ],
-                        is_last=True,
-                        usage=None,
-                    ),
-                ],
-                self.final_mock_responses,
+        reply = await self._park_external_call()
+        state = self.agent.state
+        prefix = "abc" if replay else ""
+        if replay:
+            reply.append_event(
+                ToolResultTextDeltaEvent(
+                    reply_id=reply.id,
+                    tool_call_id=self.tool_call_id_1,
+                    delta=prefix,
+                ),
+            )
+            state.context[-1] = reply
+
+        parked = state.context[-1]
+        output = "abc" + "x" * 199_997
+        receipt = ExternalExecutionResultEvent(
+            reply_id=reply.id,
+            execution_results=[
+                ToolResultBlock(
+                    id=self.tool_call_id_1,
+                    name=self.concurrent_tool_name,
+                    output=output,
+                    state=ToolResultState.SUCCESS,
+                ),
             ],
         )
+        deltas = []
+        with TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            if offload:
+                self.agent.offloader = LocalWorkspace(workdir=tmp)
+                # A file in place of the directory blocks writes on every OS.
+                sessions.touch()
+                before = parked.model_copy(deep=True)
+                await self.agent.prepare_external_results(receipt)
+                with self.assertRaises(OSError):
+                    async for event in self.agent.reply_stream(receipt):
+                        if isinstance(event, ToolResultTextDeltaEvent):
+                            deltas.append(event.delta)
+                self.assertEqual(parked.content, before.content)
+                self.assertEqual(deltas, [])
+                sessions.unlink()
+                await self.agent.prepare_external_results(receipt)
 
-        require = None
-        async for event in agent.reply_stream(
-            UserMsg(name="user", content=self.user_input_text),
-        ):
-            if isinstance(event, RequireExternalExecutionEvent):
-                require = event
-        self.assertIsNotNone(require)
-
-        huge_output = "x" * 200_000
-        await agent.reply(
-            ExternalExecutionResultEvent(
-                reply_id=require.reply_id,
-                execution_results=[
-                    ToolResultBlock(
-                        id=self.tool_call_id_1,
-                        name=self.sequential_tool_name,
-                        output=huge_output,
-                        state=ToolResultState.SUCCESS,
-                    ),
-                ],
-            ),
-        )
-
-        results = [
-            block
-            for msg in agent.state.context
-            for block in msg.get_content_blocks("tool_result") or []
-            if block.id == self.tool_call_id_1
-        ]
-        self.assertEqual(len(results), 1)
-
-        result = results[0]
-        tokens = await model.count_tokens(
-            [AssistantMsg(agent.name, content=result.output)],
-            None,
-        )
-        # The limit plus the truncation reminder that explains the cut
-        self.assertLessEqual(
-            tokens,
-            120,
-            f"The external result kept {tokens} tokens in context",
-        )
-        self.assertIn("<<<TRUNCATED>>>", str(result.output))
+            async for event in self.agent.reply_stream(receipt):
+                if isinstance(event, ToolResultTextDeltaEvent):
+                    deltas.append(event.delta)
+            self.assertEqual(deltas, [output[len(prefix) :]])
+            (result,) = parked.get_content_blocks("tool_result")
+            self.assertEqual(result.state, ToolResultState.SUCCESS)
+            (block,) = result.output
+            head, notice = block.text.split("\n<<<TRUNCATED>>>")
+            self.assertEqual(head, output[:200])
+            if offload:
+                (saved,) = sessions.rglob("*.txt")
+                self.assertIn(str(saved), notice)
+                self.assertEqual(
+                    head + saved.read_text(encoding="utf-8"),
+                    output,
+                )
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
