@@ -561,7 +561,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             """Build and deliver the completion hint."""
             outcome = "completed"
             if response is not None:
-                if response.state == ToolResultState.ERROR:
+                if response.state in (
+                    ToolResultState.ERROR,
+                    ToolResultState.DENIED,
+                ):
                     outcome = "failed"
                 elif response.state == ToolResultState.INTERRUPTED:
                     outcome = "been cancelled"
