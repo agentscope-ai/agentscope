@@ -130,11 +130,6 @@ async def list_mcps(
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> list[MCPClientStatus]:
     """List session MCPs with a cached snapshot or live discovery."""
-    workspace = await workspace_service.resolve(
-        user_id,
-        agent_id,
-        session_id,
-    )
     scope = {"agent_id": agent_id, "session_id": session_id}
 
     async def _collect(
@@ -210,29 +205,34 @@ async def list_mcps(
                 error=_describe_exception(e),
             )
 
-    if declarations_only:
-        return [
-            await _collect(spec)
-            for spec in workspace.list_mcp_specs(**scope)
-            if include_disabled or spec.enabled
-        ]
-    if include_disabled:
-        try:
-            rows = await workspace.list_mcp_status_clients(
-                **scope,
-                fallback_timeout=DEFAULT_HTTP_TIMEOUT,
-            )
-        except TimeoutError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=str(exc),
-            ) from exc
-        requests = (_collect(client, error) for client, error in rows)
-    else:
-        clients = await workspace.list_mcps(**scope)
-        requests = (_collect(client) for client in clients)
+    async with workspace_service.open_mcp_session(
+        user_id,
+        agent_id,
+        session_id,
+    ) as workspace:
+        if declarations_only:
+            return [
+                await _collect(spec)
+                for spec in workspace.list_mcp_specs(**scope)
+                if include_disabled or spec.enabled
+            ]
+        if include_disabled:
+            try:
+                rows = await workspace.list_mcp_status_clients(
+                    **scope,
+                    fallback_timeout=DEFAULT_HTTP_TIMEOUT,
+                )
+            except TimeoutError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
+            requests = (_collect(client, error) for client, error in rows)
+        else:
+            clients = await workspace.list_mcps(**scope)
+            requests = (_collect(client) for client in clients)
 
-    return list(await asyncio.gather(*requests))
+        return list(await asyncio.gather(*requests))
 
 
 @workspace_router.patch(
@@ -248,24 +248,28 @@ async def set_mcp_enabled(
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> None:
     """Update the session declaration even when the server is offline."""
-    workspace = await workspace_service.resolve(user_id, agent_id, session_id)
-    try:
-        await workspace.set_mcp_enabled(
-            mcp_name,
-            body.enabled,
-            agent_id=agent_id,
-            session_id=session_id,
-        )
-    except KeyError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"MCP {mcp_name!r} is not configured in this session.",
-        ) from e
-    except MCPPersistenceError as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to persist the MCP server state.",
-        ) from e
+    async with workspace_service.open_mcp_session(
+        user_id,
+        agent_id,
+        session_id,
+    ) as workspace:
+        try:
+            await workspace.set_mcp_enabled(
+                mcp_name,
+                body.enabled,
+                agent_id=agent_id,
+                session_id=session_id,
+            )
+        except KeyError as e:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"MCP {mcp_name!r} is not configured in this session.",
+            ) from e
+        except MCPPersistenceError as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to persist the MCP server state.",
+            ) from e
 
 
 @workspace_router.patch(
@@ -281,79 +285,79 @@ async def set_mcp_tool_enabled(
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> None:
     """Update one raw MCP tool's state without rebuilding its connection."""
-    workspace = await workspace_service.resolve(
+    async with workspace_service.open_mcp_session(
         user_id,
         agent_id,
         session_id,
-    )
-    try:
-        client = await workspace.get_mcp_client(
-            mcp_name,
-            agent_id=agent_id,
-            session_id=session_id,
-            connect_if_missing=not isinstance(
-                workspace,
-                SandboxedWorkspaceBase,
-            ),
-            fallback_timeout=DEFAULT_HTTP_TIMEOUT,
-        )
-        if client is not None:
-            async with mcp_management_deadline(
-                client,
-                "Tool discovery",
-                DEFAULT_HTTP_TIMEOUT,
-            ):
-                tools = await client.list_all_raw_tools()
-            await workspace.remember_mcp_catalog(
-                client,
-                client.summarize_tools(tools),
+    ) as workspace:
+        try:
+            client = await workspace.get_mcp_client(
+                mcp_name,
+                agent_id=agent_id,
+                session_id=session_id,
+                connect_if_missing=not isinstance(
+                    workspace,
+                    SandboxedWorkspaceBase,
+                ),
+                fallback_timeout=DEFAULT_HTTP_TIMEOUT,
+            )
+            if client is not None:
+                async with mcp_management_deadline(
+                    client,
+                    "Tool discovery",
+                    DEFAULT_HTTP_TIMEOUT,
+                ):
+                    tools = await client.list_all_raw_tools()
+                await workspace.remember_mcp_catalog(
+                    client,
+                    client.summarize_tools(tools),
+                    agent_id=agent_id,
+                    session_id=session_id,
+                )
+        except MCPConcurrentMutationError as e:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(e),
+            ) from e
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_describe_exception(e),
+            ) from e
+
+        if client is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"MCP {mcp_name!r} is not configured in this session.",
+            )
+        if not any(tool.name == body.tool_name for tool in tools):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Tool {body.tool_name!r} was not reported by MCP "
+                    f"{mcp_name!r}."
+                ),
+            )
+
+        try:
+            await workspace.set_mcp_tool_enabled(
+                mcp_name,
+                body.tool_name,
+                body.enabled,
+                expected_client=client,
                 agent_id=agent_id,
                 session_id=session_id,
             )
-    except MCPConcurrentMutationError as e:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(e),
-        ) from e
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=_describe_exception(e),
-        ) from e
-
-    if client is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"MCP {mcp_name!r} is not configured in this session.",
-        )
-    if not any(tool.name == body.tool_name for tool in tools):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=(
-                f"Tool {body.tool_name!r} was not reported by MCP "
-                f"{mcp_name!r}."
-            ),
-        )
-
-    try:
-        await workspace.set_mcp_tool_enabled(
-            mcp_name,
-            body.tool_name,
-            body.enabled,
-            expected_client=client,
-            agent_id=agent_id,
-            session_id=session_id,
-        )
-    except MCPConcurrentMutationError as e:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(e),
-        ) from e
-    except MCPPersistenceError as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to persist the MCP tool state.",
-        ) from e
+        except MCPConcurrentMutationError as e:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(e),
+            ) from e
+        except MCPPersistenceError as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to persist the MCP tool state.",
+            ) from e
 
 
 @workspace_router.post("/mcp", status_code=status.HTTP_201_CREATED)
@@ -381,7 +385,9 @@ async def add_mcp(
 
     Raises:
         `HTTPException`: 403 for a disallowed stdio command or a blocked
-            environment variable, or 409 if the name is already taken.
+            environment variable, 404 if the session does not exist, or
+            409 if the name is already taken or the session is cleared
+            before the add.
     """
     rejection = _stdio_rejection_reason(mcp, allowed)
     if rejection is not None:
@@ -390,18 +396,22 @@ async def add_mcp(
             detail=rejection,
         )
 
-    workspace = await workspace_service.resolve(
+    async with workspace_service.open_mcp_session(
         user_id,
         agent_id,
         session_id,
-    )
-    try:
-        await workspace.add_mcp(mcp, agent_id=agent_id, session_id=session_id)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(e),
-        ) from e
+    ) as workspace:
+        try:
+            await workspace.add_mcp(
+                mcp,
+                agent_id=agent_id,
+                session_id=session_id,
+            )
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(e),
+            ) from e
 
     if await storage.get_mcp_by_name(user_id, mcp.name) is None:
         # No hub_id or card_id — this one has no card behind it, which
@@ -436,43 +446,45 @@ async def add_mcps_from_library(
     reports rejections and connection failures in ``failed`` and
     continues processing the remaining entries.
     """
-    workspace = await workspace_service.resolve(
+    async with workspace_service.open_mcp_session(
         user_id,
         agent_id,
         session_id,
-    )
-    present = {
-        client.name
-        for client in workspace.list_mcp_specs(
-            agent_id=agent_id,
-            session_id=session_id,
-        )
-    }
-
-    added: list[str] = []
-    failed: dict[str, str] = {}
-    for mcp_id in body.mcp_ids:
-        record = await storage.get_mcp(user_id, mcp_id)
-        if record is None:
-            failed[mcp_id] = "Not in your library."
-            continue
-        if record.client.name in present:
-            # Already there: not an error, just nothing to do.
-            continue
-        rejection = _stdio_rejection_reason(record.client, allowed)
-        if rejection is not None:
-            failed[record.client.name] = rejection
-            continue
-        try:
-            await workspace.add_mcp(
-                record.client,
+    ) as workspace:
+        present = {
+            client.name
+            for client in workspace.list_mcp_specs(
                 agent_id=agent_id,
                 session_id=session_id,
             )
-        except Exception as e:
-            failed[record.client.name] = _describe_exception(e)
-            continue
-        added.append(record.client.name)
+        }
+
+        added: list[str] = []
+        failed: dict[str, str] = {}
+        for mcp_id in body.mcp_ids:
+            record = await storage.get_mcp(user_id, mcp_id)
+            if record is None:
+                failed[mcp_id] = "Not in your library."
+                continue
+            if record.client.name in present:
+                # Already there: not an error, just nothing to do.
+                continue
+            rejection = _stdio_rejection_reason(record.client, allowed)
+            if rejection is not None:
+                failed[record.client.name] = rejection
+                continue
+            try:
+                await workspace.add_mcp(
+                    record.client,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                )
+            except MCPConcurrentMutationError:
+                raise
+            except Exception as e:
+                failed[record.client.name] = _describe_exception(e)
+                continue
+            added.append(record.client.name)
 
     return AddFromLibraryResponse(added=added, failed=failed)
 
@@ -489,16 +501,16 @@ async def remove_mcp(
     workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> None:
     """Remove an MCP client from the session's workspace by name."""
-    workspace = await workspace_service.resolve(
+    async with workspace_service.open_mcp_session(
         user_id,
         agent_id,
         session_id,
-    )
-    await workspace.remove_mcp(
-        mcp_name,
-        agent_id=agent_id,
-        session_id=session_id,
-    )
+    ) as workspace:
+        await workspace.remove_mcp(
+            mcp_name,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
 
 
 # ---------------------------------------------------------------------------

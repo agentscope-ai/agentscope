@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# pylint: disable=too-many-public-methods
+# pylint: disable=too-many-public-methods, protected-access
 """Hub router test case — browse and install, without any network."""
 import asyncio
 import io
@@ -18,7 +18,7 @@ from redis_test_support import fake_backends
 
 from agentscope.app import create_app
 from agentscope.app._router import _workspace as workspace_router
-from agentscope.app._service import WorkspaceService
+from agentscope.app._service import SessionService, WorkspaceService
 from agentscope.app.hub import (
     MCPCard,
     MCPHubBase,
@@ -263,7 +263,10 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
             **options,
         )
         self._client = self.enterContext(TestClient(app))
+        self._scope = self._new_scope()
 
+    def _new_scope(self) -> dict[str, str]:
+        """Create an agent with one session."""
         agent_id = self._client.post(
             "/agent/",
             json={"name": "tester", "system_prompt": "hi"},
@@ -274,7 +277,7 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
             json={"agent_id": agent_id},
             headers=HEADERS,
         ).json()["session_id"]
-        self._scope = {"agent_id": agent_id, "session_id": session_id}
+        return {"agent_id": agent_id, "session_id": session_id}
 
 
 class WorkspaceStdioAllowlistTest(_WorkspaceRouterTestCase):
@@ -854,6 +857,108 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                 },
             ],
         )
+
+    def _delete_after_read(self, read: int, recreate: bool) -> Any:
+        """Build a ``get_session`` that deletes after its n-th read."""
+        state = self._client.app.state
+        get_session = state.storage.get_session
+        reads = 0
+
+        async def read_then_delete(*args: str) -> Any:
+            """Return what was read, although the session is gone by now."""
+            nonlocal reads
+            record = await get_session(*args)
+            reads += 1
+            if reads == read:
+                await SessionService(
+                    state.storage,
+                    state.message_bus,
+                    state.workspace_manager,
+                ).delete_session(*args)
+                if recreate:
+                    await state.storage.upsert_session(
+                        user_id=args[0],
+                        agent_id=args[1],
+                        config=record.config,
+                        session_id=args[2],
+                    )
+            return record
+
+        return read_then_delete
+
+    def test_mcp_requests_racing_session_deletion(self) -> None:
+        """A request that outlives its session starts and saves nothing."""
+        library_id = self._install_mcp(
+            "gitlab",
+            values={"api_key": "secret"},
+        ).json()["id"]
+        config = {
+            "type": "stdio_mcp",
+            "command": "npx",
+            "env": {"API_KEY": "secret"},
+        }
+        typed = {"name": "typed", "is_stateful": True, "mcp_config": config}
+        requests: list[tuple[str, str, dict | None]] = [
+            ("POST", "", typed),
+            ("POST", "/from-library", {"mcp_ids": [library_id]}),
+            ("GET", "", None),
+            ("PATCH", "/seed", {"enabled": False}),
+            ("PATCH", "/seed/tools", {"tool_name": "t", "enabled": False}),
+            ("DELETE", "/seed", None),
+        ]
+        state = self._client.app.state
+        state.workspace_manager._default_mcps = [
+            MCPClient.model_validate({**typed, "name": "seed"}),
+        ]
+        started: list[str] = []
+
+        async def connect(client: MCPClient) -> None:
+            """Record a started server without spawning it."""
+            started.append(client.name)
+            client._is_connected = True
+
+        # The first read finds the session and the second confirms it
+        # once its workspace is open.
+        for read, recreate, expected in (
+            (1, False, 404),
+            (1, True, 404),
+            (2, False, 409),
+        ):
+            for method, path, body in requests:
+                scope = self._new_scope()
+                started.clear()
+                with (
+                    self.subTest(
+                        read=read,
+                        recreate=recreate,
+                        request=f"{method} {path}",
+                    ),
+                    patch.object(
+                        state.storage,
+                        "get_session",
+                        self._delete_after_read(read, recreate),
+                    ),
+                    patch.object(MCPClient, "connect", connect),
+                ):
+                    response = self._client.request(
+                        method,
+                        f"/workspace/mcp{path}",
+                        params=scope,
+                        json=body,
+                        headers=HEADERS,
+                    )
+
+                    self.assertEqual(response.status_code, expected)
+                    self.assertEqual(started, [])
+                    for saved in Path(self._workdir).glob("**/.mcp"):
+                        self.assertNotIn(
+                            scope["session_id"],
+                            saved.read_text(encoding="utf-8"),
+                        )
+
+        # A typed-in MCP is not saved for a session that is gone.
+        records = self._client.get("/mcp", headers=HEADERS).json()
+        self.assertEqual([record["name"] for record in records], ["gitlab"])
 
     def test_hand_added_mcp_lands_in_the_library(self) -> None:
         """One typed in by hand is reusable next session, and carries no
