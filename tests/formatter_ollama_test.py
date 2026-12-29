@@ -842,6 +842,79 @@ class TestOllamaFormatter(  # pylint: disable=too-many-public-methods
             res,
         )
 
+    async def test_split_tool_media_in_call_order(self) -> None:
+        """Keep each image with its result across message boundaries."""
+        calls = [
+            ToolCallBlock(id="a", name="lookup", input='{"item": "A"}'),
+            ToolCallBlock(id="b", name="lookup", input='{"item": "B"}'),
+        ]
+
+        def result(item: str, image: str) -> ToolResultBlock:
+            return ToolResultBlock(
+                id=item,
+                name="lookup",
+                output=[
+                    TextBlock(text=item),
+                    DataBlock(
+                        id=f"image_{item}",
+                        source=Base64Source(
+                            data=image,
+                            media_type="image/png",
+                        ),
+                    ),
+                ],
+                state=ToolResultState.SUCCESS,
+            )
+
+        a = result("a", "YQ==")
+        b = result("b", "Yg==")
+        plain = a.model_copy(update={"output": "a"})
+        reply = TextBlock(text="Done.")
+        chat = OllamaChatFormatter()
+        for first in (plain, a):
+            expected = await chat.format(
+                [AssistantMsg("assistant", [*calls, first, b])],
+            )
+            self.assertEqual(
+                [msg["images"] for msg in expected if "images" in msg],
+                [["Yg=="]] if first is plain else [["YQ=="], ["Yg=="]],
+            )
+            for case, groups in (
+                ("split", [calls, [b], [first]]),
+                ("empty message", [calls, [b], [], [first]]),
+                ("empty string", [calls, [b], "", [first]]),
+                ("empty text", [calls, [b], [TextBlock(text=""), first]]),
+                ("empty tail", [calls, [b, TextBlock(text="")], [first]]),
+                ("follow-up", [calls, [b], [first, reply]]),
+            ):
+                msgs = [AssistantMsg("assistant", group) for group in groups]
+                turns = list(expected)
+                if case == "follow-up":
+                    turns.append({"role": "assistant", "content": "Done."})
+                for fmt in (chat, OllamaMultiAgentFormatter()):
+                    with self.subTest(
+                        formatter=type(fmt).__name__,
+                        case=case,
+                        both_images=first is a,
+                    ):
+                        self.assertEqual(await fmt.format(msgs), turns)
+
+        # Keep actual user turns and unrelated history in their own places.
+        before = [AssistantMsg("assistant", [*calls, b])]
+        after = [UserMsg("user", "Wait."), AssistantMsg("assistant", [a])]
+        for fmt in (chat, OllamaMultiAgentFormatter()):
+            with self.subTest(formatter=type(fmt).__name__, case="user"):
+                self.assertEqual(
+                    await fmt.format(before + after),
+                    await fmt.format(before) + await fmt.format(after),
+                )
+        multi = OllamaMultiAgentFormatter()
+        trailing = [AssistantMsg("observer", [])]
+        self.assertEqual(
+            await multi.format(before + trailing),
+            await multi.format(before) + await multi.format(trailing),
+        )
+
     # ------------------------------------------------------------------
     # OllamaMultiAgentFormatter tests
     # ------------------------------------------------------------------
