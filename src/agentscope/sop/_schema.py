@@ -256,7 +256,6 @@ class SOPStep(SOPStepBase):
             return
 
         state.phase = SOPPhase.RUNNING
-        interrupted = False
 
         if state.submission is None:
             handover = None
@@ -273,21 +272,9 @@ class SOPStep(SOPStepBase):
                     # would put a second copy of the reply on screen.
                     handover = (event.structured_output or {}).get("handover")
                     continue
-                if (
-                    isinstance(event, Msg)
-                    and event.finished_reason
-                    == ReplyFinishedReason.INTERRUPTED
-                ):
-                    interrupted = True
                 yield event
 
-            if state.phase is SOPPhase.AWAITING:
-                return
-
-            if interrupted:
-                # Agent may consume cancellation and report it as a final Msg.
-                # Drain its stream, but do not charge or retry this attempt.
-                state.phase = SOPPhase.PENDING
+            if state.phase is not SOPPhase.RUNNING:
                 return
 
             if handover is None:
@@ -322,19 +309,9 @@ class SOPStep(SOPStepBase):
                 # its message carries no content to show.
                 verdict = event.structured_output
                 continue
-            if (
-                isinstance(event, Msg)
-                and event.finished_reason == ReplyFinishedReason.INTERRUPTED
-            ):
-                interrupted = True
             yield event
 
-        if state.phase is SOPPhase.AWAITING:
-            return
-
-        if interrupted:
-            state.submission = None
-            state.phase = SOPPhase.PENDING
+        if state.phase is not SOPPhase.RUNNING:
             return
 
         if verdict is None:
@@ -362,7 +339,7 @@ class SOPStep(SOPStepBase):
         schema: Type[BaseModel],
         state: SOPStepRunState,
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
-        """Forward the entire batch of requests before parking the step."""
+        """Forward the full reply and settle parked or interrupted steps."""
         reply_id = None
         if isinstance(
             inputs,
@@ -399,7 +376,12 @@ class SOPStep(SOPStepBase):
                 pending.clear()
 
             if isinstance(event, Msg) and event.role == "assistant":
-                if event.finished_reason is not None:
+                if event.finished_reason == ReplyFinishedReason.INTERRUPTED:
+                    # The agent may re-raise CancelledError after this message.
+                    reply_id = None
+                    state.submission = None
+                    state.phase = SOPPhase.PENDING
+                elif event.finished_reason is not None:
                     reply_id = None
                     state.phase = SOPPhase.RUNNING
                 elif reply_id is not None:

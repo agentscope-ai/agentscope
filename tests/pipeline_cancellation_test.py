@@ -3,6 +3,7 @@
 """Cancellation must stop orchestration, not trigger another attempt."""
 import asyncio
 import json
+from itertools import product
 from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 
@@ -68,6 +69,7 @@ class PipelineCancellationTest(IsolatedAsyncioTestCase):
         self,
         pipeline: SOPEngine | GoalPipeline,
         model: _BlockingModel,
+        propagate: bool = False,
     ) -> list:
         events = []
 
@@ -79,7 +81,11 @@ class PipelineCancellationTest(IsolatedAsyncioTestCase):
         try:
             await asyncio.wait_for(model.started.wait(), timeout=5)
             task.cancel()
-            await asyncio.wait_for(task, timeout=5)
+            if propagate:
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+            else:
+                await asyncio.wait_for(task, timeout=5)
         finally:
             if not task.done():
                 task.cancel()
@@ -103,8 +109,11 @@ class PipelineCancellationTest(IsolatedAsyncioTestCase):
         self,
     ) -> None:
         """An interrupted attempt costs no refusal and starts no next step."""
-        for participant in ("executor", "verifier"):
-            with self.subTest(participant=participant):
+        for participant, propagate in product(
+            ("executor", "verifier"),
+            (False, True),
+        ):
+            with self.subTest(participant=participant, propagate=propagate):
                 blocked = _BlockingModel()
                 ex_model = (
                     blocked if participant == "executor" else MockModel()
@@ -114,6 +123,10 @@ class PipelineCancellationTest(IsolatedAsyncioTestCase):
                 )
                 executor = _agent("executor", ex_model, {"handover": "draft"})
                 verifier = _agent("verifier", ve_model, {"passed": True})
+                active = executor if participant == "executor" else verifier
+                active.react_config.interruption_raise_cancelled_error = (
+                    propagate
+                )
                 next_model = MockModel()
                 next_agent = _agent("next", next_model, {"handover": "done"})
                 engine = SOPEngine(
@@ -131,7 +144,7 @@ class PipelineCancellationTest(IsolatedAsyncioTestCase):
                     ),
                 )
 
-                await self._cancel_running(engine, blocked)
+                await self._cancel_running(engine, blocked, propagate)
 
                 self.assertEqual(ex_model.cnt, 1)
                 self.assertEqual(ve_model.cnt, int(participant == "verifier"))
@@ -144,6 +157,7 @@ class PipelineCancellationTest(IsolatedAsyncioTestCase):
                 async for _ in engine.reply_stream(UserMsg("user", "Retry")):
                     pass
                 self.assertEqual(engine.phase, SOPPhase.COMPLETED)
+                self.assertEqual(ex_model.cnt, 2)
                 self.assertEqual(
                     [v.passed for v in engine.state.steps[0].verifications],
                     [True],
