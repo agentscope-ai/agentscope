@@ -241,11 +241,13 @@ class MissingOutputTest(IsolatedAsyncioTestCase):
 
 
 _NODE_HARNESS = r"""
+const assert = require("node:assert/strict");
 const fs = require("fs");
 const payload = JSON.parse(fs.readFileSync(0, "utf8"));
 Object.assign(process.env, payload.env);
 const calls = {
   listForRepo: [],
+  addAssignees: [],
   createComment: [],
   update: [],
   outputs: {},
@@ -253,8 +255,19 @@ const calls = {
 };
 const github = {
   paginate: async (fn, params) => fn(params),
+  graphql: async (query, variables) => {
+    assert.deepEqual(variables, {
+      ...context.repo, number: context.payload.issue.number,
+    });
+    assert.doesNotMatch(query, /includeClosedPrs:\s*true/);
+    const closedByPullRequestsReferences = { nodes: payload.closing };
+    return { repository: { issue: { closedByPullRequestsReferences } } };
+  },
   rest: {
     issues: {
+      get: async () => ({ data: payload.context.payload.issue }),
+      listEventsForTimeline: async () => [],
+      addAssignees: async (params) => calls.addAssignees.push(params),
       listForRepo: async (params) => {
         calls.listForRepo.push(params);
         return payload.open;
@@ -292,6 +305,84 @@ fn(github, context, core)
 """
 
 
+def _run_workflow(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute the workflow step with a mock GitHub client."""
+    proc = subprocess.run(
+        ["node", "-e", _NODE_HARNESS],
+        input=json.dumps(payload),
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+@skipUnless(shutil.which("node"), "node is required to test workflow scripts")
+class ClaimWorkflowTest(IsolatedAsyncioTestCase):
+    """Test the effect of linked pull requests on claims."""
+
+    async def test_open_closing_pull_requests(self) -> None:
+        """Only a PR author can claim work that is already underway."""
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            ".github",
+            "workflows",
+            "issue-claim.yml",
+        )
+        with open(path, encoding="utf-8") as f:
+            workflow = yaml.safe_load(f)
+        steps = workflow["jobs"]["claim"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Answer the claim")
+        repo = {"owner": "agentscope-ai", "repo": "agentscope"}
+        url = "https://github.com/other/project/pull/123"
+        other = {"number": 123, "url": url, "author": {"login": "bob"}}
+        own = {
+            "number": 456,
+            "url": "https://github.com/agentscope-ai/agentscope/pull/456",
+            "author": {"login": "alice"},
+        }
+        for closing, assignees, refusal in (
+            ([], [], None),
+            ([other], [], f"[#123]({url})"),
+            ([{**other, "author": None}], [], "#123"),
+            ([own], [], None),
+            ([other, own], [], None),
+            ([own], [{"login": "sam"}], "@sam"),
+        ):
+            with self.subTest(closing=closing, assignees=assignees):
+                issue = {
+                    "number": 42,
+                    "labels": ["triage/confirmed"],
+                    "assignees": assignees,
+                }
+                calls = _run_workflow(
+                    {
+                        "script": step["with"]["script"],
+                        "env": workflow["env"],
+                        "open": [],
+                        "closing": closing,
+                        "context": {
+                            "repo": repo,
+                            "payload": {
+                                "issue": issue,
+                                "comment": {"user": {"login": "alice"}},
+                            },
+                        },
+                    },
+                )
+                assignment = {
+                    **repo,
+                    "issue_number": 42,
+                    "assignees": ["alice"],
+                }
+                self.assertEqual(
+                    calls["addAssignees"],
+                    [] if refusal else [assignment],
+                )
+                if refusal:
+                    self.assertIn(refusal, calls["createComment"][0]["body"])
+
+
 @skipUnless(shutil.which("node"), "node is required to test workflow scripts")
 class QuotaWorkflowTest(IsolatedAsyncioTestCase):
     """Test the workflow's issue quota."""
@@ -308,6 +399,7 @@ class QuotaWorkflowTest(IsolatedAsyncioTestCase):
                     "per_page": 100,
                 },
             ],
+            "addAssignees": [],
             "createComment": [],
             "update": [],
             "outputs": {},
@@ -354,14 +446,7 @@ class QuotaWorkflowTest(IsolatedAsyncioTestCase):
                 },
             },
         }
-        proc = subprocess.run(
-            ["node", "-e", _NODE_HARNESS],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return json.loads(proc.stdout)
+        return _run_workflow(payload)
 
     def _assert_closed(self, res: dict[str, Any], issue_number: int) -> None:
         target = {

@@ -28,6 +28,7 @@ jobs:
     permissions:
       contents: read
       issues: write
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -176,53 +177,33 @@ jobs:
               }
             }
 
-            if (holders.length > 0) {
-              // A claim the maintainers hold is theirs for as long as they
-              // want it.
-              if (holders.some((h) => maintainers.includes(h))) {
-                await say(
-                  `This one is with ${holders.map((h) => '@' + h).join(', ')}.`,
-                );
-                return;
-              }
+            // A maintainer's claim never lapses.
+            if (holders.some((h) => maintainers.includes(h))) {
+              await say(
+                `This one is with ${holders.map((h) => '@' + h).join(', ')}.`,
+              );
+              return;
+            }
 
-              // Is the standing claim stale? The same rule as
-              // claim-expiry.yml — keep the two in step if either changes.
-              // `issue.updated_at` is useless here: the claiming comment just
-              // bumped it. And a cross-reference is only a mention, so each
-              // candidate is asked what it really closes, or any pull request
-              // naming the issue would keep a dead claim alive.
-              const { repository } = await github.graphql(`
-                query($owner: String!, $repo: String!, $number: Int!) {
-                  repository(owner: $owner, name: $repo) {
-                    issue(number: $number) {
-                      timelineItems(
-                        first: 100, itemTypes: [CROSS_REFERENCED_EVENT]
-                      ) {
-                        nodes {
-                          ... on CrossReferencedEvent {
-                            source {
-                              ... on PullRequest {
-                                state
-                                closingIssuesReferences(first: 10) {
-                                  nodes { number }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
+            // A PR can precede the first claim. Ask for open PRs that close
+            // this issue directly, so a mere mention doesn't block a claim.
+            const { repository } = await github.graphql(`
+              query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  issue(number: $number) {
+                    closedByPullRequestsReferences(
+                      first: 100, includeClosedPrs: false
+                    ) {
+                      nodes { number url author { login } }
                     }
                   }
-                }`, { owner, repo, number: issue_number });
-              const working = repository.issue.timelineItems.nodes.some((n) => {
-                const s = n.source;
-                return s && s.state === 'OPEN' &&
-                  s.closingIssuesReferences.nodes.some(
-                    (i) => i.number === issue_number,
-                  );
-              });
+                }
+              }`, { owner, repo, number: issue_number });
+            const closing = repository.issue.closedByPullRequestsReferences.nodes;
 
+            if (holders.length > 0) {
+              // Keep the staleness rule in sync with claim-expiry.yml.
+              // The claiming comment just bumped issue.updated_at.
               const timeline = await github.paginate(
                 github.rest.issues.listEventsForTimeline,
                 { owner, repo, issue_number, per_page: 100 },
@@ -237,7 +218,7 @@ jobs:
                 .map((e) => new Date(e.created_at).getTime());
               const last = marks.length ? Math.max(...marks) : 0;
 
-              if (working || last >= Date.now() - days * 86400000) {
+              if (closing.length > 0 || last >= Date.now() - days * 86400000) {
                 await say(
                   'This issue is already claimed by ' +
                   `${holders.map((h) => '@' + h).join(', ')}. The claim is ` +
@@ -255,6 +236,18 @@ jobs:
               await say(
                 `The earlier claim went quiet for more than ${days} days, so ` +
                 `this is yours now, @${who}. Thanks for picking it up.`,
+              );
+              return;
+            }
+
+            // With no holder, let the author claim their existing work.
+            const own = closing.some((pr) => pr.author?.login === who);
+            if (closing.length > 0 && !own) {
+              const pr = closing[0];
+              await say(
+                `Open pull request [#${pr.number}](${pr.url}) already ` +
+                'addresses this issue. Please coordinate there or claim ' +
+                'it again if the pull request closes without a fix.',
               );
               return;
             }
