@@ -3,6 +3,7 @@
 # pylint: disable=too-many-public-methods
 import asyncio
 import json
+from itertools import product
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -848,13 +849,14 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
             {"result": "pass", "message": ""},
         )
 
-    async def _park_verifier(
+    async def _park_participant(
         self,
         names: list[str],
         *,
         external: bool = False,
+        role: str = "verifier",
     ) -> tuple[GoalPipeline, MockModel, list[ToolCallBlock]]:
-        """Park a real verifier on one or more concurrent tool calls."""
+        """Park a real participant on one or more concurrent tool calls."""
 
         async def check() -> str:
             """Return a dummy check result."""
@@ -883,18 +885,93 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
-        verifier = Agent(
-            name="verifier",
-            system_prompt="Verify the report.",
+        participant = Agent(
+            name=role,
+            system_prompt=f"You are the {role}.",
             model=model,
             toolkit=Toolkit(tools=tools),
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
-        pipe = GoalPipeline(StubAgent("executor", [[_report()]]), verifier)
+        if role == "executor":
+            pipe = GoalPipeline(
+                participant,
+                StubAgent("verifier", [[_verdict("pass")]]),
+            )
+        else:
+            pipe = GoalPipeline(
+                StubAgent("executor", [[_report()]]),
+                participant,
+            )
         await self._run(pipe, self.query)
-        calls = verifier.state.get_awaiting_tool_calls(verifier.name)
+        calls = participant.state.get_awaiting_tool_calls(role)
         self.assertEqual([call.name for call in calls], names)
         return pipe, model, calls
+
+    async def test_duplicate_results_do_not_restart_a_completed_goal(
+        self,
+    ) -> None:
+        """Replaying a handled result must not trigger another model call."""
+        for role, external in product(("executor", "verifier"), (False, True)):
+            with self.subTest(role=role, external=external):
+                pipe, model, (call,) = await self._park_participant(
+                    ["check"],
+                    external=external,
+                    role=role,
+                )
+                state = getattr(pipe, role).state
+                if external:
+                    event = ExternalExecutionResultEvent(
+                        reply_id=state.reply_id,
+                        execution_results=[
+                            ToolResultBlock(
+                                id=call.id,
+                                name=call.name,
+                                output="ok",
+                                state=ToolResultState.SUCCESS,
+                            ),
+                        ],
+                    )
+                else:
+                    event = UserConfirmResultEvent(
+                        reply_id=state.reply_id,
+                        confirm_results=[
+                            ConfirmResult(
+                                request_id=state.confirmation_request(
+                                    role,
+                                    call.id,
+                                ),
+                                confirmed=True,
+                                tool_call=call,
+                            ),
+                        ],
+                    )
+                output = (
+                    {"report": "done"}
+                    if role == "executor"
+                    else {"result": "pass", "message": ""}
+                )
+                model.set_responses(
+                    [
+                        ChatResponse(
+                            content=[
+                                ToolCallBlock(
+                                    id=call_id,
+                                    name="GenerateStructuredOutput",
+                                    input=json.dumps(output),
+                                ),
+                            ],
+                            is_last=True,
+                        )
+                        for call_id in ("first", "extra")
+                    ],
+                )
+                duplicate = event.model_copy(deep=True)
+                await self._run(pipe, event)
+                self.assertEqual(model.cnt, 1)
+                self.assertFalse(state.has_awaiting_tool_calls(role))
+                events = await self._run(pipe, duplicate)
+                self.assertEqual(model.cnt, 1)
+                self.assertEqual(events, [])
 
     async def test_rejected_goal_preserves_parked_executor(self) -> None:
         """Resuming the last attempt must verify the original goal once."""
@@ -977,7 +1054,7 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         self,
     ) -> None:
         """Reject a replacement before any new executor work starts."""
-        pipe, _, calls = await self._park_verifier(["check"])
+        pipe, _, calls = await self._park_participant(["check"])
         with self.assertRaises(ValueError):
             await self._run(pipe, [UserMsg("user", "Replacement goal")])
         self.assertEqual(len(pipe.executor.received), 1)
@@ -988,7 +1065,7 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
 
     async def test_interrupt_after_approval_ends_verification(self) -> None:
         """Forward the interruption without starting another reply."""
-        pipe, model, calls = await self._park_verifier(["check"])
+        pipe, model, calls = await self._park_participant(["check"])
         model.set_responses([asyncio.CancelledError()])
         events = await self._run(
             pipe,
@@ -1029,7 +1106,7 @@ class GoalPipelineTest(IsolatedAsyncioTestCase):
         verdict = {"result": "pass", "message": ""}
         for external in (False, True):
             with self.subTest(external=external):
-                pipe, model, calls = await self._park_verifier(
+                pipe, model, calls = await self._park_participant(
                     ["first", "second"],
                     external=external,
                 )
