@@ -9,7 +9,11 @@ from ..hub import MCPCard
 from ...mcp import MCPClient
 
 
-def _substitute_string(text: str, values: dict) -> str:
+def _substitute_string(
+    text: str,
+    values: dict,
+    declared: set[str],
+) -> str:
     """Replace declared placeholders without changing other dollar signs."""
 
     def replace(match: Match) -> str:
@@ -18,7 +22,7 @@ def _substitute_string(text: str, values: dict) -> str:
             # corrupts shell PID expressions. Preserve the escape bytes.
             return "$$"
         name = match.group("named") or match.group("braced")
-        if name is not None and name in values:
+        if name is not None and name in declared and name in values:
             return str(values[name])
         return match.group(0)
 
@@ -104,7 +108,7 @@ def _substitute(
         missing.update((identifiers & declared) - values.keys())
         # ``safe_substitute`` also rewrites ``$$`` into ``$``, which
         # corrupts shell PID expressions in stdio args and env values.
-        return _substitute_string(node, values)
+        return _substitute_string(node, values, declared)
 
     if isinstance(node, dict):
         return {

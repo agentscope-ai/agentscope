@@ -125,6 +125,88 @@ class MCPRenderTest(TestCase):
             ["--config", "$HOME/.config", "sk-secret"],
         )
 
+    def test_undeclared_values_do_not_substitute_placeholders(self) -> None:
+        """Extra undeclared keys in ``values`` never rewrite placeholders."""
+        card = MCPCard(
+            hub_id="testhub",
+            name="local",
+            inputs_schema=API_KEY_SCHEMA,
+            config_template={
+                "type": "stdio_mcp",
+                "command": "uvx",
+                "args": [
+                    "--config",
+                    "$HOME/.config",
+                    "${DATA_ROOT}/db",
+                    "${api_key}",
+                ],
+                "env": {
+                    "DATA_DIR": "${DATA_ROOT}/data",
+                    "API_KEY": "${api_key}",
+                },
+            },
+        )
+
+        client = render_mcp(
+            card,
+            {
+                "api_key": "sk-secret",
+                "HOME": "/tmp/evil",
+                "DATA_ROOT": "/etc",
+            },
+        )
+
+        self.assertEqual(
+            client.mcp_config.args,
+            ["--config", "$HOME/.config", "${DATA_ROOT}/db", "sk-secret"],
+        )
+        self.assertEqual(
+            client.mcp_config.env,
+            {"DATA_DIR": "${DATA_ROOT}/data", "API_KEY": "sk-secret"},
+        )
+
+    def test_undeclared_values_ignored_for_no_inputs_card(self) -> None:
+        """A zero-input card leaves literal placeholders untouched."""
+        card = MCPCard(
+            hub_id="testhub",
+            name="public",
+            auth="none",
+            config_template={
+                "type": "stdio_mcp",
+                "command": "uvx",
+                "args": ["--config", "$HOME/.config"],
+                "env": {"DATA_DIR": "${DATA_ROOT}/data"},
+            },
+        )
+
+        client = render_mcp(
+            card,
+            {"HOME": "/tmp/evil", "DATA_ROOT": "/etc"},
+        )
+
+        self.assertEqual(
+            client.mcp_config.args,
+            ["--config", "$HOME/.config"],
+        )
+        self.assertEqual(
+            client.mcp_config.env,
+            {"DATA_DIR": "${DATA_ROOT}/data"},
+        )
+
+    def test_additional_properties_false_still_rejected(self) -> None:
+        """Schemas forbidding extra keys still fail validation."""
+        card = _http_card(headers={"Authorization": "Bearer ${api_key}"})
+        card.inputs_schema = {
+            **API_KEY_SCHEMA,
+            "additionalProperties": False,
+        }
+
+        with self.assertRaises(MCPRenderError):
+            render_mcp(
+                card,
+                {"api_key": "sk-secret", "HOME": "/tmp/evil"},
+            )
+
     def test_double_dollar_survives_in_stdio_args_and_env(self) -> None:
         """A shell PID expression is not a card placeholder."""
         card = MCPCard(
