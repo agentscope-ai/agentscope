@@ -1286,6 +1286,65 @@ class MongoDBStoreTest(_MongoDBStoreTestCase):
         collection.delete_many.assert_not_awaited()
         collection.find.assert_not_called()
 
+    async def test_nonfinite_metadata_filter_value_is_rejected(self) -> None:
+        """Non-finite floats fail before issuing any MongoDB query."""
+        unreachable = AssertionError("the filter must fail before any query")
+        collection = SimpleNamespace(
+            list_search_indexes=AsyncMock(side_effect=unreachable),
+            aggregate=AsyncMock(side_effect=unreachable),
+            delete_many=AsyncMock(side_effect=unreachable),
+            find=Mock(side_effect=unreachable),
+        )
+        bad_scopes = [
+            {"confidence": float("nan")},
+            {"confidence": float("inf")},
+            {"confidence": float("-inf")},
+            {"confidence": {"max": float("inf")}},
+            {"confidence": [0.5, float("nan")]},
+        ]
+
+        async def _assert_rejected(scope: dict) -> None:
+            calls = {
+                "search": lambda: self.store.search(
+                    "shared",
+                    [1.0, 0.0],
+                    metadata_filter=scope,
+                ),
+                "list_documents": lambda: self.store.list_documents(
+                    "shared",
+                    metadata_filter=scope,
+                ),
+                "list_chunks": lambda: self.store.list_chunks(
+                    "shared",
+                    "doc",
+                    metadata_filter=scope,
+                ),
+                "delete": lambda: self.store.delete(
+                    "shared",
+                    "doc",
+                    metadata_filter=scope,
+                ),
+            }
+            for name, call_store in calls.items():
+                with self.subTest(method=name, scope=scope):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "finite.*'confidence'",
+                    ):
+                        await call_store()
+
+        with patch.object(
+            self.store,
+            "_col",
+            return_value=collection,
+        ):
+            for scope in bad_scopes:
+                await _assert_rejected(scope)
+        collection.list_search_indexes.assert_not_awaited()
+        collection.aggregate.assert_not_awaited()
+        collection.delete_many.assert_not_awaited()
+        collection.find.assert_not_called()
+
     async def test_list_documents_uses_literal_metadata_values(self) -> None:
         """Operator-shaped values must remain equality operands."""
         collection = SimpleNamespace(

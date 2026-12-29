@@ -16,6 +16,7 @@ from ._vector_store import (
     VectorRecord,
     VectorSearchResult,
     VectorStoreBase,
+    _reject_non_finite_metadata_values,
     _reject_none_metadata_values,
 )
 from .._document import Chunk
@@ -301,12 +302,12 @@ class MilvusLiteStore(VectorStoreBase):
         metadata_filter: dict | None,
     ) -> list[tuple[int, int]]:
         """Read scoped chunk positions without fetching vectors."""
-        client = self.get_client()
-        await self._ensure_loaded(client, collection)
         expr = self._build_document_filter(document_id)
         scope = self._build_metadata_filter(metadata_filter)
         if scope:
             expr = f"{expr} and {scope}"
+        client = self.get_client()
+        await self._ensure_loaded(client, collection)
         rows = await asyncio.to_thread(
             self._query_all_rows,
             client,
@@ -430,14 +431,14 @@ class MilvusLiteStore(VectorStoreBase):
             `list[DocumentSummary]`:
                 One summary per distinct ``document_id``.
         """
-        _reject_none_metadata_values("MilvusLiteStore", metadata_filter)
+        filter_expr = self._build_metadata_filter(metadata_filter)
         client = self.get_client()
         await self._ensure_loaded(client, collection)
         rows = await asyncio.to_thread(
             self._query_all_rows,
             client,
             collection,
-            self._build_metadata_filter(metadata_filter),
+            filter_expr,
             ["id", "document_id", "chunk"],
         )
         summaries: dict[str, DocumentSummary] = {}
@@ -598,10 +599,11 @@ class MilvusLiteStore(VectorStoreBase):
         if not metadata_filter:
             return ""
         _reject_none_metadata_values("MilvusLiteStore", metadata_filter)
+        _reject_non_finite_metadata_values(metadata_filter)
 
         return " and ".join(
             f"metadata[{json.dumps(key, ensure_ascii=False)}] == "
-            f"{json.dumps(value, ensure_ascii=False)}"
+            f"{json.dumps(value, ensure_ascii=False, allow_nan=False)}"
             for key, value in metadata_filter.items()
         )
 

@@ -18,6 +18,7 @@ Lifecycle is managed via the async context manager protocol
 automatically.
 """
 import asyncio
+import math
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
@@ -544,4 +545,46 @@ def _reject_none_metadata_values(
             f"{store} does not support None values in metadata_filter "
             f"(keys: {', '.join(map(repr, null_keys))}): the backend cannot "
             "tell an explicitly null field from a missing key.",
+        )
+
+
+def _has_non_finite_float(value: Any) -> bool:
+    """Return whether ``value`` contains a NaN or infinite float."""
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_has_non_finite_float(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_non_finite_float(item) for item in value)
+    return False
+
+
+def _reject_non_finite_metadata_values(
+    metadata_filter: dict[str, Any] | None,
+) -> None:
+    """Raise for NaN or infinite floats in a metadata filter.
+
+    Non-finite floats cannot be serialized as standard JSON (RFC 8259) or
+    expressed as valid scalar predicates across vector-store backends.
+    Rejecting them up front ensures every store fails fast with a clear
+    ``ValueError`` before issuing a backend request.
+
+    Args:
+        metadata_filter (`dict[str, Any] | None`):
+            The flat ``{key: value}`` filter to check.
+
+    Raises:
+        `ValueError`:
+            If any filter value (including nested lists, tuples, or dicts)
+            contains a non-finite float.
+    """
+    invalid_keys = [
+        key
+        for key, value in (metadata_filter or {}).items()
+        if _has_non_finite_float(value)
+    ]
+    if invalid_keys:
+        raise ValueError(
+            "Metadata filter float values must be finite "
+            f"(keys: {', '.join(map(repr, invalid_keys))}).",
         )
