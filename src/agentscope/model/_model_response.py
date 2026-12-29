@@ -325,7 +325,7 @@ class ChatResponse(DictMixin):
                     ):
                         # Source shape / media type mismatch: replace the
                         # whole block to avoid mixing incompatible data.
-                        block.source = delta_block.source
+                        block.source = delta_block.source.model_copy()
                     elif block.source.media_type.startswith("audio/"):
                         old_bytes = (
                             base64.b64decode(block.source.data)

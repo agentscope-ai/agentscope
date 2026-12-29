@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit tests for :class:`agentscope.model.ChatResponse` and its
 ``append_*`` helpers."""
+from base64 import b64decode
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import AnyString
@@ -335,6 +336,31 @@ class ChatResponseAppendTest(IsolatedAsyncioTestCase):
                 ],
             ),
         )
+
+    async def test_media_type_switch_preserves_input_deltas(self) -> None:
+        """Replaying the same deltas twice must produce the same audio."""
+        deltas = [
+            ChatResponse(content=[], is_last=False).append_data_block(
+                "audio",
+                data,
+                media_type,
+            )
+            for media_type, data in (
+                ("audio/wav", b"aa"),
+                ("audio/pcm", b"bb"),
+                ("audio/pcm", b"cc"),
+            )
+        ]
+
+        for _ in range(2):
+            acc = ChatResponse(content=[], is_last=False)
+            for delta in deltas:
+                acc.append_chat_response(delta)
+            self.assertEqual(b64decode(acc.content[0].source.data), b"bbcc")
+            self.assertEqual(
+                b64decode(deltas[1].content[0].source.data),
+                b"bb",
+            )
 
     async def test_append_chat_response_extends_new_ids(self) -> None:
         """Delta blocks whose ids are not present in the accumulator
