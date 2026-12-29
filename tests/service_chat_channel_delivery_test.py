@@ -482,6 +482,78 @@ class MemberApprovalRetryTest(_ChannelDeliveryFixture):
         self.assertEqual((event["name"], event["value"]), expected)
 
 
+class ExternalResultDeliveryTest(_ChannelDeliveryFixture):
+    """Deliver resumed tool results to the original chat."""
+
+    async def test_channel_delivers_complete_external_results(self) -> None:
+        """A fresh card needs each full answer even on a partial replay."""
+        service, clients, storage, _ = self._approval_fixture()
+        service._agent_cls = Agent
+        storage.channel.platform_config = {"show_tool_process": True}
+        state = storage.session.state
+        results = []
+        for key, prefix, answer in (
+            ("new", "", "First"),
+            ("partial", "Sec", "Second"),
+            ("complete", "Third", "Third"),
+        ):
+            call = ToolCallBlock(
+                id=key,
+                name="AskUser",
+                input="{}",
+                state="submitted",
+            )
+            started = ToolResultBlock(
+                id=key,
+                name=call.name,
+                output=[TextBlock(text=prefix)] if prefix else [],
+                state="running",
+            )
+            state.append_context("a", [call, started])
+            results.append(
+                ToolResultBlock(
+                    id=key,
+                    name=call.name,
+                    output=answer,
+                    state="success",
+                    metadata={
+                        "answers": [{"question": key, "selected": [answer]}],
+                    },
+                ),
+            )
+        reply = state.get_reply_message("a")
+        storage.messages[reply.id] = reply.model_copy(deep=True)
+        receipt = ExternalExecutionResultEvent(
+            reply_id=reply.id,
+            execution_results=results,
+        )
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="Done")], is_last=True)],
+        )
+        with (
+            patch(
+                "agentscope.app._service._chat.get_model",
+                AsyncMock(return_value=model),
+            ),
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                AsyncMock(return_value=Toolkit()),
+            ),
+            patch.object(
+                FeishuChannel,
+                "_card_open",
+                AsyncMock(return_value="card"),
+            ),
+        ):
+            await service._run_impl("user-1", "session-1", "agent-1", receipt)
+            await asyncio.wait_for(asyncio.gather(*clients._deliveries), 2)
+        FeishuChannel._card_push.assert_awaited_with(
+            "card",
+            "> First\n\n> Second\n\n> Third\n\nDone",
+        )
+
+
 class ChannelDeliveryFromTheRunTest(_ChannelDeliveryFixture):
     """The run starts the delivery; the channel runtime owns it."""
 
