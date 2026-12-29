@@ -1115,10 +1115,11 @@ class RAGMiddleware(MiddlewareBase):
                         ),
                         source=_HINT_SOURCE,
                     )
+                    reply_id = agent.state.reply_id
                     agent.state.append_context(agent.name, [hint])
                     if self._parameters.emit_hint_event:
                         yield HintBlockEvent(
-                            reply_id=agent.state.reply_id,
+                            reply_id=reply_id,
                             block_id=hint.id,
                             source=hint.source,
                             hint=hint.hint,
@@ -1128,12 +1129,9 @@ class RAGMiddleware(MiddlewareBase):
                 yield evt
         finally:
             if hint is not None and not self._parameters.persist_hint:
-                # Remove the injected block from whichever message
-                # ``append_context`` placed it on.  Reverse-scan
-                # because that carrier is always the latest message
-                # with our ``reply_id``.
+                # A later reply may have started before this stream closes.
                 for msg in reversed(agent.state.context):
-                    if msg.id != agent.state.reply_id:
+                    if msg.id != reply_id:
                         continue
                     msg.content = [b for b in msg.content if b.id != hint.id]
                     break

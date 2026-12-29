@@ -520,7 +520,21 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
                     other_hint = HintBlock(hint="Another middleware")
                     carrier.content.append(other_hint)
 
-                    if exit_mode == "close":
+                    if exit_mode == "next_reply":
+                        agent.state.reply_id = "reply-2"
+                        newer = Msg(
+                            name=agent.name,
+                            role="assistant",
+                            id=agent.state.reply_id,
+                            content=[TextBlock(text="Next answer")],
+                        )
+                        agent.state.context.append(newer)
+                        await stream.aclose()
+                        self.assertEqual(
+                            newer.get_text_content(),
+                            "Next answer",
+                        )
+                    elif exit_mode == "close":
                         await stream.aclose()
                     else:
                         error = (
@@ -556,6 +570,7 @@ class RAGMiddlewareTest(  # pylint: disable=too-many-public-methods
             self.assertEqual(reasoning_started, [])
 
         for exit_mode, persist_hint in [
+            ("next_reply", False),
             ("close", False),
             ("close", True),
             ("error", False),
