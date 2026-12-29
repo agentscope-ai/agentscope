@@ -2012,40 +2012,7 @@ class ChatService:
                         )
 
                 # -------------------------------------------------------------
-                # 3. Toolkit (workspace tools + planning + ToolStop +
-                # schedule + team + extras + skills + mcps).
-                # -------------------------------------------------------------
-                if (
-                    oauth_turn
-                    and self._access.oauth
-                    and self._access.oauth.config.mode == "manual_callback"
-                ):
-                    toolkit = Toolkit()
-                else:
-                    toolkit = await get_toolkit(
-                        storage=self._storage,
-                        workspace=workspace,
-                        workspace_manager=self._workspace_manager,
-                        scheduler_manager=self._scheduler_manager,
-                        background_task_manager=self._background_task_manager,
-                        message_bus=self._message_bus,
-                        middlewares=middlewares,
-                        user_id=user_id,
-                        agent_record=agent_record,
-                        session_record=session_record,
-                        oauth_turn=oauth_turn,
-                        resource_access_service=self._access,
-                        extra_factory=self._extra_agent_tools,
-                        sub_agent_templates=self._sub_agent_templates,
-                        team_role=team_ctx.role if team_ctx else None,
-                        channel_tools=channel_tools,
-                        client_external_tools=client_external_tools,
-                        client_builtin_tools=client_builtin_tools,
-                        sop_dispatch=sop_dispatch,
-                    )
-
-                # -------------------------------------------------------------
-                # 4. Model + fallback (resolved from session's config).
+                # 3. Model + fallback (resolved from session's config).
                 # -------------------------------------------------------------
                 chat_config = agent_record.data.chat_config
                 if oauth_turn:
@@ -2068,6 +2035,45 @@ class ChatService:
                         else None
                     )
                 reply_models = selected
+
+                # -------------------------------------------------------------
+                # 4. Toolkit (workspace tools + planning + ToolStop +
+                # schedule + team + extras + skills + mcps).
+                # -------------------------------------------------------------
+                if (
+                    oauth_turn
+                    and self._access.oauth
+                    and self._access.oauth.config.mode == "manual_callback"
+                ):
+                    toolkit = Toolkit()
+                else:
+                    formatter = getattr(model, "formatter", None)
+                    toolkit = await get_toolkit(
+                        storage=self._storage,
+                        workspace=workspace,
+                        workspace_manager=self._workspace_manager,
+                        scheduler_manager=self._scheduler_manager,
+                        background_task_manager=self._background_task_manager,
+                        message_bus=self._message_bus,
+                        middlewares=middlewares,
+                        user_id=user_id,
+                        agent_record=agent_record,
+                        session_record=session_record,
+                        oauth_turn=oauth_turn,
+                        resource_access_service=self._access,
+                        extra_factory=self._extra_agent_tools,
+                        sub_agent_templates=self._sub_agent_templates,
+                        team_role=team_ctx.role if team_ctx else None,
+                        channel_tools=channel_tools,
+                        client_external_tools=client_external_tools,
+                        client_builtin_tools=client_builtin_tools,
+                        sop_dispatch=sop_dispatch,
+                        model_input_types=(
+                            None
+                            if formatter is None
+                            else formatter.input_types
+                        ),
+                    )
 
                 # -------------------------------------------------------------
                 # 5. Assemble the Agent.
