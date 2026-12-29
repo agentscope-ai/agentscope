@@ -192,6 +192,25 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         )
         return hashlib.sha256(json_str.encode("utf-8")).hexdigest() + ".npy"
 
+    @staticmethod
+    def _evict(path_file: str) -> bool:
+        """Remove a cache file that another writer may evict first.
+
+        Args:
+            path_file (`str`):
+                The path of the cache file to remove.
+
+        Returns:
+            `bool`:
+                Whether this call removed the file. `False` means that it was
+                already gone. Other errors, e.g. permissions, are raised.
+        """
+        try:
+            os.remove(path_file)
+        except FileNotFoundError:
+            return False
+        return True
+
     async def _maintain_cache_dir(
         self,
         new_file: str | None = None,
@@ -199,6 +218,10 @@ class FileEmbeddingCache(EmbeddingCacheBase):
         """Maintain the cache directory by removing old files if the number of
         files exceeds the maximum limit or if the cache size exceeds the
         maximum size.
+
+        Other writers may share the directory, so any entry, including
+        ``new_file``, can disappear at any point. A missing entry already
+        counts as evicted and is not an error.
 
         Args:
             new_file (`str | None`, defaults to `None`):
@@ -213,9 +236,12 @@ class FileEmbeddingCache(EmbeddingCacheBase):
 
         rejected_oversized = False
         if new_file and self.max_cache_size is not None:
-            new_size_mb = os.path.getsize(new_file) / (1024.0 * 1024.0)
+            try:
+                new_size_mb = os.path.getsize(new_file) / (1024.0 * 1024.0)
+            except FileNotFoundError:
+                new_size_mb = 0.0
             if new_size_mb > self.max_cache_size:
-                os.remove(new_file)
+                self._evict(new_file)
                 logger.warning(
                     "Do not cache %s: it holds %.2f MB, which exceeds the "
                     "%d MB cache limit on its own.",
@@ -231,7 +257,10 @@ class FileEmbeddingCache(EmbeddingCacheBase):
             for entry in entries:
                 if not entry.name.endswith(".npy") or not entry.is_file():
                     continue
-                info = entry.stat()
+                try:
+                    info = entry.stat()
+                except FileNotFoundError:
+                    continue
                 if self.max_cache_size is None or rejected_oversized:
                     files.append((entry.name, info.st_mtime))
                 elif entry.is_symlink():
@@ -249,13 +278,13 @@ class FileEmbeddingCache(EmbeddingCacheBase):
             excess = len(files) - self.max_file_number
             for entry_info in files[:excess]:
                 file_name = entry_info[0]
-                os.remove(os.path.join(self.cache_dir, file_name))
-                logger.info(
-                    "Remove cached embedding file %s for limited number "
-                    "of files (%d).",
-                    file_name,
-                    self.max_file_number,
-                )
+                if self._evict(os.path.join(self.cache_dir, file_name)):
+                    logger.info(
+                        "Remove cached embedding file %s for limited number "
+                        "of files (%d).",
+                        file_name,
+                        self.max_file_number,
+                    )
             files = files[excess:]
 
         if rejected_oversized:
@@ -274,8 +303,8 @@ class FileEmbeddingCache(EmbeddingCacheBase):
                     )
                     if regular_bytes + linked_bytes <= limit_bytes:
                         break
-                os.remove(os.path.join(self.cache_dir, filename))
-                removed_files.append(filename)
+                if self._evict(os.path.join(self.cache_dir, filename)):
+                    removed_files.append(filename)
                 regular_bytes -= size
 
             if removed_files:
