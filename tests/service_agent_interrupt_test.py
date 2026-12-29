@@ -146,11 +146,11 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
 
         session_id = "full-e2e-session"
 
-        # ---- Build a model that streams slowly ----
-        class SlowModel:
-            """Streaming model with await points for testing."""
+        class StreamingModel:
+            """Optionally pause after the first chunk until interrupted."""
 
-            def __init__(self) -> None:
+            def __init__(self, paused: asyncio.Event | None = None) -> None:
+                self.paused = paused
                 self.model = "slow-e2e"
                 self.stream = True
                 self.max_retries = 0
@@ -165,17 +165,17 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
                 **_kwargs: Any,
             ) -> Any:
                 async def _stream() -> Any:
-                    await asyncio.sleep(0.03)
                     yield ChatResponse(
                         content=[TextBlock(text="part1 ")],
                         is_last=False,
                     )
-                    await asyncio.sleep(0.03)
+                    if self.paused is not None:
+                        self.paused.set()
+                        await asyncio.Event().wait()
                     yield ChatResponse(
                         content=[TextBlock(text="part2")],
                         is_last=False,
                     )
-                    await asyncio.sleep(0.03)
                     yield ChatResponse(
                         content=[TextBlock(text="part1 part2 full")],
                         is_last=True,
@@ -191,10 +191,11 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
                 return 100
 
         # ---- Agent ----
+        paused = asyncio.Event()
         agent = Agent(
             name="FullE2EAgent",
             system_prompt="You are a test agent.",
-            model=SlowModel(),
+            model=StreamingModel(paused),
             toolkit=Toolkit(),
         )
 
@@ -209,17 +210,14 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
                 if isinstance(evt, ReplyEndEvent):
                     finished_reason_1 = evt.finished_reason
 
-        registry.spawn(_chat_run(), session_id=session_id)
-
-        # ---- Start CancelDispatcher ----
-        async with bus:
+        async with bus, registry:
             async with CancelDispatcher(
                 message_bus=bus,
                 registry=registry,
                 bg_manager=bg_manager,
             ):
-                # Wait for agent to start streaming
-                await asyncio.sleep(0.04)
+                run = registry.spawn(_chat_run(), session_id=session_id)
+                await asyncio.wait_for(paused.wait(), timeout=5)
 
                 # Step 1: Publish interrupt (simulating API endpoint)
                 await bus.publish(
@@ -227,8 +225,8 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
                     {"session_id": session_id},
                 )
 
-                # Wait for cancellation to propagate and agent to finish
-                await asyncio.sleep(0.3)
+                # Only the dispatcher should interrupt the run, not a timeout.
+                await asyncio.wait_for(asyncio.shield(run), timeout=5)
 
                 # Step 2: Verify agent was interrupted
                 self.assertEqual(
@@ -245,7 +243,7 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
                 )
 
         # ---- Step 4: Next conversation round should work ----
-        model2 = SlowModel()
+        model2 = StreamingModel()
         agent2 = Agent(
             name="FullE2EAgent-Round2",
             system_prompt="You are a test agent.",
