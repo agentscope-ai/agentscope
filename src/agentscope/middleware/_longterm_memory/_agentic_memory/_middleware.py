@@ -27,6 +27,16 @@ if TYPE_CHECKING:
 
 
 @dataclass(slots=True)
+class _IndexSnapshot:
+    """One complete index read while building a reasoning prompt."""
+
+    path: str
+    mtime: float
+    content: str
+    section: str
+
+
+@dataclass(slots=True)
 class _MemoryFileHeader:
     """Lightweight header for one memory file, read from frontmatter only."""
 
@@ -487,6 +497,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         # each active reply isolated so one agent cannot consume another
         # agent's memory selection.
         self._retrieval_tasks: dict[int, asyncio.Task] = {}
+        self._pending_indexes: dict[int, _IndexSnapshot | None] = {}
 
     @staticmethod
     def _truncate_if_needed(content: str, max_length: int) -> str:
@@ -525,8 +536,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         Args:
             agent (`Agent`):
-                The executing agent. Unused, but part of the middleware
-                contract.
+                The agent whose reasoning prompt is being built.
             current_prompt (`str`):
                 The system prompt produced by previous middleware.
 
@@ -534,7 +544,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             `str`:
                 The prompt with filesystem memory instructions appended.
         """
-        parts = await self._memory_prompt_parts()
+        parts = await self._memory_prompt_parts(agent)
         if parts is None:
             return current_prompt
         instructions, snapshot = parts
@@ -554,13 +564,34 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         untrusted_context.append(snapshot)
         return f"{current_prompt}\n\n{instructions}"
 
-    async def _memory_prompt_parts(self) -> tuple[str, str] | None:
+    async def _memory_prompt_parts(
+        self,
+        agent: Agent | None = None,
+    ) -> tuple[str, str] | None:
         """Return instructions and a snapshot only if memory is available."""
-        if not await self._ensure_layout():
+        key = id(agent)
+        capture = agent is not None and key in self._pending_indexes
+        if capture:
+            self._pending_indexes[key] = None
+        path = await self._ensure_layout()
+        if path is None:
             return None
-        memory_md_content = await self._get_memory_md_content()
-        if memory_md_content is None:
+
+        # Stat before the read so a later write invalidates this snapshot.
+        mtime = None
+        if capture and self._backend.isabs(path):
+            try:
+                mtime = await self._backend.stat_mtime(path)
+            except Exception as exc:
+                logger.warning(
+                    "Could not stat MEMORY.md in '%s' (%s).",
+                    self._workdir,
+                    type(exc).__name__,
+                )
+        content = await self._get_memory_md_content(path, keep_bom=True)
+        if content is None:
             return None
+        memory_md_content = content.removeprefix("\ufeff")
 
         # Truncated by config
         memory_md_truncated = self._truncate_if_needed(
@@ -568,15 +599,15 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             self._parameters.memory_max_tokens,
         )
 
-        if len(memory_md_truncated) != len(memory_md_content):
-            memory_md_path = self._get_memory_md_path()
+        truncated = memory_md_truncated != memory_md_content
+        if truncated:
             remain_lines = len(memory_md_truncated.split("\n"))
             omitted_lines = len(memory_md_content.split("\n")) - remain_lines
             memory_md_truncated += (
                 "\n<<<TRUNCATED>>>\n<system-reminder>The remaining "
                 f"{omitted_lines} lines have been omitted due to context "
                 "length limits. Use the `Read` tool with offset "
-                f"`{remain_lines}` to access the rest of '{memory_md_path}'."
+                f"`{remain_lines}` to access the rest of '{path}'."
                 f"</system-reminder>"
             )
 
@@ -586,9 +617,17 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 "memories, they will appear here."
             )
 
+        if mtime is not None and not truncated and "\ufffd" not in content:
+            self._pending_indexes[key] = _IndexSnapshot(
+                path,
+                mtime,
+                content,
+                f"## MEMORY.md\n{memory_md_truncated}",
+            )
+
         memory_instructions = self._parameters.memory_instructions.replace(
             "{memory_dir}",
-            self._get_memory_dir(),
+            self._backend.dirname(path),
         )
         return memory_instructions, memory_md_truncated
 
@@ -672,9 +711,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         input_kwargs: dict,
         next_handler: Callable[..., AsyncGenerator],
     ) -> AsyncGenerator:
-        """Check if the retrieval finished and if yes, insert a hint block to
-        the content. Also record ``MEMORY.md`` as read, since the prompt of
-        this step shows it.
+        """Insert retrieved hints and scope index reads to this step.
 
         Args:
             agent (`Agent`):
@@ -709,10 +746,33 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                     ],
                 )
 
-        await self._record_memory_md_as_read(agent)
+        # Compression and token counting also build prompts. Only capture
+        # snapshots inside reasoning, and keep shared agents independent.
+        self._pending_indexes[agent_key] = None
+        try:
+            async for event in next_handler(**input_kwargs):
+                yield event
+        finally:
+            self._pending_indexes.pop(agent_key, None)
 
-        async for event in next_handler(**input_kwargs):
-            yield event
+    async def _record_model_input(
+        self,
+        agent: Agent,
+        messages: list[Msg],
+    ) -> None:
+        """Cache the full index only if it survived prompt transforms."""
+        snapshot = self._pending_indexes.get(id(agent))
+        if snapshot is not None and any(
+            msg.role == "system" and snapshot.section in msg.get_text_content()
+            for msg in messages
+        ):
+            await agent.state.tool_context.cache_file(
+                file_path=snapshot.path,
+                lines=_normalize_newlines(snapshot.content).splitlines(
+                    keepends=True,
+                ),
+                mtime=snapshot.mtime,
+            )
 
     # ========================================================================
     # Helper functions
@@ -841,7 +901,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         return "\n\n---\n\n".join(parts)
 
-    async def _ensure_layout(self) -> bool:
+    async def _ensure_layout(self) -> str | None:
         """Create the memory directory and initial files idempotently.
 
         A failed remote probe can look like a missing file. Use exclusive
@@ -849,11 +909,16 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         cause an existing index to be truncated.
 
         Returns:
-            `bool`:
-                Whether the index exists or was successfully created.
+            `str | None`:
+                The index path, or ``None`` if initialization failed.
         """
         try:
             path = self._get_memory_md_path()
+            if not self._backend.isabs(path):
+                path = self._backend.abspath(
+                    path,
+                    cwd=await self._backend.getcwd(),
+                )
             if not await self._backend.file_exists(path):
                 await self._backend.create_file_if_absent(path)
         except Exception as exc:
@@ -862,8 +927,8 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 self._workdir,
                 type(exc).__name__,
             )
-            return False
-        return True
+            return None
+        return path
 
     def _get_memory_dir(self) -> str:
         """Get the memory directory.
@@ -886,47 +951,12 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             self.FILENAME_MEMORY_MD,
         )
 
-    async def _record_memory_md_as_read(self, agent: "Agent") -> None:
-        """Add ``MEMORY.md`` to the agent's read cache, as ``Read`` would.
-
-        The system prompt already shows the file, so ``Write`` and ``Edit``
-        shouldn't ask the model to read it again. The file isn't recorded
-        when the prompt doesn't show its exact content, i.e. when it is
-        truncated or isn't valid UTF-8.
-
-        This runs before a reasoning step rather than in
-        ``on_system_prompt``, because the system prompt is also built when
-        the context is compressed. The model doesn't see that one, so a
-        change made by another session must not be recorded there.
-
-        Args:
-            agent (`Agent`):
-                The agent whose prompt shows ``MEMORY.md``.
-        """
-        path = self._get_memory_md_path()
-        tool_context = agent.state.tool_context
-
-        # Take the mtime before reading. If the file changes afterwards, the
-        # entry is outdated and the tools ask for a ``Read``.
-        mtime = await self._backend.stat_mtime(path)
-        if mtime is None or await tool_context.get_cache(path, mtime=mtime):
-            return
-
-        content = await self._get_memory_md_content()
-        if content is None or "\ufffd" in content:
-            return
-
-        max_tokens = self._parameters.memory_max_tokens
-        if self._truncate_if_needed(content, max_tokens) != content:
-            return
-
-        await tool_context.cache_file(
-            file_path=path,
-            lines=_normalize_newlines(content).splitlines(keepends=True),
-            mtime=mtime,
-        )
-
-    async def _get_memory_md_content(self) -> str | None:
+    async def _get_memory_md_content(
+        self,
+        path: str | None = None,
+        *,
+        keep_bom: bool = False,
+    ) -> str | None:
         """Get the content of the ``MEMORY.md`` file.
 
         Returns:
@@ -934,7 +964,9 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 The decoded index, or ``None`` if it could not be read.
         """
         try:
-            data = await self._backend.read_file(self._get_memory_md_path())
+            data = await self._backend.read_file(
+                path or self._get_memory_md_path(),
+            )
         except Exception as exc:
             logger.warning(
                 "Could not read MEMORY.md in '%s' (%s).",
@@ -942,7 +974,8 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 type(exc).__name__,
             )
             return None
-        return data.decode("utf-8-sig", errors="replace")
+        encoding = "utf-8" if keep_bom else "utf-8-sig"
+        return data.decode(encoding, errors="replace")
 
     # ``$`` covers a fence that ends the string. The discovery scan only
     # reads a byte-capped prefix, so the newline after ``---`` is often

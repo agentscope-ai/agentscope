@@ -316,6 +316,11 @@ class Agent:
         self._model_call_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_model_call")
         ]
+        self._model_input_recorders = [
+            mw._record_model_input  # pylint: disable=protected-access
+            for mw in middlewares
+            if mw.is_implemented("_record_model_input")
+        ]
         self._system_prompt_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_system_prompt")
         ]
@@ -4268,7 +4273,12 @@ class Agent:
                             tool_choice=tool_choice,
                             **continuation_options(model),
                         )
+                        sent_messages = messages
                     else:
+                        # A middleware may replace messages or return a
+                        # response without ever calling a model.
+                        sent_messages = []
+
                         # pylint: disable=cell-var-from-loop
                         async def execute_chain(
                             index: int = 0,
@@ -4278,7 +4288,7 @@ class Agent:
                             tool_choice: ToolChoice = tool_choice,
                         ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
                             """A routed model can only restrict recovery."""
-                            nonlocal allow_recovery
+                            nonlocal allow_recovery, sent_messages
                             if not getattr(
                                 current_model,
                                 "allow_agent_recovery",
@@ -4286,12 +4296,14 @@ class Agent:
                             ):
                                 allow_recovery = False
                             if index >= len(self._model_call_middlewares):
-                                return await current_model(
+                                response = await current_model(
                                     messages=messages,
                                     tools=tools,
                                     tool_choice=tool_choice,
                                     **continuation_options(current_model),
                                 )
+                                sent_messages = messages
+                                return response
                             else:
                                 mw = self._model_call_middlewares[index]
                                 input_kwargs = {
@@ -4321,6 +4333,8 @@ class Agent:
 
                         result = await execute_chain()
 
+                    for record in self._model_input_recorders:
+                        await record(self, sent_messages)
                     if inspect.isasyncgen(result):
                         result = self._observe_model_stream(result, model)
                     yield result

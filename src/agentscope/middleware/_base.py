@@ -7,6 +7,7 @@ from ..tool import ToolBase
 
 if TYPE_CHECKING:
     from ..agent import Agent
+    from ..message import Msg
     from ..model import ChatResponse
     from ..permission import PermissionDecision
 
@@ -223,6 +224,13 @@ class MiddlewareBase:  # pylint: disable=unused-argument
         raise RuntimeError(
             f"{type(self).__name__} does not implement on_check_permission",
         )
+
+    async def _record_model_input(
+        self,
+        agent: "Agent",
+        messages: list["Msg"],
+    ) -> None:
+        """Record the messages forwarded after all model call rewrites."""
 
     async def on_model_call(
         self,
