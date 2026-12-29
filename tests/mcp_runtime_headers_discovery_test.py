@@ -543,7 +543,10 @@ class RuntimeHeadersDiscoveryTest(IsolatedAsyncioTestCase):
         result = await asyncio.wait_for(invocation, 5)
         self.assertEqual(
             [(block.type, block.text) for block in result.content],
-            [("text", "already-in-flight")],
+            [
+                ("text", "already-in-flight"),
+                ("text", '{"result": "already-in-flight"}'),
+            ],
         )
 
     async def test_repeated_rotation_is_bounded_and_lookup_can_recover(

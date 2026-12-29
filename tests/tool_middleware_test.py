@@ -1209,6 +1209,20 @@ class ToolInputTest(_ToolInputTestCase):
                     [("outer", {"index": 1}), ("inner", {"index": expected})],
                 )
 
+    async def _assert_catalog_result(
+        self,
+        tool: MCPTool,
+        arguments: dict[str, str],
+    ) -> None:
+        """Check both MCP items and their combined toolkit response."""
+        payload = '\n{"result": "catalog"}'
+        expected = expected_tool_results("1", "catalog" + payload)
+        expected[0]["content"] = (
+            _expected_chunk("catalog")["content"]
+            + _expected_chunk(payload)["content"]
+        )
+        self.assertEqual(await tool_results(tool, **arguments), expected)
+
     async def test_stdio_mcp_index_through_middleware(self) -> None:
         """The remote tool receives its string index through middleware."""
         server = """
@@ -1236,11 +1250,7 @@ server.run(transport="stdio")
                     session=session,
                     middlewares=[_make_recording_middleware("mcp", order)],
                 )
-                await self._assert_tool_call(
-                    tool,
-                    {"index": "catalog"},
-                    "catalog",
-                )
+                await self._assert_catalog_result(tool, {"index": "catalog"})
         self.assertEqual(order, ["mcp-pre", "mcp-post"])
 
     async def test_stdio_mcp_forwards_self_argument(self) -> None:
@@ -1280,10 +1290,9 @@ server.run(transport="stdio")
                             if wrapped
                             else None,
                         )
-                        await self._assert_tool_call(
+                        await self._assert_catalog_result(
                             tool,
                             {"self": "catalog"},
-                            "catalog",
                         )
                         self.assertEqual(
                             order,
