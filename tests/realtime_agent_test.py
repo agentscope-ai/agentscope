@@ -341,6 +341,68 @@ class RealtimeAgentTest(RealtimeAgentTestCase):
         )
         self.assertEqual(agent.last_turn_metrics.first_audio_played_at, 1.0)
 
+    async def test_barge_in_at_zero_playback_drops_unheard_text(
+        self,
+    ) -> None:
+        """Interrupting before any audio plays keeps no assistant text."""
+        script = REPLY_R1 + [me.SpeechStartedEvent(item_id="u2")]
+        model = ScriptedModel([script])
+        agent = RealtimeAgent("Friday", "be brief", model)
+        transport = FakeTransport(frames=3, until=model.played)
+        transport.played_at["r1"] = None
+        async with agent, transport:
+            async for _ in agent.reply_stream(transport):
+                pass
+        self.assertListEqual(
+            [(m.role, m.get_text_content()) for m in agent.state.context],
+            [("user", "Tell me a story")],
+        )
+
+    async def test_barge_in_before_audio_drops_unheard_text(self) -> None:
+        """A transcript interrupted before audio arrives is not kept."""
+        script = [
+            me.ResponseCreatedEvent(item_id="r1"),
+            me.TranscriptDeltaEvent(
+                item_id="r1",
+                delta="The booking is confirmed for Monday at ten.",
+            ),
+            me.SpeechStartedEvent(item_id="u2"),
+        ]
+        model = ScriptedModel([script])
+        agent = RealtimeAgent("Friday", "be brief", model)
+        transport = FakeTransport(frames=0, until=model.played)
+        async with agent, transport:
+            async for _ in agent.reply_stream(transport):
+                pass
+        self.assertListEqual(
+            [(m.role, m.get_text_content()) for m in agent.state.context],
+            [],
+        )
+
+    async def test_barge_in_after_done_at_zero_playback_drops_text(
+        self,
+    ) -> None:
+        """Queued audio cut before playback leaves no assistant text."""
+        script = REPLY_R1 + [
+            me.ResponseDoneEvent(
+                item_id="r1",
+                input_tokens=10,
+                output_tokens=20,
+            ),
+            me.SpeechStartedEvent(item_id="u2"),
+        ]
+        model = ScriptedModel([script])
+        agent = RealtimeAgent("Friday", "be brief", model)
+        transport = FakeTransport(frames=3, until=model.played)
+        transport.played_at["r1"] = None
+        async with agent, transport:
+            async for _ in agent.reply_stream(transport):
+                pass
+        self.assertListEqual(
+            [(m.role, m.get_text_content()) for m in agent.state.context],
+            [("user", "Tell me a story")],
+        )
+
     async def test_barge_in_after_response_done_clears_playout(self) -> None:
         """A completed response remains interruptible while its queued
         audio is still playing."""

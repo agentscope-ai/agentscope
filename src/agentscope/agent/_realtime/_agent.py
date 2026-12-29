@@ -30,6 +30,7 @@ from ...realtime._transport._base import (
     ImageFrame,
     TransportBase,
 )
+from ...realtime._playout import PlayoutPosition
 from ...realtime._vad import SpeechTransition, VADBase
 from ..._logging import logger
 from ..._utils._common import _json_loads_with_repair
@@ -372,6 +373,11 @@ class RealtimeAgent:
         # Provider item ids that belong to the open reply; playback of
         # any of them counts towards the reply's first-audio metric.
         self._reply_item_ids: set[str] = set()
+        # Whether any audio for the open reply reached the transport,
+        # and the last finished reply whose audio is still queued.
+        self._reply_audio_sent = False
+        self._queued_reply_id = ""
+        self._queued_reply_item_ids: set[str] = set()
         # The user's turn in flight, reported as a reply of its own.
         self._user_turn: _UserTurn | None = None
         self._pending_user_turns: dict[str, _UserTurn] = {}
@@ -1181,11 +1187,14 @@ class RealtimeAgent:
     async def _barge_in_locked(self, cancelling: bool) -> None:
         """Body of :meth:`_barge_in`, run under the lock."""
         active_reply = self._reply
+        position = None
         if self._transport is not None and self._audio_pending:
             # Clearing resets the transport's playout counters.
             self._capture_first_playback()
-            await self._transport.clear_audio()
+            position = await self._transport.clear_audio()
             self._audio_pending = False
+        elif self._transport is not None:
+            position = self._transport.playout()
 
         if (
             self._connected
@@ -1197,6 +1206,7 @@ class RealtimeAgent:
         ):
             await self.model.cancel_response()
 
+        self._drop_unheard_reply_text(position)
         if self._reply_id:
             self._finish_reply(ReplyFinishedReason.INTERRUPTED)
 
@@ -1293,6 +1303,7 @@ class RealtimeAgent:
                 self._capture_first_playback()
                 await self._transport.send_audio(event.pcm, reply.item_id)
                 self._audio_pending = True
+                self._reply_audio_sent = True
                 self._emit_audio(reply, event.pcm, rate)
 
             case me.TranscriptDeltaEvent():
@@ -2764,6 +2775,9 @@ class RealtimeAgent:
             self._reply_id = item_id
             self.state.reply_id = item_id
             self._reply_item_ids = set()
+            self._reply_audio_sent = False
+            self._queued_reply_id = ""
+            self._queued_reply_item_ids = set()
             self._metrics = TurnMetrics(
                 user_speech_end_at=self._metrics.user_speech_end_at,
                 turn_committed_at=self._metrics.turn_committed_at,
@@ -2813,6 +2827,53 @@ class RealtimeAgent:
             and position.first_played_at is not None
         ):
             self._metrics.first_audio_played_at = position.first_played_at
+
+    def _drop_unheard_reply_text(
+        self,
+        position: PlayoutPosition | None,
+    ) -> None:
+        """Drop assistant text cut off before any of it was heard.
+
+        A transcript can arrive ahead of its audio, and queued audio
+        can be cleared before the first sample plays. Keeping that
+        text would put words the user never heard into the history
+        the next turn is built from. Text is kept once playback has
+        started, and non-text blocks (tool calls and results) stay.
+        """
+        if self._reply_id:
+            reply_id = self._reply_id
+            item_ids = self._reply_item_ids
+            # With no transport there is no playback evidence either
+            # way, so generated text is kept as before.
+            unheard = not self._reply_audio_sent and position is not None
+        elif self._queued_reply_id:
+            reply_id = self._queued_reply_id
+            item_ids = self._queued_reply_item_ids
+            unheard = False
+        else:
+            return
+        if (
+            position is not None
+            and position.item_id in item_ids
+            and position.played_ms == 0
+            and position.first_played_at is None
+        ):
+            unheard = True
+        # The queued reply is settled by this interruption either way.
+        self._queued_reply_id = ""
+        self._queued_reply_item_ids = set()
+        if not unheard:
+            return
+        message = self._find_reply_message(reply_id)
+        if message is None:
+            return
+        message.content = [
+            block
+            for block in message.content
+            if not isinstance(block, TextBlock)
+        ]
+        if not message.content:
+            self.state.context.remove(message)
 
     def _finish_response(self) -> None:
         """Close the open response: its blocks and the model call."""
@@ -2868,8 +2929,14 @@ class RealtimeAgent:
         if message is not None:
             message.append_event(event)
         self._emit(event)
+        if self._audio_pending and self._reply_audio_sent:
+            # Generation is done but the audio may not have played
+            # yet; a barge-in can still cut it at zero playback.
+            self._queued_reply_id = self._reply_id
+            self._queued_reply_item_ids = set(self._reply_item_ids)
         self._reply_id = ""
         self._reply_item_ids = set()
+        self._reply_audio_sent = False
 
     def _find_reply_message(self, reply_id: str) -> Msg | None:
         """Find a logical reply even after user transcription was appended."""
