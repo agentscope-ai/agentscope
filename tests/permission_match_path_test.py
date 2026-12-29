@@ -1,103 +1,102 @@
 # -*- coding: utf-8 -*-
-"""A permission rule must be matched against the path the filesystem resolves.
-
-``match_rule`` compares the raw ``file_path`` string with :func:`fnmatch.fnmatch`,
-which performs no path resolution. A rule covering a directory therefore also
-matched paths that merely *start* with it textually and leave it through ``..``,
-so an allow rule scoped to a directory silently admitted writes outside it.
-"""
+"""File permission rules and suggestions use the backend's path syntax."""
+import ntpath
 import os
+import shutil
 import tempfile
 from unittest.async_case import IsolatedAsyncioTestCase
 
-from agentscope.tool import Edit, Read, Write
+from agentscope.permission import (
+    PermissionBehavior,
+    PermissionContext,
+    PermissionEngine,
+)
+from agentscope.tool import Edit, LocalBackend, Read, Write
+
+
+class _WindowsBackend(LocalBackend):
+    """Use Windows path operations without doing any file I/O."""
+
+    os_name = "nt"
+    _path_module = ntpath
 
 
 class PermissionMatchPathTest(IsolatedAsyncioTestCase):
-    """``match_rule`` must agree with what the filesystem will act on."""
+    """Exercise the same file rules across Write, Edit and Read."""
 
-    async def asyncSetUp(self) -> None:
-        """Create the approved directory layout."""
-        self.temp_dir = tempfile.mkdtemp()
-        self.allowed_dir = os.path.join(self.temp_dir, "src")
-        os.makedirs(os.path.join(self.allowed_dir, "sub"), exist_ok=True)
-        os.makedirs(os.path.join(self.temp_dir, "outside"), exist_ok=True)
-        self.rule = os.path.join(self.allowed_dir, "**")
+    def setUp(self) -> None:
+        """Create a project with two sibling directories."""
+        project = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, project)
+        self.src = os.path.join(project, "src")
+        os.makedirs(os.path.join(self.src, "sub"))
+        os.mkdir(os.path.join(project, "outside"))
+        self.main = os.path.join(self.src, "main.py")
+        self.nested = os.path.join(self.src, "sub", "..", "main.py")
+        self.outside = os.path.join(self.src, "..", "outside", "app.conf")
 
-    async def asyncTearDown(self) -> None:
-        """Remove the temporary tree."""
-        import shutil
-
-        if os.path.exists(self.temp_dir):
-            shutil.rmtree(self.temp_dir)
-
-    def _traversal_path(self) -> str:
-        """A path that is textually inside the rule but resolves outside it."""
-        return os.path.join(
-            self.allowed_dir,
-            "..",
-            "outside",
-            "app.conf",
-        )
-
-    def _in_tree_path(self) -> str:
-        """A path that stays inside the approved directory."""
-        return os.path.join(self.allowed_dir, "main.py")
-
-    def _in_tree_path_using_dotdot(self) -> str:
-        """A path that uses ``..`` but still resolves inside the directory."""
-        return os.path.join(self.allowed_dir, "sub", "..", "main.py")
-
-    async def test_traversal_path_is_not_matched(self) -> None:
-        """The escape path must not inherit the directory's allow rule."""
+    async def test_directory_rule_matches_normalized_paths(self) -> None:
+        """Match only paths that remain inside the approved directory."""
+        pattern = os.path.join(self.src, "**")
         for tool in (Write(), Edit(), Read()):
             with self.subTest(tool=tool.name):
-                self.assertFalse(
-                    await tool.match_rule(
-                        self.rule,
-                        {"file_path": self._traversal_path()},
-                    ),
-                    f"{tool.name} matched a path that resolves outside the "
-                    f"allowed directory",
+                paths = (self.main, self.nested, self.outside)
+                self.assertEqual(
+                    [
+                        await tool.match_rule(pattern, {"file_path": path})
+                        for path in paths
+                    ],
+                    [True, True, False],
                 )
 
-    async def test_paths_inside_the_directory_are_still_matched(self) -> None:
-        """The fix must not narrow the rule for legitimate paths."""
+    async def test_confirmed_suggestion_is_reused(self) -> None:
+        """An approved suggestion covers the same call and its short form."""
+        for tool in (Write(), Edit()):
+            with self.subTest(tool=tool.name):
+                engine = PermissionEngine(PermissionContext())
+                data = {"file_path": self.nested}
+                first = await engine.check_permission(tool, data)
+                engine.add_confirmed_rules(tool, first.suggested_rules or [])
+                paths = (self.nested, self.main, self.outside)
+                results = [
+                    await engine.check_permission(tool, {"file_path": path})
+                    for path in paths
+                ]
+                self.assertEqual(
+                    [result.behavior for result in [first, *results]],
+                    [
+                        PermissionBehavior.ASK,
+                        PermissionBehavior.ALLOW,
+                        PermissionBehavior.ALLOW,
+                        PermissionBehavior.ASK,
+                    ],
+                )
+
+    async def test_suggestion_matches_original_input(self) -> None:
+        """Include Read, which the engine normally auto-allows."""
         for tool in (Write(), Edit(), Read()):
             with self.subTest(tool=tool.name):
+                data = {"file_path": self.nested}
+                (rule,) = await tool.generate_suggestions(data)
+                self.assertTrue(await tool.match_rule(rule.rule_content, data))
+
+    async def test_windows_backend_paths(self) -> None:
+        """Use the backend's separator and case conventions on any host."""
+        backend = _WindowsBackend()
+        data = {"file_path": r"C:\Project\src\sub\..\main.py"}
+        for cls in (Write, Edit, Read):
+            with self.subTest(tool=cls.name):
+                tool = cls(backend=backend)
+                (rule,) = await tool.generate_suggestions(data)
+                self.assertEqual(rule.rule_content, "C:/Project/src/**")
                 self.assertTrue(
-                    await tool.match_rule(
-                        self.rule,
-                        {"file_path": self._in_tree_path()},
-                    ),
+                    await tool.match_rule("c:/project/src/**", data),
                 )
 
-    async def test_dotdot_that_stays_inside_is_still_matched(self) -> None:
-        """Normalizing must not reject paths that resolve back inside."""
-        for tool in (Write(), Edit(), Read()):
-            with self.subTest(tool=tool.name):
-                self.assertTrue(
-                    await tool.match_rule(
-                        self.rule,
-                        {"file_path": self._in_tree_path_using_dotdot()},
-                    ),
-                )
-
-    async def test_the_three_tools_decide_identically(self) -> None:
-        """Write, Edit and Read share one decision, so they must agree."""
-        decisions = []
-        for tool in (Write(), Edit(), Read()):
-            decisions.append(
-                (
-                    await tool.match_rule(
-                        self.rule,
-                        {"file_path": self._traversal_path()},
-                    ),
-                    await tool.match_rule(
-                        self.rule,
-                        {"file_path": self._in_tree_path()},
-                    ),
-                ),
-            )
-        self.assertEqual(decisions[0], decisions[1])
-        self.assertEqual(decisions[1], decisions[2])
+    async def test_normalized_drive_root_suggests_only_the_file(self) -> None:
+        """A file at the drive root should not suggest the whole drive."""
+        tool = Write(backend=_WindowsBackend())
+        data = {"file_path": r"C:\Project\..\main.py"}
+        (rule,) = await tool.generate_suggestions(data)
+        self.assertEqual(rule.rule_content, "C:/main.py")
+        self.assertTrue(await tool.match_rule(rule.rule_content, data))
