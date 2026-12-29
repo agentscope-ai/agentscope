@@ -97,9 +97,9 @@ from .._client_external_tool import (
     ClientExternalToolDefinition,
 )
 from ._access import ResourceAccessService
-from .._oauth import OAUTH, check_oauth_input, failure
+from .._oauth import OAUTH, OAUTH_TYPES, check_oauth_input, failure
 from ...tool import Toolkit
-from ...credential import OpenAIOAuthCredential
+from ...credential._openai_oauth._credential import OAuthCredential
 from ._model import (
     check_oauth_history,
     get_oauth_model,
@@ -688,7 +688,7 @@ class ChatService:
         name = " ".join(trigger_text.split())[:_NAMING_NAME_LIMIT]
         if not isinstance(
             getattr(model, "credential", None),
-            OpenAIOAuthCredential,
+            OAuthCredential,
         ):
             try:
                 res = await model.generate_structured_output(
@@ -745,6 +745,7 @@ class ChatService:
         session_id: str,
         reply_msg: Msg,
         error: Exception,
+        oauth_credential_id: str | None = None,
     ) -> str | None:
         """Close a reply that died mid-stream, and say why.
 
@@ -765,6 +766,8 @@ class ChatService:
                 The reply in flight.
             error (`Exception`):
                 What killed the stream.
+            oauth_credential_id (`str | None`):
+                The connection used for this reply, if any.
         """
         if reply_msg.finished_reason is not None:
             logger.exception(
@@ -780,6 +783,8 @@ class ChatService:
             finished_reason=ReplyFinishedReason.ERROR,
             error=_classify_error(error),
         )
+        if oauth_credential_id:
+            end_event.metadata["oauth_credential_id"] = oauth_credential_id
         reply_msg.append_event(end_event)
         entry_id = await publish_session_event(
             self._message_bus,
@@ -894,6 +899,7 @@ class ChatService:
         error: Exception,
         team_ctx: "_TeamContext | None" = None,
         worker_name: str | None = None,
+        oauth_credential_id: str | None = None,
     ) -> None:
         """Tell the client about a failure that reached no reply.
 
@@ -929,6 +935,8 @@ class ChatService:
                 The agent's display name, used for the synthesized
                 reply and for the notification to its leader. Defaults
                 to ``agent_id`` when the agent record never loaded.
+            oauth_credential_id (`str | None`):
+                The connection selected by the queued turn, if any.
         """
         try:
             # A real reply is named with the agent's display name, so the
@@ -947,6 +955,8 @@ class ChatService:
                 finished_reason=ReplyFinishedReason.ERROR,
                 error=_classify_setup_error(error),
             )
+            if oauth_credential_id:
+                end_event.metadata["oauth_credential_id"] = oauth_credential_id
 
             reply_msg = AssistantMsg(
                 id=reply_id,
@@ -994,12 +1004,13 @@ class ChatService:
         self,
         user_id: str,
         credential_id: str,
+        provider: str = OAUTH,
     ) -> None:
         """Check local authorization before accepting a queued message."""
         service = self._access.oauth
         if not service:
             raise failure("oauth_disabled", 403)
-        await service.require_connected(user_id, credential_id)
+        await service.require_connected(user_id, credential_id, provider)
 
     async def pipeline_snapshot(
         self,
@@ -1045,7 +1056,9 @@ class ChatService:
             if config.chat_model_config is None
             else None
         )
-        if primary.type == OAUTH or (fallback and fallback.type == OAUTH):
+        if primary.type in OAUTH_TYPES or (
+            fallback and fallback.type in OAUTH_TYPES
+        ):
             raise failure("oauth_requires_interactive_chat", 422)
         await self._access.resolve_credential(user_id, primary.credential_id)
         if fallback and fallback.credential_id != primary.credential_id:
@@ -1452,6 +1465,7 @@ class ChatService:
             # them, and may happen before either is resolved.
             team_ctx: _TeamContext | None = None
             worker_name: str = agent_id
+            oauth_credential_id: str | None = None
 
             # Steps 1-6 assemble the run; step 7 performs it. A failure
             # here has no reply to attach to, so one is synthesized —
@@ -1521,7 +1535,10 @@ class ChatService:
                         return
                     if session_record is not None:
                         wake_model = session_record.config.chat_model_config
-                        if wake_model is not None and wake_model.type == OAUTH:
+                        if (
+                            wake_model is not None
+                            and wake_model.type in OAUTH_TYPES
+                        ):
                             # Defer late results to the next interactive turn.
                             return
 
@@ -1755,7 +1772,7 @@ class ChatService:
                 config = session_record.config
                 session_oauth = (
                     config.chat_model_config is not None
-                    and config.chat_model_config.type == OAUTH
+                    and config.chat_model_config.type in OAUTH_TYPES
                 )
                 default_tts = config.tts_model_config
                 initial_tts = pipeline_tts_config or default_tts
@@ -1764,7 +1781,8 @@ class ChatService:
                 # on either side binds a text turn to its original models.
                 reply_models = pipeline_chat_config
                 if queued_chat_config is not None and (
-                    session_oauth or queued_chat_config.primary.type == OAUTH
+                    session_oauth
+                    or queued_chat_config.primary.type in OAUTH_TYPES
                 ):
                     reply_models = queued_chat_config
                 previous: Msg | None = None
@@ -1791,7 +1809,7 @@ class ChatService:
                             voice_reply
                             or session_oauth
                             or saved_models.get("primary", {}).get("type")
-                            == OAUTH
+                            in OAUTH_TYPES
                             or config.chat_model_config is None
                         ):
                             reply_models = ChatModelSnapshot.model_validate(
@@ -1829,8 +1847,9 @@ class ChatService:
 
                 model_cfg = selected.primary
                 fallback_cfg = selected.fallback
-                oauth_turn = model_cfg.type == OAUTH
+                oauth_turn = model_cfg.type in OAUTH_TYPES
                 if oauth_turn:
+                    oauth_credential_id = model_cfg.credential_id
                     if (
                         session_record.origin.type != "user"
                         or team_ctx is not None
@@ -2028,6 +2047,7 @@ class ChatService:
                 # -------------------------------------------------------------
                 # 4. Model + fallback (resolved from session's config).
                 # -------------------------------------------------------------
+                chat_config = agent_record.data.chat_config
                 if oauth_turn:
                     fallback_model = None
                     model = await get_oauth_model(
@@ -2036,6 +2056,9 @@ class ChatService:
                         fallback_cfg,
                         self._access,
                         workspace_lease,
+                        require_tools=(
+                            chat_config.context_config.compression_tool_enabled
+                        ),
                     )
                 else:
                     model = await get_model(user_id, model_cfg, self._access)
@@ -2093,7 +2116,6 @@ class ChatService:
 
                 agent_state = session_record.state
                 agent_state.session_id = session_id
-                chat_config = agent_record.data.chat_config
                 agent = self._agent_cls(
                     name=agent_record.data.name,
                     system_prompt=system_prompt,
@@ -2136,6 +2158,7 @@ class ChatService:
                     e,
                     team_ctx,
                     worker_name,
+                    oauth_credential_id,
                 )
                 return
 
@@ -2214,6 +2237,11 @@ class ChatService:
                 if not isinstance(event, ReplyEndEvent):
                     await _publish(event)
                     return
+                if (
+                    oauth_credential_id
+                    and event.finished_reason == ReplyFinishedReason.ERROR
+                ):
+                    event.metadata["oauth_credential_id"] = oauth_credential_id
                 if self._run_registry is not None:
                     self._run_registry.set_reply(session_id, None)
                 # The message already has its final reason. Finish the
@@ -2557,12 +2585,14 @@ class ChatService:
                                 e,
                                 team_ctx,
                                 worker_name,
+                                oauth_credential_id,
                             )
                         else:
                             failure_cursor = await self._close_failed_reply(
                                 session_id,
                                 reply_msg,
                                 e,
+                                oauth_credential_id,
                             )
                             if failure_cursor is not None:
                                 checkpoint_cursor = failure_cursor

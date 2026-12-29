@@ -2,6 +2,7 @@
 """Helpers for preserving context during compression."""
 from typing import TYPE_CHECKING, Sequence
 
+from .._logging import logger
 from ..exception import ContentBlockedError, ModelGenerationError
 from ..exception._model import _IncompleteStructuredOutputError
 from ..message import (
@@ -19,6 +20,7 @@ from ..message import (
 if TYPE_CHECKING:
     from ._agent import Agent
     from ..state import AgentState
+    from ..workspace import Offloader
 
 _RESPONSE_BLOCKS = (TextBlock, DataBlock, ToolCallBlock)
 
@@ -158,6 +160,52 @@ def _append_truncation_notice(
         result.output[-1].text += notice
     else:
         result.output.append(TextBlock(text=notice))
+
+
+async def truncate_tool_result(
+    agent: "Agent",
+    tool_result: ToolResultBlock,
+    *,
+    session_id: str,
+    offloader: "Offloader | None",
+) -> ToolResultBlock:
+    """Fit a result delivered outside a reply within ``tool_result_limit``.
+
+    Use the session and offloader captured when the tool went to the
+    background. If counting fails, omit the entire output from the hint.
+    No reply is waiting to report a failed save of the omitted part, so the
+    truncated result is then returned without a path.
+    """
+    try:
+        # pylint: disable-next=protected-access
+        reserved, omitted = await agent._split_tool_result_for_compression(
+            tool_result,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to split the background result of tool '%s'",
+            tool_result.name,
+            exc_info=True,
+        )
+        reserved = tool_result.model_copy(update={"output": []})
+        omitted = tool_result
+
+    if omitted is None:
+        return reserved
+
+    path = None
+    if offloader is not None:
+        try:
+            path = await offloader.offload_tool_result(session_id, omitted)
+        except Exception:
+            logger.warning(
+                "Failed to save the omitted output of tool '%s'",
+                tool_result.name,
+                exc_info=True,
+            )
+
+    _append_truncation_notice(reserved, path)
+    return reserved
 
 
 def _get_split_thinking_start(

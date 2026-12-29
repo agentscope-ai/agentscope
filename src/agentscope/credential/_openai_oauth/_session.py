@@ -117,6 +117,7 @@ def _complete(
         if not subject or subject != record.get("subject", subject):
             raise PermissionError("Choose a separate OAuth profile.")
         record.update(subject=subject, tokens=tokens)
+        record.pop("invalid", None)
         record.pop("refreshing", None)
         record.pop("revocation_unconfirmed", None)
         store.save(record)
@@ -173,10 +174,14 @@ class PendingLogin:
         )
 
 
-async def login(profile: str) -> None:
-    """Do not hold a lock during browser interaction."""
-    pending = await asyncio.to_thread(PendingLogin.start, profile)
-    await pending.commit(await pending.wait())
+def invalidate(profile: str, token: str) -> None:
+    """Ignore late failures from a previous login or token rotation."""
+    store = storage(profile)
+    if store:
+        with store.locked() as record:
+            if record.get("tokens", {}).get("access") == token:
+                record["invalid"] = True
+                store.save(record)
 
 
 def status(profile: str) -> dict[str, Any]:
@@ -185,12 +190,13 @@ def status(profile: str) -> dict[str, Any]:
     # Wait for rotation. A marker left under the lock is an uncertain grant.
     with store.locked() if store else nullcontext({}) as record:
         tokens = record.get("tokens", {})
-        valid = not record.get("refreshing") and (
+        valid = not (record.get("refreshing") or record.get("invalid")) and (
             tokens.get("expires", 0) > time.time()
             or bool(tokens.get("refresh"))
         )
     return {
         "profile": profile,
+        "revision": tokens.get("grant_revision", record.get("revision")),
         "signed_in": valid,
         "plan_enabled": valid and _enabled(tokens),
         "can_refresh": valid and bool(tokens.get("refresh")),
@@ -210,7 +216,7 @@ def access_token(profile: str) -> str:
         raise PermissionError("Sign in to ChatGPT first.")
     with store.locked() as record:
         tokens = record.get("tokens")
-        if not tokens or record.get("refreshing"):
+        if not tokens or record.get("refreshing") or record.get("invalid"):
             raise PermissionError("Sign in to ChatGPT again.")
         if not _enabled(tokens):
             raise PermissionError("Authorize ChatGPT plan usage.")
@@ -222,6 +228,8 @@ def access_token(profile: str) -> str:
             raise PermissionError("ChatGPT session expired. Sign in again.")
 
         # A crash or lost reply can leave a single-use token consumed.
+        # Token rotation preserves the grant. A new login replaces it.
+        grant_revision = tokens.get("grant_revision", record["revision"])
         record["refreshing"] = True
         store.save(record)
         try:
@@ -249,6 +257,7 @@ def access_token(profile: str) -> str:
         updated["identity"] = tokens["identity"]
         if tokens.get("account_hint"):
             updated["account_hint"] = tokens["account_hint"]
+        updated["grant_revision"] = grant_revision
         record.update(tokens=updated)
         record.pop("refreshing")
         try:
@@ -267,6 +276,7 @@ def logout(profile: str) -> bool:
         return True
     with store.locked() as record:
         tokens = record.pop("tokens", None)
+        record.pop("invalid", None)
         record.pop("refreshing", None)
         if tokens:
             record["revocation_unconfirmed"] = True

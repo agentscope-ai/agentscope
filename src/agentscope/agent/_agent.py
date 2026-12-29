@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=too-many-lines
 """The unified agent class in AgentScope library."""
 import asyncio
 import collections
@@ -315,6 +316,11 @@ class Agent:
         ]
         self._model_call_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_model_call")
+        ]
+        self._model_input_recorders = [
+            mw._record_model_input  # pylint: disable=protected-access
+            for mw in middlewares
+            if mw.is_implemented("_record_model_input")
         ]
         self._system_prompt_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_system_prompt")
@@ -2460,6 +2466,12 @@ class Agent:
                         },
                     )
 
+                # A failed offload must leave the replay prefix untouched.
+                (
+                    reserved,
+                    remainder,
+                ) = await self._split_tool_result_for_compression(tool_result)
+                await self._offload_tool_result(reserved, remainder)
                 async for evt in self._convert_tool_chunk_to_event(
                     tool_result.id,
                     remaining.get(tool_result.id, tool_result.output),
@@ -2468,9 +2480,9 @@ class Agent:
 
                 if tool_result.id in running:
                     index, _ = running[tool_result.id]
-                    last_msg.content[index] = tool_result
+                    last_msg.content[index] = reserved
                 else:
-                    self._save_to_context([tool_result])
+                    self._save_to_context([reserved])
                 self._update_tool_call_state(
                     tool_result.id,
                     ToolCallState.FINISHED,
@@ -3831,23 +3843,34 @@ class Agent:
             reserved_file_paths=reserved_paths,
         )
 
+    async def _offload_tool_result(
+        self,
+        reserved: ToolResultBlock,
+        remainder: ToolResultBlock | None,
+    ) -> None:
+        """Store omitted output and mark the prefix kept in context."""
+        if remainder is None:
+            return
+        path = None
+        if self.offloader:
+            if remainder.state == ToolResultState.RUNNING:
+                # The history prefix stays open until the closing events.
+                remainder.state = ToolResultState.INTERRUPTED
+            path = await self.offloader.offload_tool_result(
+                self.state.session_id,
+                remainder,
+            )
+        _append_truncation_notice(reserved, path)
+
     async def _save_tool_result(self, result: ToolResultBlock) -> None:
         """Save the bounded output before the reply adds failure notices."""
         reserved = None
-        path = None
         try:
             (
                 reserved,
                 remainder,
             ) = await self._split_tool_result_for_compression(result)
-            if remainder is not None and self.offloader:
-                if remainder.state == ToolResultState.RUNNING:
-                    # The history prefix stays open until the closing events.
-                    remainder.state = ToolResultState.INTERRUPTED
-                path = await self.offloader.offload_tool_result(
-                    self.state.session_id,
-                    remainder,
-                )
+            await self._offload_tool_result(reserved, remainder)
         except (Exception, asyncio.CancelledError):
             # Close this result in the reply's error handler. If counting
             # failed there is no known safe prefix.
@@ -3857,9 +3880,6 @@ class Agent:
             _append_truncation_notice(reserved, None)
             self._save_to_context([reserved])
             raise
-
-        if remainder is not None:
-            _append_truncation_notice(reserved, path)
         self._save_to_context([reserved])
 
     async def _split_tool_result_for_compression(
@@ -4222,6 +4242,14 @@ class Agent:
         await attempts.aclose()
         return result
 
+    def _snapshot_system_texts(self, messages: list[Msg]) -> tuple[str, ...]:
+        """Capture system text before middleware can restore mutable inputs."""
+        if not self._model_input_recorders:
+            return ()
+        return tuple(
+            msg.get_text_content() for msg in messages if msg.role == "system"
+        )
+
     async def _model_attempts(
         self,
         messages: list[Msg],
@@ -4262,6 +4290,7 @@ class Agent:
                 try:
                     # Apply middleware to wrap the actual model() call
                     if not self._model_call_middlewares:
+                        system_texts = self._snapshot_system_texts(messages)
                         result = await model(
                             messages=messages,
                             tools=tools,
@@ -4269,6 +4298,10 @@ class Agent:
                             **continuation_options(model),
                         )
                     else:
+                        # A middleware may replace messages or return a
+                        # response without ever calling a model.
+                        system_texts = ()
+
                         # pylint: disable=cell-var-from-loop
                         async def execute_chain(
                             index: int = 0,
@@ -4278,7 +4311,7 @@ class Agent:
                             tool_choice: ToolChoice = tool_choice,
                         ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
                             """A routed model can only restrict recovery."""
-                            nonlocal allow_recovery
+                            nonlocal allow_recovery, system_texts
                             if not getattr(
                                 current_model,
                                 "allow_agent_recovery",
@@ -4286,12 +4319,17 @@ class Agent:
                             ):
                                 allow_recovery = False
                             if index >= len(self._model_call_middlewares):
-                                return await current_model(
+                                snapshot = self._snapshot_system_texts(
+                                    messages,
+                                )
+                                response = await current_model(
                                     messages=messages,
                                     tools=tools,
                                     tool_choice=tool_choice,
                                     **continuation_options(current_model),
                                 )
+                                system_texts = snapshot
+                                return response
                             else:
                                 mw = self._model_call_middlewares[index]
                                 input_kwargs = {
@@ -4321,6 +4359,8 @@ class Agent:
 
                         result = await execute_chain()
 
+                    for record in self._model_input_recorders:
+                        record(self, system_texts)
                     if inspect.isasyncgen(result):
                         result = self._observe_model_stream(result, model)
                     yield result

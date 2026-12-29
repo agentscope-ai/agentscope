@@ -30,7 +30,7 @@ from .._service import (
     CredentialBindingService,
 )
 from .._service._credential_binding import BindingView
-from .._service._oauth import OAUTH, failure
+from .._service._oauth import OAUTH_TYPES, failure
 from ..deps import (
     get_channel_clients,
     get_credential_binding_service,
@@ -394,7 +394,7 @@ async def _check_channel_models(
             continue
         cid = config.get("credential_id")
         row = await storage.get_credential(user_id, cid) if cid else None
-        if config.get("type") == OAUTH or (
-            row and row.data.get("type") == OAUTH
+        if config.get("type") in OAUTH_TYPES or (
+            row and row.data.get("type") in OAUTH_TYPES
         ):
             raise failure("oauth_requires_interactive_chat", 422)

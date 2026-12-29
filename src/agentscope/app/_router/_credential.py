@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, status
 
 from ._oauth import router as oauth_router
-from .._service._oauth import OAUTH, failure
+from .._service._oauth import OAUTH_TYPES, failure
 from ..access import ResourceKind
 from ..deps import (
     get_current_user_id,
@@ -32,7 +32,8 @@ credential_router.include_router(oauth_router)
 
 
 def _reject_oauth(data: dict) -> None:
-    if data.get("type") == OAUTH:
+    kind = data.get("type")
+    if isinstance(kind, str) and kind in OAUTH_TYPES:
         raise failure("use_oauth_routes", 400)
 
 
@@ -52,7 +53,7 @@ async def list_credential_schemas() -> ListCredentialSchemasResponse:
             schema
             for schema in CredentialFactory.list_schemas()
             if schema.get("properties", {}).get("type", {}).get("const")
-            != OAUTH
+            not in OAUTH_TYPES
         ],
     )
 
