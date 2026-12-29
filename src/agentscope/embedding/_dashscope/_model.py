@@ -435,11 +435,12 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
             k: v for k, v in api_kwargs.items() if k != "api_key"
         }
 
+        cached = None
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
                 identifier=cache_identifier,
             )
-            if cached:
+            if cached and len(cached) == len(texts):
                 return EmbeddingResponse(
                     embeddings=cached,
                     usage=EmbeddingUsage(tokens=0, time=0),
@@ -458,17 +459,25 @@ class DashScopeEmbeddingModel(EmbeddingModelBase[str | TextBlock | DataBlock]):
         if response.status_code != 200:
             raise _embedding_error("text", response)
 
-        embeddings = [
-            entry["embedding"]
-            for _, entry in sorted(
-                enumerate(response.output["embeddings"]),
-                key=lambda item: item[1].get("text_index", item[0]),
+        rows = response.output["embeddings"]
+        if len(rows) != len(texts):
+            raise ValueError(
+                f"DashScope returned {len(rows)} embeddings for "
+                f"{len(texts)} texts.",
             )
-        ]
+        if any("text_index" in row for row in rows):
+            indices = [row.get("text_index") for row in rows]
+            if any(type(index) is not int for index in indices) or sorted(
+                indices,
+            ) != list(range(len(texts))):
+                raise ValueError("Invalid DashScope text_index mapping.")
+            rows = sorted(rows, key=lambda row: row["text_index"])
+        embeddings = [row["embedding"] for row in rows]
         if self.embedding_cache:
             await self.embedding_cache.store(
                 identifier=cache_identifier,
                 embeddings=embeddings,
+                **({"overwrite": True} if cached is not None else {}),
             )
         return EmbeddingResponse(
             embeddings=embeddings,
