@@ -16,6 +16,7 @@ from a2a.utils.errors import TaskNotFoundError
 from utils import AnyString
 
 from agentscope.agent import A2AAgent
+from agentscope.event import ReplyStartEvent
 from agentscope.message import Base64Source, DataBlock, UserMsg
 from agentscope.state import A2AAgentState
 
@@ -624,6 +625,53 @@ class A2AAgentReplyTest(IsolatedAsyncioTestCase):
         # Observations are consumed by the reply that sends them.
         self.assertListEqual(agent.state.observed_context, [])
         await agent.aclose()
+
+    async def test_observations_during_reply_wait_for_next_turn(self) -> None:
+        """Messages observed after the input snapshot go out once, in order."""
+        response = types.StreamResponse(
+            message=types.Message(parts=[types.Part(text="ok")]),
+        )
+        client = _FakeClient([[response], [response]])
+        agent = A2AAgent(
+            self.card,
+            client=client,
+            state=A2AAgentState(task_id="task-1"),
+        )
+
+        async def lookup(_: types.GetTaskRequest) -> types.Task:
+            await agent.observe(UserMsg(name="user", content="during lookup"))
+            raise TaskNotFoundError()
+
+        async with agent:
+            await agent.observe(UserMsg(name="user", content="earlier"))
+            stream = agent.reply_stream(UserMsg(name="user", content="first"))
+            with patch.object(client, "get_task", side_effect=lookup):
+                self.assertIsInstance(await anext(stream), ReplyStartEvent)
+            await agent.observe(UserMsg(name="user", content="at start"))
+            async for _ in stream:
+                pass
+            await agent.reply(UserMsg(name="user", content="second"))
+
+        self.assertEqual(
+            [[p.text for p in r.message.parts] for r in client.requests],
+            [["earlier", "first"], ["during lookup", "at start", "second"]],
+        )
+        self.assertEqual(agent.state.observed_context, [])
+
+    async def test_close_at_reply_start_keeps_observations(self) -> None:
+        """Closing before the send leaves the entire queue for a retry."""
+        client = _FakeClient()
+        earlier = UserMsg(name="user", content="earlier")
+        later = UserMsg(name="user", content="later")
+        async with A2AAgent(self.card, client=client) as agent:
+            await agent.observe(earlier)
+            stream = agent.reply_stream()
+            self.assertIsInstance(await anext(stream), ReplyStartEvent)
+            await agent.observe(later)
+            await stream.aclose()
+
+        self.assertEqual(client.requests, [])
+        self.assertEqual(agent.state.observed_context, [earlier, later])
 
     async def test_reply_without_any_input_is_rejected(self) -> None:
         """There is nothing to send without input or observed messages."""
