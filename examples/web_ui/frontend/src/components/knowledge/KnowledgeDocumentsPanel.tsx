@@ -1,10 +1,19 @@
-import { AlertCircle, CheckCircle2, FileText, Loader2, Plus, Trash2, X } from 'lucide-react';
+import {
+	AlertCircle,
+	CheckCircle2,
+	FileText,
+	Loader2,
+	Plus,
+	RotateCw,
+	Trash2,
+	X,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 
 import { knowledgeBaseApi } from '@/api';
-import type { KnowledgeDocumentStatus, KnowledgeDocumentView } from '@/api';
+import type { KnowledgeDocumentView } from '@/api';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog.tsx';
 import { DocumentDetailDrawer } from '@/components/knowledge/DocumentDetailDrawer.tsx';
 import { Button } from '@/components/ui/button.tsx';
@@ -19,26 +28,25 @@ import {
 import { useUploadContext } from '@/context/UploadContext';
 import { isInFlight } from '@/context/uploadTypes';
 import type { UploadPhase, UploadTask } from '@/context/uploadTypes';
-import { useDocumentStatusPolling } from '@/hooks/useDocumentStatusPolling';
-import { useKnowledgeDocuments } from '@/hooks/useKnowledgeDocuments';
+import type { useKnowledgeDocuments } from '@/hooks/useKnowledgeDocuments';
 import { useKnowledgeSupportedContentTypes } from '@/hooks/useKnowledgeSupportedContentTypes';
 import { cn } from '@/lib/utils';
 
 interface KnowledgeDocumentsPanelProps {
 	knowledgeBaseId: string;
+	editable: boolean;
+	documentState: ReturnType<typeof useKnowledgeDocuments>;
+	onDocumentsChange: (knowledgeBaseId: string) => Promise<void>;
 }
 
 /**
- * A row that the panel renders. Either a server-side document (the
- * canonical record after upload returns) or a still-uploading local
- * task. Uploads that have already produced a `documentId` are routed
- * through the server row so the panel never double-renders one.
+ * A row that the panel renders. Either a server-side document — with
+ * the upload task that produced it, while one is still around — or a
+ * task whose document the list has not caught up with yet.
  */
 type Row =
 	| { kind: 'server'; doc: KnowledgeDocumentView; localTask: UploadTask | null }
 	| { kind: 'local'; task: UploadTask };
-
-const TERMINAL_SERVER_STATUSES: KnowledgeDocumentStatus[] = ['ready', 'error'];
 
 function formatSize(bytes: number): string {
 	if (!bytes) return '—';
@@ -97,29 +105,19 @@ interface RowViewProps {
 	onCancel: (taskId: string) => void;
 	onDismiss: (taskId: string) => void;
 	onDelete: (doc: KnowledgeDocumentView) => void;
+	onRetry?: (doc: KnowledgeDocumentView) => Promise<void>;
 	onOpen: (doc: KnowledgeDocumentView) => void;
 }
 
-function RowView({ row, onCancel, onDismiss, onDelete, onOpen }: RowViewProps) {
+function RowView({ row, onCancel, onDismiss, onDelete, onOpen, onRetry }: RowViewProps) {
 	const { t } = useTranslation();
 
+	const [retrying, setRetrying] = useState(false);
 	const filename = row.kind === 'server' ? row.doc.filename : row.task.filename;
 	const size = row.kind === 'server' ? row.doc.size : row.task.size;
 
-	// Phase resolution — the local task wins while the server hasn't
-	// caught up; once the server says `ready` / `error`, that's the
-	// truth.
-	const phase: UploadPhase = (() => {
-		if (row.kind === 'local') return row.task.phase;
-		const localPhase = row.localTask?.phase;
-		if (
-			localPhase &&
-			!TERMINAL_SERVER_STATUSES.includes(row.doc.status as KnowledgeDocumentStatus)
-		) {
-			return localPhase;
-		}
-		return row.doc.status;
-	})();
+	// Persisted status also covers reindexing after the upload finished.
+	const phase: UploadPhase = row.kind === 'local' ? row.task.phase : row.doc.status;
 
 	// Progress bar logic: byte-level during `uploading`; otherwise a
 	// coarse phase-derived value so the user gets visible movement.
@@ -195,6 +193,24 @@ function RowView({ row, onCancel, onDismiss, onDelete, onOpen }: RowViewProps) {
 					className="flex shrink-0 items-center gap-x-1"
 					onClick={(e) => e.stopPropagation()}
 				>
+					{phase === 'error' && row.kind === 'server' && onRetry && (
+						<Button
+							variant="ghost"
+							size="sm"
+							disabled={retrying}
+							onClick={async () => {
+								setRetrying(true);
+								try {
+									await onRetry(row.doc);
+								} finally {
+									setRetrying(false);
+								}
+							}}
+						>
+							<RotateCw className="size-3.5" />
+							{t('knowledge.document.actions.retry')}
+						</Button>
+					)}
 					{phase === 'queued' || phase === 'uploading' ? (
 						<Button
 							variant="ghost"
@@ -248,12 +264,24 @@ function RowView({ row, onCancel, onDismiss, onDelete, onOpen }: RowViewProps) {
 					/>
 				</div>
 			)}
-			{phase === 'error' && error && <p className="text-destructive text-xs">{error}</p>}
+			{phase === 'error' && error && (
+				<p className="text-destructive text-xs wrap-anywhere">{error}</p>
+			)}
+			{phase === 'error' && row.kind === 'server' && (
+				<p className="text-muted-foreground text-xs">
+					{t('knowledge.document.indexFailureHint')}
+				</p>
+			)}
 		</div>
 	);
 }
 
-export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsPanelProps) {
+export function KnowledgeDocumentsPanel({
+	knowledgeBaseId,
+	editable,
+	documentState,
+	onDocumentsChange,
+}: KnowledgeDocumentsPanelProps) {
 	const { t } = useTranslation();
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const [dragOver, setDragOver] = useState(false);
@@ -261,12 +289,8 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 	const [detailTarget, setDetailTarget] = useState<KnowledgeDocumentView | null>(null);
 
 	const { enqueue, cancel, dismiss, tasksForKb, clearFinishedForKb } = useUploadContext();
-	const { documents, refetch } = useKnowledgeDocuments(knowledgeBaseId);
+	const { documents, loading, refetch, applyStatuses, deleteDocument } = documentState;
 	const tasks = tasksForKb(knowledgeBaseId);
-	const { statuses } = useDocumentStatusPolling({
-		knowledgeBaseId,
-		documents,
-	});
 	const { mediaTypes, extensions } = useKnowledgeSupportedContentTypes();
 
 	// Lowercased extension set used to gate `handleFiles`. Built once
@@ -285,45 +309,40 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 		[extensions, mediaTypes],
 	);
 
-	// Refetch the canonical list whenever a polled doc reaches a
-	// terminal state — this is the single hook that pulls in the worker's
-	// final `chunk_count` and any updates to `error`.
-	const terminalIdsKey = useMemo(() => {
-		const ids: string[] = [];
-		for (const id of Object.keys(statuses)) {
-			const s = statuses[id];
-			if (s.status === 'ready' || s.status === 'error') ids.push(id);
-		}
-		return ids.join(',');
-	}, [statuses]);
-	const lastRefetchedKey = useRef('');
+	// Polling already merges the full records into the document list.
+	// Refresh the sidebar only when a document reaches a terminal state.
+	const previousDocuments = useRef(documents);
 	useEffect(() => {
-		if (!terminalIdsKey) return;
-		if (terminalIdsKey === lastRefetchedKey.current) return;
-		lastRefetchedKey.current = terminalIdsKey;
-		void refetch();
-	}, [terminalIdsKey, refetch]);
-
-	// Merge tasks + documents into a single ordered row list.
-	const rows: Row[] = useMemo(() => {
-		const tasksByDocId = new Map<string, UploadTask>();
-		const tasksWithoutDoc: UploadTask[] = [];
-		for (const task of tasks) {
-			if (task.documentId) tasksByDocId.set(task.documentId, task);
-			else tasksWithoutDoc.push(task);
+		const previous = previousDocuments.current;
+		previousDocuments.current = documents;
+		if (!previous || !documents) return;
+		const statuses = new Map(previous.map((doc) => [doc.id, doc.status]));
+		if (
+			documents.some(
+				(doc) =>
+					(doc.status === 'ready' || doc.status === 'error') &&
+					statuses.get(doc.id) !== doc.status,
+			)
+		) {
+			void onDocumentsChange(knowledgeBaseId);
 		}
-		const docRows: Row[] = documents.map((doc) => ({
+	}, [documents, knowledgeBaseId, onDocumentsChange]);
+
+	// Keep local uploads first until their server document arrives.
+	const rows: Row[] = useMemo(() => {
+		const unclaimed = new Map(documents?.map((doc) => [doc.id, doc]));
+		const taskRows: Row[] = tasks.map((task) => {
+			const doc = task.documentId ? unclaimed.get(task.documentId) : undefined;
+			if (!doc) return { kind: 'local', task };
+			unclaimed.delete(doc.id);
+			return { kind: 'server', doc, localTask: task };
+		});
+		const documentRows: Row[] = [...unclaimed.values()].map((doc) => ({
 			kind: 'server',
 			doc,
-			localTask: tasksByDocId.get(doc.id) ?? null,
+			localTask: null,
 		}));
-		const localRows: Row[] = tasksWithoutDoc.map((task) => ({
-			kind: 'local',
-			task,
-		}));
-		// Local-only rows go first (they're either uploading or queued
-		// — both are user-visible "I just hit upload" states).
-		return [...localRows, ...docRows];
+		return [...taskRows, ...documentRows];
 	}, [documents, tasks]);
 
 	const onUploadClick = useCallback(() => {
@@ -387,15 +406,25 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 
 	const onDragLeave = useCallback(() => setDragOver(false), []);
 
-	const handleDelete = useCallback(async () => {
+	const handleDelete = async () => {
 		if (!deleteTarget) return;
 		try {
-			await knowledgeBaseApi.deleteDocument(knowledgeBaseId, deleteTarget.id);
-			await refetch();
+			await deleteDocument(deleteTarget.id);
+			await onDocumentsChange(knowledgeBaseId);
 		} catch {
 			toast.error(t('knowledge.document.deleteError'));
 		}
-	}, [deleteTarget, knowledgeBaseId, refetch, t]);
+	};
+
+	const handleRetry = async (doc: KnowledgeDocumentView) => {
+		try {
+			const pending = await knowledgeBaseApi.retryDocument(knowledgeBaseId, doc.id);
+			applyStatuses([pending]);
+		} catch {
+			// The API client displays the error. Refresh after competing retries.
+		}
+		await refetch();
+	};
 
 	const hasFinishedLocalTasks = tasks.some((t) => !isInFlight(t.phase));
 
@@ -403,7 +432,7 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 
 	return (
 		<div className="flex flex-col gap-y-4">
-			<div className="flex items-center justify-between">
+			<div className="flex flex-wrap items-center justify-between gap-2">
 				<h3 className="flex items-center gap-x-2 text-[13.5px] font-medium text-foreground">
 					{t('knowledge.document.title')}
 					<span className="font-mono text-[11px] text-text-data">{totalCount}</span>
@@ -443,7 +472,13 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 					dragOver ? 'border-primary bg-primary/5' : 'border-border bg-transparent',
 				)}
 			>
-				{rows.length === 0 ? (
+				{rows.length === 0 && loading ? (
+					// First load — an empty state here would claim the
+					// knowledge base has no documents before we know.
+					<div className="flex justify-center py-10">
+						<Loader2 className="text-muted-foreground size-4 animate-spin" />
+					</div>
+				) : rows.length === 0 ? (
 					<Empty className="border-none py-6">
 						<EmptyHeader>
 							<EmptyMedia variant="icon">
@@ -468,15 +503,19 @@ export function KnowledgeDocumentsPanel({ knowledgeBaseId }: KnowledgeDocumentsP
 					<div className="flex flex-col gap-y-2 p-2">
 						{rows.map((row) => (
 							<RowView
+								// Keyed by document id once one exists so the
+								// local → server handover reuses the same node
+								// instead of remounting the row.
 								key={
 									row.kind === 'server'
-										? `srv-${row.doc.id}`
-										: `tsk-${row.task.taskId}`
+										? row.doc.id
+										: (row.task.documentId ?? row.task.taskId)
 								}
 								row={row}
 								onCancel={cancel}
 								onDismiss={dismiss}
 								onDelete={setDeleteTarget}
+								onRetry={editable ? handleRetry : undefined}
 								onOpen={setDetailTarget}
 							/>
 						))}

@@ -11,7 +11,14 @@ from pydantic import Field
 from ._team_tool_base import _TeamToolBase
 from .._types import SubAgentTemplate
 from .._bus_ops import deliver_to_inbox
-from ..storage import AgentData, AgentRecord, SessionConfig, TeamMember
+from ..storage import (
+    AgentData,
+    AgentRecord,
+    AgentChatConfig,
+    SessionConfig,
+    TeamMember,
+    TeamOrigin,
+)
 from ..storage._utils import _ensure_team_members, _resolve_team_leader
 from ...message import HintBlock, TextBlock, ToolResultState
 from ...permission import PermissionContext
@@ -69,7 +76,7 @@ def _merge_leader_permissions(
       :attr:`PermissionContext.mode` wins; otherwise the worker
       inherits the leader's mode.
     - ``extend_leader_permission_rules``: if True, the leader's
-      allow/deny/ask rules are appended after the template's rules for
+      allow/ask rules are appended after the template's rules for
       each tool, so the worker doesn't re-prompt for permissions the
       user has already granted in the leader session. The template's
       rules appear first in each list, so the engine — which returns
@@ -79,6 +86,7 @@ def _merge_leader_permissions(
       working directories are merged in; on key (path) collisions the
       template's entry wins.
 
+    The worker inherits hard restrictions via AgentState.inherit_member_scope.
     The template fields are deep-copied so the returned context is
     independent of both the template and the leader state.
     """
@@ -86,6 +94,7 @@ def _merge_leader_permissions(
 
     if not template.override_leader_mode:
         merged.mode = leader_context.mode
+        merged.allow_workspace_edits = leader_context.allow_workspace_edits
 
     if template.extend_leader_working_directories:
         for path, wd in leader_context.working_directories.items():
@@ -95,7 +104,7 @@ def _merge_leader_permissions(
             )
 
     if template.extend_leader_permission_rules:
-        for attr in ("allow_rules", "deny_rules", "ask_rules"):
+        for attr in ("allow_rules", "ask_rules"):
             merged_rules: dict = getattr(merged, attr)
             for tool_name, rules in getattr(leader_context, attr).items():
                 merged_rules.setdefault(tool_name, []).extend(
@@ -403,12 +412,10 @@ optional):
                 data=AgentData(
                     name=name,
                     system_prompt=system_prompt,
-                    context_config=template.context_config.model_copy(
-                        deep=True,
-                    ),
-                    react_config=template.react_config.model_copy(
-                        deep=True,
-                    ),
+                    chat_config=AgentChatConfig(
+                        context_config=template.context_config,
+                        react_config=template.react_config,
+                    ).model_copy(deep=True),
                 ),
             )
             await self._storage.upsert_agent(self._user_id, worker_agent)
@@ -419,20 +426,24 @@ optional):
             #    and/or working directories according to the template's
             #    inherit-from-leader flags. See
             #    :func:`_merge_leader_permissions` for the policy.
-            leader_permission_context = (
-                _agent_state.permission_context
+            leader_state = (
+                _agent_state
                 if _agent_state is not None
-                else leader_session.state.permission_context
+                else leader_session.state
             )
             worker_permission_context = _merge_leader_permissions(
                 template,
-                leader_permission_context,
+                leader_state.effective_permission_context,
             )
             worker_state = AgentState(
                 permission_context=worker_permission_context,
                 tasks_context=template.tasks_context.model_copy(
                     deep=True,
                 ),
+            )
+            worker_state.inherit_member_scope(
+                leader_state,
+                key=leader_session.id,
             )
             worker_session = await self._storage.upsert_session(
                 user_id=self._user_id,
@@ -448,6 +459,7 @@ optional):
                     ),
                 ),
                 state=worker_state,
+                origin=TeamOrigin(),
             )
             await self._storage.set_session_team_id(
                 self._user_id,
@@ -473,6 +485,7 @@ optional):
                     agent_id=worker_agent.id,
                     session_id=worker_session.id,
                     role="created",
+                    override_leader_mode=template.override_leader_mode,
                 ),
             ]
             await self._storage.upsert_team(self._user_id, team)

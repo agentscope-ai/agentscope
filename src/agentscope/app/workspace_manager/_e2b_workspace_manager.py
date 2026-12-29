@@ -34,24 +34,29 @@ Differences from the Docker manager:
 
 import asyncio
 import time
-from typing import Self
+from typing import Self, cast
 
 from typing_extensions import deprecated
 
 from ..._logging import logger
 from ...mcp import MCPClient
-from ...workspace import E2BWorkspace
+from ...workspace import E2BWorkspace, WorkspaceBase
+from ...workspace._lease import validate_renew_interval
 from ...workspace._e2b._constants import (
     DEFAULT_GATEWAY_PORT,
     DEFAULT_TEMPLATE,
     DEFAULT_TIMEOUT,
 )
 from ._base import WorkspaceManagerBase, IsolationPolicy
+from ._prewarm import PrewarmConfig, WorkspacePrewarmMixin
 
 DEFAULT_SWEEP_INTERVAL = 300.0
 
 
-class E2BWorkspaceManager(WorkspaceManagerBase):
+class E2BWorkspaceManager(
+    WorkspacePrewarmMixin[E2BWorkspace],
+    WorkspaceManagerBase,
+):
     """Manages :class:`E2BWorkspace` instances with TTL-based caching.
 
     Use the manager as an ``async with`` context manager: entering it
@@ -67,6 +72,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         api_key: str = "",
         domain: str = "",
         timeout_seconds: int = DEFAULT_TIMEOUT,
+        renew_interval_seconds: float | None = None,
         gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
         sandbox_metadata: dict[str, str] | None = None,
@@ -75,6 +81,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         skill_paths: list[str] | None = None,
         ttl: float = 3600.0,
         sweep_interval: float = DEFAULT_SWEEP_INTERVAL,
+        prewarm: PrewarmConfig | None = None,
     ) -> None:
         """Initialize the E2B workspace manager.
 
@@ -93,6 +100,10 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
                 Sandbox keep-alive timeout passed to
                 ``AsyncSandbox.create`` / ``AsyncSandbox.connect``.
+                Commands renew while running. Allow for idle gaps.
+            renew_interval_seconds (`float | None`, optional):
+                Seconds between renewals. Defaults to half the lease.
+                Zero renews on every access.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -118,10 +129,17 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             sweep_interval (`float`, defaults to `DEFAULT_SWEEP_INTERVAL`):
                 How often (seconds) the background sweeper wakes up
                 to look for idle workspaces. Defaults to 5 minutes.
+            prewarm (`PrewarmConfig | None`, optional):
+                Keep this many sandboxes created and idle, ready to be
+                handed to the next session that needs one. ``None``
+                disables pre-warming. Idle sandboxes stay running, so
+                they bill while they wait — keep the buffer small.
         """
         self._template = template
         self._api_key = api_key
         self._domain = domain
+        validate_renew_interval(timeout_seconds, renew_interval_seconds)
+        self._renew_interval_seconds = renew_interval_seconds
         self._timeout_seconds = timeout_seconds
         self._gateway_port = gateway_port
         self._env = dict(env or {})
@@ -131,7 +149,8 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         self._skill_paths = list(skill_paths or [])
         self._ttl = ttl
         self._sweep_interval = sweep_interval
-        super().__init__(isolation=isolation)
+        WorkspacePrewarmMixin.__init__(self, prewarm=prewarm)
+        WorkspaceManagerBase.__init__(self, isolation=isolation)
 
         # workspace_id → (workspace, last_access_monotonic)
         self._cache: dict[str, tuple[E2BWorkspace, float]] = {}
@@ -179,6 +198,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             api_key=self._api_key,
             domain=self._domain,
             timeout_seconds=self._timeout_seconds,
+            renew_interval_seconds=self._renew_interval_seconds,
             gateway_port=self._gateway_port,
             env=self._env,
             sandbox_metadata=self._metadata_for(user_id, agent_id),
@@ -186,8 +206,92 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             default_mcps=self._default_mcps,
             skill_paths=self._skill_paths,
         )
-        await ws.initialize()
+        try:
+            await ws.initialize()
+        except BaseException:
+            # Delete newly created sandboxes, but preserve restored data.
+            await self._dispose_uninitialized(ws)
+            raise
         return ws
+
+    async def _dispose_uninitialized(
+        self,
+        workspace: WorkspaceBase,
+    ) -> None:
+        """Kill a new sandbox, or pause an existing one for a later retry.
+
+        A failed reattachment must preserve the sandbox's persistent data.
+        Only sandboxes created by this initialization attempt are killed;
+        ``close`` then releases the local resources.
+        """
+        ws = cast(E2BWorkspace, workspace)
+        sandbox = ws._sandbox  # pylint: disable=protected-access
+        if (
+            sandbox is not None
+            and ws._sandbox_created  # pylint: disable=protected-access
+        ):
+            try:
+                await sandbox.kill()
+                # pylint: disable-next=protected-access
+                ws._sandbox = None
+            except Exception as e:
+                logger.warning(
+                    "E2BWorkspaceManager: failed to kill unclaimed "
+                    "sandbox %s: %s",
+                    ws.workspace_id,
+                    e,
+                )
+        await super()._dispose_uninitialized(ws)
+
+    # ── pre-warming hooks ─────────────────────────────────────────
+
+    async def _create_prewarmed(self) -> E2BWorkspace:
+        """Create a sandbox for nobody in particular.
+
+        Carries no ``(user, agent)`` metadata — it is stamped with the
+        workspace id only, which is all reattachment needs.
+        """
+        ws = await self._build_and_start(
+            workspace_id=None,
+            user_id="",
+            agent_id="",
+        )
+        logger.info(
+            "E2BWorkspaceManager: pre-warmed workspace %s",
+            ws.workspace_id,
+        )
+        return ws
+
+    async def _adopt_prewarmed(self, workspace: E2BWorkspace) -> None:
+        """Track a handed-out sandbox under the ordinary TTL cache."""
+        key = workspace.workspace_id
+        lock = self._workspace_lock(key)
+        async with lock:
+            async with self._lock:
+                self._cache[key] = (workspace, time.monotonic())
+
+    async def _dispose_prewarmed(self, workspace: E2BWorkspace) -> None:
+        """Kill a sandbox nobody will come looking for.
+
+        ``close`` only pauses, so that the next ``initialize`` can
+        reattach by metadata. An unclaimed sandbox has no such future:
+        its id was never persisted, nothing will look it up, and a
+        paused sandbox bills for its snapshot indefinitely.
+        """
+        sandbox = workspace._sandbox  # pylint: disable=protected-access
+        if sandbox is not None:
+            try:
+                await sandbox.kill()
+                # pylint: disable-next=protected-access
+                workspace._sandbox = None
+            except Exception as e:
+                logger.warning(
+                    "E2BWorkspaceManager: failed to kill unclaimed "
+                    "sandbox %s: %s",
+                    workspace.workspace_id,
+                    e,
+                )
+        await workspace.close()
 
     # ── public API ────────────────────────────────────────────────
 
@@ -206,6 +310,10 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         ``connect`` to it (auto-resuming if paused) — or to ``create``
         a fresh sandbox otherwise.
 
+        Cached workspaces renew their lease when due. A confirmed missing
+        sandbox is replaced under the same workspace ID. Files from the
+        expired sandbox may be lost.
+
         Eviction of idle workspaces is *not* performed here — the
         background sweeper started by :meth:`__aenter__` handles that.
 
@@ -223,7 +331,7 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             workspace_id (`str | None`, optional):
                 Stable workspace identifier — the cache key and the
                 value stored in the sandbox's
-                ``agentscope.workspace.id`` metadata. When ``None``
+                ``agentscope.workspace.id`` metadata. When unset
                 the manager falls back to
                 :meth:`assign_workspace_id`.
 
@@ -233,36 +341,42 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
         """
         del session_id  # accepted for interface parity; not used here
 
-        if workspace_id is None:
-            workspace_id = self.assign_workspace_id(
+        if not workspace_id:
+            workspace_id = await self.assign_workspace_id(
                 user_id=user_id,
                 agent_id=agent_id,
                 session_id="",
             )
 
-        async with self._lock:
-            cached = self._cache.get(workspace_id)
+        workspace_id = cast(str, workspace_id)
+        # Keep remote calls outside the manager-wide lock.
+        workspace_lock = self._workspace_lock(workspace_id)
+        async with workspace_lock:
+            async with self._lock:
+                cached = self._cache.get(workspace_id)
             if cached is not None:
                 ws, _ = cached
-                self._cache[workspace_id] = (ws, time.monotonic())
-                return ws
-
-        # Cache miss: build under the lock to prevent two concurrent
-        # get_workspace(workspace_id=X) calls from creating two
-        # workspaces (and thus two sandboxes) for the same id.
-        async with self._lock:
-            cached = self._cache.get(workspace_id)
-            if cached is not None:
-                ws, _ = cached
-                self._cache[workspace_id] = (ws, time.monotonic())
-                return ws
+                reusable = await ws.prepare_for_reuse()
+                async with self._lock:
+                    if reusable and not ws.lease_lost:
+                        self._cache[workspace_id] = (ws, time.monotonic())
+                        return ws
+                    self._cache.pop(workspace_id, None)
+                logger.warning(
+                    "E2B workspace %r lost sandbox %r; recreating "
+                    "it. Ephemeral workspace data may have been lost.",
+                    workspace_id,
+                    ws.sandbox_id,
+                )
+                await self._safe_close(ws)
 
             ws = await self._build_and_start(
                 workspace_id=workspace_id,
                 user_id=user_id,
                 agent_id=agent_id,
             )
-            self._cache[workspace_id] = (ws, time.monotonic())
+            async with self._lock:
+                self._cache[workspace_id] = (ws, time.monotonic())
             return ws
 
     @deprecated(
@@ -303,53 +417,52 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
             user_id=user_id,
             agent_id=agent_id,
         )
-        async with self._lock:
-            self._cache[ws.workspace_id] = (ws, time.monotonic())
+        await self._adopt_prewarmed(ws)
         return ws
 
     async def close(self, workspace_id: str) -> None:
-        """Close (= pause the sandbox) and evict a single workspace.
-
-        No-op when the workspace_id is not tracked.
-
-        Args:
-            workspace_id (`str`):
-                The workspace to close.
-        """
-        async with self._lock:
-            entry = self._cache.pop(workspace_id, None)
-        if entry is None:
-            return
-        ws, _ = entry
-        await self._safe_close(ws)
+        """Close (= pause the sandbox) and evict a single workspace."""
+        workspace_lock = self._workspace_lock(workspace_id)
+        async with workspace_lock:
+            async with self._lock:
+                entry = self._cache.pop(workspace_id, None)
+            if entry is None:
+                return
+            ws, _ = entry
+            await self._safe_close(ws)
 
     async def close_all(self) -> None:
         """Close every cached workspace in parallel.
 
         ``sandbox.pause()`` is a remote round-trip per sandbox; doing
-        it sequentially on app shutdown produces a noticeable stall,
-        so we fan the calls out with :func:`asyncio.gather`.
+        it sequentially on shutdown would produce unnecessary latency.
+        Include workspaces with in-flight operations.
         """
         async with self._lock:
-            entries = list(self._cache.values())
-            self._cache.clear()
-        if not entries:
+            workspace_ids = list(
+                dict.fromkeys(
+                    list(self._cache) + list(self._workspace_locks),
+                ),
+            )
+        if not workspace_ids:
             return
         await asyncio.gather(
-            *(self._safe_close(ws) for ws, _ in entries),
+            *(self.close(workspace_id) for workspace_id in workspace_ids),
             return_exceptions=True,
         )
 
     # ── async context manager ─────────────────────────────────────
 
     async def __aenter__(self) -> Self:
-        """Start the TTL sweeper task."""
+        """Start the TTL sweeper task and fill the pre-warm buffer."""
         if self._sweep_task is None:
             self._sweep_task = asyncio.create_task(self._sweep_loop())
+        self._start_prewarm()
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        """Stop the TTL sweeper task, then close every cached workspace."""
+        """Stop the sweeper and buffer, then close every workspace."""
+        await self._stop_prewarm()
         if self._sweep_task is not None:
             self._sweep_task.cancel()
             try:
@@ -380,20 +493,12 @@ class E2BWorkspaceManager(WorkspaceManagerBase):
                 logger.exception("E2B workspace sweeper tick failed")
 
     async def _sweep_once(self) -> None:
-        """One sweeper tick: evict expired entries and close them."""
-        now = time.monotonic()
-        async with self._lock:
-            expired_ids = [
-                wid
-                for wid, (_, ts) in self._cache.items()
-                if now - ts > self._ttl
-            ]
-            evicted = [self._cache.pop(wid)[0] for wid in expired_ids]
-        if not evicted:
-            return
-        await asyncio.gather(
-            *(self._safe_close(ws) for ws in evicted),
-            return_exceptions=True,
+        """Evict idle workspaces that no run holds."""
+        await self._sweep_expired(
+            self._cache,
+            self._lock,
+            time.monotonic() - self._ttl,
+            self._safe_close,
         )
 
     @staticmethod

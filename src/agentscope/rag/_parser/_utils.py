@@ -11,10 +11,12 @@ and :class:`PPTParser`:
   Markdown pipe-table; the default rendering for table content.
 - :func:`_table_to_json` — render the same shape as a JSON array
   prefixed with a one-line ``<system-info>`` marker; used when the
-  caller picks ``table_format="json"`` to avoid Markdown's
-  multi-line-cell ambiguity.
+  caller picks ``table_format="json"`` to preserve the extracted cell
+  strings instead of Markdown rendering.
 """
+import html
 import json
+import re
 
 
 def _guess_image_media_type(data: bytes) -> str:
@@ -37,18 +39,76 @@ def _guess_image_media_type(data: bytes) -> str:
         b"GIF87a": "image/gif",
         b"GIF89a": "image/gif",
         b"BM": "image/bmp",
+        b"II*\x00": "image/tiff",
+        b"MM\x00*": "image/tiff",
     }
     for signature, media_type in signatures.items():
         if data.startswith(signature):
             return media_type
     # WebP: ``RIFF`` at offset 0 + ``WEBP`` at offset 8.
-    if len(data) > 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
+    if data[4:8] == b"ftyp":
+        box_size = int.from_bytes(data[:4], "big")
+        major_offset = 8
+        if box_size == 1:
+            box_size = int.from_bytes(data[8:16], "big")
+            major_offset = 16
+        elif box_size == 0:
+            box_size = len(data)
+
+        # The minor version between major and compatible brands is numeric.
+        box_end = min(box_size, len(data))
+        for offset in range(major_offset, box_end - 3, 4):
+            if offset == major_offset + 4:
+                continue
+            if data[offset : offset + 4] in (b"avif", b"avis"):
+                return "image/avif"
     return "image/jpeg"
+
+
+def _escape_table_text(text: str) -> str:
+    """Escape HTML and backslashes outside inline code."""
+    return html.escape(text, quote=False).replace("\\", "\\\\")
+
+
+def _format_markdown_table_cell(cell: str) -> str:
+    """Escape content for use in a Markdown table cell.
+
+    Args:
+        cell (`str`):
+            The raw cell content.
+
+    Returns:
+        `str`:
+            The escaped single-line Markdown cell content.
+    """
+    text = cell.replace("\r\n", "\n").replace("\r", "\n")
+    parts = []
+    start = 0
+    if "`" in text:
+        # Only equal-length backtick runs can pair. Skip unmatched openers
+        # without repeatedly scanning the rest of the cell.
+        last = {m[0]: m.start() for m in re.finditer(r"`+", text)}
+        markers = re.finditer(r"`+", text)
+        for opener in markers:
+            if opener.start() == last[opener[0]]:
+                continue
+            closer = next(m for m in markers if m[0] == opener[0])
+            parts.append(_escape_table_text(text[start : opener.start()]))
+            # Markdown normalizes line breaks in code spans to spaces.
+            code = text[opener.start() : closer.end()]
+            parts.append(code.replace("\n", " "))
+            start = closer.end()
+    parts.append(_escape_table_text(text[start:]))
+    return "".join(parts).replace("|", "\\|").replace("\n", "<br>")
 
 
 def _table_to_markdown(table_data: list[list[str]]) -> str:
     """Render a 2-D table as a Markdown pipe-table.
+
+    Pad all rows, including the header, to the widest row. Escape pipes
+    and replace line breaks within cells with ``<br>``.
 
     Args:
         table_data (`list[list[str]]`):
@@ -59,21 +119,16 @@ def _table_to_markdown(table_data: list[list[str]]) -> str:
             The Markdown rendering, or the empty string when
             ``table_data`` is empty / column-less.
     """
-    if not table_data:
-        return ""
-
-    num_cols = len(table_data[0])
+    num_cols = max(map(len, table_data), default=0)
     if num_cols == 0:
         return ""
 
-    lines = [
-        "| " + " | ".join(table_data[0]) + " |",
-        "| " + " | ".join(["---"] * num_cols) + " |",
-    ]
-    for row in table_data[1:]:
-        # Pad short rows so column counts match the header.
-        padded = list(row) + [""] * max(0, num_cols - len(row))
-        lines.append("| " + " | ".join(padded[:num_cols]) + " |")
+    lines = []
+    for row in table_data:
+        cells = [_format_markdown_table_cell(cell) for cell in row]
+        cells.extend([""] * (num_cols - len(row)))
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.insert(1, "| " + " | ".join(["---"] * num_cols) + " |")
     return "\n".join(lines) + "\n"
 
 

@@ -5,7 +5,12 @@ from ._base import (
     AgentOrientedException,
     DeveloperOrientedException,
 )
-from ._model import StructuredOutputError
+from ._model import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+    StructuredOutputError,
+)
 from ._tool import (
     ToolInterruptedError,
     ToolNotFoundError,
@@ -16,6 +21,9 @@ from ._tool import (
 __all__ = [
     "AgentOrientedException",
     "DeveloperOrientedException",
+    "ContentBlockedError",
+    "ContentBlockedPhase",
+    "ModelGenerationError",
     "StructuredOutputError",
     "ToolInterruptedError",
     "ToolNotFoundError",

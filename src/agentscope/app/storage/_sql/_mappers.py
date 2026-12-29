@@ -3,6 +3,12 @@
 
 Round-trip contract (the "no duplication" invariant enforced here):
 
+Fields nested inside a record can also back a column, through
+``_index_paths``. Those are **copies** rather than the field's only
+home: the value stays in ``payload`` as well, because splitting a
+nested object across two places would leave neither half readable on
+its own. They exist to be queried and indexed, never to be read back.
+
 - On write (``_from_record``) the record is dumped once with
   ``model_dump(mode="json")``, the envelope keys (``id`` /
   ``created_at`` / ``updated_at``) and every field listed in the
@@ -18,8 +24,11 @@ Round-trip contract (the "no duplication" invariant enforced here):
 Both functions are dialect-agnostic — they only touch pydantic and
 plain Python dicts.  All dialect specifics live in :mod:`_storage`.
 """
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, TypeVar
 
+from ._tables import KnowledgeBaseRow
+from .._model._knowledge_base import KnowledgeBaseRecord
 from .._model._base import _RecordBase
 
 if TYPE_CHECKING:
@@ -27,6 +36,17 @@ if TYPE_CHECKING:
 
 
 R = TypeVar("R", bound=_RecordBase)
+
+
+def _walk(dump: dict, path: str) -> object | None:
+    """Follow a dotted path through a dumped record, or answer ``None``."""
+    cur: object = dump
+    for part in path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+    return cur
+
 
 # Envelope fields promoted by :class:`_JsonRecordMixin`; also popped
 # from every record dump before it hits ``payload``.
@@ -56,11 +76,27 @@ def _from_record(
             duplication.
     """
     dump = record.model_dump(mode="json")
+    if isinstance(record, KnowledgeBaseRecord):
+        # Dispatch state lives only in the batch table.
+        dump["data"].pop("reindex_id", None)
+        dump["data"].pop("reindex_pending", None)
     for field in _ENVELOPE_FIELDS:
         dump.pop(field, None)
     column_values: dict = {}
     for field in row_cls.get_indexed_fields():
-        column_values[field] = dump.pop(field, None)
+        value = dump.pop(field, None)
+        # A ``DateTime`` column rejects the ISO string ``mode="json"`` dumps.
+        original = getattr(record, field, None)
+        if field == "lease_expires_at" and isinstance(original, datetime):
+            if original.tzinfo is not None:
+                original = original.astimezone(timezone.utc).replace(
+                    tzinfo=None,
+                )
+        column_values[field] = (
+            original if isinstance(original, datetime) else value
+        )
+    for column, path in row_cls.get_index_paths().items():
+        column_values[column] = _walk(dump, path)
     return row_cls(
         id=record.id,
         created_at=record.created_at,
@@ -97,4 +133,22 @@ def _to_record(
     obj["updated_at"] = row.updated_at
     for field in row.__class__.get_indexed_fields():
         obj[field] = getattr(row, field)
-    return record_cls.model_validate(obj)
+    paths = row.__class__.get_index_paths()
+    # Index columns are copies, so a row that already carries the nested
+    # value needs nothing. A row written before the nesting existed does
+    # not have it at all — there the columns ARE the values, restored
+    # under their old flat names for the record's own legacy validator
+    # to fold. Legacy-ness is decided once, from the payload as it
+    # arrived: deciding per column would let the first restored column
+    # make the rest look present.
+    roots = {p.split(".", 1)[0] for p in paths.values()}
+    if roots and not roots & obj.keys():
+        for column in paths:
+            obj[column] = getattr(row, column)
+    record = record_cls.model_validate(obj)
+    if isinstance(row, KnowledgeBaseRow):
+        assert isinstance(record, KnowledgeBaseRecord)
+        if row.dispatch is not None:
+            record.data.reindex_id = row.dispatch.batch_id
+            record.data.reindex_pending = row.dispatch.pending
+    return record
