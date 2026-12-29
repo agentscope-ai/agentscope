@@ -2594,6 +2594,43 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                         tool,
                     )
 
+    async def test_ranked_image_order_is_local_to_one_result(self) -> None:
+        """Keep call chronology and leave unranked tools in FIFO order."""
+        ranked = ToolResultBlock(
+            id="first",
+            name="search_knowledge",
+            output=[_image_block("best"), _image_block("last")],
+            metadata={"agentscope.ranked_images": True},
+            state=ToolResultState.SUCCESS,
+        )
+        ordinary = ToolResultBlock(
+            id="second",
+            name="search_knowledge",
+            output=[_image_block("older"), _image_block("newer")],
+            state=ToolResultState.SUCCESS,
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="Help the user.",
+            model=MockModel(context_size=100000),
+        )
+        agent.state.context.append(
+            AssistantMsg("Friday", [ranked, ordinary]),
+        )
+
+        await agent.compress_context(ContextConfig(max_image_num=3))
+        self.assertIsInstance(ranked.output[0], DataBlock)
+        self.assertEqual(ranked.output[0].name, "best")
+        self.assertIsInstance(ranked.output[1], TextBlock)
+        self.assertIsInstance(ordinary.output[0], DataBlock)
+        self.assertEqual(ordinary.output[0].name, "older")
+
+        await agent.compress_context(ContextConfig(max_image_num=1))
+        self.assertIsInstance(ranked.output[0], TextBlock)
+        self.assertIsInstance(ordinary.output[0], TextBlock)
+        self.assertIsInstance(ordinary.output[1], DataBlock)
+        self.assertEqual(ordinary.output[1].name, "newer")
+
     async def test_max_image_num_without_offloader(self) -> None:
         """The oldest images exceeding the limit are dropped and replaced by
         hints without path information when no offloader is provided."""

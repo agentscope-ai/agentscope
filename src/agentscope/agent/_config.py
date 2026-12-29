@@ -183,14 +183,16 @@ class ContextConfig(BaseModel):
         ge=0,
         description=(
             "The maximum number of images kept in the context. The oldest "
-            "images exceeding the limit will be removed."
+            "images exceeding the limit will be removed. Within a ranked "
+            "tool result, lower-ranked images are removed first."
         ),
     )
     """The maximum number of images kept in the context. When the number of
     images exceeds this limit, the oldest images will be offloaded to the
     workspace (if an offloader is provided) and replaced by a hint that
     records the offloaded path; otherwise they are dropped and replaced by a
-    hint without path information."""
+    hint without path information. Within a ranked tool result, lower-ranked
+    images are removed first."""
 
 
 def _validate_context_config_ratios(
