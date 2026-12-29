@@ -276,6 +276,13 @@ class WriteToolTest(IsolatedAsyncioTestCase):
         suggestion_contents = [s.rule_content for s in suggestions]
         self.assertIn("/tmp/project/src/**", suggestion_contents)
 
+        data = {"file_path": "/tmp/project/src/sub/../main.py"}
+        (rule,) = await self.write_tool.generate_suggestions(data)
+        self.assertEqual([rule], suggestions)
+        self.assertTrue(
+            await self.write_tool.match_rule(rule.rule_content, data),
+        )
+
         # A file with no parent directory must not suggest a
         # catch-all: ``**`` matches every path in the repository.
         for file_path in ("/test.py", "result.md"):
@@ -330,7 +337,10 @@ class WriteToolTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
-                engine.add_rule(first.suggested_rules[0])
+                engine.add_confirmed_rules(
+                    self.write_tool,
+                    first.suggested_rules or [],
+                )
                 approved = await engine.check_permission(
                     self.write_tool,
                     tool_input,

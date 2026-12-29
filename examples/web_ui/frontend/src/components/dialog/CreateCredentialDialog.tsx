@@ -1,8 +1,10 @@
 import { CircleAlert, Loader2, PlusCircle } from 'lucide-react';
 import { useState, useEffect } from 'react';
 
+import { ChatGPTConnection } from './ChatGPTConnection';
 import { credentialApi } from '@/api';
 import type { CredentialSchema } from '@/api';
+import { oauthType, useOAuthMode } from '@/api/oauth';
 import { SchemaForm, type SchemaFormValue } from '@/components/form/SchemaForm';
 import { Button } from '@/components/ui/button';
 import {
@@ -33,6 +35,7 @@ interface Props {
 
 export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultType }: Props) {
 	const { create } = useCredentials();
+	const mode = useOAuthMode();
 	const { t } = useTranslation();
 	const [schemas, setSchemas] = useState<CredentialSchema[]>([]);
 	const [loadingSchemas, setLoadingSchemas] = useState(false);
@@ -47,10 +50,8 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 			.schemas()
 			.then((res) => {
 				setSchemas(res.schemas);
-				if (res.schemas.length > 0) {
-					const first = (res.schemas[0].properties.type?.const as string) ?? '';
-					setSelectedType(defaultType ?? first);
-				}
+				const first = (res.schemas[0]?.properties.type?.const as string) ?? '';
+				setSelectedType(defaultType ?? first);
 			})
 			.finally(() => setLoadingSchemas(false));
 	}, [open, defaultType]);
@@ -84,7 +85,7 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="!w-[500px] !max-w-[500px]">
+			<DialogContent className="!w-[min(500px,94vw)] !max-w-[500px] max-h-[90dvh] overflow-y-auto">
 				<DialogHeader>
 					<DialogTitle>{t('dialog-credential-create.title')}</DialogTitle>
 					<DialogDescription>
@@ -109,6 +110,9 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 								/>
 							</SelectTrigger>
 							<SelectContent>
+								{mode !== 'disabled' && (
+									<SelectItem value={oauthType}>ChatGPT OAuth</SelectItem>
+								)}
 								{schemas.map((s) => (
 									<SelectItem
 										key={s.properties.type?.const as string}
@@ -120,6 +124,9 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 							</SelectContent>
 						</Select>
 					</Field>
+					{open && selectedType === oauthType && (
+						<ChatGPTConnection onChange={() => onCreated?.()} />
+					)}
 					{selectedSchema && (
 						<SchemaForm
 							schema={selectedSchema}
@@ -128,24 +135,26 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 						/>
 					)}
 				</FieldGroup>
-				<DialogFooter>
-					<Button
-						variant="ghost"
-						onClick={() => onOpenChange(false)}
-						disabled={submitting}
-					>
-						<CircleAlert className="size-3.5" />
-						{t('common.cancel')}
-					</Button>
-					<Button onClick={handleSubmit} disabled={submitting || !selectedSchema}>
-						{submitting ? (
-							<Loader2 className="size-3.5 animate-spin" />
-						) : (
-							<PlusCircle className="size-3.5" />
-						)}
-						{submitting ? t('common.creating') : t('common.create')}
-					</Button>
-				</DialogFooter>
+				{selectedType !== oauthType && (
+					<DialogFooter>
+						<Button
+							variant="ghost"
+							onClick={() => onOpenChange(false)}
+							disabled={submitting}
+						>
+							<CircleAlert className="size-3.5" />
+							{t('common.cancel')}
+						</Button>
+						<Button onClick={handleSubmit} disabled={submitting || !selectedSchema}>
+							{submitting ? (
+								<Loader2 className="size-3.5 animate-spin" />
+							) : (
+								<PlusCircle className="size-3.5" />
+							)}
+							{submitting ? t('common.creating') : t('common.create')}
+						</Button>
+					</DialogFooter>
+				)}
 			</DialogContent>
 		</Dialog>
 	);

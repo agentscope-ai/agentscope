@@ -63,7 +63,7 @@ class KnowledgeMetadataTest(IsolatedAsyncioTestCase):
         self.assertEqual(await self._knowledge().search(["query"]), [])
 
     async def test_markdown_heading_context(self) -> None:
-        """Only the headings distinguish these otherwise identical bodies."""
+        """Distinguish identical bodies and standalone headings by path."""
 
         async def embed(inputs: list[TextBlock]) -> EmbeddingResponse:
             """Make the ranking depend on words in the embedded text."""
@@ -71,7 +71,7 @@ class KnowledgeMetadataTest(IsolatedAsyncioTestCase):
                 embeddings=[
                     [
                         float(word in block.text)
-                        for word in ("Linux", "Windows", "setup")
+                        for word in ("Linux", "Windows", "FAQ")
                     ]
                     for block in inputs
                 ],
@@ -80,13 +80,16 @@ class KnowledgeMetadataTest(IsolatedAsyncioTestCase):
         self.embedding.side_effect = embed
         knowledge = self._knowledge()
         sections = await TextParser().parse(
-            b"# Guide\n## Linux\nRun setup\n## Windows\nRun setup",
+            b"# Guide\n## Linux\nRun setup\n### FAQ\n"
+            b"## Windows\nRun setup\n### FAQ",
             "guide.md",
         )
         chunks = await MarkdownHeaderChunker().chunk(sections)
         await knowledge.insert_document(chunks, document_id="doc")
-        for index, system in enumerate(("Linux", "Windows")):
-            hits = await knowledge.search([TextBlock(text=system)], top_k=1)
+        queries = ("Linux", "Linux FAQ", "Windows", "Windows FAQ")
+        self.assertEqual(len(chunks), len(queries))
+        for index, query in enumerate(queries):
+            hits = await knowledge.search([TextBlock(text=query)], top_k=1)
             self.assertEqual(
                 [hit.chunk.model_dump() for hit in hits],
                 [chunks[index].model_dump()],

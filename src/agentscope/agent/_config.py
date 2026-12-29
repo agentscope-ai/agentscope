@@ -455,15 +455,23 @@ class ModelConfig(BaseModel):
         ge=0,
         description=(
             "Number of retries on top of the initial call before falling "
-            "over to the fallback model. ``0`` means call the model exactly "
-            "once and immediately move to the fallback on failure. Same "
-            "semantics as ``ChatModelBase.max_retries``. Defaults to 0 to "
-            "avoid compounding with the model's own inner retry loop."
+            "over to the fallback model. Request setup and retryable "
+            "generation failures before the first stream chunk share this "
+            "budget. Zero disables Agent retries but still allows eligible "
+            "fallback. Defaults to 0 to avoid compounding with the model's "
+            "own inner retry loop."
         ),
     )
     """Number of retries on top of the initial call before falling over to
     the fallback model. ``0`` means a single attempt with no retries.
-    Mirrors the semantics of ``ChatModelBase.max_retries``."""
+    Each model has its own budget, separate from ``ChatModelBase.max_retries``.
+
+    Request setup and first-chunk failures share this budget. During stream
+    consumption, only a ``ModelGenerationError`` before the first chunk with
+    ``partial_output=False`` permits recovery. The agent respects ``retryable``
+    and ``fallback_allowed`` independently. With zero retries it can still
+    switch directly to the configured fallback model.
+    """
 
     fallback_model: ChatModelBase | None = Field(
         default=None,
