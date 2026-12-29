@@ -107,7 +107,7 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
             [
                 ("# Intro\n\nBody", {"markdown_header_1": "Intro"}),
                 (
-                    "## Amazon",
+                    "# Companies\n\n## Amazon",
                     {
                         "markdown_header_1": "Companies",
                         "markdown_header_2": "Amazon",

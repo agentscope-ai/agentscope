@@ -192,7 +192,11 @@ class MarkdownHeaderChunker(ChunkerBase):
             if not body.strip():
                 continue
             body_bytes = len(body.encode("utf-8"))
-            prefix_path = {} if standalone else path
+            prefix_path = path
+            if standalone:
+                # The source already contains the leaf heading.
+                prefix_path = path.copy()
+                prefix_path.popitem()
             cost = len(self._prefix(prefix_path, body_bytes).encode("utf-8"))
             pieces = self._split_body(body, body_bytes, cost)
             # Retain references to the path, not copies of repeated titles.
