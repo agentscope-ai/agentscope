@@ -102,12 +102,11 @@ class ReMeMiddleware(MiddlewareBase):
 
     The model is fixed at construction (never taken from an agent), so the
     embedded app's single LLM is well-defined even when one middleware
-    instance is shared across several agents. Per-conversation state — the
-    ReMe ``session_id`` — is instead read live from each agent at hook
-    time and never stored, keeping shared use isolated. Background
-    retrieval tasks are likewise tracked per ``session_id`` so concurrent
-    replies in different sessions never clobber each other's in-flight
-    search.
+    instance is shared across several agents. The middleware reads each
+    agent's ``session_id`` at the start of a reply for ReMe write-back.
+    It tracks one background retrieval task per agent instance, so agents
+    sharing a session can retrieve memories independently. A new reply on
+    the same agent cancels any pending search from its previous reply.
 
     AgentScope middleware has no framework-managed lifecycle, so the app
     is built once and started lazily on first use (idempotent). Call
@@ -219,12 +218,9 @@ class ReMeMiddleware(MiddlewareBase):
         self._start_lock = asyncio.Lock()
         self._workspace_dir = workspace_dir
         self._parameters = parameters or self.Parameters()
-        # In-flight background retrieval per session (started in ``on_reply``,
-        # consumed/injected in ``on_reasoning``, cleaned up in ``on_reply``'s
-        # finally). Keyed by ``session_id`` so one middleware shared across
-        # agents keeps each session's retrieval isolated — a concurrent reply
-        # in another session never clobbers this one's task.
-        self._retrieval_tasks: dict[Any, asyncio.Task] = {}
+        # Agents can share a write-back session, but each agent must
+        # consume only the search started for its own query.
+        self._retrieval_tasks: dict[int, asyncio.Task[list[str]]] = {}
 
     # ==================================================================
     # Embedded ReMe application lifecycle
@@ -335,15 +331,14 @@ class ReMeMiddleware(MiddlewareBase):
         inputs = input_kwargs.get("inputs")
         query_text = _extract_query_text(inputs)
 
-        # Discard any stale task left for this session (a previous turn that
-        # never reached its finally is unexpected, but never leak one).
-        stale = self._retrieval_tasks.pop(session_id, None)
+        agent_key = id(agent)
+        task = None
+        stale = self._retrieval_tasks.pop(agent_key, None)
         if stale is not None and not stale.done():
             stale.cancel()
         if self._parameters.mode != "agent_control" and query_text:
-            self._retrieval_tasks[session_id] = asyncio.create_task(
-                self._search(query_text),
-            )
+            task = asyncio.create_task(self._search(query_text))
+            self._retrieval_tasks[agent_key] = task
 
         # Snapshot the context BEFORE the turn so the write-back persists
         # only this turn's *increment*. ReMe's ``auto_memory`` consumes the
@@ -374,13 +369,12 @@ class ReMeMiddleware(MiddlewareBase):
                     pre_ids.update(msg.id for msg in turn_inputs)
                 yield item
         finally:
-            # Retrieval may still be running (or its hint may never have been
-            # injected — e.g. a single-shot reply that finished before the
-            # task did). Consume this session's task so none is orphaned.
-            task = self._retrieval_tasks.pop(session_id, None)
-            if task is not None and not task.done():
-                task.cancel()
             if task is not None:
+                # A newer reply on this agent may have replaced the search.
+                if self._retrieval_tasks.get(agent_key) is task:
+                    del self._retrieval_tasks[agent_key]
+                if not task.done():
+                    task.cancel()
                 try:
                     await task
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
@@ -422,10 +416,10 @@ class ReMeMiddleware(MiddlewareBase):
         skipped for that turn — the same trade-off as
         :class:`AgenticMemoryMiddleware`.
         """
-        session_id = self._session_id_of(agent)
-        task = self._retrieval_tasks.get(session_id)
+        agent_key = id(agent)
+        task = self._retrieval_tasks.get(agent_key)
         if task is not None and task.done():
-            self._retrieval_tasks.pop(session_id, None)
+            del self._retrieval_tasks[agent_key]
             try:
                 memories = task.result()
             except (asyncio.CancelledError, Exception) as e:  # noqa: BLE001

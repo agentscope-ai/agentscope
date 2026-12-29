@@ -17,10 +17,11 @@ import types
 import asyncio
 import importlib.util
 import socket
+from contextlib import aclosing
 from tempfile import TemporaryDirectory
 from unittest import mock
 from unittest.async_case import IsolatedAsyncioTestCase
-from typing import Any
+from typing import Any, AsyncGenerator
 
 from utils import MockModel
 
@@ -28,6 +29,7 @@ from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.credential import OpenAICredential
 from agentscope.event import (
     ExternalExecutionResultEvent,
+    ReplyStartEvent,
     UserConfirmResultEvent,
 )
 from agentscope.message import (
@@ -1096,10 +1098,7 @@ class TestStaticControlMode(IsolatedAsyncioTestCase):
         self.assertEqual(sessions, ["sess-a", "sess-b"])
 
     async def test_concurrent_sessions_isolate_retrieval_tasks(self) -> None:
-        """Retrieval tasks are keyed by session_id, so two replies running
-        concurrently on a shared middleware never clobber each other's
-        in-flight search — each session injects its own note and no task is
-        left behind."""
+        """Concurrent agents in different sessions each get one note."""
         fake = _FakeReMeApp(search_return=["shared fact"])
         mw = _mw(app=fake, mode="static_control")
 
@@ -1137,6 +1136,102 @@ class TestStaticControlMode(IsolatedAsyncioTestCase):
 
         # No task left behind for either session after both turns finish.
         self.assertEqual(mw._retrieval_tasks, {})
+
+    async def test_same_session_agents_receive_their_own_memories(
+        self,
+    ) -> None:
+        """A shared write-back session must not mix up search results."""
+        fake = _FakeReMeApp()
+        mw = _mw(app=fake, mode="static_control")
+        ready = asyncio.Event()
+
+        async def search(query: str) -> list[str]:
+            ready.set()
+            return [f"note for {query}"]
+
+        def make_agent() -> Agent:
+            model = RecordingMockModel(context_size=100_000)
+            model.set_responses([_single_response("ok")])
+            agent = Agent(
+                name="helper",
+                system_prompt="base",
+                model=model,
+                middlewares=[mw],
+            )
+            agent.state.session_id = "team"
+            return agent
+
+        a, b = make_agent(), make_agent()
+        with mock.patch.object(mw, "_search", new=search):
+            async with (
+                aclosing(a.reply_stream(UserMsg("user", "alpha"))) as first,
+                aclosing(b.reply_stream(UserMsg("user", "beta"))) as second,
+            ):
+                # Finish both searches before either agent starts reasoning.
+                for stream in (first, second):
+                    ready.clear()
+                    async for event in stream:
+                        if isinstance(event, ReplyStartEvent):
+                            break
+                    await asyncio.wait_for(ready.wait(), timeout=2)
+                for stream in (first, second):
+                    async for _ in stream:
+                        pass
+
+        for agent, query in ((a, "alpha"), (b, "beta")):
+            notes = [
+                block.hint
+                for msg in agent.model.last_call_messages
+                if msg.name == "memory"
+                for block in msg.get_content_blocks("hint")
+            ]
+            self.assertEqual(len(notes), 1)
+            self.assertIn(f"note for {query}", notes[0])
+        self.assertEqual(
+            [call["session_id"] for call in fake.auto_memory_calls],
+            ["team", "team"],
+        )
+        self.assertEqual(mw._retrieval_tasks, {})
+
+    async def test_closing_reply_only_cancels_its_own_search(self) -> None:
+        """A sibling or a replacement search survives an older reply."""
+        mw = _mw(mode="both")
+        first_agent = self._agent(mw)
+        other_agent = self._agent(mw)
+        other_agent.state.session_id = first_agent.state.session_id
+        started = asyncio.Event()
+        pending: dict[str, asyncio.Future] = {}
+
+        async def search(query: str) -> list[str]:
+            pending[query] = asyncio.get_running_loop().create_future()
+            started.set()
+            return await pending[query]
+
+        async def pause(**kwargs: Any) -> AsyncGenerator:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            started.clear()
+            yield None
+
+        def reply(agent: Agent, query: str) -> AsyncGenerator:
+            inputs = {"inputs": UserMsg("user", query)}
+            return mw.on_reply(agent, inputs, pause)
+
+        with mock.patch.object(mw, "_search", new=search):
+            for agent in (other_agent, first_agent):
+                with self.subTest(same_agent=agent is first_agent):
+                    async with (
+                        aclosing(reply(first_agent, "a")) as first,
+                        aclosing(reply(agent, "b")) as second,
+                    ):
+                        await anext(first)
+                        await anext(second)
+                        if agent is other_agent:
+                            self.assertFalse(pending["a"].cancelled())
+                        await first.aclose()
+                        self.assertTrue(pending["a"].cancelled())
+                        self.assertFalse(pending["b"].done())
+                    self.assertTrue(pending["b"].cancelled())
+                    self.assertEqual(mw._retrieval_tasks, {})
 
     async def test_chat_model_injected_at_start(self) -> None:
         """The configured chat_model is injected into ReMe at start."""
