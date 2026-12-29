@@ -43,6 +43,7 @@ export interface PipelineVoiceConfig {
 }
 
 export interface ContextConfig {
+	compression_tool_enabled?: boolean;
 	trigger_ratio?: number;
 	reserve_ratio?: number;
 	tool_result_limit?: number;

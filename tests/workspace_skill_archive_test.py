@@ -29,8 +29,9 @@ from agentscope.workspace._base import (
 )
 
 
-async def _chunks(data: bytes, size: int = 11) -> AsyncIterator[bytes]:
-    """Yield ``data`` in small pieces, so streaming is actually tested."""
+async def _chunks(data: bytes) -> AsyncIterator[bytes]:
+    """Exercise streaming without hundreds of writes for tar padding."""
+    size = max(1, len(data) // 4)
     for i in range(0, len(data), size):
         yield data[i : i + size]
 

@@ -17,12 +17,25 @@ from pydantic import BaseModel, Field
 from ..._base import MiddlewareBase
 from ...._logging import logger
 from ...._utils._common import _estimate_tokens, _estimate_bytes
+from ....event import ModelCallEndEvent
 from ....message import Msg, SystemMsg, UserMsg, HintBlock
-from ....model import ChatModelBase
+from ....model import ChatModelBase, FinishedReason
 from ....tool import BackendBase, LocalBackend
+from ....tool._builtin._backend import _normalize_newlines
 
 if TYPE_CHECKING:
     from ....agent import Agent
+
+
+@dataclass(slots=True)
+class _IndexSnapshot:
+    """One complete index read while building a reasoning prompt."""
+
+    path: str
+    mtime: float
+    content: str
+    section: str
+    visible: bool = False
 
 
 @dataclass(slots=True)
@@ -486,6 +499,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         # each active reply isolated so one agent cannot consume another
         # agent's memory selection.
         self._retrieval_tasks: dict[int, asyncio.Task] = {}
+        self._pending_indexes: dict[int, _IndexSnapshot | None] = {}
 
     @staticmethod
     def _truncate_if_needed(content: str, max_length: int) -> str:
@@ -524,8 +538,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         Args:
             agent (`Agent`):
-                The executing agent. Unused, but part of the middleware
-                contract.
+                The agent whose reasoning prompt is being built.
             current_prompt (`str`):
                 The system prompt produced by previous middleware.
 
@@ -533,7 +546,10 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             `str`:
                 The prompt with filesystem memory instructions appended.
         """
-        instructions, snapshot = await self._memory_prompt_parts()
+        parts = await self._memory_prompt_parts(agent)
+        if parts is None:
+            return current_prompt
+        instructions, snapshot = parts
         return f"{current_prompt}\n\n{instructions}\n## MEMORY.md\n{snapshot}"
 
     async def on_permission_prompt(
@@ -543,14 +559,41 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         untrusted_context: list[str],
     ) -> str:
         """Expose only configured memory instructions as application policy."""
-        instructions, snapshot = await self._memory_prompt_parts()
+        parts = await self._memory_prompt_parts()
+        if parts is None:
+            return current_prompt
+        instructions, snapshot = parts
         untrusted_context.append(snapshot)
         return f"{current_prompt}\n\n{instructions}"
 
-    async def _memory_prompt_parts(self) -> tuple[str, str]:
-        """Read the configured instructions and the bounded file separately."""
-        await self._ensure_layout()
-        memory_md_content = await self._get_memory_md_content() or ""
+    async def _memory_prompt_parts(
+        self,
+        agent: Agent | None = None,
+    ) -> tuple[str, str] | None:
+        """Return instructions and a snapshot only if memory is available."""
+        key = id(agent)
+        capture = agent is not None and key in self._pending_indexes
+        if capture:
+            self._pending_indexes[key] = None
+        path = await self._ensure_layout()
+        if path is None:
+            return None
+
+        # Stat before the read so a later write invalidates this snapshot.
+        mtime = None
+        if capture and self._backend.isabs(path):
+            try:
+                mtime = await self._backend.stat_mtime(path)
+            except Exception as exc:
+                logger.warning(
+                    "Could not stat MEMORY.md in '%s' (%s).",
+                    self._workdir,
+                    type(exc).__name__,
+                )
+        content = await self._get_memory_md_content(path, keep_bom=True)
+        if content is None:
+            return None
+        memory_md_content = content.removeprefix("\ufeff")
 
         # Truncated by config
         memory_md_truncated = self._truncate_if_needed(
@@ -558,15 +601,15 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             self._parameters.memory_max_tokens,
         )
 
-        if len(memory_md_truncated) != len(memory_md_content):
-            memory_md_path = self._get_memory_md_path()
+        truncated = memory_md_truncated != memory_md_content
+        if truncated:
             remain_lines = len(memory_md_truncated.split("\n"))
             omitted_lines = len(memory_md_content.split("\n")) - remain_lines
             memory_md_truncated += (
                 "\n<<<TRUNCATED>>>\n<system-reminder>The remaining "
                 f"{omitted_lines} lines have been omitted due to context "
                 "length limits. Use the `Read` tool with offset "
-                f"`{remain_lines}` to access the rest of '{memory_md_path}'."
+                f"`{remain_lines}` to access the rest of '{path}'."
                 f"</system-reminder>"
             )
 
@@ -576,9 +619,17 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 "memories, they will appear here."
             )
 
+        if mtime is not None and not truncated and "\ufffd" not in content:
+            self._pending_indexes[key] = _IndexSnapshot(
+                path,
+                mtime,
+                content,
+                f"## MEMORY.md\n{memory_md_truncated}",
+            )
+
         memory_instructions = self._parameters.memory_instructions.replace(
             "{memory_dir}",
-            self._get_memory_dir(),
+            self._backend.dirname(path),
         )
         return memory_instructions, memory_md_truncated
 
@@ -662,8 +713,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         input_kwargs: dict,
         next_handler: Callable[..., AsyncGenerator],
     ) -> AsyncGenerator:
-        """Check if the retrieval finished and if yes, insert a hint block to
-        the content.
+        """Insert retrieved hints and scope index reads to this step.
 
         Args:
             agent (`Agent`):
@@ -698,8 +748,38 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                     ],
                 )
 
-        async for event in next_handler(**input_kwargs):
-            yield event
+        # Compression and token counting also build prompts. Only capture
+        # snapshots inside reasoning, and keep shared agents independent.
+        self._pending_indexes[agent_key] = None
+        try:
+            async for event in next_handler(**input_kwargs):
+                if (
+                    isinstance(event, ModelCallEndEvent)
+                    and event.finished_reason == FinishedReason.COMPLETED
+                ):
+                    snapshot = self._pending_indexes.get(agent_key)
+                    if snapshot is not None and snapshot.visible:
+                        lines = _normalize_newlines(snapshot.content)
+                        await agent.state.tool_context.cache_file(
+                            file_path=snapshot.path,
+                            lines=lines.splitlines(keepends=True),
+                            mtime=snapshot.mtime,
+                        )
+                yield event
+        finally:
+            self._pending_indexes.pop(agent_key, None)
+
+    def _record_model_input(
+        self,
+        agent: Agent,
+        system_texts: tuple[str, ...],
+    ) -> None:
+        """Each retry replaces the previous attempt's visibility decision."""
+        snapshot = self._pending_indexes.get(id(agent))
+        if snapshot is not None:
+            snapshot.visible = any(
+                snapshot.section in text for text in system_texts
+            )
 
     # ========================================================================
     # Helper functions
@@ -750,7 +830,8 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 The formatted retrieval result ready to be injected into the
                 context, or ``None`` when nothing relevant was found.
         """
-        await self._ensure_layout()
+        if not await self._ensure_layout():
+            return None
 
         # 1. Scan available memory files (frontmatter only, cheap).
         headers = await self._list_md_files()
@@ -827,25 +908,34 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         return "\n\n---\n\n".join(parts)
 
-    async def _ensure_layout(self) -> None:
+    async def _ensure_layout(self) -> str | None:
         """Create the memory directory and initial files idempotently.
 
-        Existing human-edited documents are never replaced. The index file is
-        created only when absent so manual edits survive restarts. The memory
-        directory itself is materialized as a side effect of writing
-        ``MEMORY.md`` — :meth:`BackendBase.write_file` creates parent
-        directories — which avoids a platform-specific ``mkdir -p`` shell
-        invocation that is not portable on Windows.
+        A failed remote probe can look like a missing file. Use exclusive
+        creation so neither a false negative nor a concurrent writer can
+        cause an existing index to be truncated.
+
+        Returns:
+            `str | None`:
+                The index path, or ``None`` if initialization failed.
         """
-        if not await self._backend.file_exists(self._get_memory_md_path()):
-            logger.info(
-                "Creating 'MEMORY.md' file in '%s'",
+        try:
+            path = self._get_memory_md_path()
+            if not self._backend.isabs(path):
+                path = self._backend.abspath(
+                    path,
+                    cwd=await self._backend.getcwd(),
+                )
+            if not await self._backend.file_exists(path):
+                await self._backend.create_file_if_absent(path)
+        except Exception as exc:
+            logger.warning(
+                "Could not initialize memory in '%s' (%s).",
                 self._workdir,
+                type(exc).__name__,
             )
-            await self._backend.write_file(
-                self._get_memory_md_path(),
-                b"",
-            )
+            return None
+        return path
 
     def _get_memory_dir(self) -> str:
         """Get the memory directory.
@@ -868,23 +958,31 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             self.FILENAME_MEMORY_MD,
         )
 
-    async def _get_memory_md_content(self) -> str | None:
+    async def _get_memory_md_content(
+        self,
+        path: str | None = None,
+        *,
+        keep_bom: bool = False,
+    ) -> str | None:
         """Get the content of the ``MEMORY.md`` file.
 
         Returns:
             `str | None`:
-                The decoded index file content, or ``None`` when the file does
-                not exist.
+                The decoded index, or ``None`` if it could not be read.
         """
-        if not await self._backend.file_exists(self._get_memory_md_path()):
+        try:
+            data = await self._backend.read_file(
+                path or self._get_memory_md_path(),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not read MEMORY.md in '%s' (%s).",
+                self._workdir,
+                type(exc).__name__,
+            )
             return None
-
-        return (
-            await self._backend.read_file(self._get_memory_md_path())
-        ).decode(
-            "utf-8-sig",
-            errors="replace",
-        )
+        encoding = "utf-8" if keep_bom else "utf-8-sig"
+        return data.decode(encoding, errors="replace")
 
     # ``$`` covers a fence that ends the string. The discovery scan only
     # reads a byte-capped prefix, so the newline after ``---`` is often
@@ -980,14 +1078,18 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         memory_dir_prefix = self._backend.join_path(memory_dir_norm, "")
         for entry in all_entries:
             entry_path = self._backend.normpath(entry)
-            if self._backend.isabs(entry_path):
-                if not entry_path.startswith(memory_dir_prefix):
-                    continue
+            # A recursive listing prefixes its entries with the directory
+            # that was listed, whether that directory is absolute or
+            # relative, so strip it to get the name inside the memory
+            # directory. Backends returning bare names are kept as they are.
+            if entry_path.startswith(memory_dir_prefix):
                 filename = entry_path[len(memory_dir_prefix) :]
-                full_path = entry_path
+            elif self._backend.isabs(entry_path):
+                # Outside the memory directory, so not a memory file
+                continue
             else:
                 filename = entry_path
-                full_path = self._backend.join_path(memory_dir, filename)
+            full_path = self._backend.join_path(memory_dir, filename)
 
             if not filename.endswith(".md") or filename in system_files:
                 continue

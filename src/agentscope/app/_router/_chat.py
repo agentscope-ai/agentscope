@@ -48,7 +48,7 @@ from .._service import (
 from ..message_bus import MessageBus, MessageBusKeys
 from ..storage import ChatModelSnapshot, SessionRecord, StorageBase
 from .._service._model import check_oauth, check_oauth_history
-from .._oauth import OAUTH, check_oauth_input, failure
+from .._oauth import OAUTH_TYPES, check_oauth_input, failure
 from .._bus_ops import (
     ChatSubmissionConflictError,
     cancel_chat_submission,
@@ -659,7 +659,7 @@ async def chat(
                 )
             elif primary := session.config.chat_model_config:
                 fallback = session.config.fallback_chat_model_config
-                if primary.type == OAUTH:
+                if primary.type in OAUTH_TYPES:
                     check_oauth_input(request.input)
                     check_oauth_history(session.state.context)
                     check_oauth(primary, fallback)
@@ -668,6 +668,7 @@ async def chat(
                     await chat_service.check_oauth_connection(
                         user_id,
                         primary.credential_id,
+                        primary.type,
                     )
                 queued_config = ChatModelSnapshot(
                     primary=primary,

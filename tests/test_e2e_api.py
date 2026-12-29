@@ -8,6 +8,8 @@ from uuid import uuid4
 import httpx
 import redis
 from http_server_test_support import serve_http
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from agentscope.app import create_app
 from agentscope.app.message_bus import RedisMessageBus
@@ -25,10 +27,16 @@ class TestPerAgentMCPAPI(IsolatedAsyncioTestCase):
     def setUpClass(cls) -> None:
         """Probe Redis once and skip only when the default is unavailable."""
         cls.port = int(os.environ.get("AGENTSCOPE_TEST_REDIS_PORT", "6379"))
-        with redis.Redis(host="127.0.0.1", port=cls.port) as client:
+        with redis.Redis(
+            host="127.0.0.1",
+            port=cls.port,
+            socket_connect_timeout=1,
+            socket_timeout=1,
+            retry=Retry(NoBackoff(), 0),
+        ) as client:
             try:
                 client.ping()
-            except redis.ConnectionError as exc:
+            except (redis.ConnectionError, redis.TimeoutError) as exc:
                 if "AGENTSCOPE_TEST_REDIS_PORT" in os.environ:
                     raise
                 raise SkipTest("Local Redis is unavailable") from exc

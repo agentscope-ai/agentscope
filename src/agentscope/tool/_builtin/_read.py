@@ -4,14 +4,13 @@ import asyncio
 import base64
 from dataclasses import dataclass, field
 import fnmatch
-import glob
 import os
 import re
 from typing import Any, List
 
 from pydantic import Field
 
-from .._base import ParamsBase, ToolBase, ToolMiddlewareBase
+from .._base import ParamsBase, ToolMiddlewareBase
 from ...permission import (
     PermissionContext,
     PermissionDecision,
@@ -27,6 +26,7 @@ from ...message import (
 )
 from ...state import AgentState, ToolContext
 from ._backend import BackendBase, _detect_line_ending, _normalize_newlines
+from ._file_permission import _FileTool, suggest_file_pattern
 
 _IMAGE_EXTENSIONS: dict[str, str] = {
     ".png": "image/png",
@@ -92,7 +92,7 @@ class _ReadParams(ParamsBase):
     )
 
 
-class Read(ToolBase):
+class Read(_FileTool):
     """The read tool."""
 
     name: str = "Read"
@@ -201,37 +201,6 @@ Usage:
             message="File reading is read-only.",
         )
 
-    async def match_rule(
-        self,
-        rule_content: str | None,
-        tool_input: dict[str, Any],
-    ) -> bool:
-        """Check if a permission rule matches the file path.
-
-        Matches rule_content as a glob pattern against the "file_path"
-        parameter using fnmatch. If rule_content is None, matches all
-        invocations (tool-name-level rule).
-
-        Args:
-            rule_content (`str | None`):
-                Glob pattern to match against the file path (e.g., "src/**"),
-                or None to match all invocations
-            tool_input (`dict[str, Any]`):
-                The tool input data containing "file_path" key
-
-        Returns:
-            `bool`:
-                True if the glob pattern matches the file path, False otherwise
-        """
-        # None = tool-name-level rule, matches everything
-        if rule_content is None:
-            return True
-
-        file_path = tool_input.get("file_path", "")
-        if not file_path:
-            return False
-        return fnmatch.fnmatch(file_path, rule_content)
-
     async def generate_suggestions(
         self,
         tool_input: dict[str, Any],
@@ -254,21 +223,10 @@ Usage:
         if not file_path:
             return []
 
-        parent = self._backend.dirname(file_path)
-        # Glob patterns are POSIX-style strings (matched by fnmatch),
-        # not real filesystem paths — do NOT use backend.join_path here.
-        # ``parent`` is a literal path, so its fnmatch metacharacters must be
-        # escaped, otherwise the suggested rule matches sibling directories.
-        stem = glob.escape(parent).rstrip("/\\")
-        # A file at the filesystem root (or given by a bare relative name)
-        # has no directory component left. ``**`` would match every path in
-        # the repository, so suggest the file itself instead.
-        pattern = f"{stem}/**" if stem else glob.escape(file_path)
-
         return [
             PermissionRule(
                 tool_name=self.name,
-                rule_content=pattern,
+                rule_content=suggest_file_pattern(self._backend, file_path),
                 behavior=PermissionBehavior.ALLOW,
                 source="suggested",
             ),

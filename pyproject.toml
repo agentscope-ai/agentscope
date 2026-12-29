@@ -168,7 +168,8 @@ rag = [
 # wasted LLM call.
 memory-mem0 = ["mem0ai>=2.0.0"]
 # Required by `agentscope.middleware._longterm_memory.ReMeMiddleware`.
-memory-reme = ["reme-ai>=0.4.0.6"]
+# ReMe 0.5 removed init_changes_step, used by the embedded index jobs.
+memory-reme = ["reme-ai>=0.4.0.6,<0.5.0"]
 memory = [
     "agentscope[memory-mem0]",
     "agentscope[memory-reme]",

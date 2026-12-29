@@ -69,7 +69,7 @@ the HTTP header, such as `alice_1`.
 
 <img src="https://gw.alicdn.com/imgextra/i2/O1CN01Phmg1G1brIVC8WXyU_!!6000000003518-2-tps-2938-1736.png" alt="Web UI Screenshot" width="100%">
 
-## Optional ChatGPT sign-in
+## Optional model sign-in
 
 The example enables local sign-in by default when the optional dependencies
 are installed. Both modes require one App worker and
@@ -78,12 +78,42 @@ Keep Redis private. The SDK stores encrypted credentials under the service
 account's AgentScope configuration directory. Use an OS keyring and keep
 the service account and installation ID stable across restarts.
 
+### Providers
+
+The existing `AGENTSCOPE_OPENAI_OAUTH_*` settings apply to all model sign-ins.
+Choose a connection under **Credentials**. Use a separate connection per
+account and check the selected account when reconnecting an existing chat.
+
+- **ChatGPT OAuth** uses the ChatGPT plan through the Responses API.
+- **OpenRouter OAuth** uses [PKCE](https://openrouter.ai/docs/guides/overview/auth/oauth)
+  to create an encrypted local copy of a user-managed API key. Requests
+  consume OpenRouter credits. Set any desired spending and expiry limits
+  on the consent page. After disconnecting, revoke the key in
+  [OpenRouter settings](https://openrouter.ai/settings/keys). Reconnecting
+  creates a new connection because AgentScope cannot verify that the new
+  key belongs to the same account. Select a model again in each existing
+  chat. Queued messages keep their original connection. In the Python SDK,
+  pass a fresh profile name to `OpenRouterOAuthCredential.login(profile=...)`
+  for each new grant, even after logout.
+- **Hugging Face OAuth** appears when the server has
+  `AGENTSCOPE_HF_CLIENT_ID`. Register a [public OAuth app](https://huggingface.co/docs/hub/en/oauth)
+  with no client secret, the redirect URI `http://127.0.0.1/auth/callback`
+  and the scopes `openid profile inference-api`. The browser uses a dynamic
+  loopback port. Set the public client ID before starting the service.
+  Inference Providers usage is billed to the authorized account.
+
+OpenRouter and Hugging Face use Chat Completions. The catalog can include
+models with different tool support and pricing. Choose a tool-capable chat
+model for an agent that calls tools.
+
 ### Desktop
 
-Follow the quickstart above. No OAuth environment variables are needed.
-Open **Credentials → Add Credential → ChatGPT OAuth** and complete sign-in
-in the system browser within three minutes. Select a model under that
-connection in a personal chat. Available models depend on the account.
+Follow the quickstart above. ChatGPT and OpenRouter need no additional
+environment variables in desktop mode.
+Open **Credentials → Add Credential** and choose an OAuth provider.
+Complete sign-in in the system browser within three minutes. Select a
+model under that connection in a personal chat. Available models depend
+on the account.
 
 Change the username in **Settings** to switch profiles across tabs without
 restarting the service. Each profile has its own sessions and connections.
@@ -144,9 +174,9 @@ Cross-device sign-in and container persistence still require validation.
 
 ### Scope and disconnect
 
-OAuth supports interactive text replies through OpenAI Responses. Queued
+OAuth supports interactive text replies in personal chats. Queued
 messages keep the connection selected when sent. No API-key fallback or
-model-generated title is used for these replies. Only turns using ChatGPT
+model-generated title is used for these replies. Only turns using OAuth
 skip the example's asynchronous memory retrieval. API-key turns keep
 retrieval enabled, even when sign-in is available. Local profiles allow signed
 realtime ASR connections for ordinary credentials. Manual mode rejects
@@ -156,7 +186,7 @@ workspaces and child processes from credentials, environment secrets and
 the SDK data directory. This example does not provide process isolation.
 
 Use **Disconnect** before deleting a connection or disabling sign-in.
-Signing out of the gateway leaves the ChatGPT connection in place. If
+Signing out of the gateway leaves model connections in place. If ChatGPT
 remote revocation cannot be confirmed, check [ChatGPT usage settings](https://chatgpt.com/settings/usage).
 
 ## What Next

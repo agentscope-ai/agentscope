@@ -3,7 +3,7 @@
 
 from typing import Literal, Type, TYPE_CHECKING
 
-from pydantic import Field, SecretStr
+from pydantic import ConfigDict, Field, SecretStr
 
 from ._base import CredentialBase
 
@@ -17,6 +17,10 @@ _MINIMAX_BASE_URL = "https://api.minimax.io/anthropic"
 
 class MiniMaxCredential(CredentialBase):
     """The MiniMax credential model."""
+
+    model_config = ConfigDict(
+        title="MiniMax API",
+    )
 
     type: Literal["minimax_credential"] = "minimax_credential"
     """The credential type."""
