@@ -148,6 +148,43 @@ class TestCredential(IsolatedAsyncioTestCase):
         )
         self.assertFalse(result)
 
+    async def test_update_does_not_recreate_a_deleted_record(self) -> None:
+        """A delete landing between the read and the write wins."""
+        cred_id = await self.storage.upsert_credential(
+            self.user_id,
+            OllamaCredential(host="http://old-host:11434"),
+        )
+        client = self.storage._client
+        read = client.get
+
+        async def read_then_delete(key: str) -> Any:
+            raw = await read(key)
+            await self.storage.delete_credential(self.user_id, cred_id)
+            return raw
+
+        with patch.object(client, "get", read_then_delete):
+            with self.assertRaises(KeyError):
+                await self.storage.update_credential(
+                    self.user_id,
+                    OllamaCredential(
+                        id=cred_id,
+                        name="renamed",
+                        host="http://new-host:11434",
+                    ),
+                )
+        self.assertEqual(await client.keys("*"), [])
+
+    async def test_update_refreshes_the_ttl(self) -> None:
+        """An update renews the expiry just as an upsert does."""
+        self.storage.key_ttl = 100
+        credential = OllamaCredential(id="cred", host="http://host:11434")
+        await self.storage.upsert_credential(self.user_id, credential)
+        client = self.storage._client
+        (key,) = [k for k in await client.keys("*") if k.endswith("cred")]
+        await client.expire(key, 5)
+        await self.storage.update_credential(self.user_id, credential)
+        self.assertGreater(await client.ttl(key), 5)
+
     async def test_user_isolation(self) -> None:
         """Verify different users cannot see each other's records."""
         await self.storage.upsert_credential(

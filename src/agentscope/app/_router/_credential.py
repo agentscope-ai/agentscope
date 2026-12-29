@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Credential router — CRUD endpoints for API key credentials."""
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from ._oauth import router as oauth_router
 from .._service._oauth import OAUTH, failure
@@ -151,7 +151,8 @@ async def update_credential(
 
     Raises:
         `HTTPException`: 404 if the credential is not visible to the
-            caller; 403 if visible but only readable.
+            caller or is deleted before the update is written; 403 if
+            visible but only readable.
     """
     owner_id, existing = await access.resolve_for_edit(
         user_id,
@@ -163,18 +164,14 @@ async def update_credential(
     _reject_oauth(body.data)
     credential = CredentialFactory.from_dict(body.data)
     credential.id = credential_id
-    await storage.upsert_credential(owner_id, credential)
-    # ``resolve_for_edit`` proved the record existed under ``owner_id``
-    # and the upsert above just wrote back to the same key, so the read
-    # is a value refresh, not an existence check. If it still comes back
-    # empty (e.g. a concurrent delete), surface an explicit server error
-    # rather than relying on ``assert`` (which ``-O`` strips).
-    updated = await storage.get_credential(owner_id, credential_id)
-    if updated is None:
-        raise RuntimeError(
-            f"Credential {credential_id!r} for owner {owner_id!r} "
-            "disappeared immediately after a successful upsert.",
-        )
+    try:
+        updated = await storage.update_credential(owner_id, credential)
+    except KeyError as exc:
+        # Deleted after ``resolve_for_edit`` saw it.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Credential '{credential_id}' not found.",
+        ) from exc
     # Only reachable via ``resolve_for_edit``, so the caller has edit
     # permission by construction.
     return CredentialView.model_validate(

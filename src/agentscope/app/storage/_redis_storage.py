@@ -398,6 +398,42 @@ class RedisStorage(StorageBase):
         await self._client.sadd(index_key, record.id)
         return record.id
 
+    async def update_credential(
+        self,
+        user_id: str,
+        credential_data: CredentialBase,
+    ) -> CredentialRecord:
+        """Replace the data of an existing credential, never creating one.
+
+        Raises:
+            `KeyError`: If the user has no such credential.
+        """
+        if not credential_data.name:
+            credential_data.name = await self._generate_credential_name(
+                user_id,
+                credential_data,
+            )
+
+        key = self._key(
+            self.key_config.credential,
+            user_id=user_id,
+            credential_id=credential_data.id,
+        )
+        raw = await self._client.get(key)
+        if raw:
+            record = CredentialRecord.model_validate_json(raw)
+            record.data = _dump_with_secrets(credential_data)
+            record.updated_at = datetime.now()
+            # XX: a delete may have removed the key since the read above.
+            if await self._client.set(
+                key,
+                record.model_dump_json(),
+                ex=self.key_ttl,
+                xx=True,
+            ):
+                return record
+        raise KeyError(f"Credential {credential_data.id!r} not found.")
+
     async def list_credentials(self, user_id: str) -> list[CredentialRecord]:
         """Return all credential records belonging to the given user.
 
