@@ -132,6 +132,24 @@ class DockerBuildCompatibilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pull", options)
         self.assertNotIn("nocache", options)
 
+    async def test_failed_build_removes_intermediate_containers(
+        self,
+    ) -> None:
+        """A failing build still asks Docker to remove its containers."""
+        workspace = DockerWorkspace(workspace_id="failed-build")
+        workspace._client = MagicMock()
+        workspace._client.images.inspect = AsyncMock(side_effect=ValueError)
+
+        async def stream() -> AsyncIterator[dict[str, str]]:
+            """Yield a failing Docker build event."""
+            yield {"error": "command returned non-zero code: 1"}
+
+        workspace._client.images.build.return_value = stream()
+        with self.assertRaises(RuntimeError):
+            await workspace._build_or_reuse_image()
+        options = workspace._client.images.build.call_args.kwargs
+        self.assertTrue(options["forcerm"])
+
     async def test_current_image_can_be_reused(self) -> None:
         """The changed template yields a new tag; safe cache hits stay fast."""
         workspace = DockerWorkspace(workspace_id="tls-cache")
