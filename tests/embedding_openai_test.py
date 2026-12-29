@@ -524,6 +524,41 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                 )
         create.assert_awaited_once()
 
+    @patch("openai.AsyncClient")
+    async def test_mismatched_cache_count(self, mock_client_cls: Any) -> None:
+        """Only a complete API response replaces a wrong-sized batch."""
+        client = mock_client_cls.return_value
+        client.base_url = "https://example.test/v1/"
+        texts = ["a", "b"]
+        vectors = [[1.0], [2.0]]
+        for count in (0, 1, 3):
+            with self.subTest(count=count), TemporaryDirectory() as cache_dir:
+                model = self._cached_model(cache_dir)
+                cache = model.embedding_cache
+                assert cache is not None
+                key = {
+                    "base_url": client.base_url,
+                    "api_kwargs": {
+                        "input": texts,
+                        "model": model.model,
+                        "dimensions": 1,
+                        "encoding_format": "float",
+                    },
+                }
+                stale = [[9.0]] * count
+                await cache.store(identifier=key, embeddings=stale)
+                create = AsyncMock(return_value=_make_response([[1.0]]))
+                client.embeddings.create = create
+                with self.assertRaisesRegex(ValueError, "no vector"):
+                    await model(texts)
+                self.assertEqual(await cache.retrieve(identifier=key), stale)
+                create.return_value = _make_response(vectors)
+                for source in ("api", "cache"):
+                    result = await model(texts)
+                    self.assertEqual(result.source, source)
+                    self.assertEqual(result.embeddings, vectors)
+                self.assertEqual(create.await_count, 2)
+
     @staticmethod
     def _cached_model(cache_dir: str) -> OpenAIEmbeddingModel:
         return OpenAIEmbeddingModel(
