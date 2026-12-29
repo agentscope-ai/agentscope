@@ -1534,7 +1534,7 @@ class PPTChartTest(IsolatedAsyncioTestCase):
         from pptx import Presentation
 
         data = CategoryChartData()
-        data.categories = ["Before", "After", "Large", "Small", "Normal"]
+        data.categories = ["Before", "After", "Large", "Small", "Office"]
         data.add_series("Bytes", (9007199254740992, 9007199254740993, 1, 2, 3))
         deck = self._deck(XL_CHART_TYPE.LINE, data, surrounding_text=False)
         presentation = Presentation(io.BytesIO(deck))
@@ -1544,6 +1544,8 @@ class PPTChartTest(IsolatedAsyncioTestCase):
         points = chart.part._element.xpath(".//c:val//c:pt/c:v")
         points[2].text = "1e400"
         points[3].text = "-1e-400"
+        # Office writes the float 0.29 with 17 significant digits.
+        points[4].text = "0.28999999999999998"
         buffer = io.BytesIO()
         presentation.save(buffer)
 
@@ -1557,7 +1559,7 @@ class PPTChartTest(IsolatedAsyncioTestCase):
             "| After | 9007199254740993 |\n"
             "| Large | 1e400 |\n"
             "| Small | -1e-400 |\n"
-            "| Normal | 3.0 |\n\n</slide>",
+            "| Office | 0.29 |\n\n</slide>",
         )
 
     async def test_common_category_charts_are_indexable(self) -> None:

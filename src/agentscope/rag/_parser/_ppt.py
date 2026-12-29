@@ -181,11 +181,13 @@ def _series_name(series: Any) -> str:
 
 
 def _format_chart_value(text: str) -> str:
-    """Keep the usual float formatting only if it preserves the value."""
+    """Format a cached number as a float unless that changes its value."""
     try:
-        formatted = str(float(text))
-        if Decimal(formatted) == Decimal(text):
-            return formatted
+        number = float(text)
+        # Office can save 0.29 as 0.28999999999999998, the same float written
+        # with 17 significant digits. That is not a loss of precision.
+        if Decimal(text) in (Decimal(str(number)), Decimal(f"{number:.17g}")):
+            return str(number)
     except (ValueError, InvalidOperation):
         # Excel errors such as #N/A also appear in numeric caches.
         pass
