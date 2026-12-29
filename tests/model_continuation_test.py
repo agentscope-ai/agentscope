@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from utils import MockModel
 
-from agentscope.agent import Agent
+from agentscope.agent import Agent, InjectionConfig
 from agentscope.app.middleware import AGUIProtocolMiddleware
 from agentscope.event import ModelCallEndEvent, ModelCallStartEvent
 from agentscope.exception import ContentBlockedError
@@ -37,6 +37,7 @@ from agentscope.model import (
     FinishedReason,
     OllamaChatModel,
     OpenAIChatModel,
+    OpenAIResponseModel,
 )
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.tool import FunctionTool, Toolkit
@@ -1207,3 +1208,189 @@ class ContinuationTest(IsolatedAsyncioTestCase):
                     (caught.exception, error.partial_output),
                     (error, stream),
                 )
+
+    async def test_continuation_and_stream_accumulator_preserve_metadata(
+        self,
+    ) -> None:
+        """Continuation and streaming accumulation preserve response metadata
+        such as ``agentscope.thinking_replay_fields`` for event replay."""
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                calls = 0
+
+                def handler(
+                    _request: httpx.Request,
+                    use_stream: bool = stream,
+                ) -> httpx.Response:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        msg_1 = {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "incomplete",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "HTTP",
+                                    "annotations": [],
+                                },
+                            ],
+                        }
+                        resp_1 = {
+                            "id": "resp_1",
+                            "object": "response",
+                            "status": "incomplete",
+                            "incomplete_details": {
+                                "reason": "max_output_tokens",
+                            },
+                            "model": "o4-mini",
+                            "output": [msg_1],
+                        }
+                        if not use_stream:
+                            return httpx.Response(200, json=resp_1)
+                        sse_events = [
+                            {
+                                "type": "response.output_text.delta",
+                                "item_id": "msg_1",
+                                "output_index": 0,
+                                "content_index": 0,
+                                "delta": "HTTP",
+                            },
+                            {
+                                "type": "response.incomplete",
+                                "response": resp_1,
+                            },
+                        ]
+                    else:
+                        reasoning = {
+                            "id": "rs_2",
+                            "type": "reasoning",
+                            "encrypted_content": "enc_token_2",
+                            "summary": [
+                                {
+                                    "type": "summary_text",
+                                    "text": "Think",
+                                },
+                            ],
+                        }
+                        msg_2 = {
+                            "id": "msg_2",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "Client",
+                                    "annotations": [],
+                                },
+                            ],
+                        }
+                        resp_2 = {
+                            "id": "resp_2",
+                            "object": "response",
+                            "status": "completed",
+                            "model": "o4-mini",
+                            "output": [reasoning, msg_2],
+                        }
+                        if not use_stream:
+                            return httpx.Response(200, json=resp_2)
+                        sse_events = [
+                            {
+                                "type": "response.reasoning_summary_text."
+                                "delta",
+                                "item_id": "rs_2",
+                                "output_index": 0,
+                                "summary_index": 0,
+                                "delta": "Think",
+                            },
+                            {
+                                "type": "response.output_text.delta",
+                                "item_id": "msg_2",
+                                "output_index": 1,
+                                "content_index": 0,
+                                "delta": "Client",
+                            },
+                            {
+                                "type": "response.completed",
+                                "response": resp_2,
+                            },
+                        ]
+                    return httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream"},
+                        content="".join(
+                            f"data: {json.dumps(evt)}\n\n"
+                            for evt in sse_events
+                        ),
+                    )
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler),
+                ) as http_client:
+                    model = OpenAIResponseModel(
+                        credential=OpenAICredential(api_key="offline"),
+                        model="o4-mini",
+                        stream=stream,
+                        max_continuations=1,
+                        client_kwargs={"http_client": http_client},
+                    )
+                    if stream:
+                        raw_chunks = [
+                            chunk
+                            async for chunk in await model(
+                                [UserMsg("user", "Go.")],
+                            )
+                        ]
+                        self.assertEqual(
+                            raw_chunks[-1].metadata.get(
+                                "agentscope.thinking_replay_fields",
+                            ),
+                            ["reasoning_item_id", "reasoning_item_raw"],
+                        )
+                        calls = 0
+
+                    agent = Agent(
+                        name="assistant",
+                        system_prompt="Be brief.",
+                        model=model,
+                        injection_config=InjectionConfig(
+                            inject_runtime_state=False,
+                        ),
+                    )
+                    events = [
+                        evt
+                        async for evt in agent.reply_stream(
+                            UserMsg("user", "Go."),
+                        )
+                    ]
+                    replay = AssistantMsg(
+                        "assistant",
+                        [],
+                        id=events[0].reply_id,
+                    )
+                    for evt in events:
+                        replay.append_event(
+                            type(evt).model_validate_json(
+                                evt.model_dump_json(),
+                            ),
+                        )
+                    context_msg = agent.state.context[-1]
+                    self.assertEqual(
+                        [
+                            block.model_extra
+                            for block in replay.content
+                            if block.type == "thinking"
+                        ],
+                        [
+                            block.model_extra
+                            for block in context_msg.content
+                            if block.type == "thinking"
+                        ],
+                    )
+                    self.assertEqual(
+                        await model.formatter.format([replay]),
+                        await model.formatter.format([context_msg]),
+                    )

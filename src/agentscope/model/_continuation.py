@@ -83,13 +83,22 @@ def _append_continuation(
     previous = combined.usage
     # Once the total includes a different model, later segments cannot
     # restore a single owner. Keep the final response identity separate.
-    if previous is not None and (
-        combined.model_name != part.model_name
-        or combined.provider != part.provider
-        or combined.response_model != part.response_model
-    ):
-        combined.metadata = {**combined.metadata, _MIXED_MODEL_USAGE: True}
-        if combined.provider != part.provider:
+    mixed_model = combined.has_mixed_model_usage or (
+        previous is not None
+        and (
+            combined.model_name != part.model_name
+            or combined.provider != part.provider
+            or combined.response_model != part.response_model
+        )
+    )
+    mixed_provider = combined.has_mixed_provider_usage or (
+        previous is not None and combined.provider != part.provider
+    )
+    if part.metadata or mixed_model or mixed_provider:
+        combined.metadata = {**combined.metadata, **part.metadata}
+        if mixed_model:
+            combined.metadata[_MIXED_MODEL_USAGE] = True
+        if mixed_provider:
             combined.metadata[_MIXED_PROVIDER_USAGE] = True
 
     # The first segment can share a cached response's content. Appending
