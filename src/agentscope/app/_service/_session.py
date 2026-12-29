@@ -58,11 +58,29 @@ from ..storage._utils import _ensure_team_members
 from ._session_projection import SessionProjection
 from ._projectors import SubagentHitlProjector
 from ..._logging import logger
-from ...message import ToolCallState
+from ...message import (
+    ToolCallBlock,
+    ToolCallState,
+    ToolResultBlock,
+    ToolResultState,
+)
+from ...state import AgentState
 
 
 class SessionBusyError(RuntimeError):
     """A session deletion could not acquire its run locks in time."""
+
+
+# Message attached to the ``INTERRUPTED`` results that
+# :meth:`SessionService.repair_orphaned_tool_calls` appends. It
+# intentionally mirrors the message
+# :meth:`Agent.interrupt_reply <agentscope.agent.Agent.interrupt_reply>`
+# uses for the same situation in memory, so downstream handling treats
+# a load-time repair exactly like an in-memory interruption.
+_ORPHANED_TOOL_CALL_MESSAGE = (
+    "<system-reminder>The tool call has been interrupted by "
+    "the user.</system-reminder>"
+)
 
 
 class SessionStatus(StrEnum):
@@ -265,6 +283,70 @@ class SessionService:
         if ToolCallState.SUBMITTED in states:
             return SessionStatus.AWAITING_EXTERNAL_RESULT
         return SessionStatus.IDLE
+
+    # ------------------------------------------------------------------
+    # Repair
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def repair_orphaned_tool_calls(state: AgentState) -> int:
+        """Close tool calls persisted without a matching result (#1888).
+
+        A run that died mid-stream (crash, timeout, lost worker) can
+        persist assistant messages whose tool calls never received a
+        result: the in-memory recovery in
+        :meth:`Agent.interrupt_reply <agentscope.agent.Agent.interrupt_reply>`
+        never ran for them. The next turn would replay the unpaired
+        calls and the provider rejects the history, bricking the
+        session. Repair at load time by appending an ``INTERRUPTED``
+        result to each such call, mirroring the in-memory recovery
+        (same state, same message), and marking the call finished.
+
+        Calls still parked on outside input are left alone: ``ASKING``
+        waits for a user confirmation and ``SUBMITTED`` waits for an
+        external execution result, and the resume flow handles them.
+        The repair is idempotent — a call that already has a result is
+        never touched again — and only mutates the loaded state; the
+        next checkpoint persists it.
+
+        Args:
+            state (`AgentState`):
+                The loaded session state to repair in place.
+
+        Returns:
+            `int`:
+                The number of tool calls repaired.
+        """
+        result_ids = {
+            block.id
+            for msg in state.context
+            for block in msg.content
+            if isinstance(block, ToolResultBlock)
+        }
+        repaired = 0
+        for msg in state.context:
+            if msg.role != "assistant":
+                continue
+            for block in list(msg.content):
+                if (
+                    not isinstance(block, ToolCallBlock)
+                    or block.id in result_ids
+                    or block.state
+                    in (ToolCallState.ASKING, ToolCallState.SUBMITTED)
+                ):
+                    continue
+                block.state = ToolCallState.FINISHED
+                msg.content.append(
+                    ToolResultBlock(
+                        id=block.id,
+                        name=block.name,
+                        output=_ORPHANED_TOOL_CALL_MESSAGE,
+                        state=ToolResultState.INTERRUPTED,
+                    ),
+                )
+                result_ids.add(block.id)
+                repaired += 1
+        return repaired
 
     # ------------------------------------------------------------------
     # Cancel
