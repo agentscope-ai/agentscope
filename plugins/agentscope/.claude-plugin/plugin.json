@@ -1,0 +1,21 @@
+{
+  "name": "agentscope",
+  "version": "0.1.0",
+  "description": "Build and run AgentScope agents: install the SDK, compose tools and chat models, and use MCP clients and Skill Hub.",
+  "author": {
+    "name": "AgentScope",
+    "email": "gaodawei.gdw@alibaba-inc.com"
+  },
+  "homepage": "https://docs.agentscope.io/",
+  "repository": "https://github.com/agentscope-ai/agentscope",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agentscope",
+    "agents",
+    "llm",
+    "mcp",
+    "skills",
+    "python",
+    "multi-agent"
+  ]
+}

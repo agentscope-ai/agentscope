@@ -1,0 +1,42 @@
+{
+  "name": "agentscope",
+  "version": "0.1.0",
+  "description": "Build and run AgentScope agents: install the SDK, compose tools and chat models, and use MCP clients and Skill Hub.",
+  "author": {
+    "name": "AgentScope",
+    "url": "https://github.com/agentscope-ai"
+  },
+  "homepage": "https://docs.agentscope.io/",
+  "repository": "https://github.com/agentscope-ai/agentscope",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agentscope",
+    "agents",
+    "llm",
+    "mcp",
+    "skills",
+    "python",
+    "multi-agent"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "AgentScope",
+    "shortDescription": "Build and serve LLM agents with AgentScope",
+    "longDescription": "Agent skills for AgentScope 2.x, the Python agent framework from agentscope-ai. Install and compose agents with Toolkit tools, chat models and credentials, MCP clients, local skills, and the agent service MCP/Skill hubs. Prefer the SDK APIs and examples in this repository over reinventing orchestration.",
+    "developerName": "AgentScope",
+    "category": "Coding",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://docs.agentscope.io/",
+    "defaultPrompt": [
+      "Install AgentScope and run a console agent with DashScope and the builtin filesystem tools.",
+      "Add an MCP server to a Toolkit and call its tools from an Agent.",
+      "Start the agent service with GitHubMCPHub and ClawSkillHub using examples/agent_service."
+    ],
+    "brandColor": "#00C8F8",
+    "logo": "./assets/logo.png",
+    "composerIcon": "./assets/composer-icon.png"
+  }
+}

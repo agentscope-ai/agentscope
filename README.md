@@ -245,6 +245,27 @@ pnpm dev
 ```
 
 
+## Agent skills
+
+This repository ships an agent-agnostic plugin marketplace so coding agents can
+install skills for AgentScope (install, agents/tools/models, MCP and Skill Hub).
+
+Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)
+(plugin at [`plugins/agentscope`](plugins/agentscope)).
+
+```sh
+# Any agent that supports .agents/plugins marketplaces:
+# add this repo, then install agentscope@agentscope
+
+# Codex
+codex plugin marketplace add agentscope-ai/agentscope
+codex plugin add agentscope@agentscope
+
+# Claude Code
+claude plugin marketplace add agentscope-ai/agentscope
+claude plugin install agentscope@agentscope
+```
+
 ## Contributing
 
 We welcome contributions from the community! Please refer to our [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines
