@@ -36,6 +36,7 @@ from ._compression import (
     _adjust_compression_split_index,
     _append_offload_reminder,
     _append_truncation_notice,
+    _log_compression_result,
     _messages_to_offload,
     _pending_request,
     _prune_compression_state,
@@ -856,9 +857,10 @@ class Agent:
                     ),
                 )
 
-            logger.info(
-                "[AGENT %s]: The context compression finished.",
+            _log_compression_result(
                 self.name,
+                reserved,
+                truncated=msgs_to_compress if res is None else None,
             )
 
         apply_task = asyncio.create_task(_apply_change())
