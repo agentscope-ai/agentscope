@@ -121,6 +121,19 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         except Exception:
             await _rollback_collection(collection, rollback)
             raise
+        except asyncio.CancelledError:
+            # A cancelled write may still have landed. Release the collection
+            # only when no record points at it, so a stored record never ends
+            # up with a missing collection.
+            async def drop_if_unregistered() -> None:
+                if (
+                    await self._storage.get_knowledge_base(user_id, record.id)
+                    is None
+                ):
+                    await rollback()
+
+            await _rollback_collection(collection, drop_if_unregistered)
+            raise
 
     async def delete_knowledge_base(
         self,
