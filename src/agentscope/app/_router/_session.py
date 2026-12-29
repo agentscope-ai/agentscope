@@ -51,12 +51,15 @@ from .._service import (
     SessionStatus,
     SessionProjection,
     SubagentHitlProjector,
+    validate_chat_model_config,
     validate_tts_model_config,
 )
+from .._service._model import check_oauth, check_oauth_history
+from .._service._oauth import OAUTH, failure
 from ..storage import (
     ASRModelConfig,
-    PipelineVoiceConfig,
     ChatModelConfig,
+    PipelineVoiceConfig,
     RealtimeModelConfig,
     SessionKnowledgeConfig,
     TTSModelConfig,
@@ -70,6 +73,7 @@ from ..storage import (
 from ...state._state import ScheduleSessionLimits
 from ._schema._session import ListedSession
 from ..storage._model._message_window import MessageWindow
+from ...middleware import RAGMiddleware
 from ..storage._utils import _ensure_team_members, _resolve_team_leader
 from ...event import CustomEvent
 from ..workspace_manager import WorkspaceManagerBase
@@ -83,10 +87,10 @@ async def _validate_pipeline_voice(
 ) -> None:
     """Validate independent voice credentials without enabling chat TTS."""
     if config is not None:
-        await _ensure_credential_exists(
-            access,
+        await validate_chat_model_config(
             user_id,
             config.chat_model_config,
+            access,
         )
         await _ensure_credential_exists(
             access,
@@ -174,13 +178,7 @@ session_router = APIRouter(
 async def _ensure_credential_exists(
     access: ResourceAccessService,
     user_id: str,
-    config: (
-        ASRModelConfig
-        | ChatModelConfig
-        | RealtimeModelConfig
-        | TTSModelConfig
-        | None
-    ),
+    config: ASRModelConfig | RealtimeModelConfig | TTSModelConfig | None,
 ) -> None:
     """Validate that the credential referenced by ``config`` is visible to
     the given user (own or shared). No-op when ``config`` is ``None``.
@@ -188,7 +186,7 @@ async def _ensure_credential_exists(
     Args:
         access (`ResourceAccessService`): Injected access service.
         user_id (`str`): The authenticated user ID.
-        config (`ASRModelConfig | ChatModelConfig | RealtimeModelConfig | \
+        config (`ASRModelConfig | RealtimeModelConfig | \
             TTSModelConfig | None`): Model config to validate. Pass ``None`` \
             to skip the check.
 
@@ -200,11 +198,15 @@ async def _ensure_credential_exists(
         return
     # ``get_resource`` raises 404 when the credential is neither owned
     # nor shared to the viewer — exactly the semantics we want.
-    await access.get_resource(
+    view = await access.get_resource(
         user_id,
         ResourceKind.CREDENTIAL,
         config.credential_id,
     )
+    if config.type == OAUTH or (
+        view is not None and view.data.get("type") == OAUTH
+    ):
+        raise failure("oauth_requires_interactive_chat", 422)
 
 
 async def _ensure_knowledge_bases_exist(
@@ -236,18 +238,65 @@ async def _ensure_knowledge_bases_exist(
         )
 
 
+def _validate_knowledge_config_parameters(
+    config: SessionKnowledgeConfig | None,
+) -> None:
+    """Validate ``parameters`` against ``RAGMiddleware.Parameters``.
+
+    ``SessionKnowledgeConfig.parameters`` is a bare dict, so without
+    this check an out-of-range value (e.g. ``top_k=0``) is persisted
+    and only fails later, at chat time, when ``_chat.py`` builds
+    ``RAGMiddleware.Parameters``. Reject it here with the same 400 the
+    TTS write-time check (``validate_tts_model_config``) uses.
+
+    No-op when ``config`` is ``None`` or ``parameters`` is empty.
+    """
+    if config is None or not config.parameters:
+        return
+    try:
+        RAGMiddleware.Parameters(**config.parameters)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid knowledge base parameters.",
+        ) from exc
+
+
 async def _validate_session_config(
     body: CreateSessionRequest | UpdateSessionRequest,
     user_id: str,
     access: ResourceAccessService,
     storage: StorageBase,
-) -> None:
-    """Validate the model and knowledge base references in a request."""
-    await _ensure_credential_exists(access, user_id, body.chat_model_config)
-    await _ensure_credential_exists(
-        access,
+) -> ChatModelConfig | None:
+    """Validate session references and return the effective primary."""
+    primary = body.chat_model_config
+    if primary and primary.type == OAUTH:
+        check_oauth(primary, body.fallback_chat_model_config)
+        if body.tts_model_config:
+            raise failure("oauth_text_only", 422)
+        inherited = (
+            isinstance(body, CreateSessionRequest) and body.inherit_chat_model
+        )
+        try:
+            if not access.oauth:
+                raise failure("oauth_disabled", 403)
+            if inherited:
+                await access.oauth.require_connected(
+                    user_id,
+                    primary.credential_id,
+                )
+            else:
+                await access.oauth.credential(user_id, primary.credential_id)
+        except HTTPException:
+            if not inherited:
+                raise
+            primary = None
+    else:
+        await validate_chat_model_config(user_id, primary, access)
+    await validate_chat_model_config(
         user_id,
         body.fallback_chat_model_config,
+        access,
     )
     await validate_tts_model_config(
         user_id,
@@ -272,6 +321,8 @@ async def _validate_session_config(
         user_id,
         body.knowledge_config,
     )
+    _validate_knowledge_config_parameters(body.knowledge_config)
+    return primary
 
 
 @session_router.get(
@@ -497,7 +548,7 @@ async def create_session(
     # Agent must be visible to the caller (own or shared).
     await access.resolve_agent(user_id, body.agent_id)
 
-    await _validate_session_config(body, user_id, access, storage)
+    primary = await _validate_session_config(body, user_id, access, storage)
 
     # Resolve the workspace binding for this session. Explicit
     # ``body.workspace_id`` always wins (used by team invite / borrow
@@ -516,7 +567,9 @@ async def create_session(
         agent_id=body.agent_id,
         config=SessionConfig(
             workspace_id=resolved_workspace_id,
-            chat_model_config=body.chat_model_config,
+            chat_model_config=primary,
+            auto_select_chat_model=not body.inherit_chat_model
+            or primary is not None,
             fallback_chat_model_config=body.fallback_chat_model_config,
             tts_model_config=body.tts_model_config,
             pipeline_voice_config=body.pipeline_voice_config,
@@ -822,6 +875,16 @@ async def _apply_session_patch(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=exc.errors(),
         ) from exc
+
+    primary = updated_config.chat_model_config
+    if primary and primary.type == OAUTH:
+        if existing.origin.type != "user" or existing.team_id:
+            raise failure("oauth_requires_interactive_chat", 422)
+        if updated_config.tts_model_config:
+            raise failure("oauth_text_only", 422)
+        check_oauth(primary, updated_config.fallback_chat_model_config)
+        if body.chat_model_config is not None:
+            check_oauth_history(existing.state.context)
 
     saved = await storage.upsert_session(
         user_id=user_id,

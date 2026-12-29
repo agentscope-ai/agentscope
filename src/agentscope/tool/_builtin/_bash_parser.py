@@ -605,22 +605,9 @@ class BashCommandParser:
             if cmd == readonly_cmd or cmd.startswith(readonly_cmd + " "):
                 return True
 
-        # Check base command for simple read-only operations
-        tokens = cmd.split()
-        if tokens:
-            base_cmd = tokens[0]
-            # Skip environment variables
-            i = 0
-            while i < len(tokens) and "=" in tokens[i]:
-                i += 1
-            if i < len(tokens):
-                base_cmd = tokens[i]
-
-            # Check if base command is in safe commands
-            if base_cmd in SAFE_COMMANDS:
-                return True
-
-        return False
+        # A leading assignment can change which executable the shell runs.
+        tokens = cmd.split(maxsplit=1)
+        return bool(tokens) and tokens[0] in SAFE_COMMANDS
 
     @staticmethod
     def _has_read_only_search_options(args: Iterator[str]) -> bool:

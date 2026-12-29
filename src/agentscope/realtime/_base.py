@@ -7,7 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, AsyncIterator, Sequence
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from ._events import ModelEvent
 from ._model_card import RealtimeModelCard
@@ -38,6 +38,8 @@ class RealtimeModelBase(ABC):
         """Provider-specific tuneables, surfaced to the UI through the
         card's ``parameter_schema``."""
 
+        model_config = ConfigDict(extra="forbid")
+
     # ------------------------------------------------------------------
     # Adapter facts — constant across every model of this API
     # ------------------------------------------------------------------
@@ -63,6 +65,9 @@ class RealtimeModelBase(ABC):
 
     input_buffer_generation: int = 0
     """Increment when a new input buffer invalidates queued snapshots."""
+
+    session_terminal: bool = False
+    """Whether the provider ended the session and forbids auto-reconnect."""
 
     supports_history_replay: bool = False
     """Whether completed messages can seed a newly opened session."""

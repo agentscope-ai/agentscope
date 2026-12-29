@@ -232,6 +232,23 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                         expected["reasoning_effort"] = expected_effort
                     self.assertEqual(mock_create.call_args.kwargs, expected)
 
+    async def test_per_request_model_alias(self) -> None:
+        """Use the requested alias even when the upstream model is absent."""
+        response = _mock_completion(text="Hello")
+        response.model = None
+        create = AsyncMock(return_value=response)
+        self.mock_client.chat.completions.create = create
+        result = await self.model([], model="alias")
+        self.assertEqual(
+            (
+                create.call_args.kwargs["model"],
+                result.model_name,
+                result.provider,
+                result.response_model,
+            ),
+            ("alias", "alias", "openai", None),
+        )
+
     async def test_text_response(self) -> None:
         """Non-stream text response returns a single ChatResponse."""
         mock_create = AsyncMock(

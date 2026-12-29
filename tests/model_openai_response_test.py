@@ -385,6 +385,8 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
         stream = await self.model([])
         finals = [c async for c in stream]
         expected = ChatResponse(
+            model_name="o4-mini",
+            provider="openai",
             id=response.id,
             created_at=A,
             content=[],
@@ -695,9 +697,9 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
 
     async def test_text_response(self) -> None:
         """Non-stream text response returns a single ChatResponse."""
-        mock_create = AsyncMock(
-            return_value=_mock_completion(text="Hello!"),
-        )
+        response = _mock_completion(text="Hello!")
+        response.model = "o4-mini-2025-04-16"
+        mock_create = AsyncMock(return_value=response)
         self.mock_client.responses.create = mock_create
 
         result = await self.model([])
@@ -710,6 +712,10 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(result.id, "resp-openai-1")
+        self.assertEqual(
+            (result.model_name, result.provider, result.response_model),
+            ("o4-mini", "openai", "o4-mini-2025-04-16"),
+        )
 
     async def test_tool_call_response(
         self,
@@ -1176,6 +1182,8 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                     for index, part in enumerate(item.content)
                 ]
                 expected = ChatResponse(
+                    model_name="o4-mini",
+                    provider="openai",
                     id=A,
                     created_at=A,
                     is_last=True,
@@ -1236,6 +1244,8 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                     responses[:-1],
                     [
                         ChatResponse(
+                            model_name="o4-mini",
+                            provider="openai",
                             id=A,
                             created_at=A,
                             is_last=False,
@@ -1287,9 +1297,35 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                     await anext(await self.model([]))
                 self.assertTrue(stream.exited)
 
+    async def test_stream_model_identity(self) -> None:
+        """The raw model can arrive before any text or usage."""
+        created = _mock_completion()
+        created.model = "o4-mini-revision"
+        completed = _mock_completion()
+        completed.model = None
+        self.mock_client.responses.create = AsyncMock(
+            return_value=_MockAsyncEventStream(
+                [
+                    _make_event("response.created", response=created),
+                    _make_event("response.output_text.delta", delta="ok"),
+                    _make_event("response.completed", response=completed),
+                ],
+            ),
+        )
+        stream = await self.model([])
+        self.model.model = "changed"
+        self.assertEqual(
+            [
+                (c.model_name, c.provider, c.response_model)
+                async for c in stream
+            ],
+            [("o4-mini", "openai", "o4-mini-revision")] * 2,
+        )
+
     async def test_retry_before_first_delta(self) -> None:
         """Close a failed request before retrying past response.created."""
         failed = _mock_completion()
+        failed.model = "failed-attempt"
         failed.status = "failed"
         failed.error = _make_event("error", code="server_error", message="bad")
         first = _MockAsyncEventStream(
@@ -1323,6 +1359,10 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
         self.assertEqual(self.mock_client.responses.create.await_count, 1)
         chunk = await anext(stream)
         self.assertEqual((chunk.content[0].text, chunk.is_last), ("ok", False))
+        self.assertEqual(
+            (chunk.model_name, chunk.provider, chunk.response_model),
+            ("o4-mini", "openai", None),
+        )
         self.assertFalse(second.exited)
         await stream.aclose()
         self.assertTrue(second.exited)
@@ -1420,6 +1460,8 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
             responses,
             [
                 ChatResponse(
+                    model_name="o4-mini",
+                    provider="openai",
                     id="resp-1",
                     created_at=A,
                     is_last=is_last,
@@ -1463,12 +1505,16 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                     chunks,
                     [
                         ChatResponse(
+                            model_name="o4-mini",
+                            provider="openai",
                             id=local_id,
                             created_at=A,
                             content=[text],
                             is_last=False,
                         ),
                         ChatResponse(
+                            model_name="o4-mini",
+                            provider="openai",
                             id=upstream_id or local_id,
                             created_at=A,
                             content=[text],

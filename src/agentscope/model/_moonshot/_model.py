@@ -13,7 +13,13 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
-from .._utils import _chat_choice, _chat_finish_reason, _iter_chat_choices
+from .._utils import (
+    _chat_choice,
+    _chat_finish_reason,
+    _iter_chat_choices,
+    _response_model,
+    _sdk_model_name,
+)
 from ..._utils._common import _generate_id
 from ...credential import MoonshotCredential
 from ...exception import ContentBlockedPhase
@@ -44,6 +50,8 @@ class MoonshotChatModel(ChatModelBase):
     """
 
     _include_prefix_reasoning = True
+
+    _provider = "moonshot"
 
     class Parameters(ChatModelBase.Parameters):
         """The parameters for the Moonshot AI chat model."""
@@ -208,6 +216,10 @@ class MoonshotChatModel(ChatModelBase):
         """Moonshot uses partial assistant messages."""
         return {"partial": True}
 
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs)
+
     async def _call_api(
         self,
         model_name: str,
@@ -357,6 +369,7 @@ class MoonshotChatModel(ChatModelBase):
         async with response as stream:
             async for chunk, choice, terminal in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -389,7 +402,7 @@ class MoonshotChatModel(ChatModelBase):
                     # base class ``__call__`` can absorb ``usage`` into
                     # ``acc_res``. The empty delta itself is filtered out
                     # of the surfaced stream by ``_stream``.
-                    if usage is not None:
+                    if usage is not None or delta_res.response_model:
                         delta_res.usage = usage
                         yield delta_res
                     continue
@@ -450,6 +463,7 @@ class MoonshotChatModel(ChatModelBase):
 
                 if (
                     delta_res.content
+                    or delta_res.response_model
                     or usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
                 ):
@@ -526,6 +540,7 @@ class MoonshotChatModel(ChatModelBase):
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(response),
             "finished_reason": reason,
             "content": content_blocks,
             "is_last": True,

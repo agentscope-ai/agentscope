@@ -12,6 +12,7 @@ from utils import AnyString, MockModel
 from agentscope._utils._common import _json_loads_with_repair
 from agentscope.agent import Agent, InjectionConfig
 from agentscope.exception import ToolJSONDecodeError
+from agentscope.formatter._formatter_base import _parse_tool_call_dict
 from agentscope.message import TextBlock, ToolCallBlock, UserMsg
 from agentscope.model import ChatResponse
 from agentscope.permission import (
@@ -308,9 +309,75 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(json_str)
 
+    def test_formatter_falls_back_for_excessively_nested_arguments(
+        self,
+    ) -> None:
+        """Keep the formatter fallback when JSON exceeds decoder capacity."""
+        raw = '{"value":' * 50_000 + "0" + "}" * 50_000
+        self.assertDictEqual(_parse_tool_call_dict(raw), {})
+
+    def test_reject_excessively_nested_arguments(self) -> None:
+        """Report decoder recursion failures as bounded tool errors."""
+        for raw in (
+            '{"value":' * 50_000 + "0" + "}" * 50_000,
+            '{"value":' + "[" * 50_000 + "0" + "]" * 50_000 + "}",
+        ):
+            for schema in (None, {"type": "object"}):
+                with self.subTest(schema=schema):
+                    with self.assertRaises(ToolJSONDecodeError) as caught:
+                        _json_loads_with_repair(raw, schema)
+                    self.assertIn("RecursionError", str(caught.exception))
+                    self.assertIn("[TRUNCATE]", str(caught.exception))
+                    self.assertNotIn(raw, str(caught.exception))
+
+        self.assertDictEqual(
+            _json_loads_with_repair('{"value":{"items":[1,2]}}'),
+            {"value": {"items": [1, 2]}},
+        )
+
 
 class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
     """Unittest for repairing the arguments within an agent reply."""
+
+    async def test_excessively_nested_arguments_do_not_dispatch(self) -> None:
+        """Reject deep inputs and continue through repeated tool failures."""
+        raw = '{"value":' * 50_000 + "0" + "}" * 50_000
+        tool = _RecordTool({"type": "object"})
+        model = MockModel(context_size=1_000_000)
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id=f"call_{index}",
+                            name="record",
+                            input=raw,
+                        ),
+                    ],
+                    is_last=True,
+                )
+                for index in range(3)
+            ]
+            + [ChatResponse(content=[TextBlock(text="Done")], is_last=True)],
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="Record the value.",
+            model=model,
+            toolkit=Toolkit(tools=[tool]),
+        )
+
+        await agent.reply(UserMsg(name="user", content="Record"))
+
+        results = agent.state.context[-1].get_content_blocks("tool_result")
+        self.assertEqual(len(results), 3)
+        for result in results:
+            self.assertEqual(result.state, "error")
+            self.assertIn("RecursionError", str(result.output))
+            self.assertIn("[TRUNCATE]", str(result.output))
+        self.assertListEqual(tool.permission_inputs, [])
+        self.assertListEqual(tool.executed, [])
+        self.assertEqual(model.cnt, 4)
 
     async def test_syntax_errors_do_not_dispatch_partial_values(self) -> None:
         """Validate or repair the whole input before dispatching the tool."""
