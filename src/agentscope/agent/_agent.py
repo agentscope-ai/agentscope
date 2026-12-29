@@ -66,7 +66,7 @@ from ._utils import (
     _recover_model_stream,
     _resolve_timezone,
     _stream_through_middleware,
-    _thinking_deltas,
+    _thinking_events,
 )
 from .._logging import logger
 from .._utils._common import (
@@ -4848,40 +4848,14 @@ class Agent:
                     yield event
             return
 
-        thinking_ids = block_ids["thinking"]
-        closed_ids = block_ids["closed_thinking"]
-        for source, delta, extras in _thinking_deltas(thinking_blocks, fields):
-            # An adapter can finalize a block after its display has ended.
-            closed = not delta and source in closed_ids
-            if not closed and source not in thinking_ids:
-                closed_ids.pop(source, None)
-                thinking_ids[source] = _generate_id()
-                yield ThinkingBlockStartEvent(
-                    reply_id=self.state.reply_id,
-                    block_id=thinking_ids[source],
-                )
-            if extras:
-                target = closed_ids[source] if closed else thinking_ids[source]
-                metadata = block_ids["end_metadata"]
-                items = metadata.setdefault("agentscope.thinking_replay", {})
-                items.setdefault(target, {}).update(extras)
-            if not closed:
-                yield ThinkingBlockDeltaEvent(
-                    reply_id=self.state.reply_id,
-                    block_id=thinking_ids[source],
-                    delta=delta,
-                )
-
-        # A data-only chunk can arrive between deltas of the same thought.
-        if not thinking_blocks and not data_blocks:
-            for source, thinking_id in thinking_ids.items():
-                yield ThinkingBlockEndEvent(
-                    reply_id=self.state.reply_id,
-                    block_id=thinking_id,
-                )
-                if source is not None:
-                    closed_ids[source] = thinking_id
-            thinking_ids.clear()
+        for event in _thinking_events(
+            self.state.reply_id,
+            block_ids,
+            thinking_blocks,
+            fields,
+            has_data=bool(data_blocks),
+        ):
+            yield event
 
         # Deltas for a source block can arrive in separate frames.
         # Scope event IDs to this call in case a provider reuses its IDs.

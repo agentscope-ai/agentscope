@@ -11,7 +11,12 @@ from pydantic import BaseModel
 
 from ..tool import ToolChoice
 from ..message import ToolCallBlock, HintBlock, Msg, ThinkingBlock
-from ..event import AgentEvent
+from ..event import (
+    AgentEvent,
+    ThinkingBlockDeltaEvent,
+    ThinkingBlockEndEvent,
+    ThinkingBlockStartEvent,
+)
 from ..exception import (
     ContentBlockedError,
     ContentBlockedPhase,
@@ -20,6 +25,7 @@ from ..exception import (
 from ..model import ChatResponse
 from ..types import JSONSerializableObject
 from .._logging import logger
+from .._utils._common import _generate_id
 
 
 _ModelAttempts = AsyncGenerator[
@@ -46,6 +52,53 @@ def _thinking_deltas(
             if key in fields and value is not None
         }
         yield block.id, block.thinking, extras
+
+
+def _thinking_events(
+    reply_id: str,
+    block_ids: dict,
+    blocks: list[ThinkingBlock],
+    fields: list[JSONSerializableObject],
+    *,
+    has_data: bool,
+) -> Iterator[
+    ThinkingBlockStartEvent | ThinkingBlockDeltaEvent | ThinkingBlockEndEvent
+]:
+    """Emit thinking events and retain block IDs for late replay metadata."""
+    thinking_ids = block_ids["thinking"]
+    closed_ids = block_ids["closed_thinking"]
+    for source, delta, extras in _thinking_deltas(blocks, fields):
+        # An adapter can finalize a block after its display has ended.
+        closed = not delta and source in closed_ids
+        if not closed and source not in thinking_ids:
+            closed_ids.pop(source, None)
+            thinking_ids[source] = _generate_id()
+            yield ThinkingBlockStartEvent(
+                reply_id=reply_id,
+                block_id=thinking_ids[source],
+            )
+        if extras:
+            target = closed_ids[source] if closed else thinking_ids[source]
+            metadata = block_ids["end_metadata"]
+            items = metadata.setdefault("agentscope.thinking_replay", {})
+            items.setdefault(target, {}).update(extras)
+        if not closed:
+            yield ThinkingBlockDeltaEvent(
+                reply_id=reply_id,
+                block_id=thinking_ids[source],
+                delta=delta,
+            )
+
+    # A data-only chunk can arrive between deltas of the same thought.
+    if not blocks and not has_data:
+        for source, thinking_id in thinking_ids.items():
+            yield ThinkingBlockEndEvent(
+                reply_id=reply_id,
+                block_id=thinking_id,
+            )
+            if source is not None:
+                closed_ids[source] = thinking_id
+        thinking_ids.clear()
 
 
 def _model_retry_action(
