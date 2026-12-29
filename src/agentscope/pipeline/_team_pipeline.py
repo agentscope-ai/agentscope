@@ -195,10 +195,16 @@ class TeamPipeline:
             await self.leader.toolkit.add_tool(self._assign_tool)
             self._tool_registered = True
 
+        closing = False
         try:
             async with aclosing(self._reply(inputs)) as stream:
                 async for evt in stream:
-                    yield evt
+                    try:
+                        yield evt
+                    except GeneratorExit:
+                        # Closing the delegated stream can itself be cancelled.
+                        closing = True
+                        raise
         except asyncio.CancelledError:
             # A leader parked on assignments misses the cancellation, so
             # interrupt it and the parked members as a user interrupt does
@@ -211,8 +217,13 @@ class TeamPipeline:
                     ),
                 ) as stream:
                     async for evt in stream:
-                        yield evt
-            if self.leader.react_config.interruption_raise_cancelled_error:
+                        # Drain the interrupt but never yield during aclose().
+                        if not closing:
+                            yield evt
+            if (
+                closing
+                or self.leader.react_config.interruption_raise_cancelled_error
+            ):
                 raise
 
     async def _reply(

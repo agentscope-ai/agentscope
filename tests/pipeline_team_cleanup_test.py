@@ -112,9 +112,9 @@ class TeamCleanupTest(IsolatedAsyncioTestCase):
 
         self.assertEqual((tool.stopped.is_set(), member.model.cnt), (True, 1))
 
-    async def test_repeated_cancellation_joins_member_cleanup(self) -> None:
-        """A second cancellation must not interrupt a member's cleanup."""
-        tool = RepeatedCancellationTool()
+    @staticmethod
+    def _cleanup_pipeline(tool: RepeatedCancellationTool) -> TeamPipeline:
+        """Assign one tool whose cleanup can be paused by the test."""
         member = _agent("worker", [tool])
         member.model.set_responses([_tool_call("slow", "{}", "slow_tool")])
         leader = _agent("leader")
@@ -124,10 +124,46 @@ class TeamCleanupTest(IsolatedAsyncioTestCase):
                 _text("done"),
             ],
         )
-        pipeline = TeamPipeline(
+        return TeamPipeline(
             leader,
             [TeamMember(agent=member, description="worker")],
         )
+
+    async def test_cancel_during_stream_close(self) -> None:
+        """Cancelling aclose joins cleanup without yielding interrupts."""
+        tool = RepeatedCancellationTool()
+        pipeline = self._cleanup_pipeline(tool)
+        stream = pipeline.reply_stream(UserMsg(name="user", content="go"))
+        async with asyncio.timeout(5):
+            async for evt in stream:
+                if isinstance(evt, ReplyStartEvent) and evt.name == "worker":
+                    await tool.started.wait()
+                    break
+            else:
+                self.fail("The worker did not start")
+
+            closing = asyncio.ensure_future(stream.aclose())
+            try:
+                await tool.cleaning.wait()
+                closing.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(closing.done())
+            finally:
+                tool.release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+
+            self.assertTrue(tool.cleaned.is_set())
+            leader = pipeline.leader
+            self.assertFalse(leader.state.has_awaiting_tool_calls(leader.name))
+            self.assertIsNone(await anext(stream, None))
+            await stream.aclose()
+
+    async def test_repeated_cancellation_joins_member_cleanup(self) -> None:
+        """A second cancellation must not interrupt a member's cleanup."""
+        tool = RepeatedCancellationTool()
+        pipeline = self._cleanup_pipeline(tool)
+        leader = pipeline.leader
 
         async def consume() -> None:
             async for _ in pipeline.reply_stream(
