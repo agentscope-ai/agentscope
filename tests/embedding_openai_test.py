@@ -875,3 +875,120 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                 "source": "cache",
             },
         )
+
+    async def test_configured_parameters_reach_sdk_and_cache(self) -> None:
+        """Instance ``parameters`` are forwarded to the SDK, isolated in
+        ``FileEmbeddingCache``, and overridden by per-call ``kwargs``."""
+        seen_payloads: list[dict[str, Any]] = []
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            seen_payloads.append(body)
+            vector = (
+                [1.0, 0.0] if body.get("input_type") == "query" else [0.0, 1.0]
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "model": "compatible-embedding",
+                    "data": [
+                        {
+                            "object": "embedding",
+                            "index": 0,
+                            "embedding": vector,
+                        },
+                    ],
+                    "usage": {"prompt_tokens": 2, "total_tokens": 2},
+                },
+            )
+
+        def create_client(**kwargs: Any) -> openai.AsyncOpenAI:
+            return openai.AsyncOpenAI(
+                http_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(handle_request),
+                ),
+                **kwargs,
+            )
+
+        credential = OpenAICredential(
+            api_key="local-test-key",
+            base_url="https://embedding.invalid/v1",
+        )
+        with TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir)
+            with patch("openai.AsyncClient", side_effect=create_client):
+                query_model = OpenAIEmbeddingModel(
+                    credential=credential,
+                    model="compatible-embedding",
+                    dimensions=2,
+                    parameters=OpenAIEmbeddingModel.Parameters(
+                        user="svc-a",
+                        extra_body={"input_type": "query"},
+                    ),
+                    embedding_cache=cache,
+                )
+                passage_model = OpenAIEmbeddingModel(
+                    credential=credential,
+                    model="compatible-embedding",
+                    dimensions=2,
+                    parameters=OpenAIEmbeddingModel.Parameters(
+                        user="svc-a",
+                        extra_body={"input_type": "passage"},
+                    ),
+                    embedding_cache=cache,
+                )
+                async with query_model.client, passage_model.client:
+                    first_query = await query_model(["hello"])
+                    first_passage = await passage_model(["hello"])
+                    cached_query = await query_model(["hello"])
+                    overridden = await query_model(
+                        ["hello"],
+                        user="svc-override",
+                    )
+
+        self.assertEqual(
+            seen_payloads,
+            [
+                {
+                    "input": ["hello"],
+                    "model": "compatible-embedding",
+                    "encoding_format": "float",
+                    "dimensions": 2,
+                    "user": "svc-a",
+                    "input_type": "query",
+                },
+                {
+                    "input": ["hello"],
+                    "model": "compatible-embedding",
+                    "encoding_format": "float",
+                    "dimensions": 2,
+                    "user": "svc-a",
+                    "input_type": "passage",
+                },
+                {
+                    "input": ["hello"],
+                    "model": "compatible-embedding",
+                    "encoding_format": "float",
+                    "dimensions": 2,
+                    "user": "svc-override",
+                    "input_type": "query",
+                },
+            ],
+        )
+        self.assertEqual(
+            (first_query.source, first_query.embeddings),
+            ("api", [[1.0, 0.0]]),
+        )
+        self.assertEqual(
+            (first_passage.source, first_passage.embeddings),
+            ("api", [[0.0, 1.0]]),
+        )
+        self.assertEqual(
+            (cached_query.source, cached_query.embeddings),
+            ("cache", [[1.0, 0.0]]),
+        )
+        self.assertEqual(
+            (overridden.source, overridden.embeddings),
+            ("api", [[1.0, 0.0]]),
+        )

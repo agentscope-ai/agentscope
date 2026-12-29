@@ -67,8 +67,9 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 persisted ``dimensions`` inside ``parameters``.
             parameters (`OpenAIEmbeddingModel.Parameters | None`, \
             defaults to ``None``):
-                Provider-specific non-dimensional parameters.  Currently
-                empty for OpenAI.
+                Provider-specific non-dimensional request parameters
+                forwarded to the OpenAI embeddings API (and overridden by
+                per-call keyword arguments).
             pass_dimensions (`bool`, defaults to `True`):
                 Whether to pass the ``dimensions`` parameter to the API.
                 Some OpenAI-compatible providers do not support it.
@@ -177,6 +178,7 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             "input": inputs,
             "model": self.model,
             "encoding_format": "float",
+            **self.parameters.model_dump(exclude_none=True),
             **kwargs,
         }
         if self.pass_dimensions:
