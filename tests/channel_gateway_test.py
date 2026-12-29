@@ -85,8 +85,14 @@ from agentscope.event import (
     ThinkingBlockDeltaEvent,
     ThinkingBlockEndEvent,
     ThinkingBlockStartEvent,
+    ToolCallEndEvent,
+    ToolCallStartEvent,
+    ToolResultDataDeltaEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+    ToolResultTextDeltaEvent,
 )
-from agentscope.message import DataBlock, TextBlock
+from agentscope.message import DataBlock, TextBlock, ToolResultState
 from agentscope.message._block import Base64Source, URLSource
 from agentscope.types import ReplyFinishedReason
 
@@ -181,6 +187,36 @@ def _text_blocks(*deltas: str) -> list:
     return events
 
 
+def _tool_run(*results: Any) -> list:
+    return [
+        ToolCallStartEvent(
+            reply_id=_RID,
+            tool_call_id="c1",
+            tool_call_name="Bash",
+        ),
+        ToolCallEndEvent(reply_id=_RID, tool_call_id="c1"),
+        ToolResultStartEvent(
+            reply_id=_RID,
+            tool_call_id="c1",
+            tool_call_name="Bash",
+        ),
+        *results,
+        ToolResultEndEvent(
+            reply_id=_RID,
+            tool_call_id="c1",
+            state=ToolResultState.SUCCESS,
+        ),
+    ]
+
+
+def _result_text(delta: str) -> ToolResultTextDeltaEvent:
+    return ToolResultTextDeltaEvent(
+        reply_id=_RID,
+        tool_call_id="c1",
+        delta=delta,
+    )
+
+
 class SendResponseTest(IsolatedAsyncioTestCase):
     """The event-stream accumulation (via Msg) + render in send_response."""
 
@@ -260,6 +296,133 @@ class SendResponseTest(IsolatedAsyncioTestCase):
         )
         # Markdown needs the blank line, or thinking runs into the answer.
         self.assertEqual(_text(channel), "\U0001f4ad hmm\n\nanswer")
+
+    async def test_tool_process_filtered_by_default(self) -> None:
+        channel = await _run(
+            [
+                ReplyStartEvent(session_id="s", reply_id=_RID, name="a"),
+                *_tool_run(_result_text("up 12 days")),
+                *_text_blocks("answer"),
+                ReplyEndEvent(session_id="s", reply_id=_RID),
+            ],
+        )
+        self.assertEqual(_text(channel), "answer")
+
+    async def test_tool_process_shown_when_enabled(self) -> None:
+        channel = await _run(
+            [
+                ReplyStartEvent(session_id="s", reply_id=_RID, name="a"),
+                *_tool_run(
+                    _result_text("  web-1 up"),
+                    _result_text("\n\n  web-2 down\n"),
+                    ToolResultDataDeltaEvent(
+                        reply_id=_RID,
+                        tool_call_id="c1",
+                        media_type="image/png",
+                        data="aW1n",
+                    ),
+                ),
+                *_text_blocks("answer"),
+                ReplyEndEvent(session_id="s", reply_id=_RID),
+            ],
+            show_tool_process=True,
+        )
+        # The image has no inline form, and is not the agent's own reply.
+        self.assertListEqual(
+            [block.model_dump() for block in channel.delivered],
+            [
+                {
+                    "type": "text",
+                    "text": (
+                        "\U0001f527 Calling tool: Bash\n\n"
+                        ">   web-1 up  \n"
+                        ">   \n"
+                        ">   web-2 down\n\n"
+                        "answer"
+                    ),
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+        )
+
+    async def test_long_tool_result_does_not_bury_the_answer(self) -> None:
+        """The cut drops the closing fence, so the quote must end the code."""
+        channel = await _run(
+            [
+                ReplyStartEvent(session_id="s", reply_id=_RID, name="a"),
+                *_tool_run(_result_text("```\n" + "x" * 5000 + "\n```")),
+                *_text_blocks("answer"),
+                ReplyEndEvent(session_id="s", reply_id=_RID),
+            ],
+            show_tool_process=True,
+        )
+        self.assertEqual(
+            _text(channel),
+            "\U0001f527 Calling tool: Bash\n\n> ```  \n> "
+            + "x" * 795
+            + "\u2026\n\nanswer",
+        )
+
+    async def test_failure_shown_after_thinking_and_tools(self) -> None:
+        channel = await _run(
+            [
+                ReplyStartEvent(session_id="s", reply_id=_RID, name="a"),
+                ThinkingBlockStartEvent(reply_id=_RID, block_id="k1"),
+                ThinkingBlockDeltaEvent(
+                    reply_id=_RID,
+                    block_id="k1",
+                    delta="hmm",
+                ),
+                ThinkingBlockEndEvent(reply_id=_RID, block_id="k1"),
+                *_tool_run(_result_text("up 12 days")),
+                ReplyEndEvent(
+                    session_id="s",
+                    reply_id=_RID,
+                    finished_reason=ReplyFinishedReason.ERROR,
+                ),
+            ],
+            show_thinking=True,
+            show_tool_process=True,
+        )
+        self.assertEqual(
+            _text(channel),
+            "\U0001f4ad hmm\n\n"
+            "\U0001f527 Calling tool: Bash\n\n"
+            "> up 12 days\n\n"
+            "\u274c Agent encountered an error. "
+            "Please check the agent configuration.",
+        )
+
+    async def test_failure_after_partial_text_keeps_the_text(self) -> None:
+        channel = await _run(
+            [
+                ReplyStartEvent(session_id="s", reply_id=_RID, name="a"),
+                *_text_blocks("partial"),
+                ReplyEndEvent(
+                    session_id="s",
+                    reply_id=_RID,
+                    finished_reason=ReplyFinishedReason.ERROR,
+                ),
+            ],
+        )
+        self.assertEqual(_text(channel), "partial")
+
+    async def test_blank_tool_result_posts_no_quote(self) -> None:
+        channel = await _run(
+            [
+                ReplyStartEvent(session_id="s", reply_id=_RID, name="a"),
+                *_tool_run(_result_text(" \n\n")),
+                *_text_blocks("answer"),
+                ReplyEndEvent(session_id="s", reply_id=_RID),
+            ],
+            show_tool_process=True,
+        )
+        self.assertEqual(
+            _text(channel),
+            "\U0001f527 Calling tool: Bash\n\nanswer",
+        )
 
     async def test_data_block_reassembled_and_delivered(self) -> None:
         channel = await _run(

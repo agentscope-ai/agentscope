@@ -4,27 +4,102 @@ import asyncio
 from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, AsyncGenerator, Callable, Literal
+from typing import Any, AsyncGenerator, Callable, Iterator, Literal
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel
 
 from ..tool import ToolChoice
-from ..message import ToolCallBlock, HintBlock, Msg
-from ..event import AgentEvent
+from ..message import ToolCallBlock, HintBlock, Msg, ThinkingBlock
+from ..event import (
+    AgentEvent,
+    ReplyEndEvent,
+    ThinkingBlockDeltaEvent,
+    ThinkingBlockEndEvent,
+    ThinkingBlockStartEvent,
+)
 from ..exception import (
     ContentBlockedError,
     ContentBlockedPhase,
     ModelGenerationError,
 )
 from ..model import ChatResponse
+from ..types import JSONSerializableObject, ReplyFinishedReason
 from .._logging import logger
+from .._utils._common import _generate_id
 
 
 _ModelAttempts = AsyncGenerator[
     ChatResponse | AsyncGenerator[ChatResponse, None],
     None,
 ]
+
+
+def _thinking_deltas(
+    blocks: list[ThinkingBlock],
+    fields: list[JSONSerializableObject],
+) -> Iterator[tuple[str | None, str, dict[str, Any]]]:
+    """Keep one display stream unless the adapter requests block replay."""
+    if not blocks:
+        return
+    if not fields:
+        yield None, "".join(b.thinking for b in blocks), {}
+        return
+
+    for block in blocks:
+        extras = {
+            key: value
+            for key, value in (block.model_extra or {}).items()
+            if key in fields and value is not None
+        }
+        yield block.id, block.thinking, extras
+
+
+def _thinking_events(
+    reply_id: str,
+    block_ids: dict,
+    blocks: list[ThinkingBlock],
+    fields: list[JSONSerializableObject],
+    *,
+    has_data: bool,
+) -> Iterator[
+    ThinkingBlockStartEvent | ThinkingBlockDeltaEvent | ThinkingBlockEndEvent
+]:
+    """Emit thinking events and retain block IDs for late replay metadata."""
+    thinking_ids = block_ids["thinking"]
+    closed_ids = block_ids["closed_thinking"]
+    for source, delta, extras in _thinking_deltas(blocks, fields):
+        # An adapter can finalize a block after its display has ended.
+        closed = not delta and source in closed_ids
+        if not closed and source not in thinking_ids:
+            closed_ids.pop(source, None)
+            thinking_ids[source] = _generate_id()
+            yield ThinkingBlockStartEvent(
+                reply_id=reply_id,
+                block_id=thinking_ids[source],
+            )
+        if extras:
+            target = closed_ids[source] if closed else thinking_ids[source]
+            metadata = block_ids["end_metadata"]
+            items = metadata.setdefault("agentscope.thinking_replay", {})
+            items.setdefault(target, {}).update(extras)
+        if not closed:
+            yield ThinkingBlockDeltaEvent(
+                reply_id=reply_id,
+                block_id=thinking_ids[source],
+                delta=delta,
+            )
+
+    # A data-only chunk can arrive between deltas of the same thought.
+    if not blocks and not has_data:
+        for source, thinking_id in thinking_ids.items():
+            yield ThinkingBlockEndEvent(
+                reply_id=reply_id,
+                block_id=thinking_id,
+            )
+            if source is not None:
+                closed_ids[source] = thinking_id
+        thinking_ids.clear()
 
 
 def _model_retry_action(
@@ -47,7 +122,7 @@ def _model_retry_action(
             return "fallback" if error.fallback_allowed else "raise"
     if isinstance(error, ContentBlockedError):
         # Custom models or middleware may consume a stream before returning.
-        if error.partial_output or error.requires_review:
+        if not error.can_recover:
             return "raise"
         if error.phase != ContentBlockedPhase.OUTPUT:
             logger.warning(
@@ -222,3 +297,21 @@ async def _stream_through_middleware(
         async with aclosing(hook(next_handler)) as own:
             async for item in own:
                 yield item
+
+
+def _apply_reply_end(msg: Msg, end_event: ReplyEndEvent | None) -> None:
+    """Align the final message with the ``ReplyEndEvent`` that escaped the
+    middleware chain, which a middleware may have rewritten.
+
+    Args:
+        msg (`Msg`):
+            The final message of the reply, updated in place.
+        end_event (`ReplyEndEvent | None`):
+            The escaped event, or ``None`` when the reply has not finished,
+            e.g. it is parked on a user confirmation.
+    """
+    if end_event is None:
+        return
+    # The event stores a bare string (EventBase sets ``use_enum_values``)
+    msg.finished_reason = ReplyFinishedReason(end_event.finished_reason)
+    msg.error = end_event.error

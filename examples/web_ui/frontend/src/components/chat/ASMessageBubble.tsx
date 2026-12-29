@@ -496,6 +496,11 @@ interface MessageBubbleProps {
 function ASMessageBubbleComponent({ message, onOpenArtifact }: MessageBubbleProps) {
 	const isUser = message.role === 'user';
 	const { t } = useTranslation();
+	// Keep the persisted error type readable by older workers.
+	const errorKey =
+		message.error?.type === 'invalid_request' && message.error.message?.startsWith('HTTP 402 ')
+			? 'payment_required'
+			: (message.error?.type ?? 'unknown');
 
 	const isRunning = !message.finished_at;
 	const hasUsage =
@@ -568,7 +573,7 @@ function ASMessageBubbleComponent({ message, onOpenArtifact }: MessageBubbleProp
 						<TriangleAlert />
 						<AlertTitle>{t('messageBubble.error.title')}</AlertTitle>
 						<AlertDescription>
-							{t(`messageBubble.error.${message.error?.type ?? 'unknown'}`, {
+							{t(`messageBubble.error.${errorKey}`, {
 								defaultValue:
 									message.error?.message ?? t('messageBubble.error.unknown'),
 							})}

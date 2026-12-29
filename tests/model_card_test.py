@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for model cards and their parameter schemas."""
 
+import inspect
 import os
 import tempfile
 from datetime import date
@@ -9,8 +10,10 @@ from unittest import TestCase
 from unittest.mock import mock_open, patch
 
 import yaml
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field, ValidationError
 
+from agentscope import asr, model, realtime, tts
 from agentscope.app._router._schema._tts_model import ListTTSModelsResponse
 from agentscope.asr import ASRModelCard, DashScopeASRModel
 from agentscope.credential import OpenAICredential
@@ -63,6 +66,38 @@ def _write_yaml(content: str) -> str:
 
 class ModelCardTest(TestCase):
     """Verify model card loading, serialization, and parameter filtering."""
+
+    def test_builtin_parameter_schemas_and_defaults(self) -> None:
+        """Check every built-in adapter, including newly exported models."""
+        for module, base in (
+            (model, model.ChatModelBase),
+            (realtime, realtime.RealtimeModelBase),
+            (asr, asr.ASRModelBase),
+            (tts, tts.TTSModelBase),
+        ):
+            for _, cls in inspect.getmembers(module, inspect.isclass):
+                if cls is base or not issubclass(cls, base):
+                    continue
+                for card in cls.list_models():
+                    with self.subTest(model=cls.__name__, card=card.name):
+                        self.assertIs(
+                            card.parameter_schema.get("additionalProperties"),
+                            False,
+                        )
+                        overrides = (
+                            card.parameter_overrides
+                            if isinstance(card, RealtimeModelCard)
+                            else card.parameters_overrides
+                        )
+                        defaults = {
+                            key: value["default"]
+                            for key, value in overrides.items()
+                            if isinstance(value, dict) and "default" in value
+                        }
+                        if isinstance(card, ModelCard):
+                            # The chat service passes this to the constructor.
+                            defaults.pop("max_continuations", None)
+                        cls.Parameters(**defaults)
 
     def test_continuation_setting_on_model_cards(self) -> None:
         """Native and conversational continuations share model card rules."""
@@ -608,6 +643,70 @@ class EmbeddingModelCardTest(TestCase):
 
 class RealtimeModelCardTest(TestCase):
     """Verify realtime parameter filtering."""
+
+    def test_nested_schema_and_visible_required_parameters(self) -> None:
+        """Keep referenced definitions and filter removed required fields."""
+
+        class AudioOptions(BaseModel):
+            """Nested realtime audio configuration."""
+
+            sample_rate: int
+
+        class Parameters(realtime.RealtimeModelBase.Parameters):
+            """Parameters with both visible and hidden required fields."""
+
+            audio: AudioOptions
+            language: str
+            internal: int
+            legacy: str
+            optional: int = 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "realtime-card.yaml")
+            path.write_text(
+                "name: custom\n"
+                "label: Custom\n"
+                "parameter_overrides:\n"
+                "  internal: {hidden: true}\n"
+                "  legacy: null\n",
+                encoding="utf-8",
+            )
+            card = RealtimeModelCard.from_yaml(path, Parameters)
+            self.assertEqual(
+                card.parameter_schema,
+                {
+                    "type": "object",
+                    "properties": {
+                        "audio": {"$ref": "#/$defs/AudioOptions"},
+                        "language": {"title": "Language", "type": "string"},
+                        "optional": {
+                            "title": "Optional",
+                            "type": "integer",
+                            "default": 1,
+                        },
+                    },
+                    "required": ["audio", "language"],
+                    "additionalProperties": False,
+                    "$defs": {
+                        "AudioOptions": AudioOptions.model_json_schema(),
+                    },
+                },
+            )
+            self.assertEqual(
+                card.parameter_overrides,
+                {"internal": {"hidden": True}},
+            )
+
+            validator = Draft202012Validator(card.parameter_schema)
+            valid = {"audio": {"sample_rate": 16000}, "language": "en"}
+            self.assertTrue(validator.is_valid(valid))
+            self.assertFalse(validator.is_valid({}))
+            self.assertFalse(validator.is_valid({**valid, "audio": {}}))
+            self.assertFalse(validator.is_valid({**valid, "typo": 1}))
+            self.assertEqual(
+                RealtimeModelCard.list_from_directory(tmp, Parameters),
+                [card],
+            )
 
     def test_null_override_removes_parameter_without_validation_error(
         self,

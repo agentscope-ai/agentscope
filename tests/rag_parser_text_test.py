@@ -102,3 +102,69 @@ class TextParserTest(IsolatedAsyncioTestCase):
                 f.write(b"\xef\xbb\xbfname,age\n")
             sections = await parser.parse(path, "x.csv")
         self.assertEqual(sections[0].content.text, "name,age\n")
+
+    async def test_pre_decoded_string_drops_leading_byte_order_mark(
+        self,
+    ) -> None:
+        """Pre-decoded ``str`` drops a single leading BOM."""
+        parser = TextParser()
+        for raw, text in (
+            ("\ufeffname,age\n", "name,age\n"),
+            ("\ufeff", ""),
+            ("name,age\n", "name,age\n"),
+            ("a\ufeffb", "a\ufeffb"),
+            ("\ufeff\ufeffname,age\n", "\ufeffname,age\n"),
+        ):
+            with self.subTest(raw=raw):
+                sections = await parser.parse(raw, "x.csv")
+                self.assertEqual(
+                    [s.model_dump() for s in sections],
+                    [
+                        {
+                            "content": {
+                                "type": "text",
+                                "text": text,
+                                "id": AnyString(),
+                                "created_at": AnyString(),
+                                "finished_at": None,
+                            },
+                            "source": "x.csv",
+                            "metadata": {},
+                        },
+                    ],
+                )
+
+    async def test_bom_stripping_matches_bytes_and_path(self) -> None:
+        """Pre-decoded ``str`` matches bytes and path BOM handling."""
+        import tempfile
+
+        parser = TextParser()
+        cases = (
+            ("\ufeffname,age\n", "name,age\n"),
+            ("\ufeff\ufeffname,age\n", "\ufeffname,age\n"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for raw, text in cases:
+                with self.subTest(raw=raw):
+                    path = os.path.join(tmp, "x.csv")
+                    with open(path, "wb") as f:
+                        f.write(raw.encode("utf-8"))
+                    expected = [
+                        {
+                            "content": {
+                                "type": "text",
+                                "text": text,
+                                "id": AnyString(),
+                                "created_at": AnyString(),
+                                "finished_at": None,
+                            },
+                            "source": "x.csv",
+                            "metadata": {},
+                        },
+                    ]
+                    for source in (raw, raw.encode("utf-8"), path):
+                        sections = await parser.parse(source, "x.csv")
+                        self.assertEqual(
+                            [s.model_dump() for s in sections],
+                            expected,
+                        )

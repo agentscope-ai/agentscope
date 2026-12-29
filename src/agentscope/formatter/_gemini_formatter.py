@@ -213,13 +213,12 @@ class GeminiChatFormatter(_GeminiFormatterBase):
                         )
 
                 elif isinstance(block, HintBlock):
-                    if isinstance(block.hint, str):
-                        hint_parts = (
-                            [{"text": block.hint}] if block.hint else []
-                        )
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
+                        hint_parts = [{"text": hint}] if hint else []
                     else:
                         hint_parts = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 if sub.text:
                                     hint_parts.append({"text": sub.text})

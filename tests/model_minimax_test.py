@@ -65,12 +65,17 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             stream=False,
         )
         response = MagicMock(id="msg-1", content=[], stop_reason="end_turn")
+        response.model = "MiniMax-M3-001"
         response.usage = MagicMock(input_tokens=1, output_tokens=1)
         model.client = MagicMock()
         model.client.messages.create = AsyncMock(return_value=response)
         msgs = [Msg(name="user", content=[TextBlock(text="Hi")], role="user")]
 
-        await model(msgs)
+        result = await model(msgs)
+        self.assertEqual(
+            (result.model_name, result.provider, result.response_model),
+            ("MiniMax-M3", "minimax", "MiniMax-M3-001"),
+        )
         model.parameters.thinking_enable = True
         await model(msgs)
 
@@ -325,6 +330,13 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
                     for name, limit in always_thinking.items()
                 ],
             ],
+        )
+
+    def test_credential_schema_title(self) -> None:
+        """The credential picker displays the MiniMax API label."""
+        self.assertEqual(
+            MiniMaxCredential.model_json_schema()["title"],
+            "MiniMax API",
         )
 
     def test_default_base_url(self) -> None:

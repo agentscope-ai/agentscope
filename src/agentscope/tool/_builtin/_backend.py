@@ -523,6 +523,32 @@ class BackendBase(ABC):  # pylint: disable=too-many-public-methods
                 The raw bytes to write.
         """
 
+    async def create_file_if_absent(self, path: str) -> None:
+        """Create an empty file and its parents without replacing a file.
+
+        The exclusive create runs in the backend so that a concurrent
+        writer cannot lose data between an existence check and a write.
+        """
+        result = await self.exec_shell(
+            [
+                "python3",
+                "-I",
+                "-c",
+                "import sys\n"
+                "from pathlib import Path\n"
+                "path = Path(sys.argv[1])\n"
+                "path.parent.mkdir(parents=True, exist_ok=True)\n"
+                "try:\n"
+                "    path.touch(exist_ok=False)\n"
+                "except FileExistsError:\n"
+                "    if not path.is_file():\n"
+                "        raise",
+                path,
+            ],
+        )
+        if not result.ok():
+            raise OSError(result.stderr.decode("utf-8", errors="replace"))
+
     async def write_file_atomic(self, path: str, data: bytes) -> None:
         """Atomically replace one file with complete new contents.
 
@@ -1284,6 +1310,18 @@ class LocalBackend(BackendBase):
             os.makedirs(parent, exist_ok=True)
         async with aiofiles.open(path, mode="wb") as f:
             await f.write(data)
+
+    async def create_file_if_absent(self, path: str) -> None:
+        """Create an empty local file without changing an existing file."""
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        try:
+            async with aiofiles.open(path, mode="xb"):
+                pass
+        except FileExistsError:
+            if not os.path.isfile(path):
+                raise
 
     async def write_file_atomic(self, path: str, data: bytes) -> None:
         """Atomically replace a local file on Windows, Linux, or macOS.

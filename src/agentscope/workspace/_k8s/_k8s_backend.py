@@ -110,7 +110,9 @@ class K8sBackend(BackendBase):
 
         Returns:
             `ExecResult`:
-                The captured exit code, stdout, and stderr.
+                The captured exit code, stdout, and stderr.  ``-1`` when
+                the stream ended before the Pod reported a verdict, so a
+                cut-off command is not read as a successful one.
         """
         from kubernetes_asyncio import client as k8s_client
         from kubernetes_asyncio.stream import WsApiClient
@@ -143,6 +145,7 @@ class K8sBackend(BackendBase):
                 stdout_parts: list[bytes] = []
                 stderr_parts: list[bytes] = []
                 exit_code = 0
+                status_seen = False
 
                 async with ws as sock:
                     async for msg in sock:
@@ -164,6 +167,7 @@ class K8sBackend(BackendBase):
                             elif channel == 2:  # stderr
                                 stderr_parts.append(payload)
                             elif channel == 3:  # error/status
+                                status_seen = True
                                 try:
                                     status = json.loads(
                                         payload.decode("utf-8"),
@@ -187,6 +191,10 @@ class K8sBackend(BackendBase):
                         else:
                             break
 
+                # Without a channel-3 status, the exit code is unknown.
+                if not status_seen:
+                    exit_code = -1
+
                 return ExecResult(
                     exit_code=exit_code,
                     stdout=b"".join(stdout_parts),
@@ -205,6 +213,16 @@ class K8sBackend(BackendBase):
             )
 
     # ── file I/O (tar-stream, mirroring DockerBackend) ─────────────
+
+    async def file_exists(self, path: str) -> bool:
+        """Check whether a path exists, raising if the check fails."""
+        result = await self.exec_shell(["test", "-e", path])
+        if result.exit_code not in (0, 1):
+            raise RuntimeError(
+                f"Cannot determine whether {path!r} exists in the Pod "
+                f"(exit code {result.exit_code}).",
+            )
+        return result.ok()
 
     async def read_file(self, path: str) -> bytes:
         """Read a file from the Pod via tar stream extraction.
@@ -242,6 +260,8 @@ class K8sBackend(BackendBase):
             ["tar", "cf", "-", "-C", dirname, basename],
             cwd="/",
         )
+        if result.exit_code == -1:
+            raise RuntimeError(f"Cannot confirm read of {path!r} in the Pod.")
         if not result.ok():
             stderr_text = result.stderr.decode(errors="replace")
             if "No such file" in stderr_text or "not found" in stderr_text:
@@ -292,7 +312,9 @@ class K8sBackend(BackendBase):
 
         After sending the tar data, this method reads back the exec
         stream to capture any ``tar`` stderr and exit status.  A
-        non-zero exit raises ``RuntimeError``.
+        non-zero exit raises ``RuntimeError``, as does a stream that
+        ends before reporting one: either way the file did not verifiably
+        land.
 
         Args:
             path (`str`):
@@ -376,7 +398,8 @@ class K8sBackend(BackendBase):
 
         Raises:
             `RuntimeError`:
-                If the command exits non-zero inside the Pod.
+                If the command exits non-zero inside the Pod, or the
+                stream ends before it reports a verdict at all.
         """
         from kubernetes_asyncio import client as k8s_client
         from kubernetes_asyncio.stream import WsApiClient

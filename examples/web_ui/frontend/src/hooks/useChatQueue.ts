@@ -228,6 +228,7 @@ export function useChatQueue(
 					created_at: message.created_at,
 					input: message,
 					state: 'queued',
+					steerable: false,
 					error: null,
 				},
 			]);

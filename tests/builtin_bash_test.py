@@ -149,6 +149,20 @@ class BashPermissionAnalysisTest(IsolatedAsyncioTestCase):
                     else PermissionBehavior.DENY,
                 )
 
+    async def test_leading_assignment_permissions(self) -> None:
+        """Leave commands with environment overrides to rule evaluation."""
+        bash = Bash(backend=_PosixSandboxBackend())
+        context = PermissionContext()
+        for command in ("PATH=/tmp/evil ls", "pwd && NODE_ENV=prod ls"):
+            with self.subTest(command=command):
+                tool_input = {"command": command}
+                decision = await bash.check_permissions(tool_input, context)
+                read_only = await bash.check_read_only(tool_input)
+                self.assertEqual(
+                    (read_only, decision.behavior),
+                    (False, PermissionBehavior.PASSTHROUGH),
+                )
+
     async def test_transfer_analysis_once_per_subcommand(self) -> None:
         """Share operand analysis within each individual permission check."""
         context = PermissionContext(allow_workspace_edits=True)

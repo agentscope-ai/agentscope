@@ -139,7 +139,8 @@ class ModelCallStartEvent(EventBase):
     reply_id: str
     """ID of the reply message this model call belongs to."""
     model_name: str
-    """Name of the model being called."""
+    """Name of the model at the start of the logical call, before
+    per-attempt middleware and fallback."""
 
 
 class ModelCallEndEvent(EventBase):
@@ -161,6 +162,10 @@ class ModelCallEndEvent(EventBase):
         default=FinishedReason.COMPLETED,
     )
     """The finished reason of this model call."""
+    model_name: str | None = None
+    """The requested model name after routing or fallback. It is absent
+    when the model is unknown or the accumulated usage cannot be attributed
+    to the final model alone."""
 
 
 class TextBlockStartEvent(EventBase):
