@@ -857,7 +857,27 @@ class LocalWorkspace(WorkspaceBase):
                 )
                 existing = skills_file["skills"]
 
-            if any(e["hash"] == skill_hash for e in existing.values()):
+            # Editing SKILL.md in place need not change the partition mtime.
+            # Refresh even non-matching hashes: an edit can create a match
+            # just as easily as it can invalidate one.
+            hashes_changed = False
+            duplicate = False
+            for directory, entry in existing.items():
+                installed = await self._validate_and_hash_skill(
+                    os.path.join(skills_dir, directory),
+                )
+                if installed is None:
+                    continue
+                _, _, current_hash = installed
+                if entry["hash"] != current_hash:
+                    entry["hash"] = current_hash
+                    hashes_changed = True
+                if current_hash == skill_hash:
+                    duplicate = True
+
+            if duplicate:
+                if hashes_changed:
+                    await self._save_skills_file(skills_dir, skills_file)
                 logger.info(
                     "Skill '%s' (hash: %s...) already exists, skipping",
                     raw_name,

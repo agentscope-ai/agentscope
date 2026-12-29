@@ -1252,6 +1252,12 @@ This skill is added through a tilde path.
                         [skill.markdown for skill in skills],
                         ["V2"] if version == "V2" else ["V1", "V2"],
                     )
+                    index = installed.parent.parent / ".index"
+                    entries = json.loads(index.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        entries["skills"][installed.parent.name]["hash"],
+                        hashlib.sha256(installed.read_bytes()).hexdigest(),
+                    )
 
     async def test_add_skill_with_utf8_bom(self) -> None:
         """Test installing and listing a skill with a UTF-8 BOM."""
