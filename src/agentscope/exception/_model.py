@@ -8,6 +8,9 @@ from ._base import DeveloperOrientedException
 class ModelGenerationError(RuntimeError):
     """The provider did not confirm a successful generation."""
 
+    status_code: int | None = None
+    """HTTP status or its numeric equivalent in a streaming error."""
+
     continuation_content: list[dict] | None = None
     """Provider content for manual resumption of a paused turn, if any."""
 

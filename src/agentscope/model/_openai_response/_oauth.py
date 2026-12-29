@@ -3,40 +3,19 @@
 from collections.abc import Callable
 from contextlib import aclosing
 import json
-import os
 from typing import Any, AsyncGenerator
 
 import httpx
 import openai
 
 from .._model_response import ChatResponse
+from .._oauth import oauth_request
 from ...credential import OpenAIOAuthCredential
 from ...exception import ContentBlockedError, ModelGenerationError
 from ...message import DataBlock, Msg
 from ...tool import ToolChoice
 
 _NAMESPACE = "agentscope"
-
-
-def client_for(
-    credential: OpenAIOAuthCredential,
-    options: dict,
-) -> openai.AsyncOpenAI:
-    """Keep subscription credentials on the public OpenAI origin."""
-    if options.keys() - {"timeout"}:
-        raise ValueError("Only timeout can be configured for ChatGPT OAuth.")
-    if os.getenv("OPENAI_CUSTOM_HEADERS"):
-        raise ValueError("Unset OPENAI_CUSTOM_HEADERS for ChatGPT OAuth.")
-    client = openai.AsyncOpenAI(
-        api_key=credential._access_token,  # pylint: disable=protected-access
-        base_url="https://api.openai.com/v1",
-        http_client=httpx.AsyncClient(follow_redirects=False),
-        max_retries=0,
-        **options,
-    )
-    client.organization = None
-    client.project = None
-    return client
 
 
 class TemporaryFailure(ModelGenerationError):
@@ -82,12 +61,14 @@ def _blocked(error: ContentBlockedError) -> ContentBlockedError:
 
 async def create(
     client: openai.AsyncOpenAI,
+    credential: OpenAIOAuthCredential,
     body: dict,
     normalize: Callable[[Exception], Exception],
 ) -> Any:
     """Let the shared model retry only unambiguous transient errors."""
     try:
-        return await client.responses.create(**body)
+        async with oauth_request(client, credential):
+            return await client.responses.create(**body)
     except openai.APIStatusError as exc:
         normalized = normalize(exc)
         if isinstance(normalized, ContentBlockedError):
@@ -106,9 +87,6 @@ async def create(
         raise failure("connection_failed", temporary=temporary) from None
     except Exception as exc:
         raise failure(f"oauth_session_{type(exc).__name__}") from None
-    finally:
-        # The SDK retains the provider result after building the request.
-        client.api_key = ""
 
 
 async def guarded(

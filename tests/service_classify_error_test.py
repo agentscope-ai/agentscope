@@ -58,6 +58,7 @@ class ClassifyErrorTest(unittest.TestCase):
         ``status``)."""
         cases = [
             (401, ErrorType.AUTHENTICATION),
+            (402, ErrorType.PAYMENT_REQUIRED),
             (403, ErrorType.PERMISSION),
             (429, ErrorType.RATE_LIMIT),
             (400, ErrorType.INVALID_REQUEST),

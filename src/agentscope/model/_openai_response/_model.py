@@ -7,6 +7,7 @@ from typing import Literal, Any, AsyncGenerator, List, TYPE_CHECKING, Type
 from pydantic import Field
 
 from . import _oauth
+from .._oauth import client_for
 from .._utils import (
     _openai_provider,
     _response_model,
@@ -373,7 +374,7 @@ class OpenAIResponseModel(ChatModelBase):
 
         if isinstance(credential, OpenAIOAuthCredential):
             self.allow_agent_recovery = False
-            self.client = _oauth.client_for(credential, self.client_kwargs)
+            self.client = client_for(credential, self.client_kwargs)
         else:
             self.client = openai.AsyncClient(
                 api_key=credential.api_key.get_secret_value(),
@@ -518,6 +519,7 @@ class OpenAIResponseModel(ChatModelBase):
             started = datetime.now()
             response = await _oauth.create(
                 self.client,
+                self.credential,
                 api_kwargs,
                 self._normalize_exception,
             )

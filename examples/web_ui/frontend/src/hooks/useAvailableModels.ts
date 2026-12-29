@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { credentialApi, modelApi } from '@/api';
 import type { CredentialView, ModelCard } from '@/api';
 import { getBaseUrl, getUserId } from '@/api/client';
-import { oauthType } from '@/api/oauth';
+import { isOAuth } from '@/api/oauth';
 
 export interface CredentialWithModels {
 	credential: CredentialView;
@@ -28,7 +28,7 @@ async function fetchGroups(): Promise<Record<string, CredentialWithModels[]>> {
 			const type = credential.data.type as string | undefined;
 			if (!type) return;
 			if (!result[type]) result[type] = [];
-			if (type === oauthType) {
+			if (isOAuth(type)) {
 				result[type].push({ credential, models: [] });
 				return;
 			}

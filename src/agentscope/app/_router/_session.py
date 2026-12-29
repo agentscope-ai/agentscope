@@ -55,7 +55,7 @@ from .._service import (
     validate_tts_model_config,
 )
 from .._service._model import check_oauth, check_oauth_history
-from .._service._oauth import OAUTH, failure
+from .._service._oauth import OAUTH_TYPES, failure
 from ..storage import (
     ASRModelConfig,
     ChatModelConfig,
@@ -203,8 +203,8 @@ async def _ensure_credential_exists(
         ResourceKind.CREDENTIAL,
         config.credential_id,
     )
-    if config.type == OAUTH or (
-        view is not None and view.data.get("type") == OAUTH
+    if config.type in OAUTH_TYPES or (
+        view is not None and view.data.get("type") in OAUTH_TYPES
     ):
         raise failure("oauth_requires_interactive_chat", 422)
 
@@ -270,7 +270,7 @@ async def _validate_session_config(
 ) -> ChatModelConfig | None:
     """Validate session references and return the effective primary."""
     primary = body.chat_model_config
-    if primary and primary.type == OAUTH:
+    if primary and primary.type in OAUTH_TYPES:
         check_oauth(primary, body.fallback_chat_model_config)
         if body.tts_model_config:
             raise failure("oauth_text_only", 422)
@@ -284,9 +284,15 @@ async def _validate_session_config(
                 await access.oauth.require_connected(
                     user_id,
                     primary.credential_id,
+                    primary.type,
                 )
             else:
-                await access.oauth.credential(user_id, primary.credential_id)
+                credential = await access.oauth.credential(
+                    user_id,
+                    primary.credential_id,
+                )
+                if credential.type != primary.type:
+                    raise failure("invalid_oauth_configuration", 422)
         except HTTPException:
             if not inherited:
                 raise
@@ -877,7 +883,7 @@ async def _apply_session_patch(
         ) from exc
 
     primary = updated_config.chat_model_config
-    if primary and primary.type == OAUTH:
+    if primary and primary.type in OAUTH_TYPES:
         if existing.origin.type != "user" or existing.team_id:
             raise failure("oauth_requires_interactive_chat", 422)
         if updated_config.tts_model_config:

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
+from openai import APIError
 from pydantic import Field
 
 from ..._utils._audio import (
@@ -20,6 +21,7 @@ from .._content_block import (
 )
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._oauth import client_for, oauth_request
 from .._utils import (
     _chat_choice,
     _chat_finish_reason,
@@ -29,7 +31,8 @@ from .._utils import (
     _sdk_model_name,
 )
 from ...credential import OpenAICredential
-from ...exception import ContentBlockedPhase
+from ...credential._openai_oauth._credential import ChatOAuthCredential
+from ...exception import ContentBlockedPhase, ModelGenerationError
 from ...formatter import FormatterBase, OpenAIChatFormatter
 from ...message import (
     Msg,
@@ -135,7 +138,7 @@ class OpenAIChatModel(ChatModelBase):
 
     def __init__(
         self,
-        credential: OpenAICredential,
+        credential: OpenAICredential | ChatOAuthCredential,
         model: str,
         parameters: "OpenAIChatModel.Parameters | None" = None,
         stream: bool = True,
@@ -153,8 +156,8 @@ class OpenAIChatModel(ChatModelBase):
         """Initialize the OpenAI chat model.
 
         Args:
-            credential (`OpenAICredential`):
-                The OpenAI credential used to authenticate API calls.
+            credential (`OpenAICredential | ChatOAuthCredential`):
+                The API key or browser grant used for authentication.
             model (`str`):
                 The OpenAI model name, e.g. ``gpt-4.1``.
             parameters (`OpenAIChatModel.Parameters | None`, defaults to \
@@ -207,7 +210,14 @@ class OpenAIChatModel(ChatModelBase):
 
         import openai
 
-        self.client: openai.AsyncClient = openai.AsyncClient(
+        if isinstance(credential, ChatOAuthCredential):
+            self.allow_agent_recovery = False
+            self.max_retries = 0
+            self._provider = credential.type.removesuffix("_oauth_credential")
+            self.client = client_for(credential, self.client_kwargs)
+            return
+
+        self.client = openai.AsyncClient(
             api_key=self.credential.api_key.get_secret_value(),
             organization=self.credential.organization,
             base_url=self.credential.base_url,
@@ -237,6 +247,26 @@ class OpenAIChatModel(ChatModelBase):
 
     def _normalize_exception(self, error: Exception) -> Exception:
         """Normalize structured OpenAI content-filter errors."""
+        if isinstance(self.credential, ChatOAuthCredential):
+            status = getattr(error, "status_code", None)
+            if isinstance(error, PermissionError):
+                status = 401
+            # A stream can report a provider error after HTTP 200.
+            if status is None and isinstance(error, APIError):
+                code = str(error.code)
+                if len(code) == 3 and code.isascii() and code.isdigit():
+                    status = int(code)
+            if not isinstance(status, int) or not 400 <= status < 600:
+                status = None
+            reason = f"http_{status}" if status else "request_failed"
+            failure = ModelGenerationError(
+                f"{self._provider} request failed ({reason}).",
+                provider=self._provider,
+                reason=reason,
+                fallback_allowed=False,
+            )
+            failure.status_code = status
+            return failure
         if not self.raise_on_content_filter:
             return error
         normalized = _normalize_openai_compatible_content_error(
@@ -334,7 +364,16 @@ class OpenAIChatModel(ChatModelBase):
                 kwargs["stream_options"] = {"include_usage": True, **options}
 
         start_datetime = datetime.now()
-        response = await self.client.chat.completions.create(**kwargs)
+        if isinstance(self.credential, ChatOAuthCredential):
+            try:
+                async with oauth_request(self.client, self.credential):
+                    response = await self.client.chat.completions.create(
+                        **kwargs,
+                    )
+            except Exception as exc:
+                raise self._normalize_exception(exc) from None
+        else:
+            response = await self.client.chat.completions.create(**kwargs)
 
         audio_cfg = kwargs.get("audio")
         extra_body = kwargs.get("extra_body")

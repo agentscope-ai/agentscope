@@ -15,6 +15,7 @@ from ..types import ErrorType, ErrorInfo
 
 _STATUS_MAP: dict[int, ErrorType] = {
     401: ErrorType.AUTHENTICATION,
+    402: ErrorType.PAYMENT_REQUIRED,
     403: ErrorType.PERMISSION,
     429: ErrorType.RATE_LIMIT,
     400: ErrorType.INVALID_REQUEST,
@@ -38,6 +39,9 @@ _NETWORK_EXC_NAMES: frozenset[str] = frozenset(
 _GENERIC_MESSAGE: dict[ErrorType, str] = {
     ErrorType.AUTHENTICATION: (
         "Authentication failed — check the model's API key / credential."
+    ),
+    ErrorType.PAYMENT_REQUIRED: (
+        "Payment required. Check the provider's billing settings and balance."
     ),
     ErrorType.PERMISSION: (
         "Request not allowed — the credential lacks permission for this "

@@ -8,13 +8,13 @@ from fastapi import HTTPException, status
 from pydantic import BaseModel
 
 from ._access import ResourceAccessService
-from ._oauth import OAUTH, failure
+from ._oauth import OAUTH_TYPES, failure
 from ..storage import ChatModelConfig, RealtimeModelConfig
 from ...credential import CredentialBase, CredentialFactory
 from ...exception import ModelGenerationError
 from ...exception._classification import _classify_error
 from ...message import Msg
-from ...model import ChatModelBase, ModelCard, OpenAIResponseModel
+from ...model import ChatModelBase, ModelCard
 from ...model._openai_response._oauth import check_inputs
 from ...model._continuation import _CONTINUATION_LIMIT
 from ...realtime import RealtimeModelBase
@@ -124,7 +124,7 @@ async def validate_chat_model_config(
     """
     if config is None:
         return
-    if config.type == OAUTH:
+    if config.type in OAUTH_TYPES:
         raise failure("oauth_requires_interactive_chat", 422)
     credential_record = await access.resolve_credential(
         user_id,
@@ -172,8 +172,8 @@ def check_oauth(
 ) -> None:
     """Validate the effective pair, including retained PATCH fields."""
     if (
-        config.type != OAUTH
-        or config.model_class != "openai_response"
+        config.type not in OAUTH_TYPES
+        or config.model_class != OAUTH_TYPES[config.type].model_class
         or config.parameters
         or fallback is not None
     ):
@@ -186,7 +186,9 @@ async def get_oauth_model(
     fallback: ChatModelConfig | None,
     access: ResourceAccessService,
     lease: AsyncExitStack,
-) -> OpenAIResponseModel:
+    *,
+    require_tools: bool = False,
+) -> ChatModelBase:
     """Keep the same private connection until the reply is finished."""
     check_oauth(config, fallback)
     service = access.oauth
@@ -195,18 +197,25 @@ async def get_oauth_model(
     credential = await lease.enter_async_context(
         service.use(user_id, config.credential_id),
     )
-    try:
-        catalog = await credential.fetch_models()
-    except PermissionError:
-        raise failure("login_required", 401) from None
-    except Exception:
-        raise failure("catalog_unavailable", 502) from None
+    if credential.type != config.type:
+        raise failure("invalid_oauth_configuration", 422)
+    catalog = await service.catalog(
+        user_id,
+        credential,
+        login_status=401,
+        require_tools=require_tools,
+    )
     item = next((m for m in catalog if m.name == config.model), None)
     if item is None:
         raise failure("model_unavailable", 400)
-    model = OpenAIResponseModel(credential=credential, model=item.name)
+    model = credential.get_chat_model_class()(
+        credential=credential,
+        model=item.name,
+    )
     lease.push_async_callback(model.client.close)
-    if item.card:
+    if item.context_size:
+        model.context_size = item.context_size
+    elif item.card:
         model.context_size = item.card.context_size
     return model
 
@@ -253,7 +262,10 @@ async def get_model(
         config.credential_id,
     )
 
-    if config.type == OAUTH or credential_record.data.get("type") == OAUTH:
+    if (
+        config.type in OAUTH_TYPES
+        or credential_record.data.get("type") in OAUTH_TYPES
+    ):
         raise failure("oauth_requires_interactive_chat", 422)
     credential = CredentialFactory.from_dict(credential_record.data)
     model_cls = _resolve_chat_model_class(credential, config)
@@ -306,7 +318,10 @@ async def get_realtime_model(
         user_id,
         config.credential_id,
     )
-    if config.type == OAUTH or credential_record.data.get("type") == OAUTH:
+    if (
+        config.type in OAUTH_TYPES
+        or credential_record.data.get("type") in OAUTH_TYPES
+    ):
         raise failure("oauth_requires_interactive_chat", 422)
     credential = CredentialFactory.from_dict(credential_record.data)
 

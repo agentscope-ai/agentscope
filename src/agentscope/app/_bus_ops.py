@@ -35,7 +35,7 @@ from .._logging import logger
 from ..event import CustomEvent
 from ..message import HintBlock
 from ..middleware import SteeringAcknowledgementUncertainError
-from ._oauth import OAUTH, check_oauth_input
+from ._oauth import OAUTH_TYPES, check_oauth_input
 from .message_bus._base import MessageBus
 from .message_bus._keys import MessageBusKeys
 from ._chat_input_store import (
@@ -893,7 +893,7 @@ def _is_oauth_input(item: dict) -> bool:
     queued = item.get("queued_chat_config") or {}
     return (
         item.get("oauth_chat_config") is not None
-        or queued.get("primary", {}).get("type") == OAUTH
+        or queued.get("primary", {}).get("type") in OAUTH_TYPES
     )
 
 
@@ -972,7 +972,7 @@ async def steer_chat_input(
             )
         if _is_oauth_input(item):
             raise ChatSteeringUnavailableError(
-                "ChatGPT plan inputs must execute as separate turns.",
+                "OAuth inputs must execute as separate turns.",
             )
         target_reply_id = item.get("target_reply_id")
         if item_state == "steering":
