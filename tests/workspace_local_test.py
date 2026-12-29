@@ -109,7 +109,7 @@ class _LongResultTool(ToolBase):
         can also verify base64 data offloading."""
         return ToolChunk(
             content=[
-                TextBlock(text="0" * 30000),
+                TextBlock(text="a" * 200 + "b" * 29800),
                 DataBlock(
                     name="fake_image.png",
                     source=Base64Source(
@@ -1432,12 +1432,11 @@ class TestLocalWorkspaceWithAgent(IsolatedAsyncioTestCase):
             async with aiofiles.open(data_file_path, "rb") as f:
                 self.assertEqual(await f.read(), base64.b64decode(b64_data))
 
-            # The full text is "0" * 30000 followed by a base64 DataBlock;
-            # tool_result_limit=50 reserves ~200 chars of text in context, the
-            # remaining 29800 chars + the DataBlock placeholder are offloaded.
+            # The 50-token budget keeps the 200-character ASCII prefix.
+            # Only the suffix and the data placeholder belong on disk.
             data_url = f"workspace:///data/{data_hash}.png"
             expected_offload_content = (
-                "0" * 29800 + f"<data url='{data_url}' name='fake_image.png' "
+                "b" * 29800 + f"<data url='{data_url}' name='fake_image.png' "
                 f"media_type='image/png'/>"
             )
             self.assertEqual(offload_content, expected_offload_content)
@@ -1475,7 +1474,7 @@ class TestLocalWorkspaceWithAgent(IsolatedAsyncioTestCase):
                                 "type": "text",
                                 "created_at": AnyString(),
                                 "finished_at": None,
-                                "text": "0" * 200 + reminder_1,
+                                "text": "a" * 200 + reminder_1,
                                 "id": AnyString(),
                             },
                         ],

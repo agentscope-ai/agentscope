@@ -817,7 +817,7 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
             ),
             self.agent.context_config.tool_result_limit,
         )
-        # 133 three-byte characters use 399 bytes; 134 use 402 (101 tokens).
+        # Each non-ASCII character in the dense prefix costs one token.
         expected_block = {
             "type": "text",
             "id": "block1",
@@ -828,7 +828,7 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
             [reserved.model_dump(), offload.model_dump()],
             [
                 {**original, "output": [{**expected_block, "text": text}]}
-                for text in (payload[:133], payload[133:])
+                for text in (payload[:100], payload[100:])
             ],
         )
         self.assertDictEqual(tool_result.model_dump(), original)
