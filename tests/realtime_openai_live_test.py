@@ -748,6 +748,30 @@ class OpenAILiveLifecycleTest(unittest.IsolatedAsyncioTestCase):
             (True, True, None, None),
         )
 
+    async def test_live_gateway_url(self) -> None:
+        """Keep the gateway query and send the Live model in session.start."""
+        cred = OpenAICredential(
+            api_key="sk-x",
+            base_url="wss://http-proxy.example/v1/?tenant=a%20b&model=x#note",
+            organization="org-test",
+        )
+        model = OpenAILiveModel("gpt-live-1", cred)
+        ws = _FakeWebSocket()
+        dial = AsyncMock(return_value=ws)
+        with patch("websockets.connect", dial):
+            await model.connect("test", safety_identifier="user-test")
+            await model.close()
+        dial.assert_awaited_once_with(
+            "wss://http-proxy.example/v1/live/sessions"
+            "?tenant=a%20b&model=x",
+            additional_headers={
+                "Authorization": "Bearer sk-x",
+                "OpenAI-Organization": "org-test",
+                "OpenAI-Safety-Identifier": "user-test",
+            },
+        )
+        self.assertEqual(ws.sent[0]["session"]["model"], "gpt-live-1")
+
     async def test_connect_audio_and_close(self) -> None:
         """The adapter waits for startup and preserves final usage."""
         ws = _FakeWebSocket()

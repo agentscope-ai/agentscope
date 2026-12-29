@@ -15,11 +15,11 @@ from .._base import (
     RealtimeModelBase,
 )
 from .._model_card import RealtimeModelCard
+from .._openai_url import _openai_ws_url
 from ..._logging import logger
 from ...credential import OpenAICredential
 from ...message import ToolResultBlock
 
-_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _MAX_COMMENTARY_CHARS = 400
 
 
@@ -91,7 +91,9 @@ class OpenAILiveModel(RealtimeModelBase):
             model (`str`):
                 GPT-Live model identifier, for example ``"gpt-live-1"``.
             credential (`OpenAICredential`):
-                OpenAI credential used to authenticate the WebSocket.
+                OpenAI credential with an optional HTTP(S) or WS(S) base
+                URL. Gateway query parameters are preserved. The model
+                name is sent in ``session.start``.
             parameters (`OpenAILiveModel.Parameters | None`, optional):
                 Voice, storage, and connection timeout settings. Defaults
                 are used when omitted.
@@ -172,8 +174,6 @@ class OpenAILiveModel(RealtimeModelBase):
         self._started = started
 
         credential: OpenAICredential = self.credential  # type: ignore
-        base_url = (credential.base_url or _OPENAI_BASE_URL).rstrip("/")
-        url = base_url.replace("http", "ws", 1)
         headers = {
             "Authorization": (
                 f"Bearer {credential.api_key.get_secret_value()}"
@@ -188,7 +188,7 @@ class OpenAILiveModel(RealtimeModelBase):
         try:
             opening = asyncio.ensure_future(
                 websockets.connect(
-                    f"{url}/live/sessions",
+                    _openai_ws_url(credential.base_url, "/live/sessions"),
                     additional_headers=headers,
                 ),
             )
