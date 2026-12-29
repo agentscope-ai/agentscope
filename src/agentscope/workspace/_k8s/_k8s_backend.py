@@ -252,6 +252,8 @@ class K8sBackend(BackendBase):
             ["tar", "cf", "-", "-C", dirname, basename],
             cwd="/",
         )
+        if result.exit_code == -1:
+            raise RuntimeError(f"Cannot confirm read of {path!r} in the Pod.")
         if not result.ok():
             stderr_text = result.stderr.decode(errors="replace")
             if "No such file" in stderr_text or "not found" in stderr_text:

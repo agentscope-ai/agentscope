@@ -6,17 +6,21 @@ parsing, archive generation, and K8sBackend extraction all run normally.
 """
 
 from contextlib import contextmanager
+import io
 import os
 from pathlib import Path
 import shutil
+import tarfile
 import tempfile
 import unittest
 from types import SimpleNamespace
 from typing import Iterator
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from agentscope.message import UserMsg
 from agentscope.state import AgentState
 from agentscope.tool import ExecResult, LocalBackend, Write
+from agentscope.workspace import K8sWorkspace
 from agentscope.workspace._k8s._k8s_backend import K8sBackend
 from agentscope.workspace._overwrite import WriteUnconfirmedError
 
@@ -94,6 +98,38 @@ class TestK8sExecShellStatus(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await Write(backend=pod).call("/work/doc", "new", AgentState())
             write.assert_not_awaited()
+
+    async def test_offload_requires_confirmed_read(self) -> None:
+        """Keep history intact when the tar arrives without a status."""
+        workspace = K8sWorkspace()
+        pod = K8sBackend(MagicMock(), "ns", "pod", "container", "/work")
+        old = UserMsg(name="user", content="old")
+        new = UserMsg(name="user", content="new")
+        history = (old.model_dump_json() + "\n").encode()
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            info = tarfile.TarInfo("context.jsonl")
+            info.size = len(history)
+            tar.addfile(info, io.BytesIO(history))
+
+        stdout = SimpleNamespace(type=2, data=b"\x01" + archive.getvalue())
+        success = SimpleNamespace(type=2, data=b'\x03{"status":"Success"}')
+        with (
+            _mock_exec_socket() as socket,
+            patch.object(workspace, "get_backend", return_value=pod),
+            patch.object(pod, "write_file") as write,
+        ):
+            socket.__aiter__.return_value = [stdout]
+            with self.assertRaises(RuntimeError):
+                await workspace.offload_context("s1", [new])
+            write.assert_not_awaited()
+
+            socket.__aiter__.return_value = [stdout, success]
+            path = await workspace.offload_context("s1", [new])
+            write.assert_awaited_once_with(
+                path,
+                history + (new.model_dump_json() + "\n").encode(),
+            )
 
 
 class TestK8sOverwrite(unittest.IsolatedAsyncioTestCase):
