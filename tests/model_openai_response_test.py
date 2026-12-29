@@ -19,8 +19,15 @@ from pydantic import BaseModel
 
 from utils import AnyString, AnyValue, MockModel
 
-from agentscope.agent import Agent, ModelConfig
-from agentscope.event import ReplyEndEvent
+from agentscope.agent import Agent, InjectionConfig, ModelConfig
+from agentscope.event import (
+    ReplyEndEvent,
+    ReplyStartEvent,
+    TextBlockStartEvent,
+    ThinkingBlockDeltaEvent,
+    ThinkingBlockEndEvent,
+    ThinkingBlockStartEvent,
+)
 from agentscope.exception import ModelGenerationError
 from agentscope.formatter import OpenAIResponseFormatter
 from agentscope.message import (
@@ -385,6 +392,8 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
         stream = await self.model([])
         finals = [c async for c in stream]
         expected = ChatResponse(
+            model_name="o4-mini",
+            provider="openai",
             id=response.id,
             created_at=A,
             content=[],
@@ -695,9 +704,9 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
 
     async def test_text_response(self) -> None:
         """Non-stream text response returns a single ChatResponse."""
-        mock_create = AsyncMock(
-            return_value=_mock_completion(text="Hello!"),
-        )
+        response = _mock_completion(text="Hello!")
+        response.model = "o4-mini-2025-04-16"
+        mock_create = AsyncMock(return_value=response)
         self.mock_client.responses.create = mock_create
 
         result = await self.model([])
@@ -710,6 +719,10 @@ class TestOpenAIResponseNonStream(IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(result.id, "resp-openai-1")
+        self.assertEqual(
+            (result.model_name, result.provider, result.response_model),
+            ("o4-mini", "openai", "o4-mini-2025-04-16"),
+        )
 
     async def test_tool_call_response(
         self,
@@ -1176,6 +1189,8 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                     for index, part in enumerate(item.content)
                 ]
                 expected = ChatResponse(
+                    model_name="o4-mini",
+                    provider="openai",
                     id=A,
                     created_at=A,
                     is_last=True,
@@ -1236,6 +1251,8 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                     responses[:-1],
                     [
                         ChatResponse(
+                            model_name="o4-mini",
+                            provider="openai",
                             id=A,
                             created_at=A,
                             is_last=False,
@@ -1286,6 +1303,77 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                 with self.assertRaises(ModelGenerationError):
                     await anext(await self.model([]))
                 self.assertTrue(stream.exited)
+
+    async def test_stream_model_identity(self) -> None:
+        """The raw model can arrive before any text or usage."""
+        created = _mock_completion()
+        created.model = "o4-mini-revision"
+        completed = _mock_completion()
+        completed.model = None
+        self.mock_client.responses.create = AsyncMock(
+            return_value=_MockAsyncEventStream(
+                [
+                    _make_event("response.created", response=created),
+                    _make_event("response.output_text.delta", delta="ok"),
+                    _make_event("response.completed", response=completed),
+                ],
+            ),
+        )
+        stream = await self.model([])
+        self.model.model = "changed"
+        self.assertEqual(
+            [
+                (c.model_name, c.provider, c.response_model)
+                async for c in stream
+            ],
+            [("o4-mini", "openai", "o4-mini-revision")] * 2,
+        )
+
+    async def test_retry_before_first_delta(self) -> None:
+        """Close a failed request before retrying past response.created."""
+        failed = _mock_completion()
+        failed.model = "failed-attempt"
+        failed.status = "failed"
+        failed.error = _make_event("error", code="server_error", message="bad")
+        first = _MockAsyncEventStream(
+            [
+                _make_event("response.created", response=failed),
+                _make_event("response.failed", response=failed),
+            ],
+        )
+        second = _MockAsyncEventStream(
+            [
+                _make_event("response.output_text.delta", delta="ok"),
+                _make_event("response.completed", response=_mock_completion()),
+            ],
+        )
+
+        def create(**_kwargs: Any) -> _MockAsyncEventStream:
+            if self.mock_client.responses.create.await_count == 1:
+                return first
+            self.assertTrue(first.exited)
+            return second
+
+        self.mock_client.responses.create = AsyncMock(side_effect=create)
+        agent = Agent(
+            name="test",
+            system_prompt="",
+            model=self.model,
+            model_config=ModelConfig(max_retries=1),
+        )
+        stream = await agent._call_model(messages=[], tools=[])
+        assert not isinstance(stream, ChatResponse)
+        self.assertEqual(self.mock_client.responses.create.await_count, 1)
+        chunk = await anext(stream)
+        self.assertEqual((chunk.content[0].text, chunk.is_last), ("ok", False))
+        self.assertEqual(
+            (chunk.model_name, chunk.provider, chunk.response_model),
+            ("o4-mini", "openai", None),
+        )
+        self.assertFalse(second.exited)
+        await stream.aclose()
+        self.assertTrue(second.exited)
+        self.assertEqual(self.mock_client.responses.create.await_count, 2)
 
     async def test_stream_errors_propagate(self) -> None:
         """Distinguish SDK errors from failed generation snapshots."""
@@ -1379,6 +1467,8 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
             responses,
             [
                 ChatResponse(
+                    model_name="o4-mini",
+                    provider="openai",
                     id="resp-1",
                     created_at=A,
                     is_last=is_last,
@@ -1422,12 +1512,16 @@ class TestOpenAIResponseStream(IsolatedAsyncioTestCase):
                     chunks,
                     [
                         ChatResponse(
+                            model_name="o4-mini",
+                            provider="openai",
                             id=local_id,
                             created_at=A,
                             content=[text],
                             is_last=False,
                         ),
                         ChatResponse(
+                            model_name="o4-mini",
+                            provider="openai",
                             id=upstream_id or local_id,
                             created_at=A,
                             content=[text],
@@ -2389,6 +2483,241 @@ class TestNonStreamingFailure(IsolatedAsyncioTestCase):
             self.assertEqual(result.content[0].text, "Fallback answer")
         finally:
             await fallback.client.close()
+
+
+class TestReasoningReplay(IsolatedAsyncioTestCase):
+    """Check the next Responses request after public event replay."""
+
+    async def _replay(self, agent: Agent) -> AssistantMsg:
+        """Build the reply solely from serialized public events."""
+        reply = None
+        async for event in agent.reply_stream(UserMsg("user", "Order")):
+            if isinstance(event, ReplyStartEvent):
+                reply = AssistantMsg("assistant", [], id=event.reply_id)
+            elif reply is not None:
+                reply.append_event(
+                    type(event).model_validate_json(event.model_dump_json()),
+                )
+        assert reply is not None
+        return reply
+
+    async def test_stream_replay_keeps_all_reasoning_items(self) -> None:
+        """A completed response supplies metadata after the answer."""
+        items = [
+            {
+                "type": "reasoning",
+                "id": "rs_first",
+                "summary": [{"type": "summary_text", "text": "Check order"}],
+                "encrypted_content": "first",
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_second",
+                "summary": [],
+                "encrypted_content": "second",
+            },
+        ]
+        events = [
+            {
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_first",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "Check order",
+            },
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 2,
+                "content_index": 0,
+                "delta": "Done",
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "object": "response",
+                    "status": "completed",
+                    "model": "o4-mini",
+                    "output": [
+                        *items,
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "Done",
+                                    "annotations": [],
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        ]
+        requests = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            requests.append(json.loads(request.content)["input"])
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content="".join(f"data: {json.dumps(e)}\n\n" for e in events),
+            )
+
+        model = OpenAIResponseModel(
+            credential=OpenAICredential(api_key="offline"),
+            model="o4-mini",
+            stream=True,
+            client_kwargs={
+                "http_client": httpx.AsyncClient(
+                    transport=httpx.MockTransport(_handler),
+                ),
+            },
+        )
+        try:
+            agent = Agent(
+                "assistant",
+                "Confirm orders.",
+                model,
+                injection_config=InjectionConfig(inject_runtime_state=False),
+            )
+            replay = await self._replay(agent)
+            ignored = {"id", "created_at", "finished_at"}
+            self.assertEqual(
+                [b.model_dump(exclude=ignored) for b in replay.content],
+                [
+                    b.model_dump(exclude=ignored)
+                    for b in agent.state.context[-1].content
+                ],
+            )
+            followup = await model([replay, UserMsg("user", "Next?")])
+            async for _ in followup:
+                pass
+            self.assertEqual(
+                requests[1],
+                [
+                    *items,
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done"}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Next?"}],
+                    },
+                ],
+            )
+        finally:
+            await model.client.close()
+
+    async def test_late_reasoning_between_text_blocks(self) -> None:
+        """Late metadata must not reopen a thought or reorder the answer."""
+        item = {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "Check"}],
+        }
+        output = [
+            _mock_message("m1", [("output_text", "before")]),
+            _MockReasoningItem.model_validate(item),
+            _mock_message("m2", [("output_text", "after")]),
+        ]
+        completed = _mock_completion()
+        completed.output = output
+        deltas = [
+            _make_event(
+                "response.output_text.delta",
+                item_id="m1",
+                delta="before",
+            ),
+            _make_event(
+                "response.reasoning_summary_text.delta",
+                item_id="rs_1",
+                summary_index=0,
+                delta="Check",
+            ),
+            _make_event(
+                "response.output_text.delta",
+                item_id="m2",
+                delta="after",
+            ),
+            _make_event("response.completed", response=completed),
+        ]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                model = _make_model(stream=stream)
+                self.addAsyncCleanup(model.client.close)
+                model.client.responses.create = AsyncMock(
+                    return_value=_MockAsyncEventStream(deltas)
+                    if stream
+                    else completed,
+                )
+                agent = Agent(
+                    "assistant",
+                    "Confirm orders.",
+                    model,
+                    injection_config=InjectionConfig(
+                        inject_runtime_state=False,
+                    ),
+                )
+                events = [
+                    e async for e in agent.reply_stream(UserMsg("user", "Go"))
+                ]
+                replay = AssistantMsg("assistant", [], id=events[0].reply_id)
+                for event in events:
+                    replay.append_event(
+                        type(event).model_validate_json(
+                            event.model_dump_json(),
+                        ),
+                    )
+                self.assertEqual(
+                    await model.formatter.format([replay]),
+                    await model.formatter.format([agent.state.context[-1]]),
+                )
+                kinds = (
+                    TextBlockStartEvent,
+                    ThinkingBlockStartEvent,
+                    ThinkingBlockDeltaEvent,
+                    ThinkingBlockEndEvent,
+                )
+                self.assertEqual(
+                    [type(e) for e in events if isinstance(e, kinds)],
+                    [*kinds, TextBlockStartEvent],
+                )
+
+    async def test_default_thinking_grouping(self) -> None:
+        """Ordinary models keep a single thought across source IDs."""
+        for raw in ({}, "custom"):
+            with self.subTest(raw=raw):
+                blocks = [
+                    ThinkingBlock(
+                        thinking=text,
+                        reasoning_item_raw=raw,
+                        block_id="custom",
+                        delta="custom",
+                        metadata="custom",
+                    )
+                    for text in ("a", "b", "c")
+                ]
+                chunks = [
+                    ChatResponse(content=[b], is_last=False)
+                    for b in [*blocks, TextBlock(text="Done")]
+                ]
+                model = MockModel()
+                model.set_responses([chunks])
+                agent = Agent("assistant", "Confirm orders.", model)
+                replay = await self._replay(agent)
+                self.assertEqual(
+                    [
+                        (b.thinking, b.model_extra)
+                        for b in replay.get_content_blocks("thinking")
+                    ],
+                    [("abc", {})],
+                )
 
 
 class _TrackedBody(httpx.AsyncByteStream):

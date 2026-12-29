@@ -39,6 +39,7 @@ _IS_WINDOWS = sys.platform == "win32"
 class _DefaultAtomicLocalBackend(LocalBackend):
     """Exercise the POSIX base implementation against local files."""
 
+    create_file_if_absent = BackendBase.create_file_if_absent
     write_file_atomic = BackendBase.write_file_atomic
 
 
@@ -355,6 +356,32 @@ class TestLocalBackendFileIO(IsolatedAsyncioTestCase):
         await self.backend.write_file(path, b"x")
         self.assertTrue(os.path.exists(path))
         self.assertEqual(await self.backend.read_file(path), b"x")
+
+    async def test_create_file_if_absent_preserves_existing_file(self) -> None:
+        """Competing initializers must leave a writer's bytes intact."""
+        backends = [self.backend]
+        if not _IS_WINDOWS:
+            backends.append(_DefaultAtomicLocalBackend())
+        for backend in backends:
+            with self.subTest(backend=type(backend).__name__):
+                path = os.path.join(
+                    self.temp_dir.name,
+                    type(backend).__name__,
+                    "memory files",
+                    "MEMORY.md",
+                )
+                await asyncio.gather(
+                    backend.create_file_if_absent(path),
+                    backend.create_file_if_absent(path),
+                )
+                self.assertEqual(await backend.read_file(path), b"")
+                await backend.write_file(path, b"saved memory")
+                modified = os.stat(path).st_mtime_ns
+                await backend.create_file_if_absent(path)
+                self.assertEqual(
+                    (await backend.read_file(path), os.stat(path).st_mtime_ns),
+                    (b"saved memory", modified),
+                )
 
     async def test_write_preserves_binary_and_crlf(self) -> None:
         """Raw bytes (incl. ``\\r\\n`` and NULs) survive the round-trip.

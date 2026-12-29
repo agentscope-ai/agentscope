@@ -1554,6 +1554,30 @@ class TestAnthropicFormatter(  # pylint: disable=too-many-public-methods
             res = await fmt.format([conversation[0], msg, conversation[1]])
             self.assertListEqual(await fmt.format(conversation), res)
 
+    async def test_blank_channel_hint_text_is_skipped(self) -> None:
+        """Only prefix a sender to a real caption or a media-only hint."""
+        source = '{"label": "channel", "sublabel": "Dana"}'
+        blank = TextBlock(text=" \n")
+        image = DataBlock(
+            source=Base64Source(media_type="image/png", data="YQ=="),
+        )
+        caption = TextBlock(text="  Look\n")
+        fmt = AnthropicChatFormatter()
+        prefixed = TextBlock(text="Dana:   Look\n")
+        for hint, expected in (
+            (blank.text, []),
+            ([blank], []),
+            ([blank, image], [TextBlock(text="Dana: "), image]),
+            ([blank, image, caption], [image, prefixed]),
+        ):
+            with self.subTest(hint=hint):
+                block = HintBlock(hint=hint, source=source)
+                baseline = HintBlock(hint=expected)
+                self.assertEqual(
+                    await fmt.format([AssistantMsg("a", [block])]),
+                    await fmt.format([AssistantMsg("a", [baseline])]),
+                )
+
     async def test_whitespace_only_tool_output_uses_placeholder(self) -> None:
         """A whitespace-only tool output becomes the placeholder text."""
         fmt = AnthropicChatFormatter()

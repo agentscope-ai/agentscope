@@ -125,20 +125,29 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
                             )
 
                 elif isinstance(block, HintBlock):
-                    if isinstance(block.hint, str):
-                        hint_parts = (
-                            [{"type": "text", "text": block.hint}]
-                            if block.hint.strip()
-                            else []
-                        )
+                    # Drop blank text before a sender prefix can make it
+                    # look like a real caption.
+                    hint_block = block
+                    if isinstance(block.hint, list):
+                        parts = [
+                            sub
+                            for sub in block.hint
+                            if isinstance(sub, DataBlock) or sub.text.strip()
+                        ]
+                        hint_block = block.model_copy(update={"hint": parts})
+                    elif not block.hint.strip():
+                        continue
+
+                    hint = self._hint_content_with_sender(hint_block)
+                    if isinstance(hint, str):
+                        hint_parts = [{"type": "text", "text": hint}]
                     else:
                         hint_parts = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
-                                if sub.text.strip():
-                                    hint_parts.append(
-                                        {"type": "text", "text": sub.text},
-                                    )
+                                hint_parts.append(
+                                    {"type": "text", "text": sub.text},
+                                )
                             elif isinstance(sub, DataBlock):
                                 formatted_sub = (
                                     await self._format_anthropic_data_block(

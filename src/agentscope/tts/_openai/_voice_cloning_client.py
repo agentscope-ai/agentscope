@@ -95,7 +95,7 @@ class OpenAIVoiceCloningClient(VoiceCloningClientBase):
         if not isinstance(consent_id, str) or not consent_id:
             raise VoiceCloningError(
                 "OpenAI returned success but no consent "
-                f"id in response: {result}",
+                f"id in response: {str(result)[:500]}",
             )
         return consent_id
 
@@ -140,6 +140,6 @@ class OpenAIVoiceCloningClient(VoiceCloningClientBase):
         if not isinstance(voice_id, str) or not voice_id:
             raise VoiceCloningError(
                 "OpenAI returned success but no voice "
-                f"id in response: {result}",
+                f"id in response: {str(result)[:500]}",
             )
         return voice_id

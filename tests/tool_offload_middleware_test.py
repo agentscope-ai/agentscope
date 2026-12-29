@@ -4,6 +4,7 @@
 import asyncio
 import gc
 import json
+import tempfile
 import weakref
 from typing import Any, AsyncGenerator
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -14,7 +15,7 @@ from pydantic import BaseModel
 
 from utils import AnyString, MockModel
 
-from agentscope.agent import Agent
+from agentscope.agent import Agent, ContextConfig
 from agentscope.app.message_bus import (
     InMemoryMessageBus,
     MessageBus,
@@ -27,6 +28,7 @@ from agentscope.app._manager._background_task_manager import (
 )
 from agentscope.event import ReplyEndEvent
 from agentscope.message import (
+    HintBlock,
     TextBlock,
     ToolCallBlock,
     ToolResultState,
@@ -38,7 +40,14 @@ from agentscope.permission import (
     PermissionDecision,
     PermissionBehavior,
 )
-from agentscope.tool import ToolBase, ToolChunk, Toolkit, ToolResponse
+from agentscope.tool import (
+    FunctionTool,
+    ToolBase,
+    ToolChunk,
+    Toolkit,
+    ToolResponse,
+)
+from agentscope.workspace import LocalWorkspace
 
 
 class _SlowToolParams(BaseModel):
@@ -216,7 +225,9 @@ def _interrupted_result(tool_call_id: str, name: str) -> dict:
     }
 
 
-class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
+class ToolOffloadMiddlewareTest(  # pylint: disable=too-many-public-methods
+    IsolatedAsyncioTestCase,
+):
     """Test cases for the ToolOffloadMiddleware."""
 
     async def asyncSetUp(self) -> None:
@@ -545,16 +556,19 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
     ) -> None:
         """Deliver the full result with the announced id or the fallback id."""
         register_task = self.bg_manager.register_task
+        tracked = self.bg_manager._completion_tasks
         for error in (None, RuntimeError, asyncio.CancelledError):
             with self.subTest(error=error):
                 agent, middleware = self._make_agent(
                     Toolkit(tools=[SlowTool()]),
                     timeout_secs=0.01,
                 )
-                delivered = asyncio.Event()
+                delivered = asyncio.get_running_loop().create_future()
                 mock_bus = middleware._message_bus
                 mock_bus.publish.side_effect = (
-                    lambda *_args, event=delivered, **_kwargs: event.set()
+                    lambda *_args, done=delivered, **_kwargs: done.set_result(
+                        asyncio.current_task() in tracked,
+                    )
                 )
                 tool_call = ToolCallBlock(
                     id="call_bg",
@@ -599,7 +613,7 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
                             async for _ in agent._acting(tool_call):
                                 self.fail("Unexpected placeholder")
 
-                await asyncio.wait_for(delivered.wait(), timeout=1)
+                self.assertTrue(await asyncio.wait_for(delivered, timeout=1))
                 inbox = [
                     call.args[1]
                     for call in mock_bus.queue_push.call_args_list
@@ -678,18 +692,123 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         self.assertEqual(payload["session_id"], agent.state.session_id)
         self.assertEqual(payload["agent_id"], "a")
 
-    async def test_deleted_session_discards_background_result(self) -> None:
-        """A completion after deletion never writes an inbox or wakeup."""
+    async def test_delivery_failure_is_logged_and_released(self) -> None:
+        """Keep the watcher alive and never repeat an uncertain append."""
         agent, middleware = self._make_agent(
             Toolkit(tools=[SlowTool()]),
             timeout_secs=0.01,
         )
+        entered = asyncio.get_running_loop().create_future()
+        release = asyncio.Event()
+        failure = ConnectionError("lost reply")
+
+        async def push(*_args: Any, **_kwargs: Any) -> None:
+            entered.set_result(weakref.ref(asyncio.current_task()))
+            await release.wait()
+            raise failure
+
+        bus = middleware._message_bus
+        bus.queue_push.side_effect = push
+        call = ToolCallBlock(
+            id="call_fail",
+            name="slow_tool",
+            input='{"delay": 0.05}',
+        )
+        async for _ in agent._acting(call):
+            pass
+        watcher_ref = await asyncio.wait_for(entered, 2)
+        try:
+            gc.collect()
+            watcher = watcher_ref()
+            self.assertIn(watcher, self.bg_manager._completion_tasks)
+            self.assertFalse(watcher.done())
+        finally:
+            release.set()
+        with self.assertLogs("as", level="WARNING") as logs:
+            await asyncio.wait_for(watcher, 2)
+        self.assertNotIn(watcher, self.bg_manager._completion_tasks)
+        self.assertEqual(bus.queue_push.await_count, 1)
+        self.assertIn("slow_tool", logs.records[-1].getMessage())
+        self.assertIn(agent.state.session_id, logs.records[-1].getMessage())
+        self.assertEqual(
+            logs.records[-1].exc_info,
+            (ConnectionError, failure, failure.__traceback__),
+        )
+
+    async def test_delivery_retries_only_before_push(self) -> None:
+        """A lost lock attempt is safe to retry, a lost wakeup is not."""
+        agent, middleware = self._make_agent(Toolkit(), timeout_secs=1)
+        bus = middleware._message_bus
+        sid = agent.state.session_id
+        build_hint = AsyncMock(return_value=HintBlock(hint="result"))
+        bus.acquire_lock.side_effect = [ConnectionError(), MagicMock()]
+        bus.queue_push.side_effect = ["entry", ConnectionError("wake")]
+        with self.assertRaisesRegex(ConnectionError, "wake"):
+            await middleware._deliver_result(sid, build_hint)
+        self.assertEqual(bus.acquire_lock.call_count, 2)
+        build_hint.assert_awaited_once()
+        self.assertEqual(
+            [call.args[0] for call in bus.queue_push.await_args_list],
+            [MessageBusKeys.inbox(sid), MessageBusKeys.wakeup_queue()],
+        )
+
+    async def test_delivery_retry_limit(self) -> None:
+        """Retry twice on outages and propagate cancellation immediately."""
+        for error, attempts in (
+            (ConnectionError, 3),
+            (asyncio.CancelledError, 1),
+        ):
+            with self.subTest(error=error):
+                agent, middleware = self._make_agent(Toolkit(), timeout_secs=1)
+                bus = middleware._message_bus
+                bus.acquire_lock.side_effect = error()
+                with self.assertRaises(error):
+                    await middleware._deliver_result(
+                        agent.state.session_id,
+                        AsyncMock(return_value=HintBlock(hint="result")),
+                    )
+                self.assertEqual(bus.acquire_lock.call_count, attempts)
+                bus.queue_push.assert_not_awaited()
+
+    async def test_delivery_retry_rechecks_generation(self) -> None:
+        """Discard the old result if the session changed during backoff."""
+        agent, middleware = self._make_agent(Toolkit(), timeout_secs=1)
+        bus = middleware._message_bus
+        middleware._session_generation = "old"
+        middleware._storage = Mock(
+            get_session=AsyncMock(
+                side_effect=[Mock(generation="old"), Mock(generation="new")],
+            ),
+        )
+        bus.acquire_lock.side_effect = [
+            MagicMock(),
+            ConnectionError(),
+            MagicMock(),
+        ]
+        await middleware._deliver_result(
+            agent.state.session_id,
+            AsyncMock(return_value=HintBlock(hint="result")),
+        )
+        self.assertEqual(middleware._storage.get_session.await_count, 2)
+        bus.queue_push.assert_not_awaited()
+
+    async def test_deleted_session_discards_background_result(self) -> None:
+        """A completion after deletion writes no inbox, wakeup or file."""
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[SlowTool()]),
+            timeout_secs=0.01,
+        )
+        agent.context_config = ContextConfig(tool_result_limit=0)
+        agent.offloader = AsyncMock()
         finish = asyncio.Event()
         delivery_attempted = asyncio.Event()
 
         async def handler(**_kwargs: Any) -> AsyncGenerator:
             await finish.wait()
-            yield ToolResponse(id="call_deleted", content=[])
+            yield ToolResponse(
+                id="call_deleted",
+                content=[TextBlock(text="oversized")],
+            )
 
         async def get_session(*_args: str) -> None:
             delivery_attempted.set()
@@ -717,11 +836,121 @@ class ToolOffloadMiddlewareTest(IsolatedAsyncioTestCase):
         finish.set()
         await asyncio.wait_for(delivery_attempted.wait(), 2)
         middleware._message_bus.queue_push.assert_not_awaited()
+        agent.offloader.offload_tool_result.assert_not_awaited()
         middleware._storage.get_session.assert_awaited_once_with(
             "u",
             "a",
             agent.state.session_id,
         )
+
+    async def test_oversized_background_result_is_truncated(self) -> None:
+        """The original session owns the inbox and file after a switch."""
+        output = "".join(f"record-{i:04d}\n" for i in range(500))
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[SlowTool()]),
+            timeout_secs=0.01,
+        )
+        agent.context_config = ContextConfig(tool_result_limit=100)
+        session_id = agent.state.session_id
+        finish = asyncio.Event()
+        delivered = asyncio.Event()
+        bus = middleware._message_bus
+        bus.publish.side_effect = lambda *_args, **_kwargs: delivered.set()
+
+        async def handler(**_kwargs: Any) -> AsyncGenerator:
+            await finish.wait()
+            yield ToolResponse(id="call_big", content=[TextBlock(text=output)])
+
+        with tempfile.TemporaryDirectory() as workdir:
+            async with LocalWorkspace(workdir=workdir) as workspace:
+                agent.offloader = workspace
+                call = ToolCallBlock(id="call_big", name="slow_tool", input="")
+                async for _ in middleware.on_acting(
+                    agent,
+                    {"tool_call": call},
+                    handler,
+                ):
+                    pass
+                agent.state.session_id = "next_session"
+                agent.offloader = None
+                finish.set()
+                await asyncio.wait_for(delivered.wait(), timeout=5)
+                [text] = [
+                    push.args[1]["hint"][0]["text"]
+                    for push in bus.queue_push.call_args_list
+                    if push.args[0] == MessageBusKeys.inbox(session_id)
+                ]
+                head, reminder = text.split("\n<<<TRUNCATED>>>\n")
+                path = reminder.split("file in '")[1].split("'")[0]
+                backend = workspace.get_backend()
+                rest = await backend.read_file(path)
+                await workspace.purge_session(
+                    agent_id="a",
+                    session_id=session_id,
+                )
+                self.assertFalse(await backend.file_exists(path))
+
+        kept = head.split("Result:\n\n")[1]
+        self.assertLessEqual(len(kept), 100 * 4)
+        self.assertEqual(kept + rest.decode("utf-8"), output)
+
+    async def _assert_background_result(
+        self,
+        chunk: ToolChunk,
+        expected_output: str,
+    ) -> None:
+        """Check that the tool sends one completion and one wakeup."""
+        finish = asyncio.Event()
+
+        async def report() -> ToolChunk:
+            """Return the report once the tool is in the background."""
+            await finish.wait()
+            return chunk
+
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[FunctionTool(report)]),
+            timeout_secs=0.01,
+        )
+        call = ToolCallBlock(id="report_id", name="report", input="{}")
+        async for _ in agent._acting(call):
+            pass
+        [task_id] = self.bg_manager.tasks
+        finish.set()
+        await asyncio.gather(*self.bg_manager._completion_tasks)
+        pushes = middleware._message_bus.queue_push.await_args_list
+        self.assertEqual(
+            [push.args[0] for push in pushes],
+            [
+                MessageBusKeys.inbox(agent.state.session_id),
+                MessageBusKeys.wakeup_queue(),
+            ],
+        )
+        self.assertEqual(
+            pushes[0].args[1]["hint"][0]["text"],
+            "<system-notification>Tool 'report' running in background "
+            f"(id={task_id}) has completed.\n\nResult:\n\n"
+            f"{expected_output}</system-notification>",
+        )
+
+    async def test_background_result_ignores_tool_metadata(self) -> None:
+        """Integer keys in tool metadata must not prevent delivery."""
+        await self._assert_background_result(
+            ToolChunk(content=[TextBlock(text="done")], metadata={1: "row"}),
+            "done",
+        )
+
+    async def test_background_result_count_failure(self) -> None:
+        """A failed counter still delivers a notice without raw output."""
+        counter = AsyncMock(side_effect=ValueError("cannot tokenize"))
+        with patch.object(self.mock_model, "count_tokens", counter):
+            with self.assertLogs("as", level="WARNING"):
+                await self._assert_background_result(
+                    ToolChunk(content=[TextBlock(text="uncounted")]),
+                    "\n<<<TRUNCATED>>>\n<system-reminder>The remaining "
+                    "content has been omitted for limited context."
+                    "</system-reminder>",
+                )
+        counter.assert_awaited_once()
 
     async def test_background_failures_retain_error_status(self) -> None:
         """Error responses and raised exceptions both retain failed state."""

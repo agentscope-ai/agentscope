@@ -1,7 +1,46 @@
+import i18n from 'i18next';
 import { toast } from 'sonner';
 
-export const getBaseUrl = () => localStorage.getItem('server_url') ?? '';
-export const getUserId = () => localStorage.getItem('username') ?? '';
+export const gatewayMode = import.meta.env.VITE_AGENTSCOPE_GATEWAY === 'true';
+// A profile change reloads the page. In-flight work keeps its original identity.
+const pageUrl = gatewayMode ? location.origin : (localStorage.getItem('server_url') ?? '');
+const pageUser = gatewayMode ? 'gateway' : (localStorage.getItem('username') ?? '');
+export const getBaseUrl = () => pageUrl;
+export const getUserId = () => pageUser;
+
+let tabId: Promise<string> | undefined;
+
+// A popup or duplicate tab may inherit a copy of the opener's sessionStorage.
+// Reuse a saved ID after navigation only when no live document owns it.
+function claimTab(freshId?: string): Promise<string> {
+	if (!navigator.locks) return Promise.resolve(crypto.randomUUID());
+	const key = JSON.stringify(['oauth-tab', pageUrl, pageUser]);
+	const id = freshId ?? sessionStorage.getItem(key) ?? crypto.randomUUID();
+	return new Promise((resolve, reject) => {
+		function hold(lock: Lock | null) {
+			if (!lock) return resolve(claimTab(crypto.randomUUID()));
+			sessionStorage.setItem(key, id);
+			resolve(id);
+			return new Promise<void>((release) => {
+				function onHide() {
+					tabId = undefined;
+					release();
+				}
+				window.addEventListener('pagehide', onHide, { once: true });
+			});
+		}
+		void navigator.locks.request(`oauth-tab:${id}`, { ifAvailable: true }, hold).catch(reject);
+	});
+}
+
+export function csrfToken() {
+	return gatewayMode
+		? document.cookie
+				.split('; ')
+				.find((c) => c.startsWith('__Host-agentscope-csrf='))
+				?.split('=')[1]
+		: undefined;
+}
 
 /** Fixed destination and identity for work that outlives the current view. */
 export interface ApiScope {
@@ -52,6 +91,8 @@ export const TIMEOUT_STATUS = 408;
 
 function buildHeaders(hasJsonBody: boolean, userId?: string): Record<string, string> {
 	const headers: Record<string, string> = { 'X-User-ID': userId ?? getUserId() };
+	const csrf = csrfToken();
+	if (csrf) headers['X-AgentScope-CSRF'] = csrf;
 	if (hasJsonBody) headers['Content-Type'] = 'application/json';
 	return headers;
 }
@@ -92,7 +133,8 @@ async function streamRequest(path: string, options: RequestOptions = {}): Promis
 		userId,
 		timeoutMs,
 	} = options;
-	const url = new URL(path, baseUrl ?? getBaseUrl());
+	const url = new URL(path, gatewayMode ? location.origin : (baseUrl ?? getBaseUrl()));
+	if (gatewayMode && url.origin !== location.origin) throw new Error('Invalid API origin');
 	if (params) {
 		Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
 	}
@@ -106,10 +148,20 @@ async function streamRequest(path: string, options: RequestOptions = {}): Promis
 	let res: Response;
 	try {
 		const isFormData = body instanceof FormData;
+		const headers = buildHeaders(body !== undefined && !isFormData, userId);
+		const oauth = path.startsWith('/credential/openai-oauth/');
+		if (oauth && !gatewayMode && /\/(login|complete|status|cancel)$/.test(path)) {
+			tabId ??= claimTab().catch((error: unknown) => {
+				tabId = undefined;
+				throw error;
+			});
+			headers['X-AgentScope-OAuth-Tab'] = await tabId;
+		}
 		res = await fetch(url.toString(), {
 			method,
-			headers: buildHeaders(body !== undefined && !isFormData, userId),
+			headers,
 			body: isFormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
+			redirect: oauth ? 'error' : 'follow',
 			signal: combined,
 		});
 	} catch (e) {
@@ -133,8 +185,12 @@ async function streamRequest(path: string, options: RequestOptions = {}): Promis
 
 	if (!res.ok) {
 		const { detail, code } = await extractErrorDetail(res);
-		const error = new ApiError(res.status, detail, code);
-		if (!silent) toast.error(detail);
+		const message =
+			code === 'unsupported_media'
+				? i18n.t('messageBubble.error.unsupported_media', { defaultValue: detail })
+				: detail;
+		const error = new ApiError(res.status, message, code);
+		if (!silent) toast.error(message);
 		throw error;
 	}
 

@@ -5,6 +5,10 @@ from pydantic import BaseModel, Field
 from ._types import PermissionBehavior
 
 
+class _RuleResolutionError(RuntimeError):
+    """A backend could not resolve the paths needed to evaluate a rule."""
+
+
 class PermissionRule(BaseModel):
     """Permission rule for tool usage.
 

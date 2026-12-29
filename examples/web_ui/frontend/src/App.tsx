@@ -1,11 +1,12 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Onborda, OnbordaProvider } from 'onborda';
-import { useEffect, useMemo, useState } from 'react';
-import { createBrowserRouter, Navigate, RouterProvider, useNavigate } from 'react-router-dom';
+import { useEffect, useMemo } from 'react';
+import { createBrowserRouter, Navigate, RouterProvider } from 'react-router-dom';
 import { Toaster } from 'sonner';
 
 import { MCPHubPage } from './pages/mcp';
 import { SkillHubPage } from './pages/skill';
+import { gatewayMode, getBaseUrl, getUserId } from '@/api/client';
 import { RouteError } from '@/components/error/RouteError';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { buildChatTour } from '@/components/tour/chatTourSteps';
@@ -23,11 +24,10 @@ import { SetupPage } from '@/pages/setup';
 import { VoiceProfilePage } from '@/pages/voice-profile';
 
 function SetupPageRoute() {
-	const navigate = useNavigate();
 	return (
 		<>
 			<div className="h-screen">
-				<SetupPage onComplete={() => navigate('/')} />
+				<SetupPage />
 			</div>
 			<Toaster richColors position="top-right" />
 		</>
@@ -65,17 +65,40 @@ const router = createBrowserRouter([
 			},
 		],
 	},
-	{ path: '/setup', element: <SetupPageRoute />, errorElement: <RouteError /> },
+	{
+		path: '/setup',
+		element: gatewayMode ? <Navigate to="/" replace /> : <SetupPageRoute />,
+		errorElement: <RouteError />,
+	},
 ]);
 
 function App() {
 	const { t } = useTranslation();
-	const [setupComplete, setSetupComplete] = useState(() => !!localStorage.getItem('server_url'));
 	const tours = useMemo(() => [buildChatTour(t)], [t]);
 	useEffect(subscribeToVoiceProfileChanges, []);
+	useEffect(() => {
+		if (gatewayMode) return;
+		function checkProfile(event: StorageEvent | PageTransitionEvent) {
+			if (event instanceof StorageEvent && event.key !== null) {
+				if (event.key !== 'server_url' && event.key !== 'username') return;
+			}
+			if (
+				getBaseUrl() !== (localStorage.getItem('server_url') ?? '') ||
+				getUserId() !== (localStorage.getItem('username') ?? '')
+			) {
+				window.location.replace('/');
+			}
+		}
+		window.addEventListener('storage', checkProfile);
+		window.addEventListener('pageshow', checkProfile);
+		return () => {
+			window.removeEventListener('storage', checkProfile);
+			window.removeEventListener('pageshow', checkProfile);
+		};
+	}, []);
 
-	if (!setupComplete) {
-		return <SetupPage onComplete={() => setSetupComplete(true)} />;
+	if (!getBaseUrl()) {
+		return <SetupPage />;
 	}
 
 	return (

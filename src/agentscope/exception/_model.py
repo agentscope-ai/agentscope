@@ -8,6 +8,9 @@ from ._base import DeveloperOrientedException
 class ModelGenerationError(RuntimeError):
     """The provider did not confirm a successful generation."""
 
+    status_code: int | None = None
+    """HTTP status or its numeric equivalent in a streaming error."""
+
     continuation_content: list[dict] | None = None
     """Provider content for manual resumption of a paused turn, if any."""
 
@@ -71,6 +74,9 @@ class ContentBlockedError(DeveloperOrientedException):
     provider protocols without depending on their SDK exception classes.
     """
 
+    allow_agent_recovery: bool = True
+    """Whether the provider permits agent retries or fallback after a block."""
+
     def __init__(
         self,
         message: str,
@@ -110,6 +116,15 @@ class ContentBlockedError(DeveloperOrientedException):
         self.request_id = request_id
         self.partial_output = partial_output
         self.requires_review = requires_review
+
+    @property
+    def can_recover(self) -> bool:
+        """Whether the agent may consider retry or fallback for this block."""
+        return (
+            self.allow_agent_recovery
+            and not self.partial_output
+            and not self.requires_review
+        )
 
 
 class StructuredOutputError(DeveloperOrientedException):
