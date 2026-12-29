@@ -61,6 +61,13 @@ class _State:
         self.retired: dict[str, int] = {}
 
 
+async def _close_client(client: MCPClient) -> None:
+    """Protect upstream cleanup from request or shutdown cancellation."""
+    if client.is_stateful and client.is_connected:
+        with anyio.CancelScope(shield=True):
+            await client.close()
+
+
 async def _build_client(
     spec: dict[str, Any],
     runtime_headers: dict[str, str] | None = None,
@@ -82,9 +89,7 @@ async def _build_client(
         await client.list_raw_tools()
     except BaseException:
         # Until discovery succeeds the registry cannot close this client.
-        if client.is_stateful and client.is_connected:
-            with anyio.CancelScope(shield=True):
-                await client.close()
+        await _close_client(client)
         raise
     return client
 
@@ -244,6 +249,9 @@ def _build_app(  # pylint: disable=too-many-statements
         name: str,
     ) -> None:
         client = _lookup(agent_id, session_id, name)
+        # Keep the client and its registration ID available for either
+        # DELETE route to retry if closing the upstream fails.
+        await _close_client(client)
         registration_id = state.registration_ids.pop(
             (agent_id, session_id, name),
             None,
@@ -253,8 +261,6 @@ def _build_app(  # pylint: disable=too-many-statements
         del state.clients[(agent_id, session_id)][name]
         if not state.clients[(agent_id, session_id)]:
             del state.clients[(agent_id, session_id)]
-        if client.is_stateful and client.is_connected:
-            await client.close()
 
     @app.delete("/mcps/{name}/registrations/{registration_id}")
     async def _cancel_registration(
@@ -469,8 +475,11 @@ async def _run(
     finally:
         for by_name in state.clients.values():
             for client in by_name.values():
-                if client.is_stateful and client.is_connected:
-                    await client.close()
+                try:
+                    await _close_client(client)
+                except Exception:  # noqa: BLE001
+                    # A failed close must not strand the remaining clients.
+                    continue
 
 
 def main() -> None:
