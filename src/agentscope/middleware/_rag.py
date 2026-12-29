@@ -69,7 +69,7 @@ from ..tool import ParamsBase, ToolBase, ToolChunk
 if TYPE_CHECKING:
     from ..agent import Agent
     from ..model import ChatModelBase
-    from ..rag import KnowledgeBase, VectorSearchResult
+    from ..rag import KnowledgeBaseBase, VectorSearchResult
 
 
 _DEFAULT_HINT_TEMPLATE = (
@@ -149,7 +149,7 @@ class _SearchKnowledgeTool(ToolBase):
 
     def __init__(
         self,
-        knowledge_bases: list["KnowledgeBase"],
+        knowledge_bases: Sequence["KnowledgeBaseBase"],
         top_k: int,
         score_threshold: float | None,
         rerank_model: "ChatModelBase | None" = None,
@@ -160,7 +160,7 @@ class _SearchKnowledgeTool(ToolBase):
         """Initialize the search tool.
 
         Args:
-            knowledge_bases (`list[KnowledgeBase]`):
+            knowledge_bases (`Sequence[KnowledgeBaseBase]`):
                 The knowledge bases the agent may query.
             top_k (`int`):
                 Maximum number of chunks returned per call, after
@@ -184,7 +184,7 @@ class _SearchKnowledgeTool(ToolBase):
         # *agent* middleware, not a tool one).
         super().__init__()
         self._existing_only = existing_collections_only
-        self._knowledge_bases = knowledge_bases
+        self._knowledge_bases = list(knowledge_bases)
         self._top_k = top_k
         self._score_threshold = score_threshold
         self._rerank_model = rerank_model
@@ -356,7 +356,7 @@ class _SearchKnowledgeTool(ToolBase):
 
 
 async def _search_across(
-    knowledge_bases: Sequence["KnowledgeBase"],
+    knowledge_bases: Sequence["KnowledgeBaseBase"],
     queries: Sequence[str | TextBlock | DataBlock],
     top_k: int,
     score_threshold: float | None,
@@ -390,7 +390,7 @@ async def _search_across(
         :meth:`KnowledgeBase.search` already returns ordered results.
 
     Args:
-        knowledge_bases (`list[KnowledgeBase]`):
+        knowledge_bases (`list[KnowledgeBaseBase]`):
             The knowledge bases to query.
         queries (`list[str | TextBlock | DataBlock]`):
             The query inputs.
@@ -427,7 +427,7 @@ async def _search_across(
     queries_list = list(queries)
 
     async def _search_one(
-        kb: "KnowledgeBase",
+        kb: "KnowledgeBaseBase",
     ) -> list["VectorSearchResult"] | Exception:
         """Turn a per-KB failure into a value so the others still merge."""
         try:
@@ -459,7 +459,7 @@ async def _search_across(
             await group
         raise
 
-    failures: list[tuple["KnowledgeBase", Exception]] = []
+    failures: list[tuple["KnowledgeBaseBase", Exception]] = []
     successful: list[list["VectorSearchResult"]] = []
     for kb, hits in zip(knowledge_bases, per_kb):
         if isinstance(hits, Exception):
@@ -914,7 +914,7 @@ class RAGMiddleware(MiddlewareBase):
 
     def __init__(
         self,
-        knowledge_bases: list["KnowledgeBase"],
+        knowledge_bases: Sequence["KnowledgeBaseBase"],
         parameters: "RAGMiddleware.Parameters | None" = None,
         rerank_model: "ChatModelBase | None" = None,
         existing_collections_only: bool = False,
@@ -922,7 +922,7 @@ class RAGMiddleware(MiddlewareBase):
         """Initialize the RAG middleware.
 
         Args:
-            knowledge_bases (`list[KnowledgeBase]`):
+            knowledge_bases (`Sequence[KnowledgeBaseBase]`):
                 The knowledge bases this agent searches.
             parameters (`RAGMiddleware.Parameters | None`, optional):
                 Search-time knobs (mode, top_k, score threshold, hint
@@ -936,7 +936,7 @@ class RAGMiddleware(MiddlewareBase):
                 Query hosted collections without creating them on read.
         """
         self._existing_only = existing_collections_only
-        self._knowledge_bases = knowledge_bases
+        self._knowledge_bases = list(knowledge_bases)
         self._parameters = parameters or RAGMiddleware.Parameters()
         self._rerank_model = rerank_model
         # Cache the original inputs per agent so concurrent replies on
