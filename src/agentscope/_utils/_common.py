@@ -8,7 +8,7 @@ import os
 import re
 import uuid
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Final
 from urllib.parse import unquote
 
@@ -29,7 +29,9 @@ _INSTANCE_VALUE_KEYWORDS = frozenset(
 _BARE_VALUE = re.compile(r"[A-Za-z_][\w.-]*(?=[ \t\r\n]*[,}\]])")
 
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
-_timestamp_factory: Callable[[], str] = lambda: datetime.now().isoformat()
+_timestamp_factory: Callable[[], str] = lambda: datetime.now(
+    timezone.utc,
+).isoformat()
 
 
 def set_id_factory(factory: Callable[[], str]) -> None:

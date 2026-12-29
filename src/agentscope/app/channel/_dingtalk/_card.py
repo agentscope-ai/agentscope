@@ -8,6 +8,7 @@ in server-side state.
 
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -60,6 +61,26 @@ class _ApprovalDecision:
     approved: bool
 
 
+def _local_time(created_at: str) -> str:
+    """Render a tool call's timestamp as machine-local wall-clock time.
+
+    The card shows no offset, so a UTC timestamp would read as a wrong
+    local time.
+
+    Args:
+        created_at (`str`): The timestamp of the tool call.
+
+    Returns:
+        `str`: The time as ``YYYY-MM-DD HH:MM:SS``. A string that is not ISO
+        8601, which a custom timestamp factory may produce, is only trimmed.
+    """
+    try:
+        moment = datetime.fromisoformat(created_at)
+    except ValueError:
+        return created_at[:19].replace("T", " ")
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _approval_card_data(
     tool: "ToolCallBlock",
     agent_name: str,
@@ -100,7 +121,7 @@ def _approval_card_data(
         "title": f"{agent_name} 提交的工具执行".strip(),
         "name": tool.name,
         "input": shown,
-        "created_at": tool.created_at[:19].replace("T", " "),
+        "created_at": _local_time(tool.created_at),
         "status": "pending",
     }
     if approval_id:

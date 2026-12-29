@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for the configurable ID and timestamp factories."""
 import re
+from datetime import datetime, timedelta, timezone
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from agentscope import set_id_factory, set_timestamp_factory
@@ -107,6 +108,20 @@ class IdFactoryTest(IsolatedAsyncioTestCase):
                 "tts_response": "custom-timestamp",
             },
         )
+
+    async def test_default_timestamp_factory_is_utc_aware(self) -> None:
+        """Default timestamps carry the UTC offset in any host timezone."""
+        before = datetime.now(timezone.utc)
+        msg = Msg(
+            name="test",
+            content=[TextBlock(text="hello")],
+            role="user",
+        )
+        after = datetime.now(timezone.utc)
+
+        created_at = datetime.fromisoformat(msg.created_at)
+        self.assertEqual(created_at.utcoffset(), timedelta(0))
+        self.assertTrue(before <= created_at <= after)
 
     async def asyncTearDown(self) -> None:
         """Restore the original factories after each test."""

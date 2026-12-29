@@ -5,6 +5,7 @@
 import asyncio
 import base64
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, cast
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -1011,6 +1012,43 @@ class DingTalkChannelTest(  # pylint: disable=too-many-public-methods
         for key in ("input", "staticMsgContent", "sys_full_json_obj"):
             self.assertLessEqual(len(card_data[key].encode("utf-8")), 1024)
         self.assertTrue(card_data["input"].endswith("…"))
+
+    async def test_approval_card_shows_machine_local_time(self) -> None:
+        """The card shows no offset, so its time must be the local one."""
+        from agentscope.app.channel._dingtalk._card import _approval_card_data
+
+        moment = datetime(2026, 7, 1, 2, 3, 4, tzinfo=timezone.utc)
+        local = moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        # Two offsets, so that at least one differs from the host's.
+        for hours in (-5, 8):
+            with self.subTest(offset=hours):
+                stamp = moment.astimezone(timezone(timedelta(hours=hours)))
+                card_data = _approval_card_data(
+                    ToolCallBlock(
+                        id="tool-1",
+                        name="Bash",
+                        input="{}",
+                        created_at=stamp.isoformat(),
+                    ),
+                    "Friday",
+                )
+                self.assertEqual(card_data["created_at"], local)
+
+        for text, shown in (
+            ("2026-07-01T10:03:04.123456", "2026-07-01 10:03:04"),
+            ("not-iso", "not-iso"),
+        ):
+            with self.subTest(created_at=text):
+                card_data = _approval_card_data(
+                    ToolCallBlock(
+                        id="tool-1",
+                        name="Bash",
+                        input="{}",
+                        created_at=text,
+                    ),
+                    "Friday",
+                )
+                self.assertEqual(card_data["created_at"], shown)
 
     async def test_send_response_presents_tool_approval_card(self) -> None:
         channel, media_api = _channel_with_openapi()
