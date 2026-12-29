@@ -376,6 +376,8 @@ class RealtimeAgent:
         self._user_turn: _UserTurn | None = None
         self._pending_user_turns: dict[str, _UserTurn] = {}
         self._metrics = TurnMetrics()
+        # Endpointing belongs to the next reply, not the last one returned.
+        self._pending_metrics = TurnMetrics()
         self._pending_tools: dict[str, ToolCallBlock] = {}
         self._confirmations: dict[str, asyncio.Future[ConfirmResult]] = {}
         self._confirmation_replies: dict[str, tuple[str, str]] = {}
@@ -1047,8 +1049,9 @@ class RealtimeAgent:
                 self._user_turn.speech_ended = True
             if not self.model.input_transcription_enabled:
                 self._end_user_turn()
-            now = time.monotonic()
-            self._metrics.user_speech_end_at = now
+            self._pending_metrics = TurnMetrics(
+                user_speech_end_at=time.monotonic(),
+            )
             upload = self._image_task
             await self._wait_for_image_upload()
             # An interrupt discards the sender while we are draining it.
@@ -1057,7 +1060,7 @@ class RealtimeAgent:
             sent = self.model.image_commit_sent
             if sent is None:
                 await self.model.commit_turn()
-                self._metrics.turn_committed_at = time.monotonic()
+                self._pending_metrics.turn_committed_at = time.monotonic()
                 if not interrupted:
                     await self.model.request_response()
             else:
@@ -1085,7 +1088,7 @@ class RealtimeAgent:
                 return
             await self.model.commit_turn()
             if self._image_commit is sent:
-                self._metrics.turn_committed_at = time.monotonic()
+                self._pending_metrics.turn_committed_at = time.monotonic()
                 self._image_request = asyncio.current_task()
                 await self.model.request_response()
         except ModelDisconnectedError as exc:
@@ -1258,10 +1261,12 @@ class RealtimeAgent:
                     if not self.model.input_transcription_enabled:
                         self._end_user_turn(turn)
                 # With provider turn detection this is also its commit.
-                now = time.monotonic()
-                self._metrics.user_speech_end_at = now
                 if self.vad is None:
-                    self._metrics.turn_committed_at = now
+                    now = time.monotonic()
+                    self._pending_metrics = TurnMetrics(
+                        user_speech_end_at=now,
+                        turn_committed_at=now,
+                    )
 
             case me.InputTranscriptionEvent():
                 self._on_transcription(event)
@@ -2590,6 +2595,7 @@ class RealtimeAgent:
         for turn in turns:
             self._end_user_turn(turn)
         self._pending_user_turns.clear()
+        self._pending_metrics = TurnMetrics()
         self._user_turn = None
 
     def _discard_partial_transcription(self, turn: _UserTurn) -> None:
@@ -2764,10 +2770,8 @@ class RealtimeAgent:
             self._reply_id = item_id
             self.state.reply_id = item_id
             self._reply_item_ids = set()
-            self._metrics = TurnMetrics(
-                user_speech_end_at=self._metrics.user_speech_end_at,
-                turn_committed_at=self._metrics.turn_committed_at,
-            )
+            self._metrics = self._pending_metrics
+            self._pending_metrics = TurnMetrics()
             self._emit(
                 ReplyStartEvent(
                     session_id=self.state.session_id,
