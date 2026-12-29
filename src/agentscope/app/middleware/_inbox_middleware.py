@@ -20,6 +20,7 @@ from .._bus_ops import (
     CHANNEL_USER_INBOX_SOURCE,
     SCHEDULE_POLICY_ID,
     SCHEDULE_TRIGGER_ID,
+    claim_inbox_entries,
 )
 from ..message_bus import MessageBus, MessageBusKeys
 from ..._logging import logger
@@ -71,6 +72,7 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         self._bus = message_bus
         self._max_count = max_count
         self.needs_refresh = False
+        self.claimed_ids: list[str] = []
 
     async def _scheduled_entries(
         self,
@@ -237,10 +239,13 @@ class InboxMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         # pylint: disable-next=protected-access
         policy = agent.state._schedule_policy_id
         if policy is None:
-            entries = await self._bus.queue_drain(
-                MessageBusKeys.inbox(agent.state.session_id),
+            entries = await claim_inbox_entries(
+                self._bus,
+                agent.state.session_id,
+                owner=agent.state.reply_id,
                 max_count=self._max_count,
             )
+            self.claimed_ids.extend(claim_id for claim_id, _ in entries)
         else:
             entries = await self._scheduled_entries(agent, policy, peek=False)
             if self.needs_refresh:

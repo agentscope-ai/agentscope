@@ -29,7 +29,7 @@ from time import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain, islice
-from typing import AsyncGenerator, Iterator, TYPE_CHECKING, Literal, TypeVar
+from typing import AsyncGenerator, Iterator, Literal, Sequence, TYPE_CHECKING, TypeVar
 
 from .._logging import logger
 from ..event import CustomEvent
@@ -2228,6 +2228,130 @@ async def abandon_inbox_consumer(
         agent_id=agent_id,
         session_generation=session_generation,
     )
+
+
+async def claim_inbox_entries(
+    bus: "MessageBus",
+    session_id: str,
+    *,
+    owner: str,
+    max_count: int = 100,
+    now: float | None = None,
+) -> list[tuple[str, dict]]:
+    """Atomically move up to ``max_count`` inbox payloads into the
+    per-session inflight queue so a crash before checkpoint does not lose
+    them.
+
+    Returns ``(claim_id, payload)`` pairs in arrival order. Call
+    :func:`ack_inbox_claims` once the turn containing these payloads has
+    been persisted.
+    """
+    inbox_key = MessageBusKeys.inbox(session_id)
+    inflight_key = MessageBusKeys.inbox_inflight(session_id)
+    claimed_at = time() if now is None else now
+    claimed: list[tuple[str, dict]] = []
+    async with bus.acquire_lock(
+        MessageBusKeys.inbox_lock(session_id),
+        ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+    ):
+        entries = await bus.queue_drain(inbox_key, max_count=max_count)
+        for _entry_id, payload in entries:
+            claim_id = uuid.uuid4().hex
+            await bus.queue_push(
+                inflight_key,
+                {
+                    "_claim": claim_id,
+                    "owner": owner,
+                    "claimed_at": claimed_at,
+                    "payload": payload,
+                },
+            )
+            claimed.append((claim_id, payload))
+    return claimed
+
+
+async def ack_inbox_claims(
+    bus: "MessageBus",
+    session_id: str,
+    claim_ids: Sequence[str],
+) -> int:
+    """Remove acknowledged inflight inbox envelopes after checkpoint."""
+    unique_ids = list(dict.fromkeys(claim_ids))
+    if not unique_ids:
+        return 0
+    inflight_key = MessageBusKeys.inbox_inflight(session_id)
+    async with bus.acquire_lock(
+        MessageBusKeys.inbox_lock(session_id),
+        ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+    ):
+        try:
+            removed = await bus.queue_remove_if(
+                inflight_key,
+                [{"_claim": cid} for cid in unique_ids],
+            )
+            return len(unique_ids) if removed else 0
+        except NotImplementedError:
+            entries = await bus.queue_read(inflight_key, max_count=1000)
+            target_set = set(unique_ids)
+            kept = [
+                env
+                for _entry_id, env in entries
+                if env.get("_claim") not in target_set
+            ]
+            removed_count = len(entries) - len(kept)
+            if removed_count > 0:
+                await bus.queue_replace(inflight_key, kept)
+            return removed_count
+
+
+async def recover_inbox_inflight(
+    bus: "MessageBus",
+    session_id: str,
+    *,
+    max_age_secs: float = MessageBusKeys.INBOX_CLAIM_LEASE_SECS,
+    now: float | None = None,
+) -> int:
+    """Re-enqueue inflight inbox payloads whose claim lease has expired."""
+    inbox_key = MessageBusKeys.inbox(session_id)
+    inflight_key = MessageBusKeys.inbox_inflight(session_id)
+    current = time() if now is None else now
+    async with bus.acquire_lock(
+        MessageBusKeys.inbox_lock(session_id),
+        ttl_secs=MessageBusKeys.INBOX_LOCK_TTL_SECS,
+    ):
+        entries = await bus.queue_read(inflight_key, max_count=1000)
+        if not entries:
+            return 0
+        expired_claims: list[str] = []
+        expired_payloads: list[dict] = []
+        kept: list[dict] = []
+        for _entry_id, env in entries:
+            claimed_at = float(env.get("claimed_at", 0.0))
+            payload = env.get("payload")
+            claim_id = env.get("_claim")
+            if (
+                current - claimed_at >= max_age_secs
+                and isinstance(payload, dict)
+            ):
+                if isinstance(claim_id, str):
+                    expired_claims.append(claim_id)
+                expired_payloads.append(payload)
+            else:
+                kept.append(env)
+        if not expired_payloads:
+            return 0
+        for payload in expired_payloads:
+            await bus.queue_push(inbox_key, payload)
+        try:
+            removed = await bus.queue_remove_if(
+                inflight_key,
+                [{"_claim": cid} for cid in expired_claims],
+            )
+            if not removed:
+                await bus.queue_replace(inflight_key, kept)
+        except NotImplementedError:
+            await bus.queue_replace(inflight_key, kept)
+        return len(expired_payloads)
 
 
 # ── enqueue_index_task ─────────────────────────────────────────────────

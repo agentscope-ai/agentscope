@@ -22,8 +22,11 @@ from types import SimpleNamespace
 
 from agentscope.app._bus_ops import (
     abandon_inbox_consumer,
+    ack_inbox_claims,
+    claim_inbox_entries,
     deliver_to_inbox,
     has_pending_inbox_or_release,
+    recover_inbox_inflight,
     register_inbox_consumer,
 )
 from agentscope.app._service import SessionService
@@ -311,4 +314,87 @@ class TestInboxHandoff(IsolatedAsyncioTestCase):
         service._purge_session_bus.assert_awaited_once_with(self.sid)
         self.assertFalse(
             await self.bus.is_locked(MessageBusKeys.session_lock(self.sid)),
+        )
+
+    async def test_claimed_inbox_survives_crash_and_recovers_after_lease(
+        self,
+    ) -> None:
+        """Issue #4745: unacked inflight payloads survive a mid-turn crash
+        and return to the inbox once the claim lease expires."""
+        await register_inbox_consumer(self.bus, self.sid)
+        await self._deliver("first")
+        await self._deliver("second")
+
+        claimed = await claim_inbox_entries(
+            self.bus,
+            self.sid,
+            owner="reply-1",
+            now=100.0,
+        )
+        self.assertEqual([p["hint"] for _cid, p in claimed], ["first", "second"])
+        # Still unacknowledged: before lease expiry nothing is re-enqueued.
+        self.assertEqual(
+            await recover_inbox_inflight(
+                self.bus,
+                self.sid,
+                max_age_secs=60.0,
+                now=130.0,
+            ),
+            0,
+        )
+        # After lease expiry, both payloads return in arrival order.
+        self.assertEqual(
+            await recover_inbox_inflight(
+                self.bus,
+                self.sid,
+                max_age_secs=60.0,
+                now=161.0,
+            ),
+            2,
+        )
+        recovered = await self.bus.queue_drain(MessageBusKeys.inbox(self.sid))
+        self.assertEqual(
+            [p["hint"] for _i, p in recovered],
+            ["first", "second"],
+        )
+        self.assertEqual(
+            await self.bus.queue_read(MessageBusKeys.inbox_inflight(self.sid)),
+            [],
+        )
+
+    async def test_ack_removes_only_checkpointed_claims(self) -> None:
+        """Acknowledging a turn's claims deletes only those envelopes."""
+        await register_inbox_consumer(self.bus, self.sid)
+        await self._deliver("a")
+        first = await claim_inbox_entries(
+            self.bus,
+            self.sid,
+            owner="reply-1",
+            now=100.0,
+        )
+        await self._deliver("b")
+        second = await claim_inbox_entries(
+            self.bus,
+            self.sid,
+            owner="reply-2",
+            now=105.0,
+        )
+
+        removed = await ack_inbox_claims(
+            self.bus,
+            self.sid,
+            [cid for cid, _ in first],
+        )
+        self.assertEqual(removed, 1)
+
+        remaining = await self.bus.queue_read(
+            MessageBusKeys.inbox_inflight(self.sid),
+        )
+        self.assertEqual(
+            [env["_claim"] for _i, env in remaining],
+            [cid for cid, _ in second],
+        )
+        self.assertEqual(
+            [env["payload"]["hint"] for _i, env in remaining],
+            ["b"],
         )

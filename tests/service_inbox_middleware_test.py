@@ -129,7 +129,7 @@ class _FakeBus(MessageBus):  # pylint: disable=too-many-public-methods
         raise NotImplementedError
         yield  # pragma: no cover  # pylint: disable=unreachable
 
-    # Mode E — lock (unused)
+    # Mode E — lock (no-op for single-threaded fake bus)
     @asynccontextmanager
     async def acquire_lock(
         self,
@@ -137,8 +137,7 @@ class _FakeBus(MessageBus):  # pylint: disable=too-many-public-methods
         *,
         ttl_secs: int = 600,
     ) -> AsyncGenerator[None, None]:
-        raise NotImplementedError
-        yield  # pragma: no cover  # pylint: disable=unreachable
+        yield
 
     async def is_locked(self, key: str) -> bool:
         raise NotImplementedError
