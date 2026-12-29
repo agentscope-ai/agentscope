@@ -3,7 +3,7 @@
 import difflib
 from typing import Any, List
 
-from .._base import ToolBase, ToolMiddlewareBase
+from .._base import ToolMiddlewareBase
 from .._constants import (
     DEFAULT_DANGEROUS_FILES,
     DEFAULT_DANGEROUS_DIRECTORIES,
@@ -18,10 +18,10 @@ from .._response import ToolChunk
 from ...message import TextBlock, ToolResultState
 from ...state import AgentState
 from ._backend import BackendBase, _normalize_newlines
-from ._file_permission import matches_file_rule, suggest_file_pattern
+from ._file_permission import _FileTool, suggest_file_pattern
 
 
-class Edit(ToolBase):
+class Edit(_FileTool):
     """The edit tool for performing exact string replacements in files."""
 
     name: str = "Edit"
@@ -151,36 +151,6 @@ Usage:
             self._backend,
             action="editing",
         )
-
-    async def match_rule(
-        self,
-        rule_content: str | None,
-        tool_input: dict[str, Any],
-    ) -> bool:
-        """Check if a permission rule matches the file path.
-
-        Matches rule_content as a glob pattern against the "file_path"
-        parameter using fnmatch. If rule_content is None, matches all
-        invocations (tool-name-level rule).
-
-        Args:
-            rule_content (`str | None`):
-                Glob pattern to match against the file path (e.g., "src/**"),
-                or None to match all invocations
-            tool_input (`dict[str, Any]`):
-                The tool input data containing "file_path" key
-
-        Returns:
-            `bool`:
-                True if the glob pattern matches the file path, False otherwise
-        """
-        if rule_content is None:
-            return True
-
-        file_path = tool_input.get("file_path", "")
-        if not file_path:
-            return False
-        return matches_file_rule(self._backend, file_path, rule_content)
 
     async def generate_suggestions(
         self,
