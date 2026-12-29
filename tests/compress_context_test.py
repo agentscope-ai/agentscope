@@ -2116,6 +2116,47 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             [ToolCallBlock, ToolResultBlock],
         )
 
+    async def test_compression_tool_keeps_its_thinking(self) -> None:
+        """The next model call gets the reasoning behind CompressContext."""
+        agent = self._make_compression_tool_agent()
+        model = agent.model
+        assert isinstance(model, RecordingStructuredMockModel)
+        thinking = _thinking("th", signature="sig")
+        model.mock_chat_responses[0].content.insert(0, thinking)
+
+        await agent.reply(UserMsg("User", "continue"))
+
+        (summary,) = model.recorded_structured_messages
+        self.assertEqual([m for m in summary if m.role == "assistant"], [])
+        _, resumed = model.recorded_messages
+        self.assertEqual(
+            _block_tags(resumed[-1])[:3],
+            ["th", "compress-1", "res:compress-1"],
+        )
+        self.assertEqual(
+            resumed[-1].get_content_blocks("thinking"),
+            [thinking],
+        )
+
+    async def test_compression_tool_skips_fully_reserved_reply(self) -> None:
+        """Do not rewrite the summary when the active call pins everything."""
+        agent = self._make_compression_tool_agent()
+        model = agent.model
+        assert isinstance(model, RecordingStructuredMockModel)
+        call = model.mock_chat_responses[0].content[0]
+        reply = AssistantMsg("Friday", [_thinking("th", 800), call])
+        agent.state.reply_id = reply.id
+        agent.state.context = [reply]
+        agent.state.summary = "previous summary"
+        agent.offloader = AsyncMock()
+
+        await agent._compress_context_tool()
+
+        self.assertEqual(model.recorded_structured_messages, [])
+        agent.offloader.offload_context.assert_not_awaited()
+        self.assertEqual(agent.state.summary, "previous summary")
+        self.assertEqual(agent.state.context, [reply])
+
     async def test_split_keeps_unfinished_call_before_its_earlier_pair(
         self,
     ) -> None:
@@ -3627,6 +3668,30 @@ class ReserveLatestRequestTest(IsolatedAsyncioTestCase):
     def _ids(messages: list[Msg]) -> list[str]:
         """Get the message ids."""
         return [msg.id for msg in messages]
+
+    async def test_compression_keeps_finalization_hint_after_thinking(
+        self,
+    ) -> None:
+        """A thinking-only step must not consume the next reasoning hint."""
+        agent, model = self._make_agent([])
+        agent.react_config.max_iters = 1
+        model.set_responses(
+            [
+                ChatResponse(content=[_thinking("th", 3200)], is_last=True),
+                ChatResponse(content=[TextBlock(text="done")], is_last=True),
+            ],
+        )
+
+        await agent.reply(UserMsg("User", "finish"))
+
+        (summary,) = model.recorded_structured_messages
+        self.assertEqual(
+            [b for m in summary for b in m.get_content_blocks("hint")],
+            [],
+        )
+        _, resumed = model.recorded_messages
+        (hint,) = resumed[-1].get_content_blocks("hint")
+        self.assertIn("Do not call any tools", hint.hint)
 
     async def test_request_is_kept_when_fixed_input_fills_reserve(
         self,

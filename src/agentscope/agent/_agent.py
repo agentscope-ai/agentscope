@@ -633,9 +633,9 @@ class Agent:
                 tools,
             )
 
-            # The msgs to be compressed cannot be empty here, unless the
-            # system prompt and summary (if any) already exceed the context
-            # length, which we have handled before.
+            # An unfinished call and its thinking can pin the whole reply.
+            if not msgs_to_compress:
+                return
 
         # Prepare the messages to compress
         msgs_system = [

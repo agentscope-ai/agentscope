@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """Helpers for preserving context during compression."""
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from ..exception import ContentBlockedError, ModelGenerationError
 from ..exception._model import _IncompleteStructuredOutputError
 from ..message import (
+    ContentBlock,
     DataBlock,
     HintBlock,
     Msg,
@@ -18,6 +19,8 @@ from ..message import (
 if TYPE_CHECKING:
     from ._agent import Agent
     from ..state import AgentState
+
+_RESPONSE_BLOCKS = (TextBlock, DataBlock, ToolCallBlock)
 
 
 def _pending_request(state: "AgentState") -> list[Msg]:
@@ -158,21 +161,24 @@ def _append_truncation_notice(
 
 
 def _get_split_thinking_start(
-    content: Sequence[Any],
+    content: Sequence[ContentBlock],
     block_index: int,
 ) -> int | None:
     """Return the first thinking block index separated from its response
     when splitting after ``block_index``, or ``None`` if intact."""
     if block_index < 0 or block_index + 1 >= len(content):
         return None
-    non_response = (ToolResultBlock, HintBlock, ThinkingBlock)
-    if not isinstance(content[block_index], ThinkingBlock) and isinstance(
-        content[block_index + 1],
-        non_response,
+    # A hint or tool result never continues a thinking-only response.
+    following = content[block_index + 1]
+    if isinstance(following, (HintBlock, ToolResultBlock)):
+        return None
+    if isinstance(following, ThinkingBlock) and not isinstance(
+        content[block_index],
+        ThinkingBlock,
     ):
         return None
     index = block_index
-    while index >= 0 and not isinstance(content[index], non_response):
+    while index >= 0 and isinstance(content[index], _RESPONSE_BLOCKS):
         index -= 1
     if index < 0 or not isinstance(content[index], ThinkingBlock):
         return None
@@ -182,14 +188,13 @@ def _get_split_thinking_start(
 
 
 def _adjust_compression_split_index(
-    content: Sequence[Any],
+    content: Sequence[ContentBlock],
     block_index: int,
     unfinished_block_indexes: Sequence[int],
 ) -> int:
     """Adjust ``block_index`` so tool call/result pairs and thinking blocks
     stay with the response blocks they lead. Once moved backward to preserve
     an unfinished tool call, never moves forward again."""
-    non_response = (ToolResultBlock, HintBlock, ThinkingBlock)
     min_unfinished = (
         min(unfinished_block_indexes) if unfinished_block_indexes else None
     )
@@ -230,12 +235,12 @@ def _adjust_compression_split_index(
         end = block_index + 1
         while end < len(content) and isinstance(content[end], ThinkingBlock):
             end += 1
-        while end < len(content) and not isinstance(
+        while end < len(content) and isinstance(
             content[end],
-            non_response,
+            _RESPONSE_BLOCKS,
         ):
             end += 1
-        new_index = max(end - 1, block_index + 1)
+        new_index = end - 1
 
         if reserve_only or (
             min_unfinished is not None and new_index >= min_unfinished
