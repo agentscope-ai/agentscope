@@ -7,7 +7,7 @@ from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
 from pydantic import Field
 
-from ..._utils._common import _generate_id
+from ..._utils._common import _generate_id, _flatten_json_schema
 from .._base import ChatModelBase
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
@@ -39,6 +39,46 @@ def _ollama_finish_reason(response: OllamaChatResponse) -> FinishedReason:
         reason=reason,
         request_id=getattr(response, "id", None),
     )
+
+
+def _simplify_union(schema: Any) -> Any:
+    if not isinstance(schema, dict):
+        return schema
+    union = schema.get("anyOf") or schema.get("oneOf")
+    if not union or not all(isinstance(branch, dict) for branch in union):
+        return schema
+    rest = {k: v for k, v in schema.items() if k not in ("anyOf", "oneOf")}
+    branches = [
+        _simplify_union(branch)
+        for branch in union
+        if branch.get("type") != "null"
+    ]
+    if len(branches) == 1:
+        return {**branches[0], **rest}
+    types = [branch.get("type") for branch in branches]
+    if types and all(isinstance(type_, str) for type_ in types):
+        return {"type": list(dict.fromkeys(types)), **rest}
+    return schema
+
+
+def _keep_parameter_types(tool: dict) -> dict:
+    function = tool["function"]
+    parameters = function.get("parameters")
+    if not parameters or not parameters.get("properties"):
+        return tool
+    properties = {
+        name: _simplify_union(schema)
+        for name, schema in _flatten_json_schema(parameters)[
+            "properties"
+        ].items()
+    }
+    return {
+        **tool,
+        "function": {
+            **function,
+            "parameters": {**parameters, "properties": properties},
+        },
+    }
 
 
 class OllamaChatModel(ChatModelBase):
@@ -268,6 +308,9 @@ class OllamaChatModel(ChatModelBase):
                 "Ollama ignores tool_choice.mode; "
                 "tool_choice.tools is still applied to filter tool schemas.",
             )
+
+        if tools:
+            tools = [_keep_parameter_types(tool) for tool in tools]
 
         return tools, None
 

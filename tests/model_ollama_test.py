@@ -5,6 +5,7 @@
 Tests cover both non-streaming and streaming modes.
 Ollama uses ollama.AsyncClient with async iterator streaming.
 """
+import copy
 import json
 from typing import Any
 import unittest
@@ -453,6 +454,137 @@ class TestOllamaFormatTools(unittest.TestCase):
         self.assertEqual(len(fmt_tools), 1)
         self.assertEqual(fmt_tools[0]["function"]["name"], "get_weather")
         self.assertIsNone(fmt_choice)
+
+
+class TestOllamaToolSchemas(IsolatedAsyncioTestCase):
+    """Tool parameter schemas must survive the Ollama client."""
+
+    async def test_optional_and_nested_parameters_keep_their_type(
+        self,
+    ) -> None:
+        """Optional, union and nested parameters are sent with a type."""
+        address = {
+            "type": "object",
+            "description": "An address",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        }
+        parameters = {
+            "$defs": {"Address": address},
+            "type": "object",
+            "properties": {
+                "address": {
+                    "$ref": "#/$defs/Address",
+                    "description": "Where to",
+                },
+                "backup": {
+                    "anyOf": [{"$ref": "#/$defs/Address"}, {"type": "null"}],
+                    "description": "Fallback",
+                },
+                "stops": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/Address"},
+                },
+                "count": {
+                    "anyOf": [{"type": "integer"}, {"type": "null"}],
+                    "default": None,
+                    "description": "How many",
+                },
+                "speed": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["slow", "fast"]},
+                        {"type": "null"},
+                    ],
+                },
+                "code": {
+                    "anyOf": [
+                        {"type": "integer"},
+                        {"type": "string"},
+                        {"type": "null"},
+                    ],
+                    "description": "Postal code",
+                },
+                "payer": {
+                    "anyOf": [
+                        {"oneOf": [{"type": "object"}, {"type": "string"}]},
+                        {"type": "null"},
+                    ],
+                },
+                "mixed": {
+                    "anyOf": [{"type": "integer"}, {"enum": ["x", 1]}],
+                    "description": "Mixed",
+                },
+                "note": {"type": "string"},
+            },
+            "required": ["address"],
+        }
+        tool = {
+            "type": "function",
+            "function": {"name": "ship", "parameters": parameters},
+        }
+        original = copy.deepcopy(tool)
+        no_parameters = {
+            "type": "function",
+            "function": {"name": "ping", "parameters": {"type": "object"}},
+        }
+        requests = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(json.loads(request.content))
+            message = {"role": "assistant", "content": "ok"}
+            return httpx.Response(200, json={"message": message, "done": True})
+
+        model = OllamaChatModel(
+            model="llama3",
+            stream=False,
+            client_kwargs={"transport": httpx.MockTransport(respond)},
+        )
+        await model([UserMsg("user", "hi")], tools=[tool, no_parameters])
+
+        self.assertEqual(
+            requests[0]["tools"],
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ship",
+                        "parameters": {
+                            "$defs": {"Address": address},
+                            "type": "object",
+                            "properties": {
+                                "address": {
+                                    "type": "object",
+                                    "description": "Where to",
+                                },
+                                "backup": {
+                                    "type": "object",
+                                    "description": "Fallback",
+                                },
+                                "stops": {"type": "array", "items": address},
+                                "count": {
+                                    "type": "integer",
+                                    "description": "How many",
+                                },
+                                "speed": {
+                                    "type": "string",
+                                    "enum": ["slow", "fast"],
+                                },
+                                "code": {
+                                    "type": ["integer", "string"],
+                                    "description": "Postal code",
+                                },
+                                "payer": {"type": ["object", "string"]},
+                                "mixed": {"description": "Mixed"},
+                                "note": {"type": "string"},
+                            },
+                            "required": ["address"],
+                        },
+                    },
+                },
+                no_parameters,
+            ],
+        )
+        self.assertEqual(tool, original)
 
 
 class TestOllamaThinkParameter(IsolatedAsyncioTestCase):
