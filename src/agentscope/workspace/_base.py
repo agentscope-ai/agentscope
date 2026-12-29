@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# pylint: disable=too-many-lines
+# pylint: disable=too-many-lines,too-many-public-methods
 """WorkspaceBase — abstract interface and shared backend-driven impl.
 
 A workspace provides:
@@ -64,20 +64,25 @@ import base64
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import tarfile
 import time
 from abc import abstractmethod
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import AsyncIterator, Literal, Self
+from weakref import WeakValueDictionary
 
-from pydantic import AnyUrl
+import anyio
+from pydantic import AnyUrl, TypeAdapter, ValidationError
 
 from .._logging import logger
 from .._utils._common import _generate_id, _normalize_local_path
 from ..mcp import MCPClient
+from ..mcp._config import MCPToolSummary
 from ..message import (
     Base64Source,
     ContentBlock,
@@ -90,6 +95,7 @@ from ..message import (
 )
 from ..skill import Skill
 from ..tool import BackendBase, ToolBase
+from ._purge import AgentPurgedError
 from ._utils import (
     DEFAULT_DATA_DIR,
     DEFAULT_MCP_FILE,
@@ -160,20 +166,97 @@ _EQUIP_PARTITION_SHIM = (
     "print('equipped')\n"
 )
 
+_SAFE_TAR_EXTRACT_HELPER = (
+    "def check_in_dst(path, dst_real):\n"
+    "    target = os.path.realpath(path)\n"
+    "    if not (target == dst_real"
+    " or target.startswith(dst_real + os.sep)):\n"
+    "        raise Exception('unsafe archive member: ' + path)\n"
+    "def norm_parts(raw):\n"
+    "    if (os.path.isabs(raw) or raw.startswith(('/', '\\\\'))"
+    " or os.path.splitdrive(raw)[0]):\n"
+    "        raise Exception('unsafe archive path: ' + raw)\n"
+    "    text = raw.replace(os.sep, '/') if os.sep != '/' else raw\n"
+    "    return [p for p in text.split('/') if p and p != '.']\n"
+    "def resolve_path(raw, base, syms, follow_last=True, hops=0):\n"
+    "    if hops > 40:\n"
+    "        raise Exception('symlink loop in archive: ' + raw)\n"
+    "    cur = list(base)\n"
+    "    queue = norm_parts(raw)\n"
+    "    while queue:\n"
+    "        seg = queue.pop(0)\n"
+    "        if seg == '..':\n"
+    "            if not cur:\n"
+    "                raise Exception('unsafe archive path: ' + raw)\n"
+    "            cur.pop()\n"
+    "            continue\n"
+    "        cur.append(seg)\n"
+    "        key = tuple(cur)\n"
+    "        if key in syms and (queue or follow_last):\n"
+    "            target = resolve_path(\n"
+    "                syms[key].linkname, cur[:-1], syms, True, hops + 1\n"
+    "            )\n"
+    "            cur = list(target)\n"
+    "    return tuple(cur)\n"
+    "def extract_tar_safely(ar, dst, dst_real, members):\n"
+    "    syms = {}\n"
+    "    paths = set()\n"
+    # data_filter normalizes '..' before following directory symlinks.
+    # Preserve the resolved member relative to the link type's own base.
+    "    def preserve_target(m, base):\n"
+    "        target = resolve_path(m.linkname, base, syms)\n"
+    "        normalized = os.path.normpath(m.linkname)\n"
+    "        if normalized == m.linkname or resolve_path(\n"
+    "            normalized, base, syms\n"
+    "        ) == target:\n"
+    "            return target\n"
+    "        if target not in paths:\n"
+    "            raise Exception('unresolved archive link: ' + m.name)\n"
+    "        m.linkname = os.path.relpath(\n"
+    "            os.path.join(dst_real, *target),\n"
+    "            os.path.join(dst_real, *base),\n"
+    "        ).replace(os.sep, '/')\n"
+    "        return target\n"
+    "    for m in members:\n"
+    "        if not (m.isfile() or m.isdir() or m.issym() or m.islnk()):\n"
+    "            raise Exception('unsafe archive member: ' + m.name)\n"
+    "        m_key = resolve_path(m.name, (), syms, False)\n"
+    "        if not m_key and not m.isdir():\n"
+    "            raise Exception('unsafe archive member: ' + m.name)\n"
+    "        check_in_dst(os.path.join(dst, *m_key) if m_key else dst,"
+    " dst_real)\n"
+    "        if m.issym():\n"
+    "            resolve_path(m.linkname, m_key[:-1], syms, True)\n"
+    "            syms[m_key] = m\n"
+    "        else:\n"
+    "            if m.islnk():\n"
+    "                t_key = preserve_target(m, ())\n"
+    "                if not t_key:\n"
+    "                    raise Exception('unsafe archive member: ' + m.name)\n"
+    "                check_in_dst(os.path.join(dst, *t_key), dst_real)\n"
+    "            syms.pop(m_key, None)\n"
+    "        paths.add(m_key)\n"
+    # Unlike hardlinks, symlinks can refer to later members.
+    "    for s_key, m in syms.items():\n"
+    "        preserve_target(m, s_key[:-1])\n"
+    # Older tarfile versions pass linkname verbatim to CreateSymbolicLinkW.
+    "        m.linkname = m.linkname.replace('/', os.sep)\n"
+    "    if hasattr(tarfile, 'data_filter'):\n"
+    "        ar.extractall(dst, members, filter='data')\n"
+    "    else:\n"
+    "        ar.extractall(dst, members)\n"
+)
+
 _EXTRACT_TAR_SHIM = (
     "import tarfile, sys, os\n"
-    "src, dst = sys.argv[1], sys.argv[2]\n"
+    + _SAFE_TAR_EXTRACT_HELPER
+    + "src, dst = sys.argv[1], sys.argv[2]\n"
     "os.makedirs(dst, exist_ok=True)\n"
     "dst_real = os.path.realpath(dst)\n"
     "tf = tarfile.open(src)\n"
     "try:\n"
     "    members = tf.getmembers()\n"
-    "    for m in members:\n"
-    "        target = os.path.realpath(os.path.join(dst, m.name))\n"
-    "        if not (target == dst_real"
-    " or target.startswith(dst_real + os.sep)):\n"
-    "            raise Exception('unsafe tar member: ' + m.name)\n"
-    "    tf.extractall(dst, members=members)\n"
+    "    extract_tar_safely(tf, dst, dst_real, members)\n"
     "finally:\n"
     "    tf.close()\n"
     "os.unlink(src)\n"
@@ -184,35 +267,30 @@ _EXTRACT_TAR_SHIM = (
 #: isolated environment. Argv: src, dst, format, max extracted bytes.
 _EXTRACT_ARCHIVE_SHIM = (
     "import os, sys, tarfile, zipfile\n"
-    "src, dst, fmt, limit = sys.argv[1:5]\n"
+    + _SAFE_TAR_EXTRACT_HELPER
+    + "src, dst, fmt, limit = sys.argv[1:5]\n"
     "limit = int(limit)\n"
     "os.makedirs(dst, exist_ok=True)\n"
     "dst_real = os.path.realpath(dst)\n"
-    "def check(name):\n"
-    "    target = os.path.realpath(os.path.join(dst, name))\n"
-    "    if not (target == dst_real"
-    " or target.startswith(dst_real + os.sep)):\n"
-    "        raise Exception('unsafe archive member: ' + name)\n"
     "if fmt == 'zip':\n"
     "    ar = zipfile.ZipFile(src)\n"
     "    members = ar.infolist()\n"
     "    total = sum(m.file_size for m in members)\n"
-    "    names = [m.filename for m in members]\n"
     "else:\n"
     "    ar = tarfile.open(src)\n"
     "    members = ar.getmembers()\n"
     "    total = sum(m.size for m in members)\n"
-    "    names = [m.name for m in members]\n"
-    "    for m in members:\n"
-    "        if m.issym() or m.islnk():\n"
-    "            check(os.path.join(os.path.dirname(m.name), m.linkname))\n"
     "try:\n"
     "    if total > limit:\n"
     "        raise Exception('archive expands to %d bytes, limit is %d'\n"
     "                        % (total, limit))\n"
-    "    for name in names:\n"
-    "        check(name)\n"
-    "    ar.extractall(dst, members)\n"
+    "    if fmt == 'zip':\n"
+    "        for m in members:\n"
+    "            norm_parts(m.filename)\n"
+    "            check_in_dst(os.path.join(dst, m.filename), dst_real)\n"
+    "        ar.extractall(dst, members)\n"
+    "    else:\n"
+    "        extract_tar_safely(ar, dst, dst_real, members)\n"
     "finally:\n"
     "    ar.close()\n"
     "os.unlink(src)\n"
@@ -220,6 +298,43 @@ _EXTRACT_ARCHIVE_SHIM = (
 
 #: Ceiling on what an archive may expand to inside the sandbox.
 DEFAULT_MAX_EXTRACTED_BYTES = 500 * 1024 * 1024
+
+
+class MCPPersistenceError(RuntimeError):
+    """Raised when a candidate MCP configuration cannot be persisted."""
+
+
+class MCPConcurrentMutationError(RuntimeError):
+    """Raised when an MCP disappears before an update can commit."""
+
+
+class _MCPListingScope:
+    """Identity shared by in-flight listings until their session is cleared."""
+
+
+@asynccontextmanager
+async def mcp_management_deadline(
+    client: MCPClient | None,
+    operation: str,
+    fallback_timeout: float | None,
+) -> AsyncIterator[None]:
+    """Bound lock waits and MCP operations without a finite HTTP timeout."""
+    if client is not None and client.mcp_config.type == "http_mcp":
+        timeout = client.mcp_config.timeout
+        if timeout is not None and math.isfinite(timeout):
+            # A catalog may need several independent HTTP requests.
+            yield
+            return
+    deadline = asyncio.timeout(fallback_timeout)
+    try:
+        async with deadline:
+            yield
+    except TimeoutError as exc:
+        if fallback_timeout is not None and deadline.expired():
+            raise TimeoutError(
+                f"{operation} timed out after {fallback_timeout:g} seconds.",
+            ) from exc
+        raise
 
 
 def _read_skill_frontmatter(raw: bytes, origin: str) -> tuple[str, str]:
@@ -310,7 +425,11 @@ class WorkspaceBase:
     Turn-level granularity — tool calls do not reach the workspace."""
 
     _mcp_lock: asyncio.Lock
-    """Guards mutation of the MCP dicts and the ``.mcp`` file."""
+    """Serializes MCP transport lifecycle and capacity checks."""
+
+    _mcp_config_lock: asyncio.Lock
+    """Serializes declaration writes. Acquire after the transport lock
+    when both are needed; server toggles only need this lock."""
 
     _equipped_partitions: set[str]
     """Partitions already equipped from the seed template, so the
@@ -318,6 +437,11 @@ class WorkspaceBase:
 
     _skill_lock: asyncio.Lock
     """Guards mutation of the ``skills/`` directory."""
+
+    _purged_agents: set[str]
+    """Agents :meth:`purge_agent` has dropped. Skill writes for them
+    are refused, so an install still in flight cannot recreate the
+    partition of a deleted agent."""
 
     @property
     def _glob_helper_path(self) -> str | None:
@@ -378,10 +502,20 @@ class WorkspaceBase:
         self.max_live_stateful_mcps = max_live_stateful_mcps
 
         self._mcp_specs = {}
+        self._mcp_catalogs: dict[
+            tuple[str, str],
+            dict[str, list[MCPToolSummary]],
+        ] = {}
         self._mcp_instances = {}
+        self._mcp_listing_scopes: WeakValueDictionary[
+            tuple[str, str],
+            _MCPListingScope,
+        ] = WeakValueDictionary()
         self._mcp_last_used = {}
         self._equipped_partitions = set()
+        self._purged_agents = set()
         self._mcp_lock = asyncio.Lock()
+        self._mcp_config_lock = asyncio.Lock()
         self._skill_lock = asyncio.Lock()
 
     # ── derived paths ──────────────────────────────────────────────
@@ -467,27 +601,57 @@ class WorkspaceBase:
         Returns:
             `str`:
                 Absolute path of the partition directory.
+
+        Raises:
+            AgentPurgedError:
+                If the agent has been purged.
         """
         partition = self._skill_partition(agent_id)
         if partition in self._equipped_partitions:
             return partition
-        backend = self.get_backend()
-        result = await backend.exec_shell(
-            [
-                self._python_command,
-                "-c",
-                _EQUIP_PARTITION_SHIM,
-                self._skill_seed_dir,
-                partition,
-            ],
-        )
-        if not result.ok():
-            raise RuntimeError(
-                f"Failed to equip skill partition {partition!r}: "
-                f"{result.stderr.decode('utf-8', 'replace')}",
+        # Equipping creates the partition, so it must not interleave
+        # with a purge deleting it.
+        async with self._skill_lock:
+            self._refuse_purged(agent_id)
+            if partition in self._equipped_partitions:
+                return partition
+            backend = self.get_backend()
+            result = await backend.exec_shell(
+                [
+                    self._python_command,
+                    "-c",
+                    _EQUIP_PARTITION_SHIM,
+                    self._skill_seed_dir,
+                    partition,
+                ],
             )
-        self._equipped_partitions.add(partition)
+            if not result.ok():
+                raise RuntimeError(
+                    f"Failed to equip skill partition {partition!r}: "
+                    f"{result.stderr.decode('utf-8', 'replace')}",
+                )
+            self._equipped_partitions.add(partition)
         return partition
+
+    def _refuse_purged(self, agent_id: str | None) -> None:
+        """Refuse a skill write for an agent :meth:`purge_agent` dropped.
+
+        Callers hold :attr:`_skill_lock`, which the purge also holds, so
+        a write that passed every earlier check before the agent was
+        deleted still stops here instead of recreating its partition.
+
+        Args:
+            agent_id (`str | None`):
+                The agent the write is for.
+
+        Raises:
+            AgentPurgedError:
+                If the agent has been purged.
+        """
+        if agent_id and agent_id in self._purged_agents:
+            raise AgentPurgedError(
+                f"Agent {agent_id!r} has been deleted.",
+            )
 
     @property
     def _sessions_dir(self) -> str:
@@ -636,10 +800,45 @@ class WorkspaceBase:
         declared = self._mcp_specs.get((agent_id, session_id))
         if declared is not None:
             return declared
+        return self.list_mcp_specs(agent_id=agent_id, session_id=session_id)
+
+    def list_mcp_specs(
+        self,
+        *,
+        agent_id: str,
+        session_id: str,
+    ) -> list[MCPClient]:
+        """Snapshot session declarations without opening any connections."""
+        specs = self._mcp_specs.get((agent_id, session_id), self.default_mcps)
         return [
-            MCPClient.model_validate(m.model_dump(mode="json"))
-            for m in self.default_mcps
+            MCPClient.model_validate(spec.model_dump(mode="json"))
+            for spec in specs
         ]
+
+    def get_mcp_catalog(
+        self,
+        name: str,
+        *,
+        agent_id: str,
+        session_id: str,
+    ) -> list[MCPToolSummary] | None:
+        """Read the last management catalog without contacting the server."""
+        return self._mcp_catalogs.get((agent_id, session_id), {}).get(name)
+
+    async def remember_mcp_catalog(
+        self,
+        client: MCPClient,
+        catalog: list[MCPToolSummary],
+        *,
+        agent_id: str,
+        session_id: str,
+    ) -> None:
+        """Keep a successful discovery only for its original registration."""
+        key = (agent_id, session_id)
+        async with self._mcp_config_lock:
+            live = self._mcp_instances.get(key, {}).get(client.name)
+            if live is client and client.enabled:
+                self._mcp_catalogs.setdefault(key, {})[client.name] = catalog
 
     async def list_mcps(
         self,
@@ -654,10 +853,6 @@ class WorkspaceBase:
         state) never leak across agents or sessions. Instances dropped
         by :meth:`_enforce_mcp_capacity` are rebuilt here.
 
-        Subclasses that route through a gateway
-        (:class:`SandboxedWorkspaceBase`) override this to hand back
-        gateway-wired proxies instead of local clients.
-
         Args:
             agent_id (`str | None`, optional):
                 The owning agent. ``None`` means the legacy ``""``.
@@ -666,36 +861,355 @@ class WorkspaceBase:
             session_id (`str | None`, optional):
                 The owning session. ``None`` means the legacy ``""``.
         """
-        agent_id, session_id = agent_id or "", session_id or ""
-        async with self._mcp_lock:
-            self._mcp_last_used[(agent_id, session_id)] = time.monotonic()
-            live = self._mcp_instances.setdefault((agent_id, session_id), {})
-            specs = self._declared_specs(agent_id, session_id)
-            for spec in specs:
-                if spec.name in live:
-                    continue
-                await self._enforce_mcp_capacity(agent_id, session_id, spec)
+        rows = await self.list_mcp_status_clients(
+            agent_id=agent_id or "",
+            session_id=session_id or "",
+            fallback_timeout=None,
+        )
+        return [
+            client for client, err in rows if err is None and client.enabled
+        ]
+
+    async def list_mcp_status_clients(
+        self,
+        *,
+        agent_id: str,
+        session_id: str,
+        fallback_timeout: float | None,
+    ) -> list[tuple[MCPClient, Exception | None]]:
+        """Resolve a session under one lock with a deadline per handshake."""
+        scope = (agent_id, session_id)
+        listing = self._mcp_listing_scopes.setdefault(
+            scope,
+            _MCPListingScope(),
+        )
+        rows: list[tuple[MCPClient, Exception | None]] = []
+        async with self._mcp_lookup_lock(fallback_timeout):
+            if self._mcp_listing_scopes.get(scope) is not listing:
+                return []
+            self._mcp_last_used[scope] = time.monotonic()
+            specs = self._declared_specs(*scope)
+            for index, spec in enumerate(specs):
                 try:
-                    # Copy rather than share, so two sessions running
-                    # the same MCP hold independent state.
-                    client = MCPClient.model_validate(
-                        spec.model_dump(mode="json"),
+                    client = await self._resolve_mcp_connection(
+                        scope,
+                        specs,
+                        index,
+                        fallback_timeout,
                     )
-                    if client.is_stateful:
-                        await client.connect()
-                    live[spec.name] = client
-                except Exception as e:
+                    rows.append((client, None))
+                except Exception as exc:
                     logger.warning(
-                        "Failed to start MCP %r for agent=%r session=%r: "
-                        "%s, skipping.",
+                        "Failed to start MCP %r for agent=%r session=%r: %s",
                         spec.name,
                         agent_id,
                         session_id,
-                        e,
+                        exc,
                     )
-            # Declaration order: an MCP rebuilt after eviction must
-            # not jump to the end.
-            return [live[s.name] for s in specs if s.name in live]
+                    rows.append((spec, exc))
+                if self._mcp_listing_scopes.get(scope) is not listing:
+                    return []
+        return rows
+
+    @asynccontextmanager
+    async def _mcp_lookup_lock(
+        self,
+        timeout: float | None,
+        scope: tuple[str, str] | None = None,
+    ) -> AsyncIterator[None]:
+        """Bound the wait for the lock separately from the handshake."""
+        if scope is not None:
+            listing = self._mcp_listing_scopes.setdefault(
+                scope,
+                _MCPListingScope(),
+            )
+        async with AsyncExitStack() as stack:
+            async with mcp_management_deadline(None, "MCP lookup", timeout):
+                await stack.enter_async_context(self._mcp_lock)
+            if (
+                scope is not None
+                and self._mcp_listing_scopes.get(scope) is not listing
+            ):
+                raise MCPConcurrentMutationError("MCP session was cleared.")
+            yield
+
+    async def get_mcp_client(
+        self,
+        name: str,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        connect_if_missing: bool = True,
+        fallback_timeout: float | None = None,
+    ) -> MCPClient | None:
+        """Resolve one live client without starting other session MCPs.
+
+        An undeclared name returns None. A failed connection raises
+        RuntimeError and can be retried on the next lookup. When
+        ``connect_if_missing`` is false, only a cached client is returned.
+        The optional fallback bounds lock acquisition and connections
+        that have no finite transport timeout separately.
+        """
+        agent_id, session_id = agent_id or "", session_id or ""
+        scope = (agent_id, session_id)
+        async with self._mcp_lookup_lock(fallback_timeout, scope):
+            self._mcp_last_used[scope] = time.monotonic()
+            specs = self._declared_specs(*scope)
+            for index, spec in enumerate(specs):
+                if spec.name != name:
+                    continue
+                if not spec.enabled:
+                    raise MCPConcurrentMutationError(
+                        f"MCP {name!r} is disabled.",
+                    )
+                if not connect_if_missing:
+                    cached = self._mcp_instances.get(scope, {}).get(name)
+                    if (
+                        cached is None
+                        or cached.registration_pending
+                        or (
+                            cached.requires_connection
+                            and not cached.is_connected
+                        )
+                    ):
+                        raise RuntimeError(
+                            f"MCP {name!r} is not loaded in this session. "
+                            "Refresh the MCP list and retry.",
+                        )
+                    return cached
+                client = await self._resolve_mcp_connection(
+                    scope,
+                    specs,
+                    index,
+                    fallback_timeout,
+                )
+                if not client.enabled:
+                    raise MCPConcurrentMutationError(
+                        f"MCP {name!r} is disabled.",
+                    )
+                return client
+        return None
+
+    async def _resolve_mcp_connection(
+        self,
+        scope: tuple[str, str],
+        specs: list[MCPClient],
+        index: int,
+        fallback_timeout: float | None,
+    ) -> MCPClient:
+        """Resolve a client under the transport lock, honoring late toggles."""
+
+        def current_spec() -> MCPClient:
+            # The transport lock keeps registrations in order. A toggle
+            # can replace the declaration at this index during network I/O.
+            return self._mcp_specs.get(scope, specs)[index]
+
+        spec = current_spec()
+        if not spec.enabled:
+            return spec
+        live = self._mcp_instances.get(scope, {}).get(spec.name)
+        pending = live is not None and live.registration_pending
+        if (
+            live is not None
+            and not pending
+            and (not live.requires_connection or live.is_connected)
+        ):
+            return live
+        try:
+            async with mcp_management_deadline(
+                spec,
+                "MCP connection",
+                fallback_timeout,
+            ):
+                if not pending:
+                    await self._enforce_mcp_capacity(*scope, spec)
+                spec = current_spec()
+                if not spec.enabled:
+                    return spec
+                if live is None:
+                    live = await self._connect_mcp(spec, *scope)
+                    self._mcp_instances.setdefault(scope, {})[spec.name] = live
+                else:
+                    await live.connect()
+        except Exception:
+            if (
+                pending
+                and live is not None
+                and not (live.registration_pending or live.is_connected)
+            ):
+                del self._mcp_instances[scope][spec.name]
+            spec = current_spec()
+            if not spec.enabled:
+                return spec
+            raise
+        live.enabled = current_spec().enabled
+        return live
+
+    async def _connect_mcp(
+        self,
+        spec: MCPClient,
+        agent_id: str,
+        session_id: str,
+    ) -> MCPClient:
+        """Create an independent client for the requesting session."""
+        del agent_id, session_id  # Only gateway-backed clients need the IDs.
+        client = MCPClient.model_validate(spec.model_dump(mode="json"))
+        if client.requires_connection:
+            await client.connect()
+        return client
+
+    async def set_mcp_enabled(
+        self,
+        mcp_name: str,
+        enabled: bool,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        """Pause or resume a server without cancelling active calls."""
+        await self._update_mcp_enabled(
+            mcp_name,
+            enabled,
+            agent_id or "",
+            session_id or "",
+        )
+
+    async def set_mcp_tool_enabled(
+        self,
+        mcp_name: str,
+        tool_name: str,
+        enabled: bool,
+        *,
+        expected_client: MCPClient | None = None,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        """Set one MCP tool state without rebuilding its connection.
+
+        Tool existence must be validated by the caller before entering this
+        method. The declaration is checked again under the MCP lock so a
+        concurrent removal cannot recreate a deleted MCP.
+
+        Args:
+            mcp_name (`str`):
+                MCP whose filter should change.
+            tool_name (`str`):
+                Raw MCP tool name.
+            enabled (`bool`):
+                Whether the tool should be available.
+            expected_client (`MCPClient | None`):
+                Live client used for discovery, if validated by the caller.
+            agent_id (`str | None`, optional):
+                Owning agent. ``None`` means the legacy ``""``.
+            session_id (`str | None`, optional):
+                Owning session. ``None`` means the legacy ``""``.
+
+        Raises:
+            MCPConcurrentMutationError:
+                The MCP was removed or replaced during discovery.
+            MCPPersistenceError:
+                The candidate declaration could not be atomically persisted.
+        """
+        async with self._mcp_lock:
+            await self._update_mcp_enabled(
+                mcp_name,
+                enabled,
+                agent_id or "",
+                session_id or "",
+                tool_name=tool_name,
+                expected_client=expected_client,
+            )
+
+    async def _update_mcp_enabled(
+        self,
+        mcp_name: str,
+        enabled: bool,
+        agent_id: str,
+        session_id: str,
+        *,
+        tool_name: str | None = None,
+        expected_client: MCPClient | None = None,
+    ) -> None:
+        """Commit one server or tool toggle before updating live handles."""
+        key = (agent_id, session_id)
+        async with self._mcp_config_lock:
+            live = self._mcp_instances.get(key, {}).get(mcp_name)
+            if expected_client is not None and live is not expected_client:
+                raise MCPConcurrentMutationError(
+                    f"MCP {mcp_name!r} changed during tool discovery.",
+                )
+            candidate_session = list(
+                self._declared_specs(agent_id, session_id),
+            )
+            for index, spec in enumerate(candidate_session):
+                if spec.name == mcp_name:
+                    candidate_spec = MCPClient.model_validate(
+                        spec.model_dump(mode="json"),
+                    )
+                    if tool_name is None:
+                        if spec.enabled == enabled:
+                            return
+                        candidate_spec.enabled = enabled
+                    elif spec.enabled:
+                        candidate_spec.set_tool_enabled(tool_name, enabled)
+                    else:
+                        raise MCPConcurrentMutationError(
+                            f"MCP {mcp_name!r} is disabled.",
+                        )
+                    candidate_session[index] = candidate_spec
+                    break
+            else:
+                if tool_name is None:
+                    raise KeyError(mcp_name)
+                raise MCPConcurrentMutationError(
+                    f"MCP {mcp_name!r} was removed before the update.",
+                )
+
+            candidate_mapping = dict(self._mcp_specs)
+            candidate_mapping[key] = candidate_session
+            candidate_catalogs = self._mcp_catalogs
+            if tool_name is None and not enabled and live is not None:
+                existing_catalogs = self._mcp_catalogs.get(key, {})
+                if mcp_name not in existing_catalogs:
+                    discovered = live.cached_tool_summaries()
+                    if discovered is not None:
+                        candidate_catalogs = dict(self._mcp_catalogs)
+                        candidate_catalogs[key] = {
+                            **existing_catalogs,
+                            mcp_name: discovered,
+                        }
+            write = asyncio.create_task(
+                self._persist_mcp_specs(
+                    candidate_mapping,
+                    atomic=True,
+                    catalogs=candidate_catalogs,
+                ),
+            )
+            # The backend may already have replaced .mcp when cancelled.
+            # Hold the lock until the write and live state agree.
+            cancellation = await self._finish_mcp_write(write)
+
+            self._mcp_specs = candidate_mapping
+            self._mcp_catalogs = candidate_catalogs
+            # A cold handshake may have published its client during the write.
+            live = self._mcp_instances.get(key, {}).get(mcp_name)
+            if live is not None:
+                if tool_name is None:
+                    live.enabled = enabled
+                else:
+                    live.set_tool_enabled(tool_name, enabled)
+
+            logger.info(
+                "MCP state updated: agent=%r session=%r mcp=%r "
+                "tool=%r enabled=%r",
+                agent_id,
+                session_id,
+                mcp_name,
+                tool_name,
+                enabled,
+            )
+            if cancellation is not None:
+                raise cancellation
 
     # ── for User: dynamic MCP management ───────────────────────────
 
@@ -784,11 +1298,13 @@ class WorkspaceBase:
             session_id (`str`):
                 The session being deleted.
         """
-        async with self._mcp_lock:
+        self._mcp_listing_scopes.pop((agent_id, session_id), None)
+        async with self._mcp_lock, self._mcp_config_lock:
             dropped = self._mcp_instances.pop((agent_id, session_id), {})
             for instance in list(dropped.values()):
                 await self._close_mcp_instance(instance)
             self._mcp_last_used.pop((agent_id, session_id), None)
+            self._mcp_catalogs.pop((agent_id, session_id), None)
             forgotten = self._mcp_specs.pop((agent_id, session_id), None)
             if forgotten is not None:
                 await self._save_mcp_file()
@@ -813,6 +1329,11 @@ class WorkspaceBase:
         keyed by session and cleared by :meth:`purge_session` as those
         sessions are deleted.
 
+        The purge waits for any skill write already holding the skill
+        lock, and every later skill write for the agent — including
+        one that was in flight — raises :class:`AgentPurgedError`, so
+        nothing of the partition comes back. Agent ids are not reused.
+
         Best-effort — failures are logged, never raised, so a purge
         cannot block agent deletion.
 
@@ -824,8 +1345,12 @@ class WorkspaceBase:
             return
         try:
             partition = self._skill_partition(agent_id)
-            self._equipped_partitions.discard(partition)
-            await self._backend.delete_path(partition)
+            async with self._skill_lock:
+                # Recorded before the delete, so writes are refused even
+                # when the delete fails.
+                self._purged_agents.add(agent_id)
+                self._equipped_partitions.discard(partition)
+                await self._backend.delete_path(partition)
         except Exception as e:
             logger.warning(
                 "Failed to delete the skill partition of agent %r: %s",
@@ -841,7 +1366,7 @@ class WorkspaceBase:
 
         Unconnected clients (e.g. local stateless ones) are skipped.
         """
-        if not instance.is_connected:
+        if not (instance.is_connected or instance.registration_pending):
             return
         try:
             await instance.close()
@@ -869,56 +1394,49 @@ class WorkspaceBase:
         if not incoming.is_stateful:
             return
         while True:
-            live_count = sum(
-                1
-                for by_name in self._mcp_instances.values()
-                for c in by_name.values()
-                if c.is_stateful
-            )
-            if live_count < self.max_live_stateful_mcps:
+            retained = [
+                (scope, name)
+                for scope, clients in self._mcp_instances.items()
+                for name, client in clients.items()
+                if client.is_stateful
+                and (client.is_connected or client.registration_pending)
+            ]
+            used = len(retained)
+            if used < self.max_live_stateful_mcps:
                 return
 
-            victim_agent, victim_session, oldest = None, None, 0.0
-            for (
-                other_agent,
-                other_session,
-            ), by_name in self._mcp_instances.items():
-                if other_agent == agent_id and other_session == session_id:
-                    continue
-                if not any(c.is_stateful for c in by_name.values()):
-                    continue
-                used = self._mcp_last_used.get(
-                    (other_agent, other_session),
-                    0.0,
-                )
-                if victim_agent is None or used < oldest:
-                    victim_agent = other_agent
-                    victim_session = other_session
-                    oldest = used
-
-            if victim_agent is None or victim_session is None:
+            victim = min(
+                (
+                    entry
+                    for entry in retained
+                    if entry[0] != (agent_id, session_id)
+                ),
+                key=lambda entry: self._mcp_last_used.get(entry[0], 0.0),
+                default=None,
+            )
+            if victim is None:
                 logger.warning(
                     "All %d live stateful MCPs belong to agent=%r "
                     "session=%r; exceeding max_live_stateful_mcps to "
                     "start %r.",
-                    live_count,
+                    used,
                     agent_id,
                     session_id,
                     incoming.name,
                 )
                 return
 
-            by_name = self._mcp_instances[(victim_agent, victim_session)]
-            name = next(n for n, c in by_name.items() if c.is_stateful)
+            victim_scope, name = victim
             logger.info(
                 "Evicting idle MCP %r (agent=%r session=%r) to stay "
                 "under max_live_stateful_mcps=%d.",
                 name,
-                victim_agent,
-                victim_session,
+                *victim_scope,
                 self.max_live_stateful_mcps,
             )
-            await self._close_mcp_instance(by_name.pop(name))
+            by_name = self._mcp_instances[victim_scope]
+            await by_name[name].close(ignore_errors=False)
+            del by_name[name]
 
     async def _close_all_mcp_instances(self) -> None:
         """Close every live handle and drop the instance layer.
@@ -933,6 +1451,41 @@ class WorkspaceBase:
 
     # ── MCP persistence (shared) ───────────────────────────────────
 
+    @staticmethod
+    async def _finish_mcp_write(
+        write: asyncio.Task[None],
+    ) -> asyncio.CancelledError | None:
+        """Finish a started commit before propagating cancellation."""
+        cancellation = None
+        with anyio.CancelScope() as scope:
+            while not write.done():
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+                    scope.shield = True
+        write.result()
+        return cancellation
+
+    async def _append_mcp_spec(
+        self,
+        scope: tuple[str, str],
+        spec: MCPClient,
+    ) -> None:
+        """Append to the latest declarations after registration completes."""
+
+        async def append() -> None:
+            async with self._mcp_config_lock:
+                self._mcp_specs[scope] = [*self._declared_specs(*scope), spec]
+                await self._save_mcp_file()
+
+        # The live handle already belongs to the workspace at this point.
+        cancellation = await self._finish_mcp_write(
+            asyncio.create_task(append()),
+        )
+        if cancellation is not None:
+            raise cancellation
+
     async def _save_mcp_file(self) -> None:
         """Persist :attr:`_mcp_specs` to ``${workdir}/.mcp``.
 
@@ -942,28 +1495,87 @@ class WorkspaceBase:
         :attr:`is_persistent` is ``False``; failures are logged, not
         raised — the in-memory copy stays authoritative.
 
-        Callers are expected to hold :attr:`_mcp_lock` already.
+        Callers are expected to hold :attr:`_mcp_config_lock` already.
+        """
+        await self._persist_mcp_specs(
+            self._mcp_specs,
+            atomic=False,
+        )
+
+    async def _persist_mcp_specs(
+        self,
+        specs_mapping: dict[tuple[str, str], list[MCPClient]],
+        *,
+        atomic: bool,
+        catalogs: (
+            dict[tuple[str, str], dict[str, list[MCPToolSummary]]] | None
+        ) = None,
+    ) -> None:
+        """Persist MCP declarations to the workspace.
+
+        Args:
+            specs_mapping (`dict[tuple[str, str], list[MCPClient]]`):
+                Complete candidate declaration state.
+            atomic (`bool`):
+                Tool toggles require an atomic write before updating memory.
+                Other operations write directly and log failures.
+            catalogs (`dict[...] | None`, optional):
+                Candidate catalog snapshot to persist with ``specs_mapping``.
+                Defaults to :attr:`_mcp_catalogs`.
+
+        Raises:
+            MCPPersistenceError:
+                Persistence failed and ``atomic`` is true.
         """
         if not self.is_persistent:
             return
         backend = self._backend
         if backend is None:
+            if atomic:
+                raise MCPPersistenceError(
+                    f"Workspace {self.workspace_id!r} has no backend.",
+                )
             return
+        active_catalogs = self._mcp_catalogs if catalogs is None else catalogs
         # Nested {agent_id: {session_id: [...]}} on disk rather than a
         # joined key, so no separator can collide with an id.
         mcps: dict[str, dict[str, list[dict]]] = {}
-        for (agent_id, session_id), specs in self._mcp_specs.items():
-            mcps.setdefault(agent_id, {})[session_id] = [
-                m.model_dump(mode="json") for m in specs
-            ]
+        for (agent_id, session_id), specs in specs_mapping.items():
+            entries = []
+            for spec in specs:
+                entry = spec.model_dump(mode="json")
+                catalog = active_catalogs.get(
+                    (agent_id, session_id),
+                    {},
+                ).get(spec.name)
+                if catalog is not None:
+                    entry["last_tool_catalog"] = [
+                        tool.model_dump() for tool in catalog
+                    ]
+                entries.append(entry)
+            mcps.setdefault(agent_id, {})[session_id] = entries
         payload = json.dumps(
             {"version": MCP_FILE_VERSION, "mcps": mcps},
             indent=2,
             ensure_ascii=False,
         ).encode("utf-8")
         try:
-            await backend.write_file(self._mcp_file, payload)
+            if atomic:
+                await backend.write_file_atomic(self._mcp_file, payload)
+            else:
+                await backend.write_file(self._mcp_file, payload)
         except Exception as e:
+            if atomic:
+                logger.error(
+                    "Failed to save MCP file for workspace=%r at %s: %s",
+                    self.workspace_id,
+                    self._mcp_file,
+                    e,
+                )
+                raise MCPPersistenceError(
+                    f"Failed to persist MCP configuration for workspace "
+                    f"{self.workspace_id!r}.",
+                ) from e
             logger.warning(
                 "Failed to save MCP file at %s: %s",
                 self._mcp_file,
@@ -981,6 +1593,7 @@ class WorkspaceBase:
         list) are read under the legacy empty ids; the next write emits
         v2.
         """
+        self._mcp_catalogs.clear()
         if not self.is_persistent:
             return {}
         backend = self._backend
@@ -1010,7 +1623,8 @@ class WorkspaceBase:
             parsed: list[MCPClient] = []
             for m in cfgs:
                 try:
-                    parsed.append(MCPClient.model_validate(m))
+                    spec = MCPClient.model_validate(m)
+                    parsed.append(spec)
                 except Exception as e:
                     name = m.get("name", "?") if isinstance(m, dict) else "?"
                     logger.warning(
@@ -1021,6 +1635,21 @@ class WorkspaceBase:
                         session_id,
                         e,
                     )
+                    continue
+                if "last_tool_catalog" in m:
+                    try:
+                        catalog = TypeAdapter(
+                            list[MCPToolSummary],
+                        ).validate_python(m["last_tool_catalog"])
+                    except ValidationError:
+                        continue
+                    # Stored display names may predate MCP tool aliases.
+                    for tool in catalog:
+                        tool.name = spec.get_model_tool_name(tool.raw_name)
+                    self._mcp_catalogs.setdefault(
+                        (agent_id, session_id),
+                        {},
+                    )[spec.name] = catalog
             return parsed
 
         if isinstance(data, list):
@@ -1122,11 +1751,10 @@ class WorkspaceBase:
 
         payload = "\n".join(lines) + "\n"
 
-        existing = b""
         try:
             existing = await backend.read_file(path)
-        except (FileNotFoundError, OSError):
-            pass
+        except FileNotFoundError:
+            existing = b""
         await backend.write_file(path, existing + payload.encode("utf-8"))
         return path
 
@@ -1271,7 +1899,10 @@ class WorkspaceBase:
         import frontmatter as fm
 
         backend = self.get_backend()
-        partition = await self._equip_partition(agent_id)
+        try:
+            partition = await self._equip_partition(agent_id)
+        except AgentPurgedError:
+            return []
 
         skills: list[Skill] = []
         entries = await backend.list_dir(partition, recursive=True)
@@ -1348,6 +1979,7 @@ class WorkspaceBase:
         partition = await self._equip_partition(agent_id)
 
         async with self._skill_lock:
+            self._refuse_purged(agent_id)
             dir_name = os.path.basename(os.path.abspath(skill_path))
             remote_dir = backend.join_path(partition, dir_name)
 
@@ -1435,6 +2067,7 @@ class WorkspaceBase:
         archive_path = f"/tmp/skill-{_generate_id()}.{suffix}"
 
         async with self._skill_lock:
+            self._refuse_purged(agent_id)
             await backend.exec_shell(["mkdir", "-p", partition])
             # Staged beside ``skills/`` rather than inside it: the same
             # filesystem keeps the final rename atomic, while

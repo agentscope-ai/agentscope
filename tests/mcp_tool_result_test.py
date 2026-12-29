@@ -8,7 +8,9 @@ from unittest.async_case import IsolatedAsyncioTestCase
 import mcp.types
 from utils import AnyString
 
-from agentscope.tool import MCPTool
+from agentscope.message import ToolCallBlock
+from agentscope.state import AgentState
+from agentscope.tool import MCPTool, Toolkit, ToolResponse
 
 
 _PNG_BASE64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
@@ -98,6 +100,45 @@ class MCPStructuredResultTest(IsolatedAsyncioTestCase):
                 "metadata": {},
                 "id": AnyString(),
             },
+        )
+
+    async def test_direct_call_preserves_json_text_items(self) -> None:
+        """Each JSON text item can be parsed independently."""
+        items = [{"a": 1}, {"a": 2}]
+        tool = _tool(
+            mcp.types.CallToolResult(
+                content=[
+                    mcp.types.TextContent(type="text", text=json.dumps(item))
+                    for item in items
+                ],
+            ),
+        )
+
+        chunk = await tool()
+        self.assertEqual(
+            [json.loads(block.text) for block in chunk.content],
+            items,
+        )
+
+    async def test_direct_call_preserves_text_resources(self) -> None:
+        """Each embedded resource remains an independently readable object."""
+        resources = [
+            mcp.types.TextResourceContents(uri=uri, text=uri)
+            for uri in ("file:///first.txt", "file:///second.txt")
+        ]
+        tool = _tool(
+            mcp.types.CallToolResult(
+                content=[
+                    mcp.types.EmbeddedResource(type="resource", resource=item)
+                    for item in resources
+                ],
+            ),
+        )
+
+        chunk = await tool()
+        self.assertEqual(
+            [json.loads(block.text) for block in chunk.content],
+            [item.model_dump(mode="json") for item in resources],
         )
 
     async def test_embedded_blob_preserves_data_and_media_type(self) -> None:
@@ -301,3 +342,51 @@ class MCPStructuredResultTest(IsolatedAsyncioTestCase):
                 "id": AnyString(),
             },
         )
+
+    async def test_text_items_stay_apart_in_the_tool_response(self) -> None:
+        """Each text item is a value of its own, e.g. one item per element
+        of a list returned by the server, so the toolkit must not glue the
+        items together when it accumulates the tool response."""
+        tool = _tool(
+            mcp.types.CallToolResult(
+                content=[
+                    mcp.types.TextContent(type="text", text="report.pdf"),
+                    mcp.types.TextContent(type="text", text="notes.md"),
+                    mcp.types.TextContent(type="text", text="data.csv"),
+                ],
+            ),
+        )
+        call = ToolCallBlock(
+            id="call_1",
+            name=tool.name,
+            input='{"city": "Paris"}',
+        )
+        toolkit = Toolkit(tools=[tool])
+        expected = "report.pdf\nnotes.md\ndata.csv"
+        expected_response = {
+            "content": [
+                {
+                    "type": "text",
+                    "text": expected,
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+            "state": "success",
+            "metadata": {},
+            "id": "call_1",
+        }
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                tool.stream_progress = streaming
+                chunk, response = [
+                    item
+                    async for item in toolkit.call_tool(call, AgentState())
+                ]
+                self.assertEqual(
+                    "".join(block.text for block in chunk.content),
+                    expected,
+                )
+                self.assertIsInstance(response, ToolResponse)
+                self.assertEqual(response.model_dump(), expected_response)

@@ -134,7 +134,7 @@ class ZvecStore(VectorStoreBase):
     """
 
     _SCAN_RETRY_ATTEMPTS = 5
-    """Attempts :meth:`list_documents` makes before giving up."""
+    """Maximum attempts to open a native scan iterator."""
 
     _SCAN_RETRY_DELAY = 0.02
     """Base delay between scan attempts, doubled on each retry.
@@ -532,6 +532,32 @@ class ZvecStore(VectorStoreBase):
                     f"zvec failed to write a record: {status.message()}",
                 )
 
+    async def _document_positions(
+        self,
+        collection: str,
+        document_id: str,
+        metadata_filter: dict | None,
+    ) -> list[tuple[int, int]]:
+        """Verify the failed document without loading or moving vectors."""
+        handle = await self._get_collection(collection)
+        keys = set(self._filter_keys(document_id, metadata_filter))
+
+        def scan() -> list[tuple[int, int]]:
+            positions = []
+            with handle.iter_docs(
+                output_fields=[self._FILTER_KEY_FIELD, self._CHUNK_FIELD],
+                include_vector=False,
+            ) as docs:
+                for doc in docs:
+                    if keys.issubset(doc.field(self._FILTER_KEY_FIELD) or []):
+                        chunk = json.loads(doc.field(self._CHUNK_FIELD))
+                        positions.append(
+                            (chunk["chunk_index"], chunk["total_chunks"]),
+                        )
+            return positions
+
+        return await self._read_with_scan_retry(scan)
+
     async def delete(
         self,
         collection: str,
@@ -710,14 +736,25 @@ class ZvecStore(VectorStoreBase):
         """
         keys = set(self._filter_keys(metadata=metadata_filter))
         handle = await self._get_collection(collection)
+        return await self._read_with_scan_retry(
+            self._scan_documents,
+            handle,
+            keys,
+        )
+
+    async def _read_with_scan_retry(
+        self,
+        read: Callable[..., Any],
+        *args: Any,
+    ) -> Any:
+        """Retry read-only scans refused during native index maintenance."""
         attempt = 0
         while True:
             try:
                 return await asyncio.to_thread(
                     self._in_native_call,
-                    self._scan_documents,
-                    handle,
-                    keys,
+                    read,
+                    *args,
                 )
             except RuntimeError as exc:
                 attempt += 1
@@ -805,9 +842,8 @@ class ZvecStore(VectorStoreBase):
     ) -> list[Chunk]:
         """List one document's chunks ordered by ``chunk_index``.
 
-        zvec has no ORDER BY and no filter-only scan, so instead of
-        sorting a whole document in memory the page is read by primary
-        key: record ids are deterministic in
+        Read the page by primary key to preserve ordering without sorting
+        the whole document. Record ids are deterministic in
         ``(document_id, chunk_index)``, which makes
         ``[offset, offset + limit)`` a batch of point lookups.  Missing
         indices are simply absent from the result.

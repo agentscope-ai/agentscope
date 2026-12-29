@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import base64
 import struct
-from datetime import datetime
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from time import time as unix_time
 from typing import Any, Type
 
 from .._embedding_response import EmbeddingResponse
@@ -13,6 +16,9 @@ from .._cache_base import EmbeddingCacheBase
 from .._embedding_base import EmbeddingModelBase
 from ...credential import CredentialBase
 from ...message import TextBlock
+
+
+_MAX_RETRY_AFTER_DELAY = 120
 
 
 class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
@@ -74,7 +80,8 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             max_retries (`int`, defaults to ``3``):
                 Number of retries on transient failures.
             retry_delay (`float`, defaults to ``1.0``):
-                Seconds between retry attempts.
+                Seconds between attempts without a valid server delay.
+                Server delays above 120 seconds stop retries for the batch.
         """
         import openai
 
@@ -95,8 +102,13 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         if getattr(credential, "organization", None) is not None:
             client_kwargs["organization"] = credential.organization
 
+        # ``EmbeddingModelBase`` already retries each batch up to
+        # ``max_retries`` times. Disable the SDK's own retries so the
+        # two loops do not multiply the number of HTTP requests
+        # (e.g. ``max_retries=0`` still sent 3 requests per batch).
         self.client: openai.AsyncClient = openai.AsyncClient(
             api_key=credential.api_key.get_secret_value(),
+            max_retries=0,
             **client_kwargs,
         )
         self.pass_dimensions = pass_dimensions
@@ -110,9 +122,35 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         return (
             openai.APIConnectionError,
             openai.APITimeoutError,
+            openai.ConflictError,
             openai.RateLimitError,
             openai.InternalServerError,
         )
+
+    def _get_retry_delay(self, error: Exception) -> float | None:
+        """Honor OpenAI response hints within the batch retry budget."""
+        import openai
+
+        if not isinstance(error, openai.APIStatusError):
+            return super()._get_retry_delay(error)
+
+        headers = error.response.headers
+        should_retry = headers.get("x-should-retry")
+        if should_retry == "false":
+            return None
+        if (
+            should_retry == "true"
+            or error.status_code in (408, 409, 429)
+            or error.status_code >= 500
+            or super()._get_retry_delay(error) is not None
+        ):
+            delay = _retry_after(headers)
+            if delay is None:
+                return self.retry_delay
+            if delay > _MAX_RETRY_AFTER_DELAY:
+                return None
+            return delay
+        return None
 
     async def _call_api(
         self,
@@ -202,6 +240,32 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 time=time,
             ),
         )
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    """Prefer milliseconds, then seconds or an HTTP date, as in the SDK."""
+    for key, divisor in (("retry-after-ms", 1000), ("retry-after", 1)):
+        value = headers.get(key)
+        if not value:
+            continue
+        # Ignore infinity literals but let overflowing numbers stop retries.
+        if value.strip().lower() in ("inf", "+inf", "infinity", "+infinity"):
+            continue
+        try:
+            delay = float(value) / divisor
+        except ValueError:
+            if key == "retry-after-ms":
+                continue
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                delay = date.timestamp() - unix_time()
+            except (ValueError, OverflowError, OSError):
+                return None
+        if delay > 0:
+            return delay
+    return None
 
 
 def _decode_embedding(value: list[float] | str) -> list[float]:

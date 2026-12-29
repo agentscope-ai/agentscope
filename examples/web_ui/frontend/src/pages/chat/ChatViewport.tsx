@@ -21,14 +21,17 @@ import { toast } from 'sonner';
 import type {
 	ASRModelConfig,
 	ChatModelConfig,
+	PermissionConstraints,
 	PermissionMode,
 	PipelineVoiceConfig,
 	RealtimeModelConfig,
 	SessionKnowledgeConfig,
+	SessionView,
 	TTSModelConfig,
 	UpdateSessionRequest,
 } from '@/api';
 import { asrApi, sessionApi } from '@/api';
+import { oauthType, useOAuthStatus } from '@/api/oauth';
 import MCPSvg from '@/assets/images/mcp.svg?react';
 import { ChatContent } from '@/components/chat/ChatContent.tsx';
 import { SubagentHitlCard } from '@/components/chat/SubagentHitlCard';
@@ -77,7 +80,7 @@ import { useAvailableRealtimeModels } from '@/hooks/useAvailableRealtimeModels';
 import { useBackgroundTasks } from '@/hooks/useBackgroundTasks';
 import { useKnowledgeBaseMiddlewareSchema } from '@/hooks/useKnowledgeBaseMiddlewareSchema';
 import { useKnowledgeBases } from '@/hooks/useKnowledgeBases';
-import { useMessages } from '@/hooks/useMessages';
+import { memberCardKey, useMessages } from '@/hooks/useMessages';
 import { usePipelineVoice } from '@/hooks/usePipelineVoice';
 import { useRealtimeVoice } from '@/hooks/useRealtimeVoice';
 import { useSessions } from '@/hooks/useSessions';
@@ -93,7 +96,10 @@ const REALTIME_EXCLUDED_ENUM_VALUES: Record<string, unknown[]> = {
 	turn_detection: ['none'],
 };
 
+type SessionPermissions = PermissionContext & PermissionConstraints;
+
 interface ChatViewportProps {
+	onBackToLatest: () => void;
 	/**
 	 * The agent that owns the session being viewed. May be the
 	 * user-facing leader agent or — when drilled into a team member
@@ -208,7 +214,12 @@ function closePanelInLayout(layout: PanelKey[][], key: PanelKey): PanelKey[][] {
  *   session is selected yet.
  * @returns The right-side main JSX of the chat page.
  */
-export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatViewportProps) {
+export function ChatViewport({
+	agentId,
+	sessionId,
+	onSessionsChanged,
+	onBackToLatest,
+}: ChatViewportProps) {
 	const { t } = useTranslation();
 	const { sessions, refetch: refetchSessions, update: updateSession } = useSessions(agentId);
 	const view = sessions.find((v) => v.session.id === sessionId) ?? null;
@@ -217,6 +228,11 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	const { groups: asrGroups, loading: asrModelsLoading } = useAvailableASRModels();
 
 	const [selectedModel, setSelectedModel] = useState<ChatModelConfig | null>(null);
+	const usingOAuth = selectedModel?.type === oauthType;
+	const oauthCredentialId = usingOAuth ? selectedModel.credential_id : undefined;
+	const connection = useOAuthStatus(oauthCredentialId);
+	const oauthBlocked =
+		usingOAuth && (connection.isError || connection.data?.connection !== 'connected');
 	const [selectedFallbackModel, setSelectedFallbackModel] = useState<ChatModelConfig | null>(
 		null,
 	);
@@ -228,10 +244,40 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	);
 	const [selectedKnowledgeConfig, setSelectedKnowledgeConfig] =
 		useState<SessionKnowledgeConfig | null>(null);
-	const [selectedPermissionMode, setSelectedPermissionMode] = useState<string>('default');
 	const [credentialOpen, setCredentialOpen] = useState(false);
 	const [tasksContext, setTasksContext] = useState<TaskContext | null>(null);
-	const [permissionContext, setPermissionContext] = useState<PermissionContext | null>(null);
+	const [livePolicy, setLivePolicy] = useState<{
+		agentId: string | null;
+		sessionId: string;
+		updatedAt?: string;
+		context: SessionPermissions;
+	} | null>(null);
+	const snapshot = view?.session;
+	const sameSession = livePolicy?.sessionId === sessionId && livePolicy?.agentId === agentId;
+	const permissionContext =
+		sameSession && livePolicy
+			? livePolicy.context
+			: ((snapshot?.state.permission_context as SessionPermissions | undefined) ?? null);
+
+	// A running session can still list pre-run permissions. Keep SSE state
+	// until a newer persisted snapshot is available outside that run.
+	useLayoutEffect(() => {
+		if (!livePolicy) return;
+		if (!sameSession) {
+			setLivePolicy(null);
+		} else if (snapshot && !livePolicy.updatedAt) {
+			// SSE arrived before the first list response. Use it as a baseline.
+			setLivePolicy({ ...livePolicy, updatedAt: snapshot.updated_at });
+		} else if (
+			view &&
+			view.status !== 'running' &&
+			livePolicy.updatedAt &&
+			view.session.updated_at > livePolicy.updatedAt
+		) {
+			setLivePolicy(null);
+		}
+	}, [livePolicy, sameSession, snapshot, view]);
+
 	const [configPending, setConfigPending] = useState(false);
 	const configWrite = useRef<symbol | null>(null);
 	useLayoutEffect(() => {
@@ -245,7 +291,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	// Persisted so leaving and returning to /chat keeps the same panels.
 	const [panelLayout, setPanelLayout] = useState<PanelKey[][]>(loadPanelLayout);
 	const viewportRef = useRef<HTMLElement>(null);
-	const [panelsInSheet, setPanelsInSheet] = useState(false);
+	const [panelsInSheet, setPanelsInSheet] = useState<boolean | null>(null);
 	// Dismissing the narrow-screen overlay must preserve the desktop layout.
 	const [sheetOpen, setSheetOpen] = useState(true);
 	const [selectedSheetPanel, setSelectedSheetPanel] = useState<PanelKey | null>(null);
@@ -325,11 +371,16 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 					setPanelLayout((layout) => openPanelInLayout(layout, 'plan'));
 				}
 			}
-			if (value.permission_context) {
-				setPermissionContext(value.permission_context as PermissionContext);
+			if (value.permission_context && sessionId) {
+				setLivePolicy({
+					agentId,
+					sessionId,
+					updatedAt: snapshot?.updated_at,
+					context: value.permission_context as SessionPermissions,
+				});
 			}
 		},
-		[sessionId],
+		[agentId, sessionId, snapshot?.updated_at],
 	);
 
 	const realtimeVoice = useRealtimeVoice(agentId, sessionId);
@@ -353,6 +404,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	const {
 		msgs,
 		loading: messagesLoading,
+		hasEarlierMessages,
 		streamConnected,
 		phase,
 		activeReplyId,
@@ -368,11 +420,12 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		reorderQueued,
 		onUserConfirm,
 		onClientExternalToolResult,
-		onExternalExecutionResult,
 		onSubagentConfirm,
 		subagentHitl,
 		interrupt,
 	} = useMessages(agentId, sessionId, {
+		oauthCredentialId,
+		onSendAccepted: onBackToLatest,
 		sessionName: view?.session.config.name,
 		onTeamUpdated: handleTeamUpdated,
 		onStateUpdated: handleStateUpdated,
@@ -383,18 +436,30 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		sendRealtimeUserConfirm: realtimeVoice.userConfirm,
 		sendRealtimeExternalExecutionResult: realtimeVoice.externalExecutionResult,
 	});
+	const isPanelOpen = useCallback(
+		(key: PanelKey) => panelLayout.some((column) => column.includes(key)),
+		[panelLayout],
+	);
+	const mcpVisible =
+		panelsInSheet !== null &&
+		(panelsInSheet ? sheetOpen && activeSheetPanel === 'mcp' : isPanelOpen('mcp'));
 	const {
 		mcps,
 		loading: mcpsLoading,
+		refreshing: mcpsRefreshing,
+		mcpError,
+		refetch: refetchMcps,
 		addMcps,
 		addMcpsFromLibrary,
 		removeMcp,
+		setMcpEnabled,
+		setMcpToolEnabled,
 		skills,
 		skillsLoading,
 		uploadSkill,
 		addSkillsFromLibrary,
 		removeSkill,
-	} = useWorkspace(agentId, sessionId);
+	} = useWorkspace(agentId, sessionId, mcpVisible);
 	const { knowledgeBases, loading: knowledgeBasesLoading } = useKnowledgeBases();
 	const { schema: kbMiddlewareSchema } = useKnowledgeBaseMiddlewareSchema();
 
@@ -412,10 +477,6 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		setPanelLayout((layout) => closePanelInLayout(layout, key));
 	}, []);
 
-	const isPanelOpen = useCallback(
-		(key: PanelKey) => panelLayout.some((column) => column.includes(key)),
-		[panelLayout],
-	);
 	const backgroundOpen = isPanelOpen('background');
 	const {
 		data: backgroundData,
@@ -462,14 +523,14 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	 * @param apply - Mirrors the change into local state on success.
 	 */
 	const patchConfig = useCallback(
-		async (body: UpdateSessionRequest, apply?: () => void) => {
+		async (body: UpdateSessionRequest, apply?: (session: SessionView['session']) => void) => {
 			if (!sessionId || !agentId) return;
 			const write = Symbol();
 			configWrite.current = write;
 			setConfigPending(true);
 			try {
-				await updateSession(sessionId, body);
-				if (configWrite.current === write) apply?.();
+				const saved = await updateSession(sessionId, body);
+				if (configWrite.current === write) apply?.(saved);
 			} catch {
 				// Toast already shown; local state deliberately untouched.
 			} finally {
@@ -568,9 +629,14 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 					<McpPanel
 						mcps={mcps}
 						loading={mcpsLoading}
+						refreshing={mcpsRefreshing}
+						error={mcpError}
+						onRetry={refetchMcps}
 						onAdd={addMcps}
 						onAddFromLibrary={addMcpsFromLibrary}
 						onRemove={removeMcp}
+						onSetEnabled={setMcpEnabled}
+						onSetToolEnabled={setMcpToolEnabled}
 					/>
 				),
 			},
@@ -656,9 +722,14 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 			tasksContext,
 			mcps,
 			mcpsLoading,
+			mcpsRefreshing,
+			mcpError,
+			refetchMcps,
 			addMcps,
 			addMcpsFromLibrary,
 			removeMcp,
+			setMcpEnabled,
+			setMcpToolEnabled,
 			skills,
 			skillsLoading,
 			uploadSkill,
@@ -816,8 +887,8 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	 * @returns The first available `ChatModelConfig`, or `null` when
 	 *   no credentials / models are configured.
 	 */
-	const getFirstAvailableModel = (): ChatModelConfig | null => {
-		const firstType = Object.keys(groups)[0];
+	const getFirstAvailableModel = useCallback((): ChatModelConfig | null => {
+		const firstType = Object.keys(groups).find((type) => type !== oauthType);
 		if (!firstType) return null;
 		const items = groups[firstType];
 		if (!items || items.length === 0) return null;
@@ -831,32 +902,20 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 			model_class: firstModel.model_class,
 			parameters: {},
 		};
-	};
+	}, [groups]);
 
-	// Seed tasks + permission from the session snapshot ONCE per
-	// session, then leave them to the CustomEvent(name="state_updated")
-	// stream via `handleStateUpdated`.
-	//
-	// Seeding on every `view` change would be wrong: storage is only
-	// written when a run ends, so mid-run the snapshot still holds the
-	// run-start values. `view` gets a new identity on every
-	// `refetchSessions()` — which `team_updated` triggers — and
-	// re-seeding then would silently roll both panels back to where the
-	// reply started. Clearing on `!view` still matters so switching
-	// sessions cannot leak the previous session's tasks or rules.
+	// Seed tasks once. Mid-run refreshes must not roll back live task updates.
 	const seededSessionRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (!view) {
 			seededSessionRef.current = null;
 			setTasksContext(null);
-			setPermissionContext(null);
 			return;
 		}
 		if (seededSessionRef.current === view.session.id) return;
 		seededSessionRef.current = view.session.id;
 		const state = view.session.state as Record<string, unknown> | undefined;
 		setTasksContext((state?.tasks_context as TaskContext) ?? null);
-		setPermissionContext((state?.permission_context as PermissionContext) ?? null);
 	}, [view]);
 
 	// Sync selectedModel + selectedFallbackModel from the session
@@ -876,7 +935,11 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		if (sessionModel) {
 			setSelectedModel(sessionModel);
 		} else {
-			const firstModel = getFirstAvailableModel();
+			// A missing inherited ChatGPT connection requires an explicit choice.
+			const firstModel =
+				view.session.config.auto_select_chat_model === false
+					? null
+					: getFirstAvailableModel();
 			if (firstModel) {
 				setSelectedModel(firstModel);
 				if (sessionId && agentId) {
@@ -903,17 +966,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		setSelectedASRModel(view.session.config.asr_model_config ?? null);
 		setSelectedRealtimeModel(view.session.config.realtime_model_config ?? null);
 		setSelectedKnowledgeConfig(view.session.config.knowledge_config ?? null);
-	}, [view, groups, sessionId, agentId]);
-
-	// Sync selectedPermissionMode when the session changes. Same
-	// loading-window guard as above — don't reset the displayed mode
-	// to "default" while the new session view is still on the wire.
-	useEffect(() => {
-		if (!view) return;
-		const mode = (view.session.state?.permission_context as Record<string, unknown>)
-			?.mode as string;
-		setSelectedPermissionMode(mode ?? 'default');
-	}, [sessionId, view]);
+	}, [view, getFirstAvailableModel, sessionId, agentId, refetchSessions]);
 
 	/**
 	 * Persist a model change to the session and refetch so the local
@@ -924,6 +977,28 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	 */
 	const handleLlmChange = async (config: ChatModelConfig | null) => {
 		if (!config) return;
+		if (config.type === oauthType) {
+			if (
+				(selectedFallbackModel ||
+					selectedTTSModel ||
+					Object.keys(selectedModel?.parameters ?? {}).length) &&
+				!window.confirm(t('oauth.reset'))
+			)
+				return;
+			await patchConfig(
+				{
+					chat_model_config: config,
+					fallback_chat_model_config: null,
+					tts_model_config: null,
+				},
+				() => {
+					setSelectedModel(config);
+					setSelectedFallbackModel(null);
+					setSelectedTTSModel(null);
+				},
+			);
+			return;
+		}
 		await patchConfig({ chat_model_config: config }, () => setSelectedModel(config));
 	};
 
@@ -1002,7 +1077,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 	/**
 	 * Persist a permission-mode change.
 	 *
-	 * @param mode - New permission mode (e.g. `default`, `explore`).
+	 * @param mode - New permission mode (`ask`, `auto`, or `bypass`).
 	 */
 	/**
 	 * Persist a new working directory.
@@ -1027,11 +1102,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 		}
 	};
 
-	const handlePermissionModeChange = async (mode: string) => {
-		await patchConfig({ permission_mode: mode as PermissionMode }, () =>
-			setSelectedPermissionMode(mode),
-		);
-	};
+	const updatePermissions = (updates: UpdateSessionRequest) => patchConfig(updates);
 
 	return (
 		<>
@@ -1081,59 +1152,73 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 											: 'flex shrink-0 flex-row gap-x-1'
 									}
 								>
-									<Select
-										value={voiceMode}
-										onValueChange={(value) =>
-											setVoiceMode(value as 'realtime' | 'pipeline')
-										}
-										disabled={voiceBusy}
-									>
-										<SelectTrigger
-											size="sm"
-											aria-label={t('pipelineVoice.mode')}
-											className="max-w-full"
-										>
-											<SelectValue />
-										</SelectTrigger>
-										<SelectContent>
-											<SelectItem value="realtime">
-												{t('pipelineVoice.realtime')}
-											</SelectItem>
-											<SelectItem value="pipeline">
-												{t('pipelineVoice.pipeline')}
-											</SelectItem>
-										</SelectContent>
-									</Select>
-									{voiceMode === 'pipeline' && (
-										<PipelineVoiceSettings
-											config={pipelineConfig}
-											chatModel={selectedModel}
-											onChange={(patch) => void handlePipelineChange(patch)}
-											disabled={configPending || voiceBusy}
-										/>
-									)}
-									{voiceMode === 'realtime' && (
+									{!usingOAuth && (
 										<>
-											<RealtimeModelSelect
-												value={selectedRealtimeModel}
-												onChange={handleRealtimeModelChange}
-												onAddCredential={() => setCredentialOpen(true)}
-												disabled={configPending || voiceBusy}
-												className="text-muted-foreground hover:text-foreground"
-											/>
-											<ModelParametersPopover
-												selectedModel={selectedRealtimeModel}
-												modelCard={selectedRealtimeModelCard}
-												onChange={handleRealtimeParametersChange}
-												idPrefix="realtime"
-												triggerLabel={t('realtime.parameters')}
-												disabled={configPending || voiceBusy}
-												hideArrayParameters
-												excludedEnumValues={REALTIME_EXCLUDED_ENUM_VALUES}
-											/>
+											<Select
+												value={voiceMode}
+												onValueChange={(value) =>
+													setVoiceMode(value as 'realtime' | 'pipeline')
+												}
+												disabled={voiceBusy}
+											>
+												<SelectTrigger
+													size="sm"
+													aria-label={t('pipelineVoice.mode')}
+													className="max-w-full"
+												>
+													<SelectValue />
+												</SelectTrigger>
+												<SelectContent>
+													<SelectItem value="realtime">
+														{t('pipelineVoice.realtime')}
+													</SelectItem>
+													<SelectItem value="pipeline">
+														{t('pipelineVoice.pipeline')}
+													</SelectItem>
+												</SelectContent>
+											</Select>
+											{voiceMode === 'pipeline' && (
+												<PipelineVoiceSettings
+													config={pipelineConfig}
+													chatModel={selectedModel}
+													onChange={(patch) =>
+														void handlePipelineChange(patch)
+													}
+													disabled={configPending || voiceBusy}
+												/>
+											)}
+											{voiceMode === 'realtime' && (
+												<>
+													<RealtimeModelSelect
+														value={selectedRealtimeModel}
+														onChange={handleRealtimeModelChange}
+														onAddCredential={() =>
+															setCredentialOpen(true)
+														}
+														disabled={configPending || voiceBusy}
+														className="text-muted-foreground hover:text-foreground"
+													/>
+													<ModelParametersPopover
+														selectedModel={selectedRealtimeModel}
+														modelCard={selectedRealtimeModelCard}
+														onChange={handleRealtimeParametersChange}
+														idPrefix="realtime"
+														triggerLabel={t('realtime.parameters')}
+														disabled={configPending || voiceBusy}
+														hideArrayParameters
+														excludedEnumValues={
+															REALTIME_EXCLUDED_ENUM_VALUES
+														}
+													/>
+												</>
+											)}
 										</>
 									)}
 									<LlmSelect
+										allowOAuth={
+											view?.session.origin.type === 'user' &&
+											!view?.session.team_id
+										}
 										id="tour-llm-select"
 										variant="ghost"
 										className="max-w-full font-mono text-muted-foreground hover:text-foreground"
@@ -1142,25 +1227,50 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 										onAddCredential={() => setCredentialOpen(true)}
 										disabled={configPending || voiceBusy}
 									/>
-									<ModelParametersPopover
-										selectedModel={selectedModel}
-										modelCard={selectedModelCard}
-										onChange={handleParametersChange}
-										selectedFallbackModel={selectedFallbackModel}
-										onFallbackChange={handleFallbackChange}
-										selectedTTSModel={selectedTTSModel}
-										onTTSChange={handleTTSChange}
-										selectedASRModel={selectedASRModel}
-										onASRChange={handleASRChange}
-										disabled={configPending || voiceBusy}
-									/>
+									{usingOAuth && (
+										<a
+											className="shrink-0 text-xs underline"
+											href={
+												oauthBlocked
+													? '/credential'
+													: 'https://chatgpt.com/settings/usage'
+											}
+											target={oauthBlocked ? undefined : '_blank'}
+											rel="noreferrer"
+										>
+											{t(oauthBlocked ? 'oauth.reconnect' : 'oauth.manage')}
+										</a>
+									)}
+									{!usingOAuth && (
+										<ModelParametersPopover
+											selectedModel={selectedModel}
+											modelCard={selectedModelCard}
+											onChange={handleParametersChange}
+											selectedFallbackModel={selectedFallbackModel}
+											onFallbackChange={handleFallbackChange}
+											selectedTTSModel={selectedTTSModel}
+											onTTSChange={handleTTSChange}
+											selectedASRModel={selectedASRModel}
+											onASRChange={handleASRChange}
+											disabled={configPending || voiceBusy}
+										/>
+									)}
 									<PermissionModeSelect
 										id="tour-permission-mode"
 										variant={'ghost'}
 										className="font-mono text-muted-foreground hover:text-foreground"
-										value={selectedPermissionMode}
-										disabled={!sessionId || configPending}
-										onChange={handlePermissionModeChange}
+										value={
+											(permissionContext?.mode as
+												| PermissionMode
+												| undefined) ?? 'ask'
+										}
+										disabled={!view || configPending}
+										onChange={(permission_mode) =>
+											updatePermissions({ permission_mode })
+										}
+										constraints={permissionContext ?? undefined}
+										unattended={view?.session.origin.type === 'schedule'}
+										onConstraintsChange={updatePermissions}
 									/>
 									<DropdownMenu>
 										<DropdownMenuTrigger asChild>
@@ -1276,6 +1386,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 								<ChatContent
 									className={'max-w-[var(--chat-content-w)] w-full'}
 									msgs={msgs}
+									hasEarlierMessages={hasEarlierMessages}
 									loading={messagesLoading}
 									agentId={agentId}
 									sessionId={sessionId}
@@ -1288,11 +1399,17 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 									queuedCount={queuedCount}
 									queuedItems={queuedItems}
 									queueReorderDisabled={queueReorderDisabled}
-									disabled={selectedModel === null || voiceBusy}
+									disabled={
+										selectedModel === null ||
+										configPending ||
+										voiceBusy ||
+										oauthBlocked
+									}
+									textOnly={usingOAuth}
 									onSend={send}
+									onBackToLatest={onBackToLatest}
 									onUserConfirm={onUserConfirm}
 									onClientExternalToolResult={onClientExternalToolResult}
-									onExternalExecutionResult={onExternalExecutionResult}
 									onInterrupt={
 										pipelineVoice.busy
 											? () => {
@@ -1333,12 +1450,13 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 										void realtimeVoice.toggle();
 									}}
 									voiceDisabled={
-										voiceMode === 'pipeline'
+										usingOAuth ||
+										(voiceMode === 'pipeline'
 											? !pipelineCanStart
 											: !selectedRealtimeModel ||
 												!agentId ||
 												!sessionId ||
-												(realtimeUsesSessionChat && !selectedModel)
+												(realtimeUsesSessionChat && !selectedModel))
 									}
 									asrInputTypes={selectedASRModelCard?.input_types ?? []}
 									onTranscribe={handleTranscribe}
@@ -1353,6 +1471,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 											: null
 									}
 									asrDisabled={
+										usingOAuth ||
 										asrModelsLoading ||
 										!selectedASRModel ||
 										!selectedASRModelCard ||
@@ -1360,21 +1479,35 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 										!sessionId ||
 										voiceBusy
 									}
-									asrResetKey={`${agentId ?? ''}:${sessionId ?? ''}:${selectedASRModel?.credential_id ?? ''}:${selectedASRModel?.model ?? ''}`}
+									asrResetKey={`${usingOAuth}:${agentId ?? ''}:${sessionId ?? ''}:${selectedASRModel?.credential_id ?? ''}:${selectedASRModel?.model ?? ''}`}
 									footerSlot={
 										subagentHitl.length > 0 ? (
-											<SubagentHitlCard
-												key={`${subagentHitl[0].worker_session_id}:${subagentHitl[0].reply_id}`}
-												entry={subagentHitl[0]}
-												onConfirm={(toolCall, confirm, rules) =>
-													onSubagentConfirm(
-														subagentHitl[0],
-														toolCall,
-														confirm,
-														rules,
-													)
-												}
-											/>
+											<div className="max-h-[60vh] space-y-2 overflow-y-auto">
+												{subagentHitl.map((entry) => (
+													<SubagentHitlCard
+														key={memberCardKey(entry)}
+														entry={entry}
+														onResult={(call, result, state) =>
+															onClientExternalToolResult(
+																call,
+																result,
+																entry.reply_id,
+																undefined,
+																entry,
+																state,
+															)
+														}
+														onConfirm={(toolCall, confirm, rules) =>
+															onSubagentConfirm(
+																entry,
+																toolCall,
+																confirm,
+																rules,
+															)
+														}
+													/>
+												))}
+											</div>
 										) : null
 									}
 									allowedInputTypes={(
@@ -1388,6 +1521,7 @@ export function ChatViewport({ agentId, sessionId, onSessionsChanged }: ChatView
 											t.startsWith('application/vnd.openxmlformats'),
 									)}
 									fileProcessor={async (file) => {
+										if (usingOAuth) throw new Error(t('oauth.textOnly'));
 										const filePath = (file as File & { path?: string }).path;
 										if (filePath) {
 											return {

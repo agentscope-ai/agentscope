@@ -20,7 +20,7 @@ The manager is created once at application startup and stored on
 :func:`~agentscope.app.create_app` for the wiring.
 """
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, TypeVar
 
 from ._dimension_policy import DimensionPolicy
 
@@ -34,6 +34,20 @@ if TYPE_CHECKING:
         StorageBase,
     )
     from ....rag import KnowledgeBase, VectorStoreBase
+
+
+_Update = TypeVar("_Update")
+
+
+def supports_chunker_updates(update: _Update) -> _Update:
+    """Declare that an update writes metadata and a reindex batch atomically.
+
+    Apply to overrides of update_knowledge_base that honor chunker_config,
+    reindex_id and reindex_pending. Mark the concrete implementation.
+    Decorate the outermost wrapper to opt it in explicitly.
+    """
+    setattr(update, "supports_chunker_updates", update)
+    return update
 
 
 async def _get_ready_knowledge(
@@ -216,19 +230,23 @@ class KnowledgeBaseManagerBase(ABC):
         """
         return await self._storage.list_knowledge_bases(user_id)
 
+    @supports_chunker_updates
     async def update_knowledge_base(
         self,
         user_id: str,
         knowledge_base_id: str,
         name: str | None = None,
         description: str | None = None,
+        chunker_config: "ChunkerConfig | None" = None,
+        reindex_id: str | None = None,
+        reindex_pending: bool = True,
     ) -> "KnowledgeBaseRecord | None":
         """Update mutable fields on an existing knowledge base record.
 
-        Only ``name`` and ``description`` are mutable.  The embedding
-        model configuration and the underlying collection are pinned
-        for the lifetime of the record because changing either would
-        invalidate every previously inserted vector.
+        The embedding model configuration and the underlying collection
+        are pinned for the lifetime of the record because changing either
+        would invalidate every previously inserted vector. Reindex
+        orchestration for a changed chunker is owned by the service layer.
 
         Args:
             user_id (`str`):
@@ -240,6 +258,12 @@ class KnowledgeBaseManagerBase(ABC):
             description (`str | None`, optional):
                 New description; ``None`` leaves the description
                 unchanged.
+            chunker_config (`ChunkerConfig | None`, optional):
+                New chunker configuration; ``None`` leaves it unchanged.
+            reindex_id (`str | None`, optional):
+                ID of the configuration change to persist atomically.
+            reindex_pending (`bool`, defaults to `True`):
+                Whether this change has existing documents to dispatch.
 
         Returns:
             `KnowledgeBaseRecord | None`:
@@ -256,6 +280,11 @@ class KnowledgeBaseManagerBase(ABC):
             record.data.name = name
         if description is not None:
             record.data.description = description
+        if chunker_config is not None:
+            record.data.chunker_config = chunker_config
+        if reindex_id is not None:
+            record.data.reindex_id = reindex_id
+            record.data.reindex_pending = reindex_pending
         return await self._storage.upsert_knowledge_base(user_id, record)
 
     @abstractmethod
@@ -269,8 +298,7 @@ class KnowledgeBaseManagerBase(ABC):
         Implementations must:
 
         1. authorise the call by looking the record up first;
-        2. drop the vector store collection (or scope) the strategy
-           uses;
+        2. remove the KB's scope from its managed vector storage;
         3. remove the :class:`KnowledgeBaseRecord` from storage.
 
         Args:

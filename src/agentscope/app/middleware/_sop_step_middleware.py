@@ -34,7 +34,7 @@ class SOPStepSubmitMiddleware(MiddlewareBase):
         self._max_nudges = max_nudges
 
     def _submitted(self, agent: "Agent") -> bool:
-        """Whether this reply's last tool call was a successful submit.
+        """Whether this reply filed a verdict or ended with a handover.
 
         Args:
             agent (`Agent`):
@@ -42,8 +42,9 @@ class SOPStepSubmitMiddleware(MiddlewareBase):
 
         Returns:
             `bool`:
-                ``True`` when the reply ends on an accepted submission.
+                ``True`` when the agent has met its submission requirement.
         """
+        is_last_call = True
         for msg in reversed(agent.state.context):
             if (
                 msg.id != agent.state.reply_id
@@ -53,31 +54,23 @@ class SOPStepSubmitMiddleware(MiddlewareBase):
                 continue
 
             blocks = msg.get_content_blocks()
-            last_call = next(
-                (
-                    block
-                    for block in reversed(blocks)
-                    if isinstance(block, ToolCallBlock)
-                ),
-                None,
-            )
-            if last_call is None:
-                continue
-            if last_call.name not in self.TOOLS:
-                return False
-
-            result = next(
-                (
-                    block
-                    for block in blocks
-                    if isinstance(block, ToolResultBlock)
-                    and block.id == last_call.id
-                ),
-                None,
-            )
-            return (
-                result is not None and result.state == ToolResultState.SUCCESS
-            )
+            successful = {
+                block.id
+                for block in blocks
+                if isinstance(block, ToolResultBlock)
+                and block.state == ToolResultState.SUCCESS
+            }
+            for call in reversed(blocks):
+                if not isinstance(call, ToolCallBlock):
+                    continue
+                # A verdict settles the attempt. A handover can still be
+                # revised, so it must follow all other work in the reply.
+                if call.id in successful and (
+                    call.name == "SubmitVerdict"
+                    or (is_last_call and call.name == "SubmitHandover")
+                ):
+                    return True
+                is_last_call = False
 
         return False
 

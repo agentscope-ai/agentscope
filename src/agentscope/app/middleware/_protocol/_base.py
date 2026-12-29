@@ -3,6 +3,7 @@
 various protocols."""
 
 import json
+import re
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator, Callable
 
@@ -12,6 +13,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
 
 from agentscope.event import AgentEvent
+
+_SSE_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 
 
 class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
@@ -135,7 +138,7 @@ class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
             Converted frame bytes if at least one ``data:`` payload was
             converted, otherwise ``None``.
         """
-        lines = frame.splitlines(keepends=True)
+        lines = self._split_sse_lines(frame)
         converted_lines: list[str] = []
         converted_any = False
 
@@ -162,6 +165,23 @@ class ProtocolMiddlewareBase(BaseHTTPMiddleware, ABC):
             return None
 
         return "".join(converted_lines).encode("utf-8")
+
+    @staticmethod
+    def _split_sse_lines(frame: str) -> list[str]:
+        """Split an SSE frame into lines, keeping line endings.
+
+        SSE terminates lines with CR, LF, or CRLF only. ``str.splitlines``
+        would additionally break on Unicode separators such as U+2028,
+        U+2029, and U+0085, which are legal unescaped characters inside
+        the JSON payloads carried by ``data:`` lines.
+
+        Args:
+            frame: A server-sent event frame.
+
+        Returns:
+            The lines of the frame with their original line endings.
+        """
+        return _SSE_LINE_RE.findall(frame)
 
     @staticmethod
     def _split_line_ending(line: str) -> tuple[str, str]:

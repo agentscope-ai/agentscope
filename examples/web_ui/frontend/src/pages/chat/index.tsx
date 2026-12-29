@@ -12,11 +12,14 @@ import {
 	Trash2,
 	Users,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { toast } from 'sonner';
 
 import { ChatViewport } from './ChatViewport';
+import { SessionSearch } from './SessionSearch';
 import type { SessionRecord, SessionSourceKind } from '@/api';
+import { getBaseUrl, getUserId } from '@/api/client';
 import { AgentDialog } from '@/components/dialog/AgentDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
 import { EditAgentDialog } from '@/components/dialog/EditAgentDialog';
@@ -86,12 +89,36 @@ const SOURCE_ICON: Record<SessionSourceKind, LucideIcon> = {
 	team: Users,
 };
 
-/** localStorage keys holding the last (agent, session) the user viewed. */
-const LAST_AGENT_KEY = 'chat_last_agent';
-const LAST_SESSION_KEY = 'chat_last_session';
+// Bind the original keys before a visit to /setup can change the profile.
+// The agent and session lists below still decide which IDs can be reopened.
+const profile = JSON.stringify([getBaseUrl(), getUserId()]);
+if (localStorage.getItem('chat_last_agent') && !localStorage.getItem('chat_last_profile')) {
+	localStorage.setItem('chat_last_profile', profile);
+}
+const suffix = localStorage.getItem('chat_last_profile') === profile ? '' : `:${profile}`;
+const LAST_AGENT_KEY = `chat_last_agent${suffix}`;
+const LAST_SESSION_KEY = `chat_last_session${suffix}`;
 
 const ChatPageInner = () => {
 	const navigate = useNavigate();
+	const location = useLocation();
+	const activeLocation = useRef<typeof location | null>(location);
+	const searchSelection = useRef<symbol | null>(null);
+	useLayoutEffect(() => {
+		activeLocation.current = location;
+		return () => {
+			activeLocation.current = null;
+			searchSelection.current = null;
+		};
+	}, [location]);
+	const backToLatest = useCallback(() => {
+		if (location.state?.messageId && activeLocation.current === location) {
+			void navigate(location, {
+				replace: true,
+				state: { ...location.state, messageId: undefined },
+			});
+		}
+	}, [location, navigate]);
 	const {
 		agentId: urlAgentId,
 		sessionId: urlSessionId,
@@ -118,6 +145,21 @@ const ChatPageInner = () => {
 	const [renameSession, setRenameSession] = useState<SessionRecord | null>(null);
 	const [deleteSessionOpen, setDeleteSessionOpen] = useState(false);
 	const [sessionToDelete, setSessionToDelete] = useState<SessionRecord | null>(null);
+
+	const selectSearchResult = async (id: string, messageId?: string) => {
+		const selection = Symbol();
+		searchSelection.current = selection;
+		if (!sessions.some(({ session }) => session.id === id)) {
+			const fresh = await refetchSessions();
+			if (selection !== searchSelection.current) return;
+			if (!fresh.some(({ session }) => session.id === id)) {
+				toast.error(t('chat.session.openError'));
+				return;
+			}
+		}
+		navigate(`/chat/${urlAgentId}/${id}`, { state: { messageId } });
+		setOpenMobile(false);
+	};
 
 	const selectedAgent = agents.find((a) => a.id === urlAgentId) ?? null;
 	const currentView = sessions.find((v) => v.session.id === urlSessionId) ?? null;
@@ -147,10 +189,10 @@ const ChatPageInner = () => {
 	// from another page, or from a new tab — reopens it instead of
 	// making them pick the same pair again.
 	useEffect(() => {
-		if (!urlAgentId || !urlSessionId) return;
-		localStorage.setItem(LAST_AGENT_KEY, urlAgentId);
-		localStorage.setItem(LAST_SESSION_KEY, urlSessionId);
-	}, [urlAgentId, urlSessionId]);
+		if (!selectedAgent?.id || !currentView?.session.id) return;
+		localStorage.setItem(LAST_AGENT_KEY, selectedAgent.id);
+		localStorage.setItem(LAST_SESSION_KEY, currentView.session.id);
+	}, [selectedAgent?.id, currentView?.session.id]);
 
 	// Redirect: URL is missing an agent → reopen the last one viewed,
 	// falling back to the first, and rewrite the URL in-place (replace
@@ -192,6 +234,9 @@ const ChatPageInner = () => {
 		const seedConfig = currentView?.session.config ?? sessions[0]?.session.config;
 		const res = await createSession({
 			agent_id: urlAgentId,
+			// Keep an intentionally empty chat empty across subsequent new chats.
+			inherit_chat_model:
+				!!seedConfig?.chat_model_config || seedConfig?.auto_select_chat_model === false,
 			...(seedConfig?.chat_model_config
 				? { chat_model_config: seedConfig.chat_model_config }
 				: {}),
@@ -315,7 +360,12 @@ const ChatPageInner = () => {
 								</SidebarMenu>
 							</SidebarGroup>
 
-							<div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+							<SessionSearch
+								key={urlAgentId}
+								agentId={urlAgentId}
+								todayIds={new Set(todaySessions.map(({ session }) => session.id))}
+								onSelect={selectSearchResult}
+							>
 								{sessions.length === 0 ? (
 									<Empty className="border-none py-4 min-h-50">
 										<EmptyHeader>
@@ -512,7 +562,7 @@ const ChatPageInner = () => {
 										</SidebarGroup>
 									</>
 								)}
-							</div>
+							</SessionSearch>
 						</SidebarGroupContent>
 					</SidebarGroup>
 				</SidebarContent>
@@ -522,6 +572,7 @@ const ChatPageInner = () => {
 					agentId={effectiveAgentId}
 					sessionId={effectiveSessionId}
 					onSessionsChanged={refetchSessions}
+					onBackToLatest={backToLatest}
 				/>
 			</div>
 			{selectedAgent && (

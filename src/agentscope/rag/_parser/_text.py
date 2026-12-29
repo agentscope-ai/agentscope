@@ -24,6 +24,7 @@ class TextParser(ParserBase):
         "text/plain",
         "text/markdown",
         "text/csv",
+        "text/tab-separated-values",
         "text/html",
         "text/x-rst",
         "application/json",
@@ -53,6 +54,7 @@ class TextParser(ParserBase):
             ".markdown",
             ".md",
             ".rst",
+            ".tsv",
             ".txt",
             ".xml",
             ".yaml",
@@ -109,8 +111,9 @@ class TextParser(ParserBase):
                 configured encoding.  ``str`` is disambiguated at
                 runtime: if it names an existing file on disk the
                 file is read and decoded; otherwise it is used
-                verbatim as pre-decoded text — letting local-mode
-                callers skip the encode → decode round trip.
+                as pre-decoded text, dropping a leading byte order
+                mark — letting local-mode callers skip the
+                encode → decode round trip.
             filename (`str`):
                 The source filename, copied verbatim into
                 :attr:`Section.source`.
@@ -129,7 +132,7 @@ class TextParser(ParserBase):
                 with open(file, "rb") as fp:
                     text = self._decode(fp.read(), filename)
             else:
-                text = file
+                text = file.removeprefix("\ufeff")
         else:
             text = self._decode(file, filename)
 

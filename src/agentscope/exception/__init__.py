@@ -8,6 +8,7 @@ from ._base import (
 from ._model import (
     ContentBlockedError,
     ContentBlockedPhase,
+    ModelGenerationError,
     StructuredOutputError,
 )
 from ._tool import (
@@ -22,6 +23,7 @@ __all__ = [
     "DeveloperOrientedException",
     "ContentBlockedError",
     "ContentBlockedPhase",
+    "ModelGenerationError",
     "StructuredOutputError",
     "ToolInterruptedError",
     "ToolNotFoundError",
