@@ -275,7 +275,7 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 *host*/*port*/*db*/*password* on :meth:`__aenter__`
                 and closed on :meth:`aclose`.
             lock_cleanup_timeout_secs (`float`, defaults to ``2.0``):
-                Maximum cancellation cleanup wait before falling back to TTL.
+                Maximum lock cleanup wait before falling back to TTL.
             **kwargs (`Any`):
                 Extra keyword arguments forwarded to
                 ``redis.asyncio.ConnectionPool`` when the pool is
@@ -1059,6 +1059,77 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
     # Cap acquisition backoff and start renewal retries at this interval.
     _LOCK_RETRY_DELAY_SECS = 0.1
 
+    async def _await_lock_cleanup(
+        self,
+        key: str,
+        cleanup: asyncio.Task[None],
+        *tracked: asyncio.Task[Any],
+        timeout_message: str,
+        error_message: str,
+    ) -> asyncio.CancelledError | None:
+        """Wait for a lock cleanup task within an absolute deadline.
+
+        Args:
+            key (`str`):
+                Lock identifier used in warning logs.
+            cleanup (`asyncio.Task[None]`):
+                Cleanup task performing the token-checked release.
+            *tracked (`asyncio.Task[Any]`):
+                Related background tasks to observe and cancel on timeout.
+            timeout_message (`str`):
+                Warning log template formatted with *key* on timeout.
+            error_message (`str`):
+                Warning log template formatted with *key* on cleanup failure.
+
+        Returns:
+            `asyncio.CancelledError | None`:
+                The first cancellation received during cleanup, or ``None``.
+        """
+        import anyio
+
+        def observed(task: asyncio.Task[Any]) -> None:
+            self._lock_cleanup_tasks.discard(task)
+            if not task.cancelled():
+                task.exception()
+
+        all_tasks = (*tracked, cleanup)
+        for task in all_tasks:
+            if task.done():
+                observed(task)
+            else:
+                self._lock_cleanup_tasks.add(task)
+                task.add_done_callback(observed)
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._lock_cleanup_timeout_secs
+        cancellation: asyncio.CancelledError | None = None
+        with anyio.CancelScope() as scope:
+            while not cleanup.done():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    # Cancelling the Redis request disconnects its in-use
+                    # socket. Do not wait indefinitely for cleanup of a
+                    # broken transport.
+                    for task in reversed(all_tasks):
+                        task.cancel()
+                    logger.warning(timeout_message, key)
+                    return cancellation
+                try:
+                    await asyncio.wait({cleanup}, timeout=remaining)
+                except asyncio.CancelledError as exc:
+                    if cancellation is None:
+                        cancellation = exc
+                    # An outer cancel scope would cancel every later await;
+                    # further cancellation never resets the absolute deadline.
+                    scope.shield = True
+                    continue
+        if not cleanup.cancelled() and cleanup.exception() is not None:
+            logger.warning(error_message, key)
+        for task in all_tasks:
+            if task.done():
+                observed(task)
+        return cancellation
+
     async def _resolve_cancelled_acquisition(
         self,
         key: str,
@@ -1074,40 +1145,67 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
             except Exception:
                 # A failed response may still represent a committed SET.
                 pass
-            await client.eval(_LOCK_RELEASE_LUA, 1, key, token)
-
-        def observed(task: asyncio.Task) -> None:
-            self._lock_cleanup_tasks.discard(task)
-            if not task.cancelled():
-                task.exception()
+            if client is not None:
+                await client.eval(_LOCK_RELEASE_LUA, 1, key, token)
 
         cleanup = asyncio.create_task(resolve_and_release())
-        for task in (attempt, cleanup):
-            self._lock_cleanup_tasks.add(task)
-            task.add_done_callback(observed)
-        deadline = (
-            asyncio.get_running_loop().time() + self._lock_cleanup_timeout_secs
+        await self._await_lock_cleanup(
+            key,
+            cleanup,
+            attempt,
+            timeout_message=(
+                "Lock acquisition cleanup timed out for %s; relying on TTL."
+            ),
+            error_message="Lock cleanup failed for %s; relying on TTL.",
         )
-        while not cleanup.done():
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                # Cancelling the Redis request disconnects its in-use socket.
-                # Do not wait indefinitely for cleanup of a broken transport.
-                cleanup.cancel()
-                attempt.cancel()
-                logger.warning(
-                    "Lock acquisition cleanup timed out for %s; "
-                    "relying on TTL.",
-                    key,
-                )
-                return
+
+    async def _release_held_lock(
+        self,
+        key: str,
+        token: str,
+        hb_task: asyncio.Task[None],
+    ) -> asyncio.CancelledError | None:
+        """Stop heartbeat renewal and release the token within the deadline.
+
+        Args:
+            key (`str`):
+                Lock identifier.
+            token (`str`):
+                Ownership token written when acquiring the lock.
+            hb_task (`asyncio.Task[None]`):
+                Heartbeat renewal task associated with this lock lease.
+
+        Returns:
+            `asyncio.CancelledError | None`:
+                The first cancellation received during release, or ``None``.
+        """
+        client = self._client
+
+        async def stop_and_release() -> None:
+            hb_task.cancel()
             try:
-                await asyncio.wait({cleanup}, timeout=remaining)
+                await hb_task
             except asyncio.CancelledError:
-                # Further cancellation never resets the absolute deadline.
-                continue
-        if not cleanup.cancelled() and cleanup.exception() is not None:
-            logger.warning("Lock cleanup failed for %s; relying on TTL.", key)
+                current = asyncio.current_task()
+                if not hb_task.cancelled() or (
+                    current is not None and current.cancelling() > 0
+                ):
+                    raise
+            except Exception:
+                pass
+            if client is not None:
+                await client.eval(_LOCK_RELEASE_LUA, 1, key, token)
+
+        cleanup = asyncio.create_task(stop_and_release())
+        return await self._await_lock_cleanup(
+            key,
+            cleanup,
+            hb_task,
+            timeout_message=(
+                "Lock release cleanup timed out for %s; relying on TTL."
+            ),
+            error_message="Lock release failed for %s; relying on TTL.",
+        )
 
     @asynccontextmanager
     async def acquire_lock(
@@ -1129,8 +1227,9 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
         - Renewal and release compare the ownership token atomically.
           A failed renewal is retried within the last confirmed lease.
           Losing ownership interrupts the holder and raises RuntimeError.
-        - Acquisition cancellation resolves an outstanding SET and releases
-          its token within the configured cleanup deadline. If Redis remains
+        - Acquisition cancellation and lock release both finish token
+          cleanup within the configured cleanup deadline, shielded from
+          outer cancel scopes and repeated cancellation. If Redis remains
           unavailable, cancelled client tasks are observed and TTL is the
           final fallback. Cleanup never waits indefinitely.
 
@@ -1239,19 +1338,12 @@ class RedisMessageBus(MessageBus):  # pylint: disable=too-many-public-methods
                 raise RuntimeError(f"Lost Redis lock {key!r}.") from exc
             raise
         finally:
-            hb_task.cancel()
-            try:
-                await hb_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            # Release: only delete if the value still matches our
-            # token. Failures are swallowed (the lease may have
-            # expired naturally, in which case there is nothing to
-            # do).
-            try:
-                await self._client.eval(_LOCK_RELEASE_LUA, 1, key, token)
-            except Exception:  # pylint: disable=broad-except
-                pass
+            # Stop renewal and delete only if the value still matches our
+            # token. Shielded and bounded so cancellation cannot strand the
+            # key until TTL and a stalled connection cannot hang exit.
+            cancellation = await self._release_held_lock(key, token, hb_task)
+            if cancellation is not None:
+                raise cancellation
 
     async def first_locked(self, *keys: str) -> str | None:
         """Check independent lock keys in one non-transactional round trip."""
