@@ -310,3 +310,24 @@ class ApproxTokenChunkerTest(IsolatedAsyncioTestCase):
                 },
             ],
         )
+
+    async def test_parameters_init_emits_no_deprecation_warning(
+        self,
+    ) -> None:
+        """Passing ApproxTokenChunker.Parameters should not log warnings."""
+        with self.assertLogs("as", level="WARNING") as legacy_logs:
+            legacy = ApproxTokenChunker(chunk_size=256, overlap=32)
+        self.assertTrue(
+            any("deprecated" in msg for msg in legacy_logs.output),
+        )
+
+        with self.assertNoLogs("as", level="WARNING"):
+            chunker = ApproxTokenChunker(
+                parameters=ApproxTokenChunker.Parameters(
+                    chunk_size=256,
+                    overlap=32,
+                ),
+            )
+
+        self.assertEqual(chunker.chunk_size, legacy.chunk_size)
+        self.assertEqual(chunker.overlap, legacy.overlap)
