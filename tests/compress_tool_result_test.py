@@ -26,7 +26,9 @@ from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, ToolChunk, Toolkit
 
 
-class ToolResultCompressionTest(IsolatedAsyncioTestCase):
+class ToolResultCompressionTest(  # pylint: disable=too-many-public-methods
+    IsolatedAsyncioTestCase,
+):
     """Test cases for tool result compression."""
 
     async def asyncSetUp(self) -> None:
@@ -177,8 +179,8 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
 
     async def test_failed_offload_keeps_truncated_result(self) -> None:
         """A failed save costs the path, not the result."""
-        self.agent.offloader = AsyncMock()
-        self.agent.offloader.offload_tool_result.side_effect = RuntimeError
+        offloader = AsyncMock()
+        offloader.offload_tool_result.side_effect = RuntimeError
 
         result = await truncate_tool_result(
             self.agent,
@@ -187,12 +189,50 @@ class ToolResultCompressionTest(IsolatedAsyncioTestCase):
                 name="test_tool",
                 output=[TextBlock(text="A" * 1000)],
             ),
+            session_id="test_session",
+            offloader=offloader,
         )
 
         self.assertEqual(
             result.output[0].text,
             "A" * 400 + "\n<<<TRUNCATED>>>\n<system-reminder>The remaining "
             "content has been omitted for limited context.</system-reminder>",
+        )
+
+    async def test_count_failure_offloads_entire_result(self) -> None:
+        """Keep the original output available when no prefix is safe."""
+        block = ToolResultBlock(
+            id="test_count",
+            name="test_tool",
+            output=[TextBlock(text="uncounted")],
+        )
+        offloader = AsyncMock()
+        offloader.offload_tool_result.return_value = "result.txt"
+        with (
+            patch.object(
+                self.mock_model,
+                "count_tokens",
+                side_effect=ValueError,
+            ),
+            self.assertLogs("as", level="WARNING"),
+        ):
+            result = await truncate_tool_result(
+                self.agent,
+                block,
+                session_id="original",
+                offloader=offloader,
+            )
+
+        offloader.offload_tool_result.assert_awaited_once_with(
+            "original",
+            block,
+        )
+        self.assertEqual(
+            result.output[0].text,
+            "\n<<<TRUNCATED>>>\n<system-reminder>The remaining content has "
+            "been omitted for limited context. You can refer to the file in "
+            "'result.txt' for the truncated content if needed."
+            "</system-reminder>",
         )
 
     async def test_equal_to_limit(self) -> None:

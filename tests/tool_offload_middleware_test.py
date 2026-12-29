@@ -40,7 +40,13 @@ from agentscope.permission import (
     PermissionDecision,
     PermissionBehavior,
 )
-from agentscope.tool import ToolBase, ToolChunk, Toolkit, ToolResponse
+from agentscope.tool import (
+    FunctionTool,
+    ToolBase,
+    ToolChunk,
+    Toolkit,
+    ToolResponse,
+)
 from agentscope.workspace import LocalWorkspace
 
 
@@ -838,19 +844,21 @@ class ToolOffloadMiddlewareTest(  # pylint: disable=too-many-public-methods
         )
 
     async def test_oversized_background_result_is_truncated(self) -> None:
-        """The inbox gets the head of the result and the path of the rest."""
+        """The original session owns the inbox and file after a switch."""
         output = "".join(f"record-{i:04d}\n" for i in range(500))
         agent, middleware = self._make_agent(
             Toolkit(tools=[SlowTool()]),
             timeout_secs=0.01,
         )
         agent.context_config = ContextConfig(tool_result_limit=100)
+        session_id = agent.state.session_id
+        finish = asyncio.Event()
         delivered = asyncio.Event()
         bus = middleware._message_bus
         bus.publish.side_effect = lambda *_args, **_kwargs: delivered.set()
 
         async def handler(**_kwargs: Any) -> AsyncGenerator:
-            await asyncio.sleep(0.05)
+            await finish.wait()
             yield ToolResponse(id="call_big", content=[TextBlock(text=output)])
 
         with tempfile.TemporaryDirectory() as workdir:
@@ -863,20 +871,86 @@ class ToolOffloadMiddlewareTest(  # pylint: disable=too-many-public-methods
                     handler,
                 ):
                     pass
+                agent.state.session_id = "next_session"
+                agent.offloader = None
+                finish.set()
                 await asyncio.wait_for(delivered.wait(), timeout=5)
                 [text] = [
                     push.args[1]["hint"][0]["text"]
                     for push in bus.queue_push.call_args_list
-                    if push.args[0]
-                    == MessageBusKeys.inbox(agent.state.session_id)
+                    if push.args[0] == MessageBusKeys.inbox(session_id)
                 ]
                 head, reminder = text.split("\n<<<TRUNCATED>>>\n")
                 path = reminder.split("file in '")[1].split("'")[0]
-                rest = await workspace.get_backend().read_file(path)
+                backend = workspace.get_backend()
+                rest = await backend.read_file(path)
+                await workspace.purge_session(
+                    agent_id="a",
+                    session_id=session_id,
+                )
+                self.assertFalse(await backend.file_exists(path))
 
         kept = head.split("Result:\n\n")[1]
         self.assertLessEqual(len(kept), 100 * 4)
         self.assertEqual(kept + rest.decode("utf-8"), output)
+
+    async def _assert_background_result(
+        self,
+        chunk: ToolChunk,
+        expected_output: str,
+    ) -> None:
+        """Check that the tool sends one completion and one wakeup."""
+        finish = asyncio.Event()
+
+        async def report() -> ToolChunk:
+            """Return the report once the tool is in the background."""
+            await finish.wait()
+            return chunk
+
+        agent, middleware = self._make_agent(
+            Toolkit(tools=[FunctionTool(report)]),
+            timeout_secs=0.01,
+        )
+        call = ToolCallBlock(id="report_id", name="report", input="{}")
+        async for _ in agent._acting(call):
+            pass
+        [task_id] = self.bg_manager.tasks
+        finish.set()
+        await asyncio.gather(*self.bg_manager._completion_tasks)
+        pushes = middleware._message_bus.queue_push.await_args_list
+        self.assertEqual(
+            [push.args[0] for push in pushes],
+            [
+                MessageBusKeys.inbox(agent.state.session_id),
+                MessageBusKeys.wakeup_queue(),
+            ],
+        )
+        self.assertEqual(
+            pushes[0].args[1]["hint"][0]["text"],
+            "<system-notification>Tool 'report' running in background "
+            f"(id={task_id}) has completed.\n\nResult:\n\n"
+            f"{expected_output}</system-notification>",
+        )
+
+    async def test_background_result_ignores_tool_metadata(self) -> None:
+        """Integer keys in tool metadata must not prevent delivery."""
+        await self._assert_background_result(
+            ToolChunk(content=[TextBlock(text="done")], metadata={1: "row"}),
+            "done",
+        )
+
+    async def test_background_result_count_failure(self) -> None:
+        """A failed counter still delivers a notice without raw output."""
+        counter = AsyncMock(side_effect=ValueError("cannot tokenize"))
+        with patch.object(self.mock_model, "count_tokens", counter):
+            with self.assertLogs("as", level="WARNING"):
+                await self._assert_background_result(
+                    ToolChunk(content=[TextBlock(text="uncounted")]),
+                    "\n<<<TRUNCATED>>>\n<system-reminder>The remaining "
+                    "content has been omitted for limited context."
+                    "</system-reminder>",
+                )
+        counter.assert_awaited_once()
 
     async def test_background_failures_retain_error_status(self) -> None:
         """Error responses and raised exceptions both retain failed state."""

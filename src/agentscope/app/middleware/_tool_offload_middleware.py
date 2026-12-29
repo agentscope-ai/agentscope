@@ -478,6 +478,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         # Timeout path: register drain_task, spawn deliverer, yield synthetic
         # ----------------------------------------------------------------
         session_id = agent.state.session_id
+        offloader = agent.offloader
         tool_name = tool_call.name
 
         logger.info(
@@ -561,6 +562,8 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                         source=hint_source,
                     )
 
+                # The hint only needs content. Tool metadata can have keys
+                # that are invalid for ToolResultBlock.
                 result = await truncate_tool_result(
                     agent,
                     ToolResultBlock(
@@ -568,8 +571,9 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                         name=tool_name,
                         output=response.content,
                         state=response.state,
-                        metadata=response.metadata,
                     ),
+                    session_id=session_id,
+                    offloader=offloader,
                 )
                 # A list stays a list when it is truncated.
                 content_blocks = cast(
