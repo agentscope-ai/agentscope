@@ -4199,24 +4199,11 @@ class Agent:
         tools: list[dict],
         tool_choice: ToolChoice | None = None,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-        """Perform model inference with retry logic and middleware support.
+        """Return a model response or stream after applying middleware.
 
-        Request setup and recoverable generation failures before the first
-        stream chunk share the same retry budget for each model.
-
-        Args:
-            messages (`list[Msg]`):
-                The input messages to the model.
-            tools (`list[dict]`):
-                The function schemas of the tools.
-            tool_choice (`ToolChoice | None`, optional):
-                The tool choice strategy for the model call.
-
-        Returns:
-            `ChatResponse | AsyncGenerator[ChatResponse, None]`:
-                The model response, which can be a `ChatResponse` for
-                non-streaming models, or an async generator yielding
-                `ChatResponse` chunks for streaming models.
+        Request setup and recoverable first-chunk failures share a retry
+        budget. Each attempt captures its own system text because middleware
+        may rewrite or restore messages between calls.
         """
         attempts = self._model_attempts(messages, tools, tool_choice)
         result = await anext(attempts)
@@ -4226,6 +4213,14 @@ class Agent:
             return _recover_model_stream(result, attempts)
         await attempts.aclose()
         return result
+
+    def _snapshot_system_texts(self, messages: list[Msg]) -> tuple[str, ...]:
+        """Capture system text before middleware can restore mutable inputs."""
+        if not self._model_input_recorders:
+            return ()
+        return tuple(
+            msg.get_text_content() for msg in messages if msg.role == "system"
+        )
 
     async def _model_attempts(
         self,
@@ -4267,17 +4262,17 @@ class Agent:
                 try:
                     # Apply middleware to wrap the actual model() call
                     if not self._model_call_middlewares:
+                        system_texts = self._snapshot_system_texts(messages)
                         result = await model(
                             messages=messages,
                             tools=tools,
                             tool_choice=tool_choice,
                             **continuation_options(model),
                         )
-                        sent_messages = messages
                     else:
                         # A middleware may replace messages or return a
                         # response without ever calling a model.
-                        sent_messages = []
+                        system_texts = ()
 
                         # pylint: disable=cell-var-from-loop
                         async def execute_chain(
@@ -4288,7 +4283,7 @@ class Agent:
                             tool_choice: ToolChoice = tool_choice,
                         ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
                             """A routed model can only restrict recovery."""
-                            nonlocal allow_recovery, sent_messages
+                            nonlocal allow_recovery, system_texts
                             if not getattr(
                                 current_model,
                                 "allow_agent_recovery",
@@ -4296,13 +4291,16 @@ class Agent:
                             ):
                                 allow_recovery = False
                             if index >= len(self._model_call_middlewares):
+                                snapshot = self._snapshot_system_texts(
+                                    messages,
+                                )
                                 response = await current_model(
                                     messages=messages,
                                     tools=tools,
                                     tool_choice=tool_choice,
                                     **continuation_options(current_model),
                                 )
-                                sent_messages = messages
+                                system_texts = snapshot
                                 return response
                             else:
                                 mw = self._model_call_middlewares[index]
@@ -4334,7 +4332,7 @@ class Agent:
                         result = await execute_chain()
 
                     for record in self._model_input_recorders:
-                        await record(self, sent_messages)
+                        record(self, system_texts)
                     if inspect.isasyncgen(result):
                         result = self._observe_model_stream(result, model)
                     yield result

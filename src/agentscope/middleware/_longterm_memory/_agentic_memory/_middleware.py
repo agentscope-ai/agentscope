@@ -17,8 +17,9 @@ from pydantic import BaseModel, Field
 from ..._base import MiddlewareBase
 from ...._logging import logger
 from ...._utils._common import _estimate_tokens, _estimate_bytes
+from ....event import ModelCallEndEvent
 from ....message import Msg, SystemMsg, UserMsg, HintBlock
-from ....model import ChatModelBase
+from ....model import ChatModelBase, FinishedReason
 from ....tool import BackendBase, LocalBackend
 from ....tool._builtin._backend import _normalize_newlines
 
@@ -34,6 +35,7 @@ class _IndexSnapshot:
     mtime: float
     content: str
     section: str
+    visible: bool = False
 
 
 @dataclass(slots=True)
@@ -751,27 +753,32 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         self._pending_indexes[agent_key] = None
         try:
             async for event in next_handler(**input_kwargs):
+                if (
+                    isinstance(event, ModelCallEndEvent)
+                    and event.finished_reason == FinishedReason.COMPLETED
+                ):
+                    snapshot = self._pending_indexes.get(agent_key)
+                    if snapshot is not None and snapshot.visible:
+                        lines = _normalize_newlines(snapshot.content)
+                        await agent.state.tool_context.cache_file(
+                            file_path=snapshot.path,
+                            lines=lines.splitlines(keepends=True),
+                            mtime=snapshot.mtime,
+                        )
                 yield event
         finally:
             self._pending_indexes.pop(agent_key, None)
 
-    async def _record_model_input(
+    def _record_model_input(
         self,
         agent: Agent,
-        messages: list[Msg],
+        system_texts: tuple[str, ...],
     ) -> None:
-        """Cache the full index only if it survived prompt transforms."""
+        """Each retry replaces the previous attempt's visibility decision."""
         snapshot = self._pending_indexes.get(id(agent))
-        if snapshot is not None and any(
-            msg.role == "system" and snapshot.section in msg.get_text_content()
-            for msg in messages
-        ):
-            await agent.state.tool_context.cache_file(
-                file_path=snapshot.path,
-                lines=_normalize_newlines(snapshot.content).splitlines(
-                    keepends=True,
-                ),
-                mtime=snapshot.mtime,
+        if snapshot is not None:
+            snapshot.visible = any(
+                snapshot.section in text for text in system_texts
             )
 
     # ========================================================================

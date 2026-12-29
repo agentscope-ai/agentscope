@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock, call, patch
 from pydantic import BaseModel
 from utils import AnyString, AnyValue, MockModel
 
-from agentscope.agent import Agent, InjectionConfig
+from agentscope.agent import Agent, InjectionConfig, ModelConfig
+from agentscope.exception import ModelGenerationError
 from agentscope.message import (
     DataBlock,
     HintBlock,
@@ -1359,15 +1360,19 @@ class MemoryIndexReadCacheTest(IsolatedAsyncioTestCase):
         *extra: MiddlewareBase,
         workdir: str | None = None,
         backend: BackendBase | None = None,
+        model: MockModel | None = None,
+        model_config: ModelConfig | None = None,
         **parameters: Any,
     ) -> Agent:
         """Run one reply in a new session, so the prompt shows the index."""
-        model = _RecordingMockModel()
-        model.set_responses([_text_response("ok"), _text_response("ok")])
+        if model is None:
+            model = _RecordingMockModel()
+            model.set_responses([_text_response("ok"), _text_response("ok")])
         agent = Agent(
             name="assistant",
             system_prompt="You are helpful.",
             model=model,
+            model_config=model_config,
             toolkit=Toolkit(tools=[Write(), Edit()]),
             middlewares=[
                 AgenticMemoryMiddleware(
@@ -1472,6 +1477,99 @@ class MemoryIndexReadCacheTest(IsolatedAsyncioTestCase):
         agent = await self._start_session(DropSystem())
         self.assertEqual(agent.state.tool_context.read_file_cache, [])
         self.assertIn("has not been read", await self._write(agent))
+
+    async def test_restoring_messages_does_not_mark_index_read(self) -> None:
+        """Restoring the list or its text cannot change what was sent."""
+
+        class RestorePrompt(MiddlewareBase):
+            """Temporarily hide memory from the model."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., Any],
+            ) -> ChatResponse:
+                """Undo the transformation as the middleware unwinds."""
+                messages = input_kwargs["messages"]
+                if edit_text:
+                    block = messages[0].content[0]
+                    original = block.text
+                    block.text = "Base"
+                    try:
+                        return await next_handler()
+                    finally:
+                        block.text = original
+                system = messages.pop(0)
+                try:
+                    return await next_handler()
+                finally:
+                    messages.insert(0, system)
+
+        for edit_text in (False, True):
+            with self.subTest(edit_text=edit_text):
+                agent = await self._start_session(RestorePrompt())
+                self.assertEqual(agent.state.tool_context.read_file_cache, [])
+                self.assertIn("has not been read", await self._write(agent))
+
+    async def test_failed_stream_does_not_grant_retry_a_read(self) -> None:
+        """Only the request that completed can establish an index read."""
+
+        class DropOnRecovery(MiddlewareBase):
+            """Omit the system message on a retry or fallback."""
+
+            async def on_model_call(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., Any],
+            ) -> ChatResponse | AsyncGenerator:
+                """Keep the full prompt only for the first attempt."""
+                if agent.model.cnt:
+                    return await next_handler(
+                        messages=input_kwargs["messages"][1:],
+                    )
+                return await next_handler()
+
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                error = ModelGenerationError(
+                    "Failed before first chunk",
+                    provider="mock",
+                    reason="server_error",
+                    retryable=True,
+                )
+                primary = _RecordingMockModel()
+                if fallback:
+                    primary.set_responses([[error]])
+                    backup = _RecordingMockModel()
+                    backup.set_responses([_text_response("ok")])
+                    config = ModelConfig(fallback_model=backup)
+                else:
+                    primary.set_responses([[error], [_text_response("ok")]])
+                    config = ModelConfig(max_retries=1)
+                agent = await self._start_session(
+                    DropOnRecovery(),
+                    model=primary,
+                    model_config=config,
+                )
+                calls = primary.chat_messages.copy()
+                if fallback:
+                    calls.extend(backup.chat_messages)
+                self.assertEqual(
+                    [[msg.role for msg in call] for call in calls],
+                    [["system", "user"], ["user"]],
+                )
+                self.assertEqual(agent.state.tool_context.read_file_cache, [])
+                self.assertIn("has not been read", await self._write(agent))
+
+    async def test_successful_stream_records_index(self) -> None:
+        """A complete streamed reply still permits a direct update."""
+        model = _RecordingMockModel()
+        model.set_responses([[_text_response("ok")]])
+        agent = await self._start_session(model=model)
+        self.assertIn("written successfully", await self._write(agent))
+        self.assertEqual(self._read_index(), b"new\n")
 
     async def test_short_circuited_call_skips_index(self) -> None:
         """A synthetic response never sent the prompt to the model."""
