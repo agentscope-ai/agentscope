@@ -12,6 +12,7 @@ from ._model_usage import ChatUsage
 from .._logging import logger
 from .._utils._audio import _finalize_streaming_wav
 from ..exception import ModelGenerationError
+from ..types import JSONSerializableObject
 from ..message import (
     Base64Source,
     DataBlock,
@@ -351,6 +352,9 @@ class _StreamAccumulator:
         self.finished_reason: FinishedReason = FinishedReason.COMPLETED
         """The finished reason to report in ``build``."""
 
+        self.metadata: dict[str, JSONSerializableObject] = {}
+        """Accumulated response metadata across delta chunks."""
+
     @classmethod
     async def collect(
         cls,
@@ -407,6 +411,9 @@ class _StreamAccumulator:
         if chat_response.usage:
             self.usage = chat_response.usage
 
+        if chat_response.metadata:
+            self.metadata.update(chat_response.metadata)
+
         self.model_name = chat_response.get("model_name") or self.model_name
         self.provider = chat_response.get("provider") or self.provider
         self.response_model = (
@@ -423,6 +430,8 @@ class _StreamAccumulator:
         kwargs: dict[str, Any] = {}
         if self.id is not None:
             kwargs["id"] = self.id
+        if self.metadata:
+            kwargs["metadata"] = self.metadata.copy()
 
         return ChatResponse(
             content=[_.build() for _ in self._blocks.values()],
