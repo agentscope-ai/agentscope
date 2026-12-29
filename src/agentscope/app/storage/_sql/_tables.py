@@ -30,6 +30,7 @@ from typing import Any, ClassVar
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -37,7 +38,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.dialects.mysql import DATETIME as _MySQLDateTime
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 # Every id column is sized uniformly
@@ -119,6 +120,20 @@ class CredentialRow(_JsonRecordMixin):
     _indexed_fields = ("user_id",)
 
 
+class VoiceProfileRow(_JsonRecordMixin):
+    """One row per :class:`~agentscope.app.storage.VoiceProfileRecord`."""
+
+    __tablename__ = "voice_profiles"
+
+    user_id: Mapped[str] = mapped_column(
+        String(_ID_LEN),
+        nullable=False,
+        index=True,
+    )
+
+    _indexed_fields = ("user_id",)
+
+
 class AgentRow(_JsonRecordMixin):
     """One row per :class:`~agentscope.app.storage.AgentRecord`."""
 
@@ -171,7 +186,16 @@ class SessionRow(_JsonRecordMixin):
         index=True,
     )
 
-    __table_args__ = (Index("ix_sessions_user_agent", "user_id", "agent_id"),)
+    __table_args__ = (
+        Index("ix_sessions_user_agent", "user_id", "agent_id"),
+        Index(
+            "ix_sessions_user_agent_created_id",
+            "user_id",
+            "agent_id",
+            "created_at",
+            "id",
+        ),
+    )
 
     _indexed_fields = (
         "user_id",
@@ -282,7 +306,24 @@ class KnowledgeBaseRow(_JsonRecordMixin):
         index=True,
     )
 
+    dispatch: Mapped["KnowledgeReindexRow | None"] = relationship(
+        lazy="joined",
+        viewonly=True,
+    )
+
     _indexed_fields = ("user_id",)
+
+
+class KnowledgeReindexRow(_Base):
+    """Current batch and dispatch status for a knowledge base."""
+
+    __tablename__ = "knowledge_reindex_batches"
+    knowledge_base_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    batch_id: Mapped[str] = mapped_column(String(_ID_LEN))
+    pending: Mapped[bool] = mapped_column(Boolean, index=True)
 
 
 class KnowledgeDocumentRow(_JsonRecordMixin):

@@ -110,7 +110,10 @@ otherwise stays out of the way (auto write-back still runs). Pass it
 into the agent's toolkit explicitly:
 
 ```python
-mw = ReMeMiddleware(..., mode="agent_control")
+mw = ReMeMiddleware(
+    ...,
+    parameters=ReMeMiddleware.Parameters(mode="agent_control"),
+)
 agent = Agent(
     ...,
     toolkit=Toolkit(tools=await mw.list_tools()),
@@ -157,9 +160,11 @@ and sessions — build it once and pass it to each agent:
 ```python
 mw = ReMeMiddleware(
     workspace_dir=".reme",
-    chat_model=chat_model,
-    embedding_model=embedding_model,
-    mode="both",
+    parameters=ReMeMiddleware.Parameters(
+        chat_model=chat_model,
+        embedding_model=embedding_model,
+        mode="both",
+    ),
 )
 agent_a = Agent(..., middlewares=[mw], state=AgentState(session_id="a"))
 agent_b = Agent(..., middlewares=[mw], state=AgentState(session_id="b"))
@@ -175,7 +180,9 @@ the full memory lifecycle: conversation write-back, nightly/manual dream
 consolidation from daily cards into digest memory, and search across both daily
 and digest memory. Only the file/index jobs required by that lifecycle are
 registered; ReMe's resource ingestion, independent chat, daily-paper and
-operational jobs are not loaded. Search is **BM25-only** unless an
+operational jobs are not loaded. Dream consolidates daily cards into digest
+nodes; ReMe's separate proactive topic generation and tag indexing are not
+part of this embedded configuration. Search is **BM25-only** unless an
 `embedding_model` is provided:
 
 ```python

@@ -2,7 +2,6 @@
 """Formatters for the OpenAI Responses API."""
 from abc import ABC
 from copy import deepcopy
-from fnmatch import fnmatch
 from typing import Any
 
 from pydantic import Field
@@ -31,13 +30,12 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
     input_types: list[str] = Field(
         default_factory=lambda: ["text/plain", "image/*", "application/pdf"],
         description=(
-            "The supported input types. "
-            'Defaults to ``["text/plain", "image/*", "application/pdf"]``. '
-            "Audio is not supported by the Responses API."
+            "Defaults to text, images, and PDF. Add WAV or MP3 input types "
+            "to enable audio for compatible models."
         ),
     )
 
-    def _format_response_data_block(
+    async def _format_response_data_block(
         self,
         block: DataBlock,
     ) -> dict[str, Any] | None:
@@ -48,9 +46,12 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
 
         * ``image_url`` → ``input_image``
         * ``file`` → ``input_file``
-        * ``input_audio`` → skipped (the Responses API does not support
-          audio input yet; use Chat Completions API instead). See
-          https://developers.openai.com/api/docs/guides/audio
+        * ``input_audio`` → inline audio data URL for compatible models.
+
+        For image blocks, ``DataBlock`` extra fields are merged into the
+        ``input_image`` item itself (for example ``detail``), because the
+        Responses API uses a flat ``image_url`` string instead of the nested
+        Chat Completions ``image_url`` object.
 
         Args:
             block (`DataBlock`):
@@ -61,36 +62,35 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
                 A dictionary in the Responses API format, or ``None`` when the
                 block type is unsupported.
         """
-        # Intercept audio blocks before the generic formatter rejects them
-        # with a less helpful "Unsupported media type" warning. The Responses
-        # API does not support audio input yet; use Chat Completions API with
-        # an audio-capable model instead.
-        # https://developers.openai.com/api/docs/guides/audio
-        media_type = getattr(block.source, "media_type", "") or ""
-        if media_type.split("/", 1)[0] == "audio":
-            logger.warning(
-                "Audio input is not supported by the OpenAI Responses API. "
-                "Use OpenAIChatModel with an audio-capable model instead. "
-                "This audio block will be skipped.",
-            )
-            return None
-
-        base_result = self._format_openai_data_block(block)
+        base_result = await self._format_openai_data_block(block)
         if base_result is None:
             return None
 
-        if base_result.get("type") == "image_url":
+        if base_result.get("type") == "input_audio":
+            # Responses requires a data URL instead of a nested payload.
+            audio = base_result["input_audio"]
+            mime = "audio/mpeg" if audio["format"] == "mp3" else "audio/wav"
             return {
+                "type": "input_audio",
+                "audio_url": f"data:{mime};base64,{audio['data']}",
+            }
+
+        if base_result.get("type") == "image_url":
+            result = {
                 "type": "input_image",
                 "image_url": base_result["image_url"]["url"],
             }
+            extra = block.model_extra or {}
+            if extra:
+                result.update(extra)
+            return result
 
         if base_result.get("type") == "file":
             return {"type": "input_file", **base_result["file"]}
 
         return base_result
 
-    def _format_tool_result_output(
+    async def _format_tool_result_output(
         self,
         output: str | list[TextBlock | DataBlock],
     ) -> str | list[dict[str, Any]]:
@@ -123,21 +123,16 @@ class _OpenAIResponseFormatterBase(_OpenAIFormatterBase, ABC):
                 )
                 continue
 
-            media_type = block.source.media_type
-            supports_native_output = (
-                media_type.split("/", 1)[0] == "image"
-                or media_type == "application/pdf"
-            ) and any(
-                fnmatch(media_type, pattern)
-                for pattern in self.supported_input_media_types
-            )
-
-            if supports_native_output:
-                formatted = self._format_response_data_block(block)
+            supported = self._get_supported_tool_result_block(block)
+            if supported is not None and (
+                supported.source.media_type.startswith("image/")
+                or supported.source.media_type == "application/pdf"
+            ):
+                formatted = await self._format_response_data_block(supported)
                 if formatted is None:
                     raise RuntimeError(
                         "Supported OpenAI Responses tool-result media could "
-                        f"not be formatted: {media_type}.",
+                        f"not be formatted: {supported.source.media_type}.",
                     )
                 output_parts.append(formatted)
                 has_native_media = True
@@ -211,7 +206,7 @@ class OpenAIResponseFormatter(_OpenAIResponseFormatterBase):
                     )
 
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_response_data_block(block)
+                    formatted = await self._format_response_data_block(block)
                     if formatted is not None:
                         content_parts.append(formatted)
 
@@ -260,7 +255,7 @@ class OpenAIResponseFormatter(_OpenAIResponseFormatterBase):
                                 )
                             elif isinstance(sub, DataBlock):
                                 formatted_sub = (
-                                    self._format_response_data_block(
+                                    await self._format_response_data_block(
                                         sub,
                                     )
                                 )
@@ -369,7 +364,7 @@ class OpenAIResponseFormatter(_OpenAIResponseFormatterBase):
                         {
                             "type": "function_call_output",
                             "call_id": block.id,
-                            "output": self._format_tool_result_output(
+                            "output": await self._format_tool_result_output(
                                 block.output,
                             ),
                         },
@@ -454,12 +449,16 @@ class OpenAIResponseMultiAgentFormatter(_OpenAIResponseFormatterBase):
                     await self._format_tool_sequence(group),
                 )
             elif typ == "agent_message":
-                formatted_group = await self._format_agent_message(
+                (
+                    formatted_group,
+                    has_history,
+                ) = await self._format_agent_message_with_hints(
                     group,
                     is_first_agent_message,
+                    self._format_agent_message,
                 )
                 formatted_msgs.extend(formatted_group)
-                if formatted_group:
+                if has_history:
                     is_first_agent_message = False
 
         return formatted_msgs
@@ -482,6 +481,22 @@ class OpenAIResponseMultiAgentFormatter(_OpenAIResponseFormatterBase):
         return await OpenAIResponseFormatter(
             input_types=self.input_types,
         ).format(msgs)
+
+    async def _format_hint_message(
+        self,
+        msgs: list[Msg],
+    ) -> list[dict[str, Any]]:
+        """Format hint messages with the OpenAI Responses formatter.
+
+        Args:
+            msgs (`list[Msg]`):
+                One message containing a single ``HintBlock``.
+
+        Returns:
+            `list[dict[str, Any]]`:
+                The Responses API user-message representation.
+        """
+        return await self._format_tool_sequence(msgs)
 
     async def _format_agent_message(
         self,
@@ -513,7 +528,7 @@ class OpenAIResponseMultiAgentFormatter(_OpenAIResponseFormatterBase):
                 if isinstance(block, TextBlock):
                     accumulated_text.append(f"{msg.name}: {block.text}")
                 elif isinstance(block, DataBlock):
-                    formatted = self._format_response_data_block(block)
+                    formatted = await self._format_response_data_block(block)
                     if formatted is not None:
                         media_blocks.append(formatted)
 

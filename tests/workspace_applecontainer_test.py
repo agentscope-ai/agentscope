@@ -8,12 +8,16 @@ Requires ``container`` CLI installed and ``container system start``
 running.
 """
 
+import asyncio
 import os
 import shutil
 import sys
 import unittest
+from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from sandbox_test_support import CheckoutWheelTestCase
 
 from agentscope.mcp import MCPClient, StdioMCPConfig
 from agentscope.workspace import AppleContainerBackend, AppleContainerWorkspace
@@ -65,8 +69,6 @@ class TestAppleContainerWorkspaceConstruct(unittest.TestCase):
 
     def test_instructions_substitution(self) -> None:
         """System prompt contains the container workdir."""
-        import asyncio
-
         ws = AppleContainerWorkspace()
         text = asyncio.run(ws.get_instructions())
         self.assertIn(CONTAINER_WORKDIR, text)
@@ -138,7 +140,7 @@ class TestImageRefNormalization(unittest.TestCase):
 
 #: Patch target for the CLI spawn inside the workspace module.
 _WS_EXEC_PATCH = (
-    "agentscope.workspace._applecontainer._applecontainer_workspace."
+    "agentscope.workspace._applecontainer._cli."
     "asyncio.create_subprocess_exec"
 )
 
@@ -155,8 +157,145 @@ def _ws_proc(
     return proc
 
 
+class TestAppleContainerBackendCancellation(IsolatedAsyncioTestCase):
+    """Cancelled CLI operations must finish cleaning up their subprocess."""
+
+    async def test_cancelled_exec_reaps_real_subprocess(self) -> None:
+        """Use a real sleeping subprocess as a stand-in for the host CLI."""
+        create_process = asyncio.create_subprocess_exec
+        started = asyncio.Event()
+        processes: list[asyncio.subprocess.Process] = []
+
+        async def spawn(
+            *_args: str,
+            **kwargs: Any,
+        ) -> asyncio.subprocess.Process:
+            """Launch Python with the CLI's real pipe configuration."""
+            process = await create_process(
+                sys.executable,
+                "-c",
+                "import time; time.sleep(60)",
+                **kwargs,
+            )
+            processes.append(process)
+            started.set()
+            return process
+
+        backend = AppleContainerBackend("cancel-test", "/workspace")
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            task = asyncio.create_task(backend.exec_shell(["sleep", "60"]))
+            await started.wait()
+            task.cancel()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertIsNotNone(processes[0].returncode)
+            finally:
+                if processes[0].returncode is None:
+                    processes[0].kill()
+                    await processes[0].communicate()
+
+    async def test_cancelled_exec_reaps_cli(self) -> None:
+        """Cancelling exec kills and drains the CLI before propagating."""
+        await self._assert_cancelled_cli_is_reaped(copy=False)
+
+    async def test_cancelled_copy_reaps_cli_before_deleting_source(
+        self,
+    ) -> None:
+        """A cancelled copy keeps its input file until the CLI is reaped."""
+        await self._assert_cancelled_cli_is_reaped(copy=True)
+
+    async def _assert_cancelled_cli_is_reaped(self, *, copy: bool) -> None:
+        """Hold cleanup open to check repeated cancellation and temp files."""
+        started = asyncio.Event()
+        draining = asyncio.Event()
+        release = asyncio.Event()
+        process = MagicMock(returncode=None)
+        source_paths: list[str] = []
+
+        async def communicate() -> tuple[bytes, bytes]:
+            """Block the operation, then wait for permission to reap it."""
+            if not started.is_set():
+                started.set()
+                await asyncio.Future()
+            draining.set()
+            await release.wait()
+            process.returncode = -9
+            return b"", b""
+
+        process.communicate = AsyncMock(side_effect=communicate)
+
+        async def spawn(*args: str, **_kwargs: object) -> MagicMock:
+            """Capture the host-side source file used by container cp."""
+            if args[1] == "cp":
+                source_paths.append(args[2])
+            return process
+
+        backend = AppleContainerBackend("cancel-test", "/workspace")
+        backend.exec_shell = AsyncMock() if copy else backend.exec_shell
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            task = asyncio.create_task(
+                backend.write_file("/workspace/file.txt", b"draft")
+                if copy
+                else backend.exec_shell(["sleep", "60"]),
+            )
+            await started.wait()
+            task.cancel()
+            try:
+                # Cleanup should start promptly after the cancellation.
+                await asyncio.wait_for(draining.wait(), timeout=10)
+                process.kill.assert_called_once_with()
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                for source in source_paths:
+                    self.assertTrue(os.path.isfile(source))
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertEqual(process.returncode, -9)
+            for source in source_paths:
+                self.assertFalse(os.path.exists(source))
+
+
 class TestAppleContainerWorkspaceInternals(IsolatedAsyncioTestCase):
     """Mocked tests for CLI check and reattach parsing — no container."""
+
+    async def test_cancelled_workspace_commands_reap_cli(self) -> None:
+        """Every workspace command reaps the child before cancelling."""
+        ws = AppleContainerWorkspace()
+        ws._backend = AppleContainerBackend("cancel-test", "/workspace")
+        cases = [
+            ("version", ws._check_cli, []),
+            ("image list", ws._pull_image_if_needed, []),
+            ("image pull", ws._pull_image_if_needed, [_ws_proc(stdout=b"[]")]),
+            ("list", ws._find_existing_container, []),
+            ("inspect", ws._start_container_if_stopped, []),
+            (
+                "start",
+                ws._start_container_if_stopped,
+                [_ws_proc(stdout=b'{"status": "stopped"}')],
+            ),
+            ("run", ws._create_and_start_container, []),
+            ("stop", ws._teardown_backend, []),
+            ("rm", ws._teardown_backend, [_ws_proc()]),
+        ]
+        for command, operation, completed in cases:
+            with self.subTest(command=command):
+                process = MagicMock(returncode=None)
+                process.communicate = AsyncMock(
+                    side_effect=[asyncio.CancelledError, (b"", b"")],
+                )
+                with patch(
+                    _WS_EXEC_PATCH,
+                    side_effect=[*completed, process],
+                ) as spawn:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await operation()
+                process.kill.assert_called_once_with()
+                self.assertEqual(process.communicate.await_count, 2)
+                self.assertEqual(spawn.await_count, len(completed) + 1)
 
     @patch(_WS_EXEC_PATCH, new_callable=AsyncMock)
     async def test_check_cli_missing_binary_raises_runtimeerror(
@@ -229,8 +368,10 @@ class TestAppleContainerWorkspaceInternals(IsolatedAsyncioTestCase):
     sys.platform == "darwin",
     "Apple Container requires macOS",
 )
-class TestAppleContainerWorkspaceLifecycle(IsolatedAsyncioTestCase):
+class TestAppleContainerWorkspaceLifecycle(CheckoutWheelTestCase):
     """Lifecycle tests against a real Apple Container."""
+
+    workspace_type = AppleContainerWorkspace
 
     async def test_initialize_and_close(self) -> None:
         """Workspace can be initialized and closed."""
@@ -299,9 +440,9 @@ _GATEWAY_PYTHON = f"{GATEWAY_HOME}/{DEFAULT_GATEWAY_VENV}/bin/python"
 _ECHO_MCP_SERVER_SCRIPT = '''\
 # -*- coding: utf-8 -*-
 """Minimal echo MCP server for live-test verification."""
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 
-mcp = FastMCP("EchoServer")
+mcp = MCPServer("EchoServer")
 
 
 @mcp.tool()
@@ -321,7 +462,7 @@ if __name__ == "__main__":
     sys.platform == "darwin",
     "Apple Container requires macOS",
 )
-class TestAppleContainerWorkspaceLive(IsolatedAsyncioTestCase):
+class TestAppleContainerWorkspaceLive(CheckoutWheelTestCase):
     """Live integration tests — full bootstrap + gateway lifecycle.
 
     Set ``APPLE_CONTAINER_LIVE=1`` to run.  This test pulls an image,
@@ -334,6 +475,8 @@ class TestAppleContainerWorkspaceLive(IsolatedAsyncioTestCase):
     4. A real MCP echo server is registered, listed, and called.
     5. File read/write roundtrip works inside the container.
     """
+
+    workspace_type = AppleContainerWorkspace
 
     async def test_bootstrap_dependencies(self) -> None:
         """Bootstrap installed ``rg``, ``uv``, and ``python3``."""

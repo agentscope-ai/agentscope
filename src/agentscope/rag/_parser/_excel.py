@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=protected-access
-"""Excel (.xlsx / .xls) file parser.
+"""Excel (.xlsx / .xlsm / .xls) file parser.
 
 Reads an Excel workbook sheet-by-sheet and emits :class:`Section`
 objects.  Each sheet's tabular content is rendered as a single text
@@ -8,20 +8,31 @@ section (in Markdown or JSON format); embedded images (when enabled)
 are emitted as their own :class:`DataBlock` sections.
 
 Supported options: ``include_sheet_names``, ``include_cell_coordinates``,
-``include_image``, ``separate_sheet``, ``table_format``.  Chunking is
-**not** done here — long text stays intact inside a section and is split
-downstream by a :class:`~agentscope.rag.ChunkerBase`.
+``include_image``, ``separate_sheet``, ``table_format`` and
+``fill_merged_cells``.  Chunking is **not** done here — long text stays
+intact inside a section and is split downstream by a
+:class:`~agentscope.rag.ChunkerBase`.
 """
 import base64
 import io
 import json
+from collections.abc import Iterator
 from typing import Any, Literal
+from zipfile import is_zipfile
 
 from ..._logging import logger
 from ...message import Base64Source, DataBlock, TextBlock
 from .._document import Section
 from ._base import ParserBase
 from ._utils import _format_markdown_table_cell, _guess_image_media_type
+
+EXCEL_MEDIA_TYPES = {
+    ".xlsx": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ),
+    ".xls": "application/vnd.ms-excel",
+    ".xlsm": "application/vnd.ms-excel.sheet.macroenabled.12",
+}
 
 
 def _get_excel_column_name(col_index: int) -> str:
@@ -35,7 +46,15 @@ def _get_excel_column_name(col_index: int) -> str:
     Returns:
         `str`:
             The corresponding Excel column letter(s).
+
+    Raises:
+        `ValueError`:
+            If ``col_index`` is negative.
     """
+    if col_index < 0:
+        raise ValueError(
+            f"Column index must be non-negative, got {col_index}.",
+        )
     result = ""
     col_index += 1
     while col_index > 0:
@@ -69,11 +88,136 @@ def _extract_table_data(df: Any) -> list[list[str]]:
             if pd.isna(val):
                 cells.append("")
             else:
-                text = str(val).strip()
+                text = str(val)
                 text = text.replace("\r\n", "\n").replace("\r", "\n")
                 cells.append(text)
         rows.append(cells)
     return rows
+
+
+def _restore_xls_values(df: Any, sheet: Any) -> None:
+    """Recover ambiguous pandas values using the original BIFF cell types."""
+    from xlrd import XL_CELL_BOOLEAN, XL_CELL_ERROR, XL_CELL_NUMBER
+    from xlrd.biffh import error_text_from_code
+    import pandas as pd
+
+    # xlrd supports random access. Only look up cells that pandas could
+    # have converted to missing values or conflated with a boolean.
+    candidates = (df.isna() | df.isin([0, 1])).to_numpy()
+    parsed = df.to_numpy(dtype=object, copy=False)
+    for row, mask in enumerate(candidates[: sheet.nrows]):
+        for col in mask[: sheet.row_len(row)].nonzero()[0]:
+            cell = sheet.cell(row, col)
+            value = parsed[row, col]
+            is_bool = pd.api.types.is_bool(value)
+            if cell.ctype == XL_CELL_ERROR and pd.isna(value):
+                text = error_text_from_code.get(cell.value)
+                if text is not None:
+                    df.iat[row, col] = text
+            elif cell.ctype == XL_CELL_BOOLEAN and not is_bool:
+                df.iat[row, col] = bool(cell.value)
+            elif cell.ctype == XL_CELL_NUMBER and is_bool:
+                df.iat[row, col] = int(cell.value)
+
+
+def _restore_native_excel_values(
+    df: Any,
+    excel_file: Any,
+    sheet_name: str,
+) -> None:
+    """Restore native Excel errors and boolean/numeric cell identities.
+
+    The openpyxl and xlrd readers map native error cells (``#DIV/0!``,
+    ``#N/A``, and the other stored error values) to NaN before
+    ``dtype=object`` and ``keep_default_na=False`` can preserve them.
+    Error values are copied back only into missing cells. Older pandas
+    versions also intern equal object values, conflating True/1 and
+    False/0 even with dtype=object. Restore boolean and numeric values
+    from the workbook pandas already opened, retaining its integer
+    normalization. Blanks, text and dates stay as pandas read them.
+    Formulas are not evaluated.
+
+    Args:
+        df (`pandas.DataFrame`):
+            Sheet data read with ``header=None``.
+        excel_file (`pandas.ExcelFile`):
+            The open Excel file whose ``book`` holds the worksheet.
+        sheet_name (`str`):
+            Name of the sheet ``df`` was read from.
+    """
+    import pandas as pd
+
+    if df.empty:
+        return
+
+    book = getattr(excel_file, "book", None)
+    if book is None:
+        return
+    if getattr(excel_file, "engine", None) == "xlrd":
+        _restore_xls_values(df, book.sheet_by_name(sheet_name))
+        return
+    sheetnames = getattr(book, "sheetnames", None)
+    if sheetnames is None or sheet_name not in sheetnames:
+        return
+
+    # A boolean may already appear as 0 or 1 when a number came first.
+    if not df.isna().any(axis=None) and not df.isin([0, 1]).any(axis=None):
+        return
+
+    worksheet = book[sheet_name]
+    if not hasattr(worksheet, "iter_rows"):
+        return
+
+    # Local import: openpyxl is an optional RAG dependency.
+    from openpyxl.cell.cell import TYPE_BOOL, TYPE_ERROR, TYPE_NUMERIC
+
+    parsed_values = df.to_numpy(dtype=object, copy=False)
+    n_rows, n_cols = parsed_values.shape
+    for row in worksheet.iter_rows():
+        for cell in row:
+            data_type = getattr(cell, "data_type", None)
+            value = getattr(cell, "value", None)
+            if data_type in (TYPE_BOOL, TYPE_NUMERIC):
+                if value not in (0, 1):
+                    continue
+            elif data_type != TYPE_ERROR or not isinstance(value, str):
+                continue
+            row_idx = getattr(cell, "row", 0) - 1
+            col_idx = getattr(cell, "column", 0) - 1
+            if (
+                row_idx < 0
+                or col_idx < 0
+                or row_idx >= n_rows
+                or col_idx >= n_cols
+            ):
+                continue
+            parsed = parsed_values[row_idx, col_idx]
+            if data_type == TYPE_ERROR:
+                if pd.isna(parsed):
+                    df.iat[row_idx, col_idx] = value
+            elif pd.api.types.is_bool(parsed) != (data_type == TYPE_BOOL):
+                df.iat[row_idx, col_idx] = (
+                    value if data_type == TYPE_BOOL else int(value)
+                )
+
+
+def _read_sheet_images(worksheet: Any) -> list[Any]:
+    """Load drawings for one sheet of pandas' read-only workbook."""
+    from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
+    from openpyxl.packaging.relationship import get_dependents, get_rels_path
+    from openpyxl.reader.drawings import find_images
+
+    archive = worksheet.parent._archive
+    path = get_rels_path(worksheet._worksheet_path)
+    if path not in archive.namelist():
+        return []
+
+    relationships = get_dependents(archive, path)
+    images = []
+    for rel in relationships.find(SpreadsheetDrawing._rel_type):
+        _, drawing_images = find_images(archive, rel.target)
+        images.extend(drawing_images)
+    return images
 
 
 def _extract_images_from_worksheet(
@@ -97,10 +241,12 @@ def _extract_images_from_worksheet(
     """
     images: list[tuple[int, DataBlock]] = []
 
-    if not (hasattr(worksheet, "_images") and worksheet._images):
-        return images
-
-    for img in worksheet._images:
+    sheet_images = (
+        _read_sheet_images(worksheet)
+        if worksheet.parent.read_only
+        else worksheet._images
+    )
+    for img in sheet_images:
         try:
             row_index = 0
             if hasattr(img, "anchor") and hasattr(img.anchor, "_from"):
@@ -128,17 +274,137 @@ def _extract_images_from_worksheet(
     return images
 
 
+def _sheet_is_visible(excel_file: Any, sheet_name: str) -> bool:
+    """Return whether a worksheet is visible in the workbook.
+
+    Both Excel engines that pandas may use are supported: openpyxl
+    exposes ``sheet_state`` (``"visible"``, ``"hidden"`` or
+    ``"veryHidden"``) on ``.xlsx`` worksheets, and xlrd exposes a
+    numeric ``visibility`` (``0`` means visible) on ``.xls`` sheets.
+
+    Args:
+        excel_file (`pandas.ExcelFile`):
+            The open Excel file whose ``book`` holds the worksheets.
+        sheet_name (`str`):
+            Name of the worksheet to inspect.
+
+    Returns:
+        `bool`:
+            ``True`` when the worksheet is visible, or when its
+            visibility cannot be determined so that content is never
+            dropped by accident.
+    """
+    book = getattr(excel_file, "book", None)
+    if book is None:
+        return True
+
+    try:
+        if hasattr(book, "sheetnames"):
+            # openpyxl workbook.
+            state = getattr(book[sheet_name], "sheet_state", "visible")
+            return state == "visible"
+        if hasattr(book, "sheet_by_name"):
+            # xlrd book.
+            return book.sheet_by_name(sheet_name).visibility == 0
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(
+            "Failed to read the visibility of sheet '%s': %s",
+            sheet_name,
+            e,
+        )
+    return True
+
+
+def _iter_merged_ranges(worksheet: Any) -> Iterator[Any]:
+    """Read merges from one worksheet without loading other sheets."""
+    if not hasattr(worksheet, "_get_source"):
+        merged = getattr(worksheet, "merged_cells", None)
+        yield from getattr(merged, "ranges", ())
+        return
+
+    # ReadOnlyWorksheet omits merge metadata but exposes the sheet XML.
+    from openpyxl.worksheet.cell_range import CellRange
+    from openpyxl.xml.constants import SHEET_MAIN_NS
+    from openpyxl.xml.functions import iterparse
+
+    merge_tag = f"{{{SHEET_MAIN_NS}}}mergeCell"
+    with worksheet._get_source() as source:
+        for _, element in iterparse(source):
+            if element.tag == merge_tag:
+                yield CellRange(element.attrib["ref"])
+            element.clear()
+
+
+def _fill_merged_cells(
+    df: Any,
+    worksheet: Any = None,
+    xls_sheet: Any = None,
+) -> None:
+    """Copy the value of each merged range's top-left cell into every
+    cell the range covers.
+
+    Excel keeps the value of a merged range only in its top-left cell,
+    so pandas leaves the other cells of the range empty: a header merged
+    across three columns would lose its label in two of them. The ranges
+    are read from the openpyxl worksheet or the xlrd sheet. Both
+    sources are optional.
+
+    Args:
+        df (`pandas.DataFrame`):
+            Sheet data read with ``header=None``, modified in place.
+        worksheet (`Any`, defaults to ``None``):
+            An openpyxl worksheet, or ``None``.
+        xls_sheet (`Any`, defaults to ``None``):
+            An xlrd sheet, or ``None``.
+    """
+    n_rows, n_cols = df.shape
+    # Zero-based, half-open ``(row, column, row_end, column_end)`` ranges.
+    ranges: list[tuple[int, int, int, int]] = []
+
+    for cell_range in _iter_merged_ranges(worksheet):
+        try:
+            ranges.append(
+                (
+                    int(cell_range.min_row) - 1,
+                    int(cell_range.min_col) - 1,
+                    int(cell_range.max_row),
+                    int(cell_range.max_col),
+                ),
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("Failed to read a merged cell range: %s", e)
+
+    for rlo, rhi, clo, chi in getattr(xls_sheet, "merged_cells", None) or []:
+        ranges.append((int(rlo), int(clo), int(rhi), int(chi)))
+
+    for row, col, row_end, col_end in ranges:
+        if row >= n_rows or col >= n_cols:
+            continue
+        df.iloc[
+            row : min(row_end, n_rows),
+            col : min(col_end, n_cols),
+        ] = df.iat[row, col]
+
+
 class ExcelParser(ParserBase):
-    """Parser for Excel ``.xlsx`` / ``.xls`` files.
+    """Parser for Excel ``.xlsx``, ``.xlsm`` and ``.xls`` files.
 
     Each sheet is scanned for tabular data and (optionally) images.
     Tables are rendered as Markdown pipe-tables or JSON arrays; images
     are emitted as standalone :class:`DataBlock` sections, including on
     sheets without cell values. Header-only tables are preserved.
+    Workbook macros are not executed.
 
     When ``separate_sheet=True`` each sheet becomes a batch of
     sections that never intermix with other sheets, making it possible
     for a downstream chunker to keep sheets apart.
+
+    When ``visible_sheets_only=True`` hidden and very hidden
+    worksheets are skipped, so only the sheets a reader sees in the
+    workbook are indexed.
+    When ``fill_merged_cells=True`` the value of a merged range is
+    repeated in every cell it covers, so a label merged across several
+    columns is not lost from the columns after the first one.
 
     .. note:: The table content can be extracted in Markdown or JSON format.
 
@@ -158,15 +424,12 @@ class ExcelParser(ParserBase):
             {"A2": "Alice", "B2": "25", "C2": "New York"}
     """
 
-    supported_media_types: list[str] = [
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.ms-excel",
-    ]
+    supported_media_types: list[str] = list(EXCEL_MEDIA_TYPES.values())
 
     @classmethod
     def supported_extensions(cls) -> list[str]:
-        """Return ``[".xlsx", ".xls"]``."""
-        return [".xls", ".xlsx"]
+        """Return the supported Excel file extensions."""
+        return sorted(EXCEL_MEDIA_TYPES)
 
     def __init__(
         self,
@@ -175,6 +438,8 @@ class ExcelParser(ParserBase):
         include_image: bool = False,
         separate_sheet: bool = False,
         table_format: Literal["markdown", "json"] = "markdown",
+        visible_sheets_only: bool = False,
+        fill_merged_cells: bool = False,
     ) -> None:
         """Initialize the Excel parser.
 
@@ -193,6 +458,13 @@ class ExcelParser(ParserBase):
             table_format (`Literal["markdown", "json"]``, defaults to
                 ``"markdown"``):
                 How to render tables.
+            visible_sheets_only (`bool`, defaults to ``False``):
+                If ``True``, skip hidden and very hidden worksheets
+                instead of indexing every worksheet.
+            fill_merged_cells (`bool`, defaults to ``False``):
+                If ``True``, repeat the value of a merged cell range in
+                every cell the range covers. Requires ``openpyxl`` for
+                ``.xlsx`` files.
 
         Raises:
             `ValueError`: If ``table_format`` is not ``"markdown"``
@@ -208,6 +480,8 @@ class ExcelParser(ParserBase):
         self.include_image = include_image
         self.separate_sheet = separate_sheet
         self.table_format = table_format
+        self.visible_sheets_only = visible_sheets_only
+        self.fill_merged_cells = fill_merged_cells
 
     async def parse(
         self,
@@ -226,7 +500,9 @@ class ExcelParser(ParserBase):
 
         Returns:
             `list[Section]`:
-                Sections in sheet order.  When ``separate_sheet=True``,
+                Sections in sheet order; hidden worksheets are
+                skipped when ``visible_sheets_only=True``.  When
+                ``separate_sheet=True``,
                 text sections carry ``{"sheet": "<name>"}`` metadata
                 and image sections add
                 ``{"media_type": "image/..."}``.  When
@@ -237,7 +513,7 @@ class ExcelParser(ParserBase):
             `FileNotFoundError`: If ``file`` is a ``str`` pointing to
                 a path that does not exist.
             `ImportError`: If :mod:`pandas` is not installed.
-            `ValueError`: If the bytes cannot be parsed.
+            `ValueError`: If the workbook or any worksheet cannot be parsed.
         """
         try:
             import pandas as pd
@@ -260,30 +536,64 @@ class ExcelParser(ParserBase):
             ) from e
 
         workbook = None
+        xls_book = None
         try:
-            if self.include_image:
+            engine = getattr(excel_file, "engine", None)
+            # Calamine handles both binary and ZIP-based Excel workbooks.
+            is_xls = engine == "xlrd" or (
+                engine == "calamine" and not is_zipfile(io.BytesIO(file))
+            )
+            needs_workbook = self.include_image or self.fill_merged_cells
+            if (
+                needs_workbook
+                and self.visible_sheets_only
+                and engine == "openpyxl"
+            ):
+                # A second, eager load would read hidden drawings too.
+                workbook = excel_file.book
+            elif needs_workbook and not is_xls:
                 try:
                     from openpyxl import load_workbook
 
-                    if isinstance(file, str):
-                        workbook = load_workbook(file)
-                    else:
-                        workbook = load_workbook(io.BytesIO(file))
+                    workbook = load_workbook(io.BytesIO(file))
                 except ImportError:
                     logger.warning(
-                        "openpyxl not available, image extraction disabled.",
+                        "openpyxl not available, image extraction and "
+                        "merged cell filling are disabled.",
                     )
                 except Exception as e:
-                    logger.warning("Failed to load workbook for images: %s", e)
+                    logger.warning(
+                        "Failed to load workbook for images or merged "
+                        "cells: %s",
+                        e,
+                    )
+
+            # xlrd only records merged cells with ``formatting_info=True``.
+            if self.fill_merged_cells and is_xls:
+                try:
+                    import xlrd
+
+                    xls_book = xlrd.open_workbook(
+                        file_contents=file,
+                        formatting_info=True,
+                    )
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.warning("Failed to read merged cells: %s", e)
 
             sections: list[Section] = []
 
             for sheet_name in excel_file.sheet_names:
+                if self.visible_sheets_only and not _sheet_is_visible(
+                    excel_file,
+                    sheet_name,
+                ):
+                    continue
                 sheet_sections = self._parse_sheet(
                     excel_file,
                     sheet_name,
                     filename,
                     workbook,
+                    xls_book,
                 )
                 sections.extend(sheet_sections)
 
@@ -292,7 +602,7 @@ class ExcelParser(ParserBase):
 
             return sections
         finally:
-            if workbook is not None:
+            if workbook is not None and workbook is not excel_file.book:
                 workbook.close()
             excel_file.close()
 
@@ -306,25 +616,54 @@ class ExcelParser(ParserBase):
         sheet_name: str,
         filename: str,
         workbook: Any = None,
+        xls_book: Any = None,
     ) -> list[Section]:
         """Parse a single sheet and return its sections."""
+        import pandas as pd
+
         sheet_sections: list[Section] = []
 
         try:
             # Keep cell text as-is instead of letting pandas infer types or NAs
-            df = excel_file.parse(
+            df = pd.read_excel(
+                excel_file,
                 sheet_name=sheet_name,
                 header=None,
                 dtype=object,
                 keep_default_na=False,
             )
         except Exception as e:
-            logger.warning("Failed to parse sheet '%s': %s", sheet_name, e)
-            return sheet_sections
+            raise ValueError(
+                f"Failed to parse sheet {sheet_name!r} in {filename!r}: {e}",
+            ) from e
 
         # Keep the first row as cell data: pandas column labels would rename
         # duplicate headers and replace blank headers with "Unnamed: ...".
         if not df.empty:
+            # Restore errors and distinct boolean/numeric cell values
+            # before rendering. Other missing cells stay empty.
+            try:
+                _restore_native_excel_values(df, excel_file, sheet_name)
+            except Exception as e:
+                logger.warning(
+                    "Failed to restore native Excel values in sheet '%s': "
+                    "%s",
+                    sheet_name,
+                    e,
+                )
+            if self.fill_merged_cells:
+                worksheet = workbook[sheet_name] if workbook else None
+                xls_sheet = (
+                    xls_book.sheet_by_name(sheet_name) if xls_book else None
+                )
+                try:
+                    _fill_merged_cells(df, worksheet, xls_sheet)
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.warning(
+                        "Failed to fill merged cells in sheet '%s': %s",
+                        sheet_name,
+                        e,
+                    )
             table_data = _extract_table_data(df)
 
             if self.table_format == "markdown":
@@ -428,7 +767,7 @@ class ExcelParser(ParserBase):
         num_cols = len(table_data[0])
 
         def _fmt(cell: str, row_idx: int, col_idx: int) -> str:
-            escaped = _format_markdown_table_cell(cell)
+            escaped = _format_markdown_table_cell(cell.strip())
             if self.include_cell_coordinates:
                 coord = f"{_get_excel_column_name(col_idx)}{row_idx + 1}"
                 return f"[{coord}] {escaped}"

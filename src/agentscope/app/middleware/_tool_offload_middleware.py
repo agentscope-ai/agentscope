@@ -6,7 +6,10 @@ When a tool times out, this middleware:
 - Lets the underlying asyncio task keep running via
   :class:`BackgroundTaskManager` (the task is **never cancelled**).
 - Yields a synthetic placeholder :class:`ToolResponse` so the agent
-  loop unblocks immediately.
+  loop unblocks immediately. The placeholder carries structured
+  metadata (``background_task_id`` / ``tool_name`` / ``tool_state`` /
+  ``offloaded_at``) so downstream consumers can distinguish it from a
+  real tool success without parsing the placeholder text.
 - On task completion, pushes the real result as a
   :class:`HintBlock` to the session's inbox via the message bus and
   enqueues a wakeup. From there the result follows the same path as a
@@ -21,8 +24,10 @@ bus/wakeup infrastructure, which works correctly across processes.
 """
 import asyncio
 import json
+import time
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from copy import deepcopy
-from typing import AsyncGenerator, Callable
+from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
 
 from .._manager import BackgroundTaskManager
 from ...middleware import MiddlewareBase
@@ -34,13 +39,138 @@ from ...message import (
     ToolResultState,
 )
 from ...agent import Agent
-from ..message_bus import MessageBus
+from ...agent._tool_dispatch import wait_for_tool_dispatch
+from ..message_bus import MessageBus, MessageBusKeys
 from .._bus_ops import deliver_to_inbox
 from ..._logging import logger
+
+if TYPE_CHECKING:
+    from ..storage import StorageBase
 
 
 # Sentinel object used to signal end-of-stream in the drain queue.
 _QUEUE_SENTINEL = object()
+
+# Keep slow cleanup alive without holding the interrupted reply open.
+_CANCEL_GRACE_SECS = 1.0
+_CANCELLING_TASKS: set[asyncio.Task] = set()
+
+_SUMMARY_MAX_LEN = 128
+
+
+async def _collect_foreground(
+    task: asyncio.Task[ToolResponse | None],
+    queue: asyncio.Queue,
+    timeout_secs: float,
+) -> list[ToolChunk | ToolResponse] | None:
+    """Collect foreground output, returning None only on offload timeout."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_secs
+    items: list[ToolChunk | ToolResponse] = []
+    while loop.time() < deadline:
+        try:
+            # On Python 3.11 wait_for can lose cancellation when its
+            # inner task finishes on the same loop turn.
+            async with asyncio.timeout_at(deadline):
+                item = await queue.get()
+        except asyncio.TimeoutError:
+            return None
+        except asyncio.CancelledError:
+            task.cancel()
+            try:
+                await asyncio.wait([task], timeout=_CANCEL_GRACE_SECS)
+            finally:
+                # A second interrupt can also cut cleanup short.
+                if not task.done():
+                    _CANCELLING_TASKS.add(task)
+                    task.add_done_callback(_CANCELLING_TASKS.discard)
+
+            if not task.done() or task.cancelled():
+                raise
+            response = task.result()
+            if (
+                response is None
+                or response.state != ToolResultState.INTERRUPTED
+            ):
+                raise
+
+            # Preserve chunks queued before and during cancellation.
+            while not queue.empty():
+                item = queue.get_nowait()
+                if isinstance(item, (ToolChunk, ToolResponse)):
+                    items.append(item)
+            return items
+
+        if item is _QUEUE_SENTINEL:
+            return items
+        if isinstance(item, BaseException):
+            task.cancel()
+            raise item
+        items.append(item)
+        if isinstance(item, ToolResponse):
+            return items
+    return None
+
+
+def _make_summary(tool_name: str, raw_input: str | None) -> str:
+    """Generate a short human-readable summary for frontend display.
+
+    The result is guaranteed to be at most :data:`_SUMMARY_MAX_LEN`
+    characters. For dict-shaped JSON inputs, multiple key=value pairs
+    are included up to the length budget.
+
+    This truncates inputs without redacting secrets. Argument values,
+    nested values, commands, and malformed-input snippets may contain
+    sensitive data. The summary is stored in shared task snapshots and
+    returned by the user-scoped background-task REST endpoints. Redis
+    stores this field as plaintext; persistence to disk and backups depends
+    on the deployment configuration.
+
+    Args:
+        tool_name (`str`):
+            The tool name (always included as prefix).
+        raw_input (`str | None`):
+            The raw JSON-encoded tool input string.
+
+    Returns:
+        `str`:
+            A concise summary such as ``Bash(command=ls -la, ...)``.
+    """
+    if not raw_input:
+        return tool_name[:_SUMMARY_MAX_LEN]
+
+    try:
+        parsed: Any = json.loads(raw_input)
+    except (json.JSONDecodeError, TypeError):
+        snippet = raw_input[:64]
+        suffix = "..." if len(raw_input) > 64 else ""
+        result = f"{tool_name}({snippet}{suffix})"
+        return result[:_SUMMARY_MAX_LEN]
+
+    if not isinstance(parsed, dict) or not parsed:
+        return tool_name[:_SUMMARY_MAX_LEN]
+
+    prefix = f"{tool_name}("
+    suffix = ")"
+    budget = _SUMMARY_MAX_LEN - len(prefix) - len(suffix)
+    if budget <= 0:
+        return tool_name[:_SUMMARY_MAX_LEN]
+
+    parts: list[str] = []
+    used = 0
+    for key, val in parsed.items():
+        val_str = str(val)
+        if len(val_str) > 40:
+            val_str = val_str[:37] + "..."
+        part = f"{key}={val_str}"
+        separator_len = 2 if parts else 0
+        if used + len(part) + separator_len > budget:
+            parts.append("...")
+            break
+        parts.append(part)
+        used += len(part) + separator_len
+
+    return (prefix + ", ".join(parts) + suffix)[:_SUMMARY_MAX_LEN]
 
 
 class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
@@ -68,6 +198,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         timeout_secs (`float`, defaults to ``10.0``):
             Maximum seconds to wait for a tool execution before
             offloading it to the background.
+        storage (`StorageBase | None`, optional):
+            Session storage used to discard results after deletion.
+        session_generation (`str | None`, optional):
+            Generation of the session that started the tool.
     """
 
     def __init__(
@@ -77,6 +211,9 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         user_id: str,
         agent_id: str,
         timeout_secs: float = 10.0,
+        *,
+        storage: "StorageBase | None" = None,
+        session_generation: str | None = None,
     ) -> None:
         """Bind dependencies.
 
@@ -91,12 +228,47 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 Agent record id (not the display name).
             timeout_secs (`float`, defaults to ``10.0``):
                 Tool execution timeout before offloading to background.
+            storage (`StorageBase | None`, optional):
+                Session storage used to discard results after deletion.
+            session_generation (`str | None`, optional):
+                Reject results if a new session reuses the original ID.
         """
         self._bg_manager = bg_manager
         self._message_bus = message_bus
         self._user_id = user_id
         self._agent_id = agent_id
         self._timeout_secs = timeout_secs
+        self._storage = storage
+        self._session_generation = session_generation
+
+    async def _deliver_result(self, session_id: str, hint: HintBlock) -> None:
+        """Serialize the session check and inbox write with deletion."""
+        async with (
+            self._message_bus.acquire_lock(
+                MessageBusKeys.session_config_lock(session_id),
+            )
+            if self._storage is not None
+            else nullcontext()
+        ):
+            if self._storage is not None:
+                session = await self._storage.get_session(
+                    self._user_id,
+                    self._agent_id,
+                    session_id,
+                )
+                if session is None or (
+                    self._session_generation is not None
+                    and session.generation != self._session_generation
+                ):
+                    return
+            await deliver_to_inbox(
+                self._message_bus,
+                user_id=self._user_id,
+                session_id=session_id,
+                agent_id=self._agent_id,
+                payload=hint.model_dump(mode="json"),
+                session_generation=self._session_generation,
+            )
 
     # ------------------------------------------------------------------
     # Middleware hooks
@@ -123,6 +295,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
           :class:`HintBlock` to the session inbox + enqueue a wakeup.
         - A synthetic :class:`~agentscope.tool.ToolResponse` notifying
           the agent of the background task id is yielded instead.
+
+        Interrupting the reply requests cancellation of the foreground
+        task. Forward the toolkit's ``INTERRUPTED`` result if it arrives
+        within the cleanup grace period, otherwise propagate cancellation.
 
         .. note::
             Tools with ``is_state_injected=True`` or ``is_external_tool=True``
@@ -161,71 +337,92 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 yield item
             return
 
+        async with AsyncExitStack() as foreground:
+            stream = self._offload(
+                agent,
+                input_kwargs,
+                next_handler,
+                foreground,
+            )
+            async with aclosing(stream):
+                async for item in stream:
+                    yield item
+
+    async def _offload(
+        self,
+        agent: Agent,
+        input_kwargs: dict,
+        next_handler: Callable[..., AsyncGenerator],
+        foreground: AsyncExitStack,
+    ) -> AsyncGenerator:
+        """Keep the foreground responsible until registration succeeds."""
+        tool_call = input_kwargs["tool_call"]
         # ----------------------------------------------------------------
         # Wrap next_handler in a Task, draining output into a Queue
         # ----------------------------------------------------------------
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue | None
 
-        async def _drain_to_queue() -> None:
-            """Drain next_handler output into *queue*."""
+        async def _drain_to_queue() -> ToolResponse | None:
+            """Drain output and return the terminal tool outcome."""
+            response = None
             try:
                 async for item in next_handler(**input_kwargs):
-                    await queue.put(item)
+                    if isinstance(item, ToolResponse):
+                        response = item
+                    if queue is not None:
+                        queue.put_nowait(item)
+                    del item
             except Exception as exc:  # pylint: disable=broad-except
-                await queue.put(exc)
+                if queue is not None:
+                    queue.put_nowait(exc)
+                response = ToolResponse(
+                    id=tool_call.id,
+                    state=ToolResultState.ERROR,
+                    content=[TextBlock(text=str(exc))],
+                )
             finally:
-                await queue.put(_QUEUE_SENTINEL)
+                if queue is not None:
+                    queue.put_nowait(_QUEUE_SENTINEL)
+            return response
 
+        queue = asyncio.Queue()
+        execution_started_at = time.time()
         drain_task: asyncio.Task = asyncio.create_task(_drain_to_queue())
+
+        async def cancel_and_join() -> None:
+            # Slow cleanup already outlived the foreground grace period.
+            if drain_task in _CANCELLING_TASKS:
+                return
+            drain_task.cancel()
+            await asyncio.gather(drain_task, return_exceptions=True)
+
+        foreground.push_async_callback(cancel_and_join)
+        await wait_for_tool_dispatch(drain_task)
 
         # ----------------------------------------------------------------
         # Consume items until the deadline or normal completion
         # ----------------------------------------------------------------
-        loop = asyncio.get_event_loop()
-        deadline = loop.time() + self._timeout_secs
-        pre_collected: list = []
-        completed = False
+        try:
+            items = await _collect_foreground(
+                drain_task,
+                queue,
+                self._timeout_secs,
+            )
+        finally:
+            # Offloaded tools and slow cancellation cleanup have no queue
+            # consumer. Drop the queue before yielding or propagating.
+            queue = None
 
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
-
-            try:
-                item = await asyncio.wait_for(
-                    queue.get(),
-                    timeout=remaining,
-                )
-            except asyncio.TimeoutError:
-                break
-
-            if item is _QUEUE_SENTINEL:
-                completed = True
-                break
-
-            if isinstance(item, BaseException):
-                drain_task.cancel()
-                raise item
-
-            pre_collected.append(item)
-
-            # ToolResponse is always the terminal item from _acting_impl
-            if isinstance(item, ToolResponse):
-                completed = True
-                break
-
-        if completed:
-            for item in pre_collected:
+        if items is not None:
+            for item in items:
                 yield item
-            drain_task.cancel()
             return
 
         # ----------------------------------------------------------------
-        # Timeout path: spawn deliverer, register drain_task, yield synthetic
+        # Timeout path: register drain_task, spawn deliverer, yield synthetic
         # ----------------------------------------------------------------
         session_id = agent.state.session_id
         tool_name = tool_call.name
-        snapshot = list(pre_collected)
 
         logger.info(
             "Tool '%s' timed out after %.1fs, offloading to background: "
@@ -236,6 +433,9 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             agent.name,
         )
 
+        # Fall back to the tool call id if no placeholder can be yielded.
+        notification_id = tool_call.id
+
         async def _deliver_when_done() -> None:
             """Wait for the offloaded tool to finish, then push its
             result to the session inbox + enqueue a wakeup.
@@ -245,7 +445,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             completion notification in those edge cases.
             """
             try:
-                await drain_task
+                response: ToolResponse | None = await drain_task
             except asyncio.CancelledError:
                 logger.info(
                     "Background tool '%s' cancelled, skipping delivery: "
@@ -264,21 +464,12 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 )
                 return
 
-            remaining_items: list = []
-            while not queue.empty():
-                try:
-                    item = queue.get_nowait()
-                    if isinstance(item, ToolResponse):
-                        remaining_items.append(item)
-                        break
-                except asyncio.QueueEmpty:
-                    break
-
-            all_items = snapshot + remaining_items
-            response: ToolResponse | None = next(
-                (i for i in all_items if isinstance(i, ToolResponse)),
-                None,
-            )
+            outcome = "completed"
+            if response is not None:
+                if response.state == ToolResultState.ERROR:
+                    outcome = "failed"
+                elif response.state == ToolResultState.INTERRUPTED:
+                    outcome = "been cancelled"
 
             tool_call_id = tool_call.id
 
@@ -295,7 +486,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                     hint=(
                         f"<system-notification>"
                         f"Tool '{tool_name}' running in background "
-                        f"(id={tool_call_id}) has completed with no output."
+                        f"(id={notification_id}) has {outcome} with no output."
                         f"</system-notification>"
                     ),
                     source=hint_source,
@@ -311,7 +502,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 prefix = (
                     f"<system-notification>"
                     f"Tool '{tool_name}' running in background "
-                    f"(id={tool_call_id}) has completed.\n\n"
+                    f"(id={notification_id}) has {outcome}.\n\n"
                     f"Result:\n\n"
                 )
 
@@ -335,32 +526,32 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                     source=hint_source,
                 )
 
-            # Deliver via inbox + wakeup — same path as a team message.
-            # InboxMiddleware drains the inbox into context on the next
-            # reasoning step, and WakeupDispatcher kicks an idle session
-            # on whichever process picks up the wakeup.
             logger.info(
-                "Background tool '%s' completed, pushing result to inbox "
-                "and enqueueing wakeup: session_id=%s",
+                "Background tool '%s' has %s: session_id=%s",
                 tool_name,
+                outcome,
                 session_id,
             )
-            await deliver_to_inbox(
-                self._message_bus,
-                user_id=self._user_id,
+            await self._deliver_result(session_id, hint)
+
+        try:
+            task_id = await self._bg_manager.register_task(
+                asyncio_task=drain_task,
                 session_id=session_id,
                 agent_id=self._agent_id,
-                payload=hint.model_dump(mode="json"),
+                user_id=self._user_id,
+                tool_name=tool_name,
+                summary=_make_summary(tool_name, tool_call.input),
+                execution_started_at=execution_started_at,
             )
-
+        except BaseException:
+            # A tool may already have finished while registration was pending.
+            if drain_task.done():
+                asyncio.create_task(_deliver_when_done())
+            raise
+        notification_id = task_id
+        foreground.pop_all()
         asyncio.create_task(_deliver_when_done())
-        task_id = await self._bg_manager.register_task(
-            asyncio_task=drain_task,
-            session_id=session_id,
-            agent_id=self._agent_id,
-            user_id=self._user_id,
-            tool_name=tool_name,
-        )
 
         logger.info(
             "Synthetic ToolResponse yielded for offloaded tool '%s': "
@@ -382,13 +573,23 @@ any tool, which ends the current reasoning loop — just do nothing and end \
 this run.
 </system-reminder>"""
 
+        # Identify background placeholders without parsing their text.
+        offload_metadata = {
+            "background_task_id": task_id,
+            "tool_name": tool_name,
+            "tool_state": "running",
+            "offloaded_at": time.time(),
+        }
+
         yield ToolChunk(
             content=[TextBlock(text=placeholder_text)],
             state=ToolResultState.SUCCESS,
+            metadata=dict(offload_metadata),
         )
 
         yield ToolResponse(
             content=[TextBlock(text=placeholder_text)],
             state=ToolResultState.SUCCESS,
             id=tool_call.id,
+            metadata=dict(offload_metadata),
         )

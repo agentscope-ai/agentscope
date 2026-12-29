@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Render agent event streams as human-readable terminal output."""
 import json
+from collections import deque
 from typing import Literal
 
 from rich.console import Console
@@ -19,6 +20,7 @@ from ..event import (
     RequireUserConfirmEvent,
     TextBlockDeltaEvent,
     TextBlockEndEvent,
+    TextBlockStartEvent,
     ThinkingBlockDeltaEvent,
     ThinkingBlockEndEvent,
     ThinkingBlockStartEvent,
@@ -77,17 +79,26 @@ def _format_tool_input(raw: str) -> str:
 
 class ConsoleRenderer:
     """Render :class:`~agentscope.event.AgentEvent` streams as line-based
-    terminal output, so that consuming :meth:`Agent.reply_stream` in the
-    terminal becomes a one-liner:
+    terminal output. Consume :meth:`Agent.reply_stream` and reset the
+    renderer if the stream fails:
 
     .. code-block:: python
 
         renderer = ConsoleRenderer()
-        async for event in agent.reply_stream(msg):
-            renderer.render(event)
+        try:
+            async for event in agent.reply_stream(msg):
+                renderer.render(event)
+        except BaseException:
+            renderer.reset(flush_pending=True)
+            raise
 
-    The renderer prints text/thinking deltas as they arrive, buffers the
-    concurrently-streamed tool calls/results via
+    The renderer streams the first text block of each reply immediately.
+    Overlapping blocks wait for earlier blocks to end so their deltas
+    appear in message order. Within a reply, ``continues_text`` can join
+    overlapping blocks on one line. Ending the last open text block ends
+    the line immediately, even if a later block requests continuation.
+
+    The renderer buffers tool calls/results via
     :meth:`~agentscope.message.Msg.append_event` and prints them as whole
     blocks on their end events. The accumulated reply message is available
     at :attr:`last_msg` after (or during) the reply.
@@ -120,12 +131,35 @@ class ConsoleRenderer:
         self.console = console or Console(highlight=False)
 
         self._msg: Msg | None = None
-        self._mid_stream = False
+        self._active_msgs: dict[str, Msg] = {}
+        self._line_reply_id: str | None = None
+        self._open_text_blocks: dict[str, deque[TextBlock]] = {}
 
     @property
     def last_msg(self) -> Msg | None:
         """The reply message accumulated from the rendered events."""
         return self._msg
+
+    def reset(self, *, flush_pending: bool = False) -> None:
+        """Release all accumulated messages and end any streamed line.
+
+        By default, discard queued text when abandoning a stream. Pass
+        ``flush_pending=True`` on failure to print text received before a
+        missing ``ReplyEndEvent``. ``last_msg`` becomes ``None``. Do not reset
+        on a normal HITL pause: pending replies are needed when resuming.
+        """
+        try:
+            if flush_pending:
+                # Finish the visible line before switching to other replies.
+                if self._line_reply_id is not None:
+                    self._flush_text(self._line_reply_id, final=True)
+                for reply_id in tuple(self._open_text_blocks):
+                    self._flush_text(reply_id, final=True)
+        finally:
+            self._active_msgs.clear()
+            self._open_text_blocks.clear()
+            self._msg = None
+            self._break_line(quiet_ok=True)
 
     def render(self, event: AgentEvent) -> None:
         """Render the given agent event to the console.
@@ -145,15 +179,19 @@ class ConsoleRenderer:
         elif isinstance(event, ThinkingBlockStartEvent):
             self._render_thinking_start()
         elif isinstance(event, ThinkingBlockDeltaEvent):
-            self._stream(event.delta, style="dim")
+            self._stream(event.reply_id, event.delta, style="dim")
         elif isinstance(event, ThinkingBlockEndEvent):
             if self._show(1):
                 self._break_line()
                 self.console.print()
+        elif isinstance(event, TextBlockStartEvent):
+            self._render_text_start(event)
         elif isinstance(event, TextBlockDeltaEvent):
-            self._stream(event.delta, quiet_ok=True)
+            pending = self._open_text_blocks.get(event.reply_id)
+            if not pending or pending[0].id == event.block_id:
+                self._stream(event.reply_id, event.delta, quiet_ok=True)
         elif isinstance(event, TextBlockEndEvent):
-            self._break_line(quiet_ok=True)
+            self._flush_text(event.reply_id)
         elif isinstance(event, ToolCallEndEvent):
             self._render_tool_call(event)
         elif isinstance(event, ToolResultEndEvent):
@@ -194,12 +232,22 @@ class ConsoleRenderer:
         reply_id = getattr(event, "reply_id", None)
         if reply_id is None:
             return
+        msg = self._active_msgs.get(reply_id)
+        if msg is None:
+            if self._msg is not None and self._msg.id == reply_id:
+                msg = self._msg
+            else:
+                msg = AssistantMsg(name="agent", content=[], id=reply_id)
         if isinstance(event, ReplyStartEvent):
-            self._msg = AssistantMsg(name=event.name, content=[], id=reply_id)
-        elif self._msg is None or self._msg.id != reply_id:
-            # A continuation (e.g. after HITL) without a ReplyStartEvent
-            self._msg = AssistantMsg(name="agent", content=[], id=reply_id)
-        self._msg.append_event(event)
+            msg.name = event.name
+        self._msg = msg
+        msg.append_event(event)
+        # Keep paused replies across member events, without retaining every
+        # completed reply for the lifetime of the interactive console.
+        if msg.finished_at is None:
+            self._active_msgs[reply_id] = msg
+        else:
+            self._active_msgs.pop(reply_id, None)
 
     def _show(self, level: int) -> bool:
         """Whether the current verbosity covers the given level."""
@@ -209,12 +257,13 @@ class ConsoleRenderer:
         """Terminate the current streamed line, if any."""
         if not (quiet_ok or self._show(1)):
             return
-        if self._mid_stream:
+        if self._line_reply_id is not None:
+            self._line_reply_id = None
             self.console.print()
-            self._mid_stream = False
 
     def _stream(
         self,
+        reply_id: str,
         delta: str,
         style: str | None = None,
         quiet_ok: bool = False,
@@ -222,12 +271,42 @@ class ConsoleRenderer:
         """Print a streamed delta without a trailing newline."""
         if not (quiet_ok or self._show(1)):
             return
+        if self._line_reply_id != reply_id:
+            self._break_line(quiet_ok=True)
         self.console.print(
             Text(delta, style=style or ""),
             end="",
             soft_wrap=True,
         )
-        self._mid_stream = True
+        self._line_reply_id = reply_id
+
+    def _render_text_start(self, event: TextBlockStartEvent) -> None:
+        """Queue the block that Msg.append_event will keep updating."""
+        assert self._msg is not None
+        block = self._msg.content[-1]
+        assert isinstance(block, TextBlock)
+        self._open_text_blocks.setdefault(event.reply_id, deque()).append(
+            block,
+        )
+
+    def _flush_text(self, reply_id: str, *, final: bool = False) -> None:
+        """Advance past finished blocks, or drain a reply on reply end."""
+        pending = self._open_text_blocks.get(reply_id)
+        while pending:
+            if not final and pending[0].finished_at is None:
+                return
+            pending.popleft()
+            if pending:
+                # Only the head has streamed. Release the next block's
+                # accumulated prefix once, then stream its future deltas.
+                block = pending[0]
+                if not block.continues_text:
+                    self._break_line(quiet_ok=True)
+                self._stream(reply_id, block.text, quiet_ok=True)
+
+        self._open_text_blocks.pop(reply_id, None)
+        if self._line_reply_id == reply_id:
+            self._break_line(quiet_ok=True)
 
     def _debug_line(self, text: str) -> None:
         """Print a dim single-line note under debug verbosity."""
@@ -250,6 +329,7 @@ class ConsoleRenderer:
 
     def _render_reply_start(self, event: ReplyStartEvent) -> None:
         if self._show(1):
+            self._break_line()
             self.console.rule(Text(event.name, style="bold"), style="dim")
 
     def _render_thinking_start(self) -> None:
@@ -399,8 +479,9 @@ class ConsoleRenderer:
                 )
 
     def _render_reply_end(self, event: ReplyEndEvent) -> None:
-        self._break_line(quiet_ok=True)
+        self._flush_text(event.reply_id, final=True)
         if event.error is not None:
+            self._break_line(quiet_ok=True)
             self.console.print(
                 Text(
                     f"✗ Error ({event.error.type}): {event.error.message}",
@@ -411,6 +492,7 @@ class ConsoleRenderer:
             event.finished_reason == ReplyFinishedReason.INTERRUPTED
             and self._show(1)
         ):
+            self._break_line()
             self.console.print(
                 Text("⚠ Reply interrupted by the user.", style="yellow"),
             )
@@ -418,6 +500,7 @@ class ConsoleRenderer:
             event.finished_reason == ReplyFinishedReason.EXCEED_MAX_ITERS
             and self._show(1)
         ):
+            self._break_line()
             self.console.print(
                 Text(
                     "⚠ Exceeded the maximum reasoning-acting iterations.",

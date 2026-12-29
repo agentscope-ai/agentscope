@@ -11,6 +11,7 @@ class ReplyFinishedReason(StrEnum):
     """The reason a reply finished."""
 
     COMPLETED = "completed"
+    LENGTH = "length"
     INTERRUPTED = "interrupted"
     EXCEED_MAX_ITERS = "exceed_max_iters"
     ERROR = "error"
@@ -30,6 +31,8 @@ class ErrorType(StrEnum):
     """429 — rate/quota exceeded."""
     INVALID_REQUEST = "invalid_request"
     """400 / 422 — malformed request."""
+    UNSUPPORTED_MEDIA = "unsupported_media"
+    """The model cannot use media in the conversation context."""
     UPSTREAM = "upstream"
     """5xx — an upstream service failed."""
     CONNECTION = "connection"

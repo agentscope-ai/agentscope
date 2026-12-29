@@ -9,6 +9,11 @@ tools, and caller-supplied extras — into one :class:`Toolkit`.
 from typing import Any, Literal
 
 from .._manager import BackgroundTaskManager, SchedulerManager
+from .._client_external_tool import (
+    ClientBuiltinToolName,
+    ClientExternalTool,
+    ClientExternalToolDefinition,
+)
 from ..message_bus import MessageBus
 from .._tool import (
     SubmitHandover,
@@ -24,6 +29,7 @@ from ..storage import AgentRecord, SessionRecord, StorageBase
 from ..workspace_manager import WorkspaceManagerBase
 from ...middleware import MiddlewareBase
 from ...tool import (
+    AskUser,
     TaskCreate,
     TaskGet,
     TaskList,
@@ -35,6 +41,7 @@ from ...tool import (
 from ...workspace import WorkspaceBase
 from ..access import ResourceKind
 from ._access import ResourceAccessService
+from .._oauth import OAUTH
 
 
 async def get_toolkit(
@@ -52,9 +59,12 @@ async def get_toolkit(
     resource_access_service: ResourceAccessService,
     extra_factory: AgentToolFactory | None = None,
     sub_agent_templates: dict[str, SubAgentTemplate] | None = None,
+    oauth_turn: bool = False,
     team_role: Literal["leader", "worker"] | None = None,
     channel_tools: list[ToolBase] | None = None,
+    client_external_tools: list[ClientExternalToolDefinition] | None = None,
     sop_dispatch: str | None = None,
+    client_builtin_tools: list[ClientBuiltinToolName] | None = None,
 ) -> Toolkit:
     """Assemble the complete :class:`Toolkit` for one chat turn.
 
@@ -67,14 +77,13 @@ async def get_toolkit(
        :meth:`BackgroundTaskManager.list_tools`)
     4. Schedule control (:class:`ScheduleCreate` / :class:`ScheduleView`
        / :class:`ScheduleDelete` / :class:`ScheduleList`, from
-       :meth:`SchedulerManager.list_tools`). Only attached when the
-       session has a model configured (Schedule tools need a model to
-       fire new chats with).
-    5. Team tools — by caller-resolved ``team_role``: a worker gets only
-       ``TeamSay``; anyone else gets the full leader-side toolset.
+       :meth:`SchedulerManager.list_tools`). OAuth turns can manage
+       existing schedules but cannot create them.
+    5. Team tools for non-OAuth turns, based on the caller's team role.
     6. Caller-supplied extras (``extra_factory``)
     7. Channel platform tools — the caller resolves them (once, shared
        with the system-prompt attachment) and passes ``channel_tools``.
+    8. Client external tools declared for this chat run.
 
     Plus the workspace's skills and MCPs, which become the toolkit's
     ``skills_or_loaders`` and ``mcps`` parameters.
@@ -88,6 +97,9 @@ async def get_toolkit(
             Pre-resolved per-session workspace (caller resolves it
             via :meth:`WorkspaceManagerBase.get_workspace`). Used here
             for tool / skill / MCP discovery.
+        workspace_manager (`WorkspaceManagerBase`):
+            Workspace manager passed to team tools so they can resolve
+            session workspaces during cross-agent operations.
         scheduler_manager (`SchedulerManager`):
             Application scheduler. Provides the four schedule tools and
             persists schedules through it.
@@ -111,6 +123,9 @@ async def get_toolkit(
         session_record (`SessionRecord`):
             Pre-loaded session record (loaded once by the caller).
             Used for the schedule-tool model configuration.
+        resource_access_service (`ResourceAccessService`):
+            Resource access service used to list agents visible to the
+            caller when constructing the optional ``AgentInvite`` tool.
         extra_factory (`AgentToolFactory | None`, optional):
             Async factory invoked once per assembly to produce
             user/session-specific extra tools.
@@ -120,6 +135,9 @@ optional):
             Passed to the ``AgentCreate`` tool so it can route to
             the appropriate template when a ``subagent_type`` is
             specified by the leader agent.
+        oauth_turn (`bool`, optional):
+            Whether the selected reply uses OAuth, even if the session
+            configuration changed while the reply was queued.
         team_role (`Literal["leader", "worker"] | None`, optional):
             The session's team role, resolved once by the caller.
             ``None`` means not in any team.
@@ -129,6 +147,13 @@ optional):
         channel_tools (`list[ToolBase] | None`, optional):
             Platform tools of the originating channel, resolved once
             by the caller. ``None`` / empty when channel-less.
+        client_external_tools (`list[ClientExternalToolDefinition] | None`, \
+optional):
+            Validated external tools supported by the active client for this
+            run. They are not persisted in the session.
+        client_builtin_tools (`list[ClientBuiltinToolName] | None`):
+            Native external tools enabled by the active client for this run.
+            Unattended callers leave this empty.
 
     Returns:
         `Toolkit`: Fully populated toolkit (tools + skills + MCPs).
@@ -147,18 +172,19 @@ optional):
         session_id=session_record.id,
     )
 
-    # Schedule control. Requires a model config on this session because
-    # ``ScheduleCreate`` records it into new ``ScheduleRecord`` instances.
-    if session_record.config.chat_model_config is not None:
-        # Add schedule tools as a tool group
+    config = session_record.config.chat_model_config
+    oauth_turn = oauth_turn or (config is not None and config.type == OAUTH)
+    if config is not None or oauth_turn:
         tool_groups.append(
             ToolGroup(
                 name="schedule_tools",
                 description=(
-                    """Tools for managing cron schedules. A cron schedule is \
-a recurring task that fires at a specified time — at that point, a new \
-session is created and an agent will be invoked to complete the given task \
-autonomously.
+                    "List, inspect or delete existing cron schedules."
+                    if oauth_turn
+                    else """Tools for managing cron schedules. A cron \
+schedule is a recurring task that fires at a specified time — at that \
+point, a new session is created and an agent will be invoked to complete \
+the given task autonomously.
 
 ## When to Use This Tool Group
 - When you need to create a new cron schedule that triggers at a specific \
@@ -169,13 +195,12 @@ time or interval"
                 tools=await scheduler_manager.list_tools(
                     user_id=user_id,
                     agent_id=agent_record.id,
-                    chat_model_config=session_record.config.chat_model_config,
+                    chat_model_config=None if oauth_turn else config,
                 ),
             ),
         )
 
-    # Team tools by caller-resolved role; non-team sessions get the
-    # leader set (each leader tool rechecks its precondition at call time).
+    # OAuth sessions cannot become team leaders or workers.
     team_tool_kwargs: dict[str, Any] = {
         "storage": storage,
         "message_bus": message_bus,
@@ -184,9 +209,9 @@ time or interval"
         "session_id": session_record.id,
         "agent_id": agent_record.id,
     }
-    if team_role == "worker":
+    if not oauth_turn and team_role == "worker":
         tools.append(TeamSay(**team_tool_kwargs, role="worker"))
-    else:
+    elif not oauth_turn:
         tools += [
             TeamCreate(**team_tool_kwargs),
             AgentCreate(
@@ -214,8 +239,10 @@ time or interval"
         invitable_pool = [
             view
             for view in visible_agents
-            if view.data.invite_config.invitable
-            and (view.data.invite_config.invite_description or "").strip()
+            if view.data.chat_config.invite_config.invitable
+            and (
+                view.data.chat_config.invite_config.invite_description or ""
+            ).strip()
         ]
         if invitable_pool:
             tools.append(
@@ -264,6 +291,25 @@ time or interval"
     # the channel section of the system prompt).
     if channel_tools:
         tools += channel_tools
+
+    if "AskUser" in (client_builtin_tools or []):
+        tools.append(AskUser())
+
+    # Client-provided tools are appended last, but never replace a server
+    # tool. Fail closed on a conflict because the client dispatches pending
+    # calls by name and cannot safely guess which implementation won.
+    server_tool_names = {tool.name for tool in tools}
+    server_tool_names.update(
+        tool.name for group in tool_groups for tool in group.tools
+    )
+    for definition in client_external_tools or []:
+        if definition.name in server_tool_names:
+            raise ValueError(
+                f"Client external tool '{definition.name}' conflicts with "
+                "a server tool.",
+            )
+        tools.append(ClientExternalTool(definition))
+        server_tool_names.add(definition.name)
 
     return Toolkit(
         tools=tools,
