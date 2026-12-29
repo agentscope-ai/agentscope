@@ -298,29 +298,23 @@ class DocumentRetryHTTPTest(RetryDatabaseTestCase):
             "worker",
             message_bus=self.bus,
         )
-        committed = asyncio.Event()
         update = self.storage.update_knowledge_document_status
 
         @wraps(update)
-        async def delay_ack(*args: Any, **kwargs: Any) -> None:
+        async def lose_ack(*args: Any, **kwargs: Any) -> None:
             await update(*args, **kwargs)
-            committed.set()
-            await asyncio.Future()
+            raise asyncio.CancelledError
 
         with (
             patch.object(worker, "_run_pipeline", side_effect=ValueError()),
             patch.object(
                 self.storage,
                 "update_knowledge_document_status",
-                delay_ack,
+                lose_ack,
             ),
+            self.assertRaises(asyncio.CancelledError),
         ):
-            task = asyncio.create_task(worker.process("owner", "kb", "doc"))
-            try:
-                await asyncio.wait_for(committed.wait(), timeout=2)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            await worker.process("owner", "kb", "doc")
 
         url = "/knowledge_bases/kb/documents/doc/retry"
         self.assertEqual((await self.client.post(url)).status_code, 409)
