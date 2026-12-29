@@ -574,18 +574,23 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
             )
             self.addAsyncCleanup(model.client.close)
             field = "delta" if stream else "message"
-            for code, reason, content in (
-                ("content_filter", "content_filter", {}),
-                ("refusal", "stop", {"refusal": "provider detail"}),
+            refusal = {"refusal": "provider detail"}
+            for code, reason, content, status in (
+                ("content_filter", "content_filter", {}, None),
+                ("refusal", "stop", refusal, None),
+                ("content_filter", "content_filter", {}, 403),
+                ("refusal", "stop", refusal, 403),
             ):
-                choice = {
+                choice: dict = {
                     "index": 0,
                     "finish_reason": reason,
                     field: content,
                 }
+                if status:
+                    choice["error"] = {"code": status}
                 body = {"id": "reply", "choices": [choice]}
                 with (
-                    self.subTest(stream=stream, code=code),
+                    self.subTest(stream=stream, code=code, status=status),
                     patch.object(
                         httpx.AsyncClient,
                         "send",
@@ -623,8 +628,69 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
                         "".join(traceback.format_exception(error)),
                     )
 
+    async def test_filter_code(self) -> None:
+        """Only an explicit filter code opts into input block handling."""
+        await self._login_router()
+        for stream in (True, False):
+            for enabled, code in (
+                (True, "content_filter"),
+                (False, "content_filter"),
+                (True, 403),
+            ):
+                model = OpenAIChatModel(
+                    self.router,
+                    "org/chat",
+                    stream=stream,
+                    raise_on_content_filter=enabled,
+                )
+                self.addAsyncCleanup(model.client.close)
+                body = {"error": {"code": code, "message": "provider detail"}}
+                blocked = enabled and code == "content_filter"
+                expected = (
+                    ContentBlockedError if blocked else ModelGenerationError
+                )
+                with (
+                    self.subTest(stream=stream, enabled=enabled, code=code),
+                    patch.object(
+                        httpx.AsyncClient,
+                        "send",
+                        return_value=self._chat_response(body, stream),
+                    ),
+                ):
+                    with self.assertRaises(expected) as caught:
+                        result = await model([UserMsg("user", "hello")])
+                        if stream:
+                            async for _ in result:
+                                pass
+                    error = caught.exception
+                    if isinstance(error, ContentBlockedError):
+                        self.assertEqual(
+                            (
+                                error.phase,
+                                error.original_code,
+                                error.can_recover,
+                            ),
+                            (ContentBlockedPhase.INPUT, code, False),
+                        )
+                    else:
+                        self.assertEqual(
+                            error.reason,
+                            "http_403" if code == 403 else "request_failed",
+                        )
+                    self.assertNotIn(
+                        "provider detail",
+                        "".join(traceback.format_exception(error)),
+                    )
+
     async def test_stream_errors(self) -> None:
         """Classify errors inside a successful HTTP stream without replay."""
+        await self._check_stream_errors(nested=False)
+
+    async def test_stream_choice_errors(self) -> None:
+        """Apply the same classification to errors on choice zero."""
+        await self._check_stream_errors(nested=True)
+
+    async def _check_stream_errors(self, nested: bool) -> None:
         await self._login_router()
         model = OpenAIChatModel(self.router, "org/chat")
         self.addAsyncCleanup(model.client.close)
@@ -639,11 +705,12 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
             (401, "authentication", httpx.ReadTimeout("unknown")),
             (401, "authentication", httpx.Response(401)),
         ):
-            body = {
-                "id": "reply",
-                "choices": [final],
-                "error": {"code": code, "message": "provider detail"},
-            }
+            detail = {"code": code, "message": "provider detail"}
+            body: dict = {"id": "reply", "choices": [final]}
+            if nested:
+                body["choices"] = [{**final, "error": detail}]
+            else:
+                body["error"] = detail
             with (
                 patch.object(
                     httpx.AsyncClient,

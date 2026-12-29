@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
 """Shared OpenAI SDK transport for browser-authorized models."""
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 import os
 import re
-from typing import Any, AsyncGenerator
+from typing import AsyncGenerator
 
 import httpx
 import openai
 
 from ._model_response import ChatResponse
-from ._utils import _chat_choice
 from ..credential._openai_oauth._credential import (
     ChatOAuthCredential,
     OAuthCredential,
@@ -51,21 +50,6 @@ def chat_failure(provider: str, code: object) -> ModelGenerationError:
     )
     failure.status_code = status
     return failure
-
-
-def completion_failure(
-    response: Any,
-    provider: str,
-) -> ModelGenerationError | None:
-    """Check the response and the selected choice before parsing content."""
-    error = getattr(response, "error", None)
-    if error is None:
-        error = getattr(_chat_choice(response), "error", None)
-    if error is None:
-        return None
-    if isinstance(error, Mapping):
-        return chat_failure(provider, error.get("code"))
-    return chat_failure(provider, getattr(error, "code", None))
 
 
 def client_for(
@@ -109,6 +93,13 @@ async def oauth_request(
     except openai.AuthenticationError:
         await credential.invalidate(token)
         raise
+    except ModelGenerationError as exc:
+        if (
+            isinstance(credential, ChatOAuthCredential)
+            and exc.status_code == 401
+        ):
+            await credential.check_rejection(token)
+        raise
     finally:
         request.api_key = ""
 
@@ -125,6 +116,13 @@ async def guard_chat_stream(
             async for chunk in stream:
                 yield chunk
     except Exception as exc:
-        if isinstance(exc, openai.APIError) and str(exc.code) == "401":
-            await credential.check_rejection(token)
-        raise normalize(exc) from None
+        failure = normalize(exc)
+    else:
+        return
+    # Finish handling the SDK exception before probing the account.
+    if (
+        isinstance(failure, ModelGenerationError)
+        and failure.status_code == 401
+    ):
+        await credential.check_rejection(token)
+    raise failure from None

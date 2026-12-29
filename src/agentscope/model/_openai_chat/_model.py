@@ -25,7 +25,6 @@ from .._oauth import (
     blocked,
     chat_failure,
     client_for,
-    completion_failure,
     guard_chat_stream,
     oauth_request,
 )
@@ -395,18 +394,13 @@ class OpenAIChatModel(ChatModelBase):
                             sdk.api_key,
                             self._oauth_error,
                         )
-                    failure = completion_failure(response, self._provider)
-                    if failure is None:
-                        return self._parse_completion_response(
-                            start_datetime,
-                            response,
-                            audio_fmt,
-                        )
-                    if failure.status_code == 401:
-                        await self.credential.check_rejection(sdk.api_key)
+                    return self._parse_completion_response(
+                        start_datetime,
+                        response,
+                        audio_fmt,
+                    )
             except Exception as exc:
                 raise self._oauth_error(exc) from None
-            raise failure
 
         response = await self.client.chat.completions.create(**kwargs)
         if self.stream:
@@ -422,6 +416,53 @@ class OpenAIChatModel(ChatModelBase):
             response,
             audio_fmt,
         )
+
+    def _check_choice(
+        self,
+        response: Any,
+        choice: Any,
+        request_id: str | None,
+        partial_output: bool = False,
+    ) -> None:
+        """Prefer explicit output blocks over generic OAuth errors."""
+        block = _openai_compatible_response_block_error(
+            choice,
+            include_content_filter=self.raise_on_content_filter,
+            provider="openai",
+            request_id=request_id,
+            partial_output=partial_output,
+            include_refusal=self.raise_on_refusal,
+        )
+        if block is not None:
+            raise block
+        if not isinstance(
+            getattr(self, "credential", None),
+            ChatOAuthCredential,
+        ):
+            return
+        error = getattr(response, "error", None)
+        if error is None:
+            error = getattr(choice, "error", None)
+        if error is None:
+            return
+        code = (
+            error.get("code")
+            if isinstance(error, Mapping)
+            else getattr(error, "code", None)
+        )
+        if (
+            self.raise_on_content_filter
+            and str(code).casefold() == "content_filter"
+        ):
+            raise ContentBlockedError(
+                f"{self._provider} blocked the request.",
+                phase=ContentBlockedPhase.INPUT,
+                provider=self._provider,
+                original_code=code,
+                request_id=request_id,
+                partial_output=partial_output,
+            )
+        raise chat_failure(self._provider, code)
 
     async def _parse_stream_response(
         self,
@@ -497,16 +538,7 @@ class OpenAIChatModel(ChatModelBase):
                         yield delta_res
                     continue
 
-                blocked_error = _openai_compatible_response_block_error(
-                    choice,
-                    include_content_filter=self.raise_on_content_filter,
-                    provider="openai",
-                    request_id=response_id,
-                    partial_output=has_output,
-                    include_refusal=self.raise_on_refusal,
-                )
-                if blocked_error is not None:
-                    raise blocked_error
+                self._check_choice(chunk, choice, response_id, has_output)
                 if terminal:
                     delta_res.finished_reason = _chat_finish_reason(
                         choice,
@@ -633,15 +665,7 @@ class OpenAIChatModel(ChatModelBase):
         ] = []
 
         choice = _chat_choice(response)
-        blocked_error = _openai_compatible_response_block_error(
-            choice,
-            include_content_filter=self.raise_on_content_filter,
-            provider="openai",
-            request_id=getattr(response, "id", None),
-            include_refusal=self.raise_on_refusal,
-        )
-        if blocked_error is not None:
-            raise blocked_error
+        self._check_choice(response, choice, getattr(response, "id", None))
         reason = _chat_finish_reason(
             choice,
             "openai",

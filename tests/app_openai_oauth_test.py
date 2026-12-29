@@ -880,23 +880,34 @@ class AppOAuthTest(_OAuthTestCase):
         }
         stream = httpx.Response(
             200,
-            request=httpx.Request("POST", "https://openrouter.ai"),
             headers={"content-type": "text/event-stream"},
             content=(
                 'data: {"choices":[{"index":0,"delta":{"content":"a"}}]}\n\n'
                 'data: {"error":{"code":429,"message":"private detail"}}\n\n'
             ),
         )
+
+        started = asyncio.Event()
+
+        async def send(request: httpx.Request, **_: object) -> httpx.Response:
+            stream.request = request
+            started.set()
+            return stream
+
+        async def wait_for_reply() -> None:
+            # The error is logged before the run releases its credential.
+            await started.wait()
+            task = self.app.state.chat_run_registry.get(message["session_id"])
+            if task is not None:
+                await asyncio.shield(task)
+
         with (
             self.assertLogs(_chat.logger, level="ERROR") as logs,
-            patch.object(httpx.AsyncClient, "send", return_value=stream),
+            patch.object(httpx.AsyncClient, "send", side_effect=send),
         ):
             response = self.client.post("/chat/", json=message)
             self.assertEqual(response.status_code, 200, response.text)
-            for _ in range(150):
-                if logs.output:
-                    break
-                await asyncio.sleep(0.02)
+            self.client.portal.call(asyncio.wait_for, wait_for_reply(), 5)
         output = "\n".join(logs.output)
         self.assertIn("openrouter request failed (http_429)", output)
         self.assertNotIn("private detail", output)
