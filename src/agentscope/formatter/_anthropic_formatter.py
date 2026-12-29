@@ -32,6 +32,40 @@ class _AnthropicFormatterBase(FormatterBase, ABC):
     """Mixin for formatting Anthropic formatters to avoid duplication between
     AnthropicChatFormatter and AnthropicMultiAgentFormatter."""
 
+    @staticmethod
+    def _end_with_user_turn(
+        messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Follow a trailing thinking block with a user turn.
+
+        After a reply that holds only thinking, the agent calls the model
+        again, so the request would end with an assistant message whose
+        last block is thinking. Anthropic rejects that with a 400.
+
+        Args:
+            messages (`list[dict[str, Any]]`):
+                The formatted messages.
+
+        Returns:
+            `list[dict[str, Any]]`:
+                The messages, with a user turn appended when they end with
+                a thinking block.
+        """
+        if (
+            messages
+            and messages[-1]["role"] == "assistant"
+            and messages[-1]["content"]
+            and messages[-1]["content"][-1].get("type")
+            in ("thinking", "redacted_thinking")
+        ):
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Continue."}],
+                },
+            )
+        return messages
+
     # pylint: disable=too-many-branches
     async def _format_messages(
         self,
@@ -426,7 +460,7 @@ class AnthropicChatFormatter(_AnthropicFormatterBase):
          `Anthropic's documentation
          <https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking#preserving-thinking-blocks>`_.
         """
-        return await self._format_messages(msgs)
+        return self._end_with_user_turn(await self._format_messages(msgs))
 
 
 class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
@@ -486,7 +520,7 @@ class AnthropicMultiAgentFormatter(_AnthropicFormatterBase):
                     if has_history:
                         is_first_agent_message = False
 
-        return formatted_msgs
+        return self._end_with_user_turn(formatted_msgs)
 
     async def _format_hint_message(
         self,
