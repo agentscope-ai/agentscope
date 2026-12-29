@@ -9,7 +9,8 @@ the base :class:`MessageBus` class.
 No external dependencies (no Redis, no fakeredis) — just asyncio.
 """
 import asyncio
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, aclosing
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
@@ -228,6 +229,8 @@ class TestLogPrimitive(IsolatedAsyncioTestCase):
 class TestPubSubPrimitive(IsolatedAsyncioTestCase):
     """Mode D — transient broadcast: publish / subscribe."""
 
+    # pylint: disable=protected-access
+
     async def asyncSetUp(self) -> None:
         self._stack = AsyncExitStack()
         self.bus = await self._stack.enter_async_context(
@@ -275,6 +278,84 @@ class TestPubSubPrimitive(IsolatedAsyncioTestCase):
         await asyncio.wait_for(t2, timeout=2.0)
         self.assertEqual(r1, [{"x": 42}])
         self.assertEqual(r2, [{"x": 42}])
+
+    async def _start_subscription(
+        self,
+        key: str,
+    ) -> tuple[AsyncGenerator[dict, None], asyncio.Future[dict | None]]:
+        """Start a subscription and wait until the queue is registered."""
+        ready = asyncio.Event()
+        stream = await self._stack.enter_async_context(
+            aclosing(self.bus.subscribe(key, on_ready=ready.set)),
+        )
+        pending = asyncio.ensure_future(anext(stream, None))
+        await asyncio.wait_for(ready.wait(), timeout=2.0)
+        return stream, pending
+
+    async def test_disconnect_removes_empty_channel_buckets(self) -> None:
+        """Connections to distinct sessions leave no inactive channels."""
+        for i in range(100):
+            key = MessageBusKeys.session_events(str(i))
+            stream, pending = await self._start_subscription(key)
+            await self.bus.publish(key, {"i": i})
+            self.assertEqual(
+                await asyncio.wait_for(pending, timeout=2.0),
+                {"i": i},
+            )
+            await stream.aclose()
+
+        self.assertFalse(self.bus._subscribers)
+
+    async def test_disconnect_keeps_the_other_listener(self) -> None:
+        """Only the departing listener is removed from a shared channel."""
+        first, pending1 = await self._start_subscription("ch")
+        second, pending2 = await self._start_subscription("ch")
+        await self.bus.publish("ch", {"i": 1})
+        self.assertEqual(
+            await asyncio.wait_for(pending1, timeout=2.0),
+            {"i": 1},
+        )
+        self.assertEqual(
+            await asyncio.wait_for(pending2, timeout=2.0),
+            {"i": 1},
+        )
+        await first.aclose()
+
+        await self.bus.publish("ch", {"i": 2})
+        self.assertEqual(
+            await asyncio.wait_for(anext(second), timeout=2.0),
+            {"i": 2},
+        )
+        await second.aclose()
+        self.assertNotIn("ch", self.bus._subscribers)
+
+    async def test_bus_close_does_not_recreate_channel(self) -> None:
+        """A waiting listener can unwind without re-creating its bucket."""
+        _, pending = await self._start_subscription("ch")
+        await self.bus.aclose()
+
+        self.assertIsNone(await asyncio.wait_for(pending, timeout=2.0))
+        self.assertFalse(self.bus._subscribers)
+
+    async def test_late_cleanup_keeps_new_listener_for_same_key(self) -> None:
+        """Cleanup from a previous subscription preserves a new queue."""
+        old, pending1 = await self._start_subscription("ch")
+        await self.bus.publish("ch", {"i": 1})
+        self.assertEqual(
+            await asyncio.wait_for(pending1, timeout=2.0),
+            {"i": 1},
+        )
+        await self.bus.aclose()
+
+        new, pending2 = await self._start_subscription("ch")
+        await old.aclose()
+        await self.bus.publish("ch", {"i": 2})
+        self.assertEqual(
+            await asyncio.wait_for(pending2, timeout=2.0),
+            {"i": 2},
+        )
+        await new.aclose()
+        self.assertNotIn("ch", self.bus._subscribers)
 
 
 class TestLockPrimitive(IsolatedAsyncioTestCase):
