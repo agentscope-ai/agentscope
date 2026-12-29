@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import httpx
 import httpx2
 from google.genai.types import FunctionDeclaration, HttpOptions, ThinkingConfig
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field
 
 from utils import AnyString
@@ -3036,6 +3037,54 @@ class TestGeminiSchemaUtils(unittest.TestCase):
                         },
                     },
                 )
+
+    def test_flatten_keeps_dependent_required_property_names(self) -> None:
+        """Dependency keys are literal property names, not schema keywords."""
+        for name in (
+            "definitions",
+            "$defs",
+            "$ref",
+            "$id",
+            "$anchor",
+            "$dynamicAnchor",
+            "$recursiveAnchor",
+            "options",
+        ):
+            with self.subTest(name=name):
+                format_schema = {"type": "string", "enum": ["text", "json"]}
+                schema = {
+                    "$defs": {"Format": format_schema},
+                    "type": "object",
+                    "properties": {
+                        name: {"type": "boolean"},
+                        "format": {"$ref": "#/$defs/Format"},
+                    },
+                    "dependentRequired": {name: ["format"]},
+                    "additionalProperties": False,
+                }
+                flattened = _flatten_json_schema(schema)
+                self.assertNotIn("$defs", flattened)
+                self.assertEqual(
+                    flattened["properties"]["format"],
+                    format_schema,
+                )
+                self.assertEqual(
+                    flattened["dependentRequired"],
+                    {name: ["format"]},
+                )
+
+                before = Draft202012Validator(schema)
+                after = Draft202012Validator(flattened)
+                for instance, valid in (
+                    ({}, True),
+                    ({name: True}, False),
+                    ({name: True, "format": "json"}, True),
+                    ({"format": "text"}, True),
+                    ({name: True, "format": "other"}, False),
+                ):
+                    with self.subTest(instance=instance):
+                        self.assertEqual(before.is_valid(instance), valid)
+                        self.assertEqual(after.is_valid(instance), valid)
 
     def test_flatten_keeps_instance_values(self) -> None:
         """Instance data stays intact, including next to a schema $ref."""
