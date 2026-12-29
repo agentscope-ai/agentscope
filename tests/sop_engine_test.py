@@ -41,6 +41,7 @@ from agentscope.sop import (
     SOPStepRunState,
     VerificationResult,
 )
+from agentscope.state import AgentState
 from agentscope.types import ReplyFinishedReason
 
 
@@ -848,6 +849,45 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
             str(ctx.exception),
             "State has 2 steps, but this SOP has 1.",
         )
+
+    async def test_stale_interrupt_preserves_the_parked_reply(self) -> None:
+        """A delayed stop must leave the current reply resumable."""
+
+        class Parked(_Scripted):
+            """A participant exposing its current reply like an Agent."""
+
+            def __init__(self, name: str, result: Msg) -> None:
+                """Park the first reply and finish it on confirmation."""
+                super().__init__(name, [[_park()], [result]])
+                self.state = AgentState()
+                self.state.reply_id = "reply-1"
+
+        for verifying in (False, True):
+            with self.subTest(verifying=verifying):
+                handover = _finished("ex", {"handover": "draft B"})
+                verdict = _finished("ve", {"passed": True})
+                parked = Parked(
+                    "ve" if verifying else "ex",
+                    verdict if verifying else handover,
+                )
+                step = SOPStep(
+                    "A",
+                    "draft",
+                    _Scripted("ex", [[handover]]) if verifying else parked,
+                    parked if verifying else None,
+                )
+                engine = SOPEngine(SOP("demo", [step]))
+                await self._drive(engine, UserMsg("user", "go"))
+                self.assertEqual(engine.phase, SOPPhase.AWAITING)
+                before = engine.state.model_copy(deep=True)
+
+                await self._drive(engine, UserInterruptEvent(reply_id="old"))
+
+                self.assertEqual(engine.state, before)
+                self.assertEqual(len(parked.asked), 1)
+                await self._drive(engine, _answer())
+                self.assertEqual(engine.phase, SOPPhase.COMPLETED)
+                self.assertIsInstance(parked.asked[1], UserConfirmResultEvent)
 
     async def test_an_interrupt_abandons_the_attempt_without_charging_it(
         self,
