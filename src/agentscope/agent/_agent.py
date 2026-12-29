@@ -3003,6 +3003,11 @@ class Agent:
                 tool_call,
                 e.message,
                 state=ToolResultState.ERROR,
+                validation_path=(
+                    e.__cause__.json_path
+                    if isinstance(e.__cause__, jsonschema.ValidationError)
+                    else None
+                ),
             ):
                 yield evt
 
@@ -3604,6 +3609,7 @@ class Agent:
         *,
         rewritten_input: str | None = None,
         result_started: bool = False,
+        validation_path: str | None = None,
     ) -> AsyncGenerator[
         ToolResultStartEvent
         | ToolResultTextDeltaEvent
@@ -3620,16 +3626,19 @@ class Agent:
                 tool_call_input=rewritten_input,
             )
 
-        self._save_to_context(
-            [
-                ToolResultBlock(
-                    id=tool_call.id,
-                    name=tool_call.name,
-                    output=message,
-                    state=state,
-                ),
-            ],
+        result = ToolResultBlock(
+            id=tool_call.id,
+            name=tool_call.name,
+            output=message,
+            state=state,
         )
+        if validation_path is None:
+            self._save_to_context([result])
+        else:
+            await self._save_tool_result(
+                result,
+                validation_path=validation_path,
+            )
 
         yield ToolResultTextDeltaEvent(
             reply_id=self.state.reply_id,
@@ -3802,7 +3811,12 @@ class Agent:
             reserved_file_paths=reserved_paths,
         )
 
-    async def _save_tool_result(self, result: ToolResultBlock) -> None:
+    async def _save_tool_result(
+        self,
+        result: ToolResultBlock,
+        *,
+        validation_path: str | None = None,
+    ) -> None:
         """Save the bounded output before the reply adds failure notices."""
         reserved = None
         path = None
@@ -3810,7 +3824,10 @@ class Agent:
             (
                 reserved,
                 remainder,
-            ) = await self._split_tool_result_for_compression(result)
+            ) = await self._split_tool_result_for_compression(
+                result,
+                validation_path=validation_path,
+            )
             if remainder is not None and self.offloader:
                 if remainder.state == ToolResultState.RUNNING:
                     # The history prefix stays open until the closing events.
@@ -3836,12 +3853,16 @@ class Agent:
     async def _split_tool_result_for_compression(
         self,
         tool_result: ToolResultBlock,
+        *,
+        validation_path: str | None = None,
     ) -> tuple[ToolResultBlock, ToolResultBlock | None]:
         """Split the tool result for compression.
 
         Args:
             tool_result (`ToolResultBlock`):
                 The tool result block.
+            validation_path (`str | None`):
+                Field to keep first in an oversized validation error.
 
         Returns:
             `tuple[ToolResultBlock, ToolResultBlock | None]`:
@@ -3857,6 +3878,22 @@ class Agent:
         limit = self.context_config.tool_result_limit
         if n_tokens <= limit:
             return tool_result, None
+
+        # Put the path first only if it fits in full. The normal splitter
+        # can then keep it as a whole block and offload the remaining text.
+        if validation_path is not None and isinstance(tool_result.output, str):
+            path_tokens = await self.model.count_tokens(
+                [AssistantMsg(self.name, validation_path)],
+                None,
+            )
+            if path_tokens <= limit:
+                blocks = [
+                    TextBlock(text=validation_path),
+                    TextBlock(text=f": {tool_result.output}"),
+                ]
+            else:
+                blocks = [TextBlock(text=tool_result.output)]
+            tool_result = tool_result.model_copy(update={"output": blocks})
 
         # Use a copied block for token counting
         copied_tool_result = deepcopy(tool_result)
