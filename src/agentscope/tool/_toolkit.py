@@ -585,7 +585,8 @@ class Toolkit:
             yield chunk
             tool_response.append_chunk(chunk)
 
-        # A propagated exception must not publish a successful result.
+        # A propagated exception must not publish a successful result, and
+        # yielding outside try/finally avoids GeneratorExit on early close.
         yield tool_response
 
     async def _get_available_skills(
