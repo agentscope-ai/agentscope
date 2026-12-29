@@ -731,7 +731,11 @@ class ToolBase(ABC):
         path_type = (
             PureWindowsPath if backend.os_name == "nt" else PurePosixPath
         )
-        if self._is_sensitive_target(path_type(target), path):
+        normalized = backend.normpath(path)
+        if self._is_sensitive_target(path_type(target), path) or (
+            normalized != target
+            and self._is_sensitive_target(path_type(normalized), path)
+        ):
             return PermissionDecision(
                 behavior=PermissionBehavior.ASK,
                 message=f"Permission required: {self.name} operation on "
@@ -862,13 +866,23 @@ class ToolBase(ABC):
             False
         """
 
-        # Resolve symlinks so an alias is judged by its target
+        # Resolve symlinks so an alias is judged by its target, while
+        # keeping the normalized entry path so a symlinked sensitive entry
+        # (e.g. .git/hooks/pre-commit or ~/.zshrc) cannot be bypassed when
+        # its target has an ordinary name.
         expanded_path = os.path.expanduser(file_path)
         if base_dir is not None and not os.path.isabs(expanded_path):
             expanded_path = os.path.join(base_dir, expanded_path)
+        norm_path = os.path.abspath(expanded_path)
         abs_path = os.path.realpath(expanded_path)
 
-        return self._is_sensitive_target(PurePath(abs_path), expanded_path)
+        return self._is_sensitive_target(
+            PurePath(abs_path),
+            expanded_path,
+        ) or (
+            norm_path != abs_path
+            and self._is_sensitive_target(PurePath(norm_path), expanded_path)
+        )
 
     def _is_sensitive_target(
         self,
