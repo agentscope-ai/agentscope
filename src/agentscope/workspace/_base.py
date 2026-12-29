@@ -259,7 +259,35 @@ _EXTRACT_TAR_SHIM = (
     "    extract_tar_safely(tf, dst, dst_real, members)\n"
     "finally:\n"
     "    tf.close()\n"
-    "os.unlink(src)\n"
+    "    try:\n"
+    "        os.unlink(src)\n"
+    "    except OSError:\n"
+    "        pass\n"
+)
+
+#: Stages a skill seed archive and publishes it to the seed directory only
+#: after extraction succeeds in full. A failed run leaves ``dst`` untouched
+#: so the next startup retries instead of skipping a partial seed. Argv:
+#: src, staging, seed_dir.
+_SEED_SKILLS_SHIM = (
+    "import tarfile, sys, os\n"
+    + _SAFE_TAR_EXTRACT_HELPER
+    + "src, staging, dst = sys.argv[1:4]\n"
+    "os.makedirs(staging, exist_ok=True)\n"
+    "staging_real = os.path.realpath(staging)\n"
+    "tf = tarfile.open(src)\n"
+    "try:\n"
+    "    members = tf.getmembers()\n"
+    "    extract_tar_safely(tf, staging, staging_real, members)\n"
+    "finally:\n"
+    "    tf.close()\n"
+    "    try:\n"
+    "        os.unlink(src)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "if os.path.isdir(dst):\n"
+    "    os.rmdir(dst)\n"
+    "os.replace(staging, dst)\n"
 )
 
 #: Expands an archive inside the sandbox. Runs there rather than on the
@@ -2253,7 +2281,11 @@ class WorkspaceBase:
         anywhere: they become the template each agent's partition is
         equipped from on first sight. One archive covers all of them,
         so a sandbox takes the upload once rather than once per agent.
-        Skips seeding when:
+        The archive is expanded into a staging directory on the same
+        filesystem and published to :attr:`_skill_seed_dir` atomically
+        only after extraction succeeds, so a failed run leaves no
+        partial template behind and the next startup retries. Skips
+        seeding when:
 
         - :attr:`skill_paths` is empty;
         - the backend is not bound; or
@@ -2294,13 +2326,35 @@ class WorkspaceBase:
         tar_bytes = buf.getvalue()
 
         tmp_path = f"/tmp/skill-seed-{_generate_id()}.tar"
-        await backend.write_file(tmp_path, tar_bytes)
-        result = await backend.exec_shell(
-            [self._python_command, "-c", _EXTRACT_TAR_SHIM, tmp_path, seed],
+        staging = backend.join_path(
+            self._skills_dir,
+            f".seed-staging-{_generate_id()}",
         )
-        if not result.ok():
-            logger.warning(
-                "Failed to seed %s: %s",
-                seed,
-                result.stderr.decode("utf-8", "replace"),
+        try:
+            await backend.write_file(tmp_path, tar_bytes)
+            result = await backend.exec_shell(
+                [
+                    self._python_command,
+                    "-c",
+                    _SEED_SKILLS_SHIM,
+                    tmp_path,
+                    staging,
+                    seed,
+                ],
             )
+            if not result.ok():
+                logger.warning(
+                    "Failed to seed %s: %s",
+                    seed,
+                    result.stderr.decode("utf-8", "replace"),
+                )
+        finally:
+            for path in (tmp_path, staging):
+                try:
+                    await backend.delete_path(path)
+                except Exception as e:
+                    logger.debug(
+                        "Failed to clean seed staging path %s: %s",
+                        path,
+                        e,
+                    )

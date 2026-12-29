@@ -666,6 +666,35 @@ class TarExtractionSafetyTest(IsolatedAsyncioTestCase):
                 self.assertFalse(os.path.exists(os.path.join(dst, "pack")))
                 self.assertFalse(os.path.exists(os.path.join(dst, "sub")))
 
+    def test_extract_tar_shim_unlinks_archive_on_failure(self) -> None:
+        """A failing tar shim still removes the uploaded tar archive."""
+        tar_path = os.path.join(self.root, "bad.tar")
+        dst = os.path.join(self.workdir, "dst_bad")
+        with open(tar_path, "wb") as handle:
+            handle.write(
+                self._build_tar(
+                    [
+                        self._file_entry(
+                            "pack/SKILL.md",
+                            _skill_md("bad"),
+                        ),
+                        self._link_entry(
+                            "pack/leak",
+                            "../../outside_secret.txt",
+                            tarfile.SYMTYPE,
+                        ),
+                    ],
+                ),
+            )
+        proc = subprocess.run(
+            [sys.executable, "-c", _EXTRACT_TAR_SHIM, tar_path, dst],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(os.path.exists(tar_path))
+
     async def test_valid_tar_with_root_dot_and_hardlink_no_warning(
         self,
     ) -> None:
