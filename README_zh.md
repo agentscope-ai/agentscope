@@ -224,13 +224,17 @@ AgentScope 提供开箱即用的**智能体服务** —— 一个基于 FastAPI 
   </tr>
 </table>
 
-运行以下命令启动智能体服务后端和 Web UI：
+运行以下命令启动智能体服务后端和 Web UI。后端使用 Redis 存储数据，请先在 `localhost:6379` 启动 Redis 服务（安装方式见 [examples/agent_service/README.md](./examples/agent_service/README.md)）：
 
 ```bash
 git clone -b main https://github.com/agentscope-ai/agentscope.git
-cd agentscope/examples/agent_service
+cd agentscope
+
+# 安装 AgentScope 及智能体服务所需的依赖
+uv pip install -e ".[full]"
 
 # 启动智能体服务后端
+cd examples/agent_service
 python main.py
 ```
 
