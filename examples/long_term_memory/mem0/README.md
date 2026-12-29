@@ -270,19 +270,22 @@ tags. The middleware exposes the agent dimension via the
 
 | `scope_search_by_agent` | What `add` tags the memory with | What `search` filters by | Effect |
 | --- | --- | --- | --- |
-| `True` (default) | `user_id` + `agent_id` | `user_id` + `agent_id` | Strict per-agent silos. Agent A's memories invisible to agent B for the same user. |
+| `True` (default) | `user_id` + `agent_id` | `user_id` + `agent_id` | Strict per-`agent_id` silos. Memories written under one `agent_id` are invisible to searches under another for the same user. |
 | `False` | `user_id` + `agent_id` (unchanged) | `user_id` only | Read-broad, write-narrow. All agents for the same user share a memory pool, but each memory still records which agent wrote it (visible in mem0 metadata). |
 
-`agent_id` defaults to `agent.name`. Override via `agent_id="..."` or
-`agent_id=lambda agent: ...` on the middleware constructor.
+`agent_id` defaults to `None`: mem0 then receives no `agent_id` on
+either `add` or `search`, memories are scoped by `user_id` only, and
+`scope_search_by_agent` has no effect. Pass a string via
+`agent_id="..."` on the middleware constructor to enable the agent
+dimension shown in the table above.
 
 When to relax `scope_search_by_agent`:
 
 - One user has multiple specialized agents (research / coding /
   scheduling) that should benefit from each other's discoveries about
   the user.
-- An agent's `name` might change across deployments but you want the
-  memory to persist across name changes.
+- The `agent_id` you pass might change across deployments but you want
+  the memory to persist across those changes.
 
 ### A note on agent-centric extraction (currently unreachable)
 
