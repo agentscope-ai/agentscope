@@ -49,6 +49,7 @@ from agentscope.realtime import (
     ControlFrameType,
     ModelDisconnectedError,
     PlayoutPosition,
+    SpeechTransition,
     _events as me,
 )
 from agentscope.state import AgentState
@@ -247,6 +248,52 @@ class RealtimeCheckpointSnapshotTest(IsolatedAsyncioTestCase):
 
 class RealtimeAgentTest(RealtimeAgentTestCase):
     """Behaviour of the turn-taking state machine."""
+
+    async def test_speech_end_preserves_previous_turn_metrics(self) -> None:
+        """Endpointing the next turn must not retime a completed reply."""
+        for vad in (None, EndOnSecondFrameVAD()):
+            with self.subTest(vad=vad), patch(
+                "agentscope.agent._realtime._agent.time",
+            ) as clock:
+                agent = RealtimeAgent(
+                    "Friday",
+                    "be brief",
+                    ScriptedModel([[]]),
+                    vad=vad,
+                )
+                agent._connected = True
+                agent._transport = FakeTransport(frames=0)
+                turns = []
+                for index, start in enumerate((10.0, 20.0)):
+                    clock.monotonic.return_value = start
+                    if vad is None:
+                        await agent._on_model_event(
+                            me.SpeechEndedEvent(item_id=f"u{index}"),
+                        )
+                    else:
+                        await agent._forward_audio(
+                            PCM_100MS,
+                            SpeechTransition.ENDED,
+                        )
+                    clock.monotonic.return_value = start + 0.5
+                    item = f"r{index}"
+                    await agent._on_model_event(
+                        me.AudioDeltaEvent(
+                            item_id=item,
+                            pcm=PCM_100MS,
+                            sample_rate=24000,
+                        ),
+                    )
+                    await agent._on_model_event(
+                        me.ResponseDoneEvent(item_id=item),
+                    )
+                    turns.append(agent.last_turn_metrics)
+
+                self.assertEqual([t.backend_ttfb for t in turns], [0.5, 0.5])
+                self.assertEqual(
+                    [t.user_speech_end_at for t in turns],
+                    [10.0, 20.0],
+                )
 
     async def test_backend_first_audio_precedes_transport_send(self) -> None:
         """Both sends must see the timestamp of the first chunk."""
