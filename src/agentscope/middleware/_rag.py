@@ -33,6 +33,7 @@ import asyncio
 import json
 from contextlib import nullcontext
 from copy import deepcopy
+from html import escape
 from string import Formatter
 from typing import (
     TYPE_CHECKING,
@@ -515,6 +516,18 @@ class _RerankOutput(BaseModel):
     )
 
 
+def _citation_location(metadata: dict[str, Any]) -> tuple[str, str] | None:
+    """Use the same validated location for ranking and citation."""
+    for key in ("page", "slide"):
+        number = metadata.get(key)
+        if type(number) is int and number > 0:
+            return key, str(number)
+    sheet = metadata.get("sheet")
+    if isinstance(sheet, str) and sheet.strip():
+        return "sheet", sheet
+    return None
+
+
 async def _rerank_results(
     rerank_model: "ChatModelBase",
     queries: Sequence[str | TextBlock | DataBlock],
@@ -558,9 +571,14 @@ async def _rerank_results(
         *query_blocks,
     ]
     for candidate_id, result in ranked.items():
+        location = _citation_location(result.chunk.metadata)
+        attribute = ""
+        if location is not None:
+            key, value = location
+            attribute = f' {key}="{escape(value)}"'
         header = (
             f'<candidate id="{candidate_id}" '
-            f'source="{result.chunk.source}">'
+            f'source="{escape(result.chunk.source)}"{attribute}>'
         )
         if isinstance(result.chunk.content, TextBlock):
             content.append(
@@ -614,15 +632,10 @@ def _format_results(
     last = len(results)
     for index, result in enumerate(results, start=1):
         source = result.chunk.source
-        for location in ("page", "slide"):
-            number = result.chunk.metadata.get(location)
-            if type(number) is int and number > 0:
-                source = f"{source}, {location}: {number}"
-                break
-        else:
-            sheet = result.chunk.metadata.get("sheet")
-            if isinstance(sheet, str) and sheet.strip():
-                source = f"{source}, sheet: {sheet}"
+        location = _citation_location(result.chunk.metadata)
+        if location is not None:
+            key, value = location
+            source = f"{source}, {key}: {value}"
         prefix = f"[{index}] (source: {source})\n"
         block = deepcopy(result.chunk.content)
         if isinstance(block, TextBlock):
