@@ -2,7 +2,9 @@
 """Elasticsearch implementation of the vector store backend."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Literal
@@ -18,6 +20,56 @@ from ._vector_store import (
 
 if TYPE_CHECKING:
     from elasticsearch import AsyncElasticsearch
+
+logger = logging.getLogger(__name__)
+
+# A PIT close is best-effort cleanup after the scan already has an outcome.
+_PIT_CLOSE_TIMEOUT_SECONDS = 5.0
+
+
+async def _close_point_in_time(
+    client: "AsyncElasticsearch",
+    pit_id: str,
+) -> None:
+    """Release ``pit_id`` without masking the outcome that ended the scan.
+
+    The close is shielded from caller cancellation so a cancelled scan does
+    not leak the PIT lease, bounded by a short timeout so a stalled close
+    cannot hang teardown, and failures are logged at ``WARNING`` instead of
+    replacing the scan's own exception or completed result.
+    """
+    close = asyncio.ensure_future(client.close_point_in_time(id=pit_id))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _PIT_CLOSE_TIMEOUT_SECONDS
+    cancellation: asyncio.CancelledError | None = None
+    while not close.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait_for(asyncio.shield(close), remaining)
+        except TimeoutError:
+            break
+        except asyncio.CancelledError as error:
+            # The caller cancelled again while waiting for cleanup. Keep
+            # waiting for the shielded close, then re-raise below.
+            cancellation = error
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                "Failed to close Elasticsearch point-in-time %s.",
+                pit_id,
+                exc_info=True,
+            )
+            break
+    if not close.done():
+        close.cancel()
+        logger.warning(
+            "Timed out closing Elasticsearch point-in-time %s after %.1fs.",
+            pit_id,
+            _PIT_CLOSE_TIMEOUT_SECONDS,
+        )
+    if cancellation is not None:
+        raise cancellation
 
 
 class ElasticsearchStore(VectorStoreBase):
@@ -448,7 +500,7 @@ class ElasticsearchStore(VectorStoreBase):
                 if search_after is not None:
                     body["search_after"] = search_after
                 response = await client.search(**body)
-                pit_id = response.get("pit_id", pit_id)
+                pit_id = response.get("pit_id") or pit_id
                 if response.get("timed_out") or response.get(
                     "_shards",
                     {},
@@ -462,7 +514,7 @@ class ElasticsearchStore(VectorStoreBase):
                 yield hits
                 search_after = hits[-1]["sort"]
         finally:
-            await client.close_point_in_time(id=pit_id)
+            await _close_point_in_time(client, pit_id)
 
     @staticmethod
     def _record_id(record: VectorRecord) -> str:

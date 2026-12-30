@@ -3,6 +3,7 @@
 """Unit tests for the ElasticsearchStore class."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from typing import Any
@@ -15,6 +16,8 @@ from agentscope.rag import (
     ElasticsearchStore,
     VectorRecord,
 )
+
+_ELASTICSEARCH_LOGGER = "agentscope.rag._vdb._elasticsearch"
 
 
 def _record(
@@ -588,3 +591,138 @@ class ElasticsearchStoreTest(IsolatedAsyncioTestCase):
             [],
         )
         self.client.search.assert_not_awaited()
+
+    async def test_primary_scan_error_is_not_masked_by_close_failure(
+        self,
+    ) -> None:
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.search.side_effect = RuntimeError("primary search failure")
+        self.client.close_point_in_time.side_effect = ConnectionError(
+            "pit close failed",
+        )
+        with (
+            self.assertLogs(_ELASTICSEARCH_LOGGER, level="WARNING") as logs,
+            self.assertRaisesRegex(RuntimeError, "primary search failure"),
+        ):
+            await self.store.list_chunks("kb-1", "doc-1")
+        self.assertIn("pit-1", "\n".join(logs.output))
+        self.client.close_point_in_time.assert_awaited_once_with(id="pit-1")
+
+    async def test_completed_read_survives_close_failure(self) -> None:
+        chunk = _record("doc-1", 0).chunk
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.search.side_effect = [
+            {
+                "pit_id": "pit-1",
+                "hits": {
+                    "hits": [
+                        {
+                            "_source": {
+                                "chunk": chunk.model_dump(mode="json"),
+                            },
+                            "sort": [0],
+                        },
+                    ],
+                },
+            },
+            {"pit_id": "pit-1", "hits": {"hits": []}},
+        ]
+        self.client.close_point_in_time.side_effect = ConnectionError(
+            "pit close failed",
+        )
+        with self.assertLogs(_ELASTICSEARCH_LOGGER, level="WARNING") as logs:
+            chunks = await self.store.list_chunks("kb-1", "doc-1")
+        self.assertEqual([item.chunk_index for item in chunks], [0])
+        self.assertIn("pit-1", "\n".join(logs.output))
+
+    async def test_blank_rotated_pit_id_keeps_active_pit(self) -> None:
+        chunk = _record("doc-1", 0).chunk
+        for blank in ("", None):
+            with self.subTest(blank=blank):
+                self.client.open_point_in_time.return_value = {"id": "pit-1"}
+                self.client.search.reset_mock()
+                self.client.search.side_effect = [
+                    {
+                        "pit_id": blank,
+                        "hits": {
+                            "hits": [
+                                {
+                                    "_source": {
+                                        "chunk": chunk.model_dump(mode="json"),
+                                    },
+                                    "sort": [0],
+                                },
+                            ],
+                        },
+                    },
+                    {"pit_id": "pit-1", "hits": {"hits": []}},
+                ]
+                self.client.close_point_in_time.reset_mock()
+
+                await self.store.list_chunks("kb-1", "doc-1")
+
+                second = self.client.search.await_args_list[1].kwargs
+                self.assertEqual(
+                    second["pit"],
+                    {"id": "pit-1", "keep_alive": "1m"},
+                )
+                self.client.close_point_in_time.assert_awaited_once_with(
+                    id="pit-1",
+                )
+
+    async def test_pagination_cancellation_waits_for_shielded_close(
+        self,
+    ) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        closed: list[str] = []
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+
+        async def _hang(**_kwargs: Any) -> dict:
+            started.set()
+            await asyncio.Event().wait()
+            return {}  # pragma: no cover
+
+        async def _close(**kwargs: str) -> None:
+            await release.wait()
+            closed.append(kwargs["id"])
+
+        self.client.search.side_effect = _hang
+        self.client.close_point_in_time.side_effect = _close
+
+        task = asyncio.create_task(self.store.list_chunks("kb-1", "doc-1"))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        # A second cancellation must not interrupt the shielded PIT release.
+        task.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(closed, ["pit-1"])
+
+    async def test_stalled_pit_close_is_bounded_by_timeout(self) -> None:
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.search.return_value = {"hits": {"hits": []}}
+
+        async def _hang(**_kwargs: Any) -> None:
+            await asyncio.Event().wait()
+
+        self.client.close_point_in_time.side_effect = _hang
+        with (
+            patch(
+                "agentscope.rag._vdb._elasticsearch."
+                "_PIT_CLOSE_TIMEOUT_SECONDS",
+                0.05,
+            ),
+            self.assertLogs(_ELASTICSEARCH_LOGGER, level="WARNING") as logs,
+        ):
+            chunks = await asyncio.wait_for(
+                self.store.list_chunks("kb-1", "doc-1"),
+                timeout=1.0,
+            )
+        self.assertEqual(chunks, [])
+        self.assertIn("Timed out closing", "\n".join(logs.output))
