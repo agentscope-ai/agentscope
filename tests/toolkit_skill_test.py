@@ -8,7 +8,10 @@ from unittest.mock import patch
 
 from utils import AnyString
 
-from agentscope.exception import ToolGroupInactiveError
+from agentscope.exception import (
+    ToolGroupInactiveError,
+    ToolNotFoundError,
+)
 from agentscope.message import ToolCallBlock, ToolResultState
 from agentscope.permission import (
     PermissionBehavior,
@@ -531,6 +534,21 @@ class ToolkitSkillViewerTest(IsolatedAsyncioTestCase):
             text=skill.markdown,
             chunk_state=ToolResultState.RUNNING,
             response_state=ToolResultState.SUCCESS,
+        )
+
+    async def test_skill_name_as_tool_reports_skill_hint(self) -> None:
+        """Calling a skill by name points the model at the Skill viewer."""
+        skill = _make_skill("cron")
+        toolkit = Toolkit(skills_or_loaders=[skill])
+
+        with self.assertRaises(ToolNotFoundError) as ctx:
+            await toolkit.check_tool_available("cron", [])
+
+        self.assertEqual(
+            ctx.exception.message,
+            "ToolNotFoundError: The tool named 'cron' doesn't exist. "
+            "'cron' is an agent skill, not a tool: call the 'Skill' tool "
+            "with skill='cron' to read its instructions, then follow them.",
         )
 
     async def test_inactive_skill_hint_reuses_loader_result(self) -> None:
