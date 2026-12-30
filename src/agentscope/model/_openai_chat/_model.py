@@ -14,7 +14,11 @@ from ..._utils._audio import (
     _build_wav_header,
 )
 from ..._utils._common import _generate_id, _flatten_json_schema
-from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
+from .._base import (
+    ChatModelBase,
+    _TOOL_CHOICE_LITERAL_MODES,
+    _guard_unread_response,
+)
 from .._content_block import (
     _normalize_openai_compatible_content_error,
     _openai_compatible_response_block_error,
@@ -385,7 +389,7 @@ class OpenAIChatModel(ChatModelBase):
                 async with oauth_request(self.client, self.credential) as sdk:
                     response = await sdk.chat.completions.create(**kwargs)
                     if self.stream:
-                        return guard_chat_stream(
+                        guarded = guard_chat_stream(
                             self._parse_stream_response(
                                 start_datetime,
                                 response,
@@ -394,6 +398,7 @@ class OpenAIChatModel(ChatModelBase):
                             sdk.api_key,
                             self._oauth_error,
                         )
+                        return await _guard_unread_response(response, guarded)
                     return self._parse_completion_response(
                         start_datetime,
                         response,
@@ -406,9 +411,9 @@ class OpenAIChatModel(ChatModelBase):
         if self.stream:
             # Streaming wire format is always ``pcm16`` (forced above) and we
             # re-wrap it as WAV before yielding, so downstream sees ``wav``.
-            return self._parse_stream_response(
-                start_datetime,
+            return await _guard_unread_response(
                 response,
+                self._parse_stream_response(start_datetime, response),
             )
 
         return self._parse_completion_response(

@@ -9,7 +9,7 @@ from contextlib import aclosing
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from pathlib import Path
-from typing import Type, Any, AsyncGenerator
+from typing import Type, Any, AsyncContextManager, AsyncGenerator, cast
 
 import jsonschema
 from pydantic import (
@@ -210,6 +210,62 @@ def _fit_tool_result_prefix(
         budget_exhausted = estimate == limit
 
     return boundary_index, budget_exhausted
+
+
+async def _prime_stream(
+    stream: AsyncGenerator[ChatResponse | None, None],
+) -> AsyncGenerator[ChatResponse, None]:
+    """Enter the cleanup scope without consuming a provider event."""
+    await anext(stream)  # Only the private readiness marker.
+    return cast(AsyncGenerator[ChatResponse, None], stream)
+
+
+async def _close_stream(stream: Any) -> None:
+    """Wait for provider cleanup when the stream supports it."""
+    aclose = getattr(stream, "aclose", None)
+    if aclose is not None:
+        maybe_awaitable = aclose()
+        if inspect.isawaitable(maybe_awaitable):
+            await maybe_awaitable
+
+
+async def _guard_unread_response(
+    response: AsyncContextManager[Any],
+    parsed: AsyncGenerator[ChatResponse, None],
+) -> AsyncGenerator[ChatResponse, None]:
+    """Close an eager response even if its consumer never starts.
+
+    An unstarted async generator skips its cleanup on aclose(). Enter
+    the guard without reading any data, then hand ownership to the
+    consumer on the first read.
+    """
+
+    async def guarded() -> AsyncGenerator[ChatResponse | None, None]:
+        try:
+            yield None
+        except BaseException:
+            # The wrapped generator has not entered this context yet.
+            async with response:
+                pass
+            raise
+        async with aclosing(parsed):
+            async for chunk in parsed:
+                yield chunk
+
+    return await _prime_stream(guarded())
+
+
+async def _start_segments(
+    segments: AsyncGenerator[ChatResponse | None, None],
+    initial: ChatResponse | AsyncGenerator[ChatResponse, None],
+) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+    """Only streaming calls need a cleanup scope before the first read."""
+    if not isinstance(initial, ChatResponse):
+        return await _prime_stream(segments)
+    async with aclosing(segments):
+        result = await anext(segments)
+        assert result is not None
+        return result
 
 
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
@@ -501,7 +557,7 @@ class ChatModelBase:
         ):
             return response
 
-        async def segments() -> AsyncGenerator[ChatResponse, None]:
+        async def segments() -> AsyncGenerator[ChatResponse | None, None]:
             current = response
             history = messages
             options = kwargs
@@ -554,6 +610,8 @@ class ChatModelBase:
                     else:
                         part = None
                         async with aclosing(current):
+                            if attempt == 0:
+                                yield None
                             async for chunk in current:
                                 if chunk.is_last:
                                     part = chunk
@@ -644,11 +702,7 @@ class ChatModelBase:
                             message["reasoning_content"] = thinking
                     options = {**kwargs, "_continuation": message}
 
-        stream = segments()
-        if not isinstance(response, ChatResponse):
-            return stream
-        async with aclosing(stream):
-            return await anext(stream)
+        return await _start_segments(segments(), response)
 
     def _request_model_name(self, kwargs: dict) -> str:
         """Return the name sent to the provider.
@@ -755,8 +809,14 @@ class ChatModelBase:
             res.provider = res.provider or provider
             return _repair_tool_call_arguments(res)
 
-        async def _stream() -> AsyncGenerator[ChatResponse, None]:
+        async def _stream() -> AsyncGenerator[ChatResponse | None, None]:
             """The wrapper around model calling."""
+            try:
+                yield None
+            except BaseException:
+                # No events yet: bypass the partial-output error handlers.
+                await _close_stream(res)
+                raise
             # For backward compatibility
             yield_acc_res = True
             acc_res = _accumulator or _StreamAccumulator()
@@ -809,16 +869,12 @@ class ChatModelBase:
             finally:
                 # Closing this wrapper does not close the delegated iterator.
                 # Wait for provider cleanup before ``aclose`` returns.
-                aclose = getattr(res, "aclose", None)
-                if aclose is not None:
-                    maybe_awaitable = aclose()
-                    if inspect.isawaitable(maybe_awaitable):
-                        await maybe_awaitable
+                await _close_stream(res)
 
             if yield_acc_res:
                 yield _repair_tool_call_arguments(acc_res.build())
 
-        return _stream()
+        return await _prime_stream(_stream())
 
     @abstractmethod
     async def _call_api(
