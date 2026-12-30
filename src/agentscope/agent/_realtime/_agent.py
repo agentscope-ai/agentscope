@@ -2852,11 +2852,16 @@ class RealtimeAgent:
             unheard = False
         else:
             return
+        # ``position`` covers only the current transport item, while a
+        # reply can span several items. Gate on the reply-wide first
+        # playback sampled by ``_capture_first_playback`` so a later
+        # item cut at zero does not drop text already heard.
         if (
             position is not None
             and position.item_id in item_ids
             and position.played_ms == 0
             and position.first_played_at is None
+            and self._metrics.first_audio_played_at is None
         ):
             unheard = True
         # The queued reply is settled by this interruption either way.

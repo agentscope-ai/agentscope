@@ -358,6 +358,43 @@ class RealtimeAgentTest(RealtimeAgentTestCase):
             [("user", "Tell me a story")],
         )
 
+    async def test_barge_in_later_item_at_zero_keeps_heard_text(
+        self,
+    ) -> None:
+        """A later item cut at zero does not drop text already heard.
+
+        One reply can span several items; the transport reports only
+        the current item, so a zero-playback reading for a later item
+        must not erase an earlier item the user already heard.
+        """
+        script = REPLY_R1 + [
+            me.ResponseCreatedEvent(item_id="r2"),
+            me.TranscriptDeltaEvent(item_id="r2", delta=" More."),
+            me.AudioDeltaEvent(
+                item_id="r2",
+                pcm=PCM_100MS,
+                sample_rate=24000,
+            ),
+            me.SpeechStartedEvent(item_id="u2"),
+        ]
+        model = ScriptedModel([script])
+        agent = RealtimeAgent("Friday", "be brief", model)
+        transport = FakeTransport(frames=3, until=model.played)
+        transport.played_at["r2"] = None
+        async with agent, transport:
+            async for _ in agent.reply_stream(transport):
+                pass
+        self.assertListEqual(
+            [(m.role, m.get_text_content()) for m in agent.state.context],
+            [
+                ("user", "Tell me a story"),
+                (
+                    "assistant",
+                    "Once upon a time, there was an old monk. More.",
+                ),
+            ],
+        )
+
     async def test_barge_in_before_audio_drops_unheard_text(self) -> None:
         """A transcript interrupted before audio arrives is not kept."""
         script = [
