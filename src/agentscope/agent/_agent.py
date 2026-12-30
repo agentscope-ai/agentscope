@@ -11,7 +11,7 @@ import warnings
 from asyncio import Queue
 from collections.abc import Collection
 from copy import deepcopy
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, ExitStack, aclosing
 from fnmatch import fnmatch
 from datetime import datetime
 from itertools import groupby
@@ -1244,6 +1244,7 @@ class Agent:
         """Core reply logic."""
 
         reply_active = is_awaiting = False
+        discovery_scope: ExitStack | None = None
         try:
             if isinstance(
                 inputs,
@@ -1364,6 +1365,9 @@ class Agent:
 
                 match next_action:
                     case Exit(exit_msg=exit_msg, exit_events=exit_events):
+                        if discovery_scope is not None:
+                            discovery_scope.close()
+                            discovery_scope = None
                         if not exit_events:
                             # Parked on HITL: the reply is not finished, so
                             # the continuation protocol doesn't apply
@@ -1395,6 +1399,11 @@ class Agent:
                     case Reasoning(hint=hint, tool_choice=tool_choice):
                         made_progress = True
                         final_msg = None
+                        if discovery_scope is None:
+                            discovery_scope = ExitStack()
+                            discovery_scope.enter_context(
+                                self.toolkit.tool_discovery_scope(),
+                            )
                         if hint:
                             self.state.append_context(self.name, [hint])
 
@@ -1429,6 +1438,11 @@ class Agent:
 
                     case Acting(tool_calls=tool_calls):
                         made_progress = True
+                        if discovery_scope is None:
+                            discovery_scope = ExitStack()
+                            discovery_scope.enter_context(
+                                self.toolkit.tool_discovery_scope(),
+                            )
                         for batch in await self._batch_tool_calls(tool_calls):
                             if batch.type == "sequential":
                                 evt_generator = (
@@ -1482,8 +1496,14 @@ class Agent:
                 # or an external execution, leaves the round unfinished
                 if not self.state.get_unfinished_tool_calls(self.name):
                     self.state.cur_iter += 1
+                    if discovery_scope is not None:
+                        discovery_scope.close()
+                        discovery_scope = None
 
         except Exception as exc:
+            if discovery_scope is not None:
+                discovery_scope.close()
+                discovery_scope = None
             if (reply_active or is_awaiting) and not self._released_reply_end:
                 if reply_active:
                     for cleanup_event in await self._close_failed_tool_calls(
@@ -1497,6 +1517,9 @@ class Agent:
                     error=_classify_error(exc),
                 )
             raise
+        finally:
+            if discovery_scope is not None:
+                discovery_scope.close()
 
     def _get_repeated_tool_error(self) -> tuple[str, int] | None:
         """Detect the same tool call, i.e. the same tool name and arguments,

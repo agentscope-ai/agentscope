@@ -4,6 +4,8 @@ import asyncio
 import builtins
 import json
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import (
     Any,
@@ -198,6 +200,11 @@ Skills are a collection of instructions, scripts, and resources to extend your c
 """  # noqa: E501
 
 
+_TOOL_DISCOVERY_SCOPE: ContextVar[
+    dict[int, tuple[MCPClient, tuple[object, ...], list[ToolBase]]] | None
+] = ContextVar("agentscope_tool_discovery_scope", default=None)
+
+
 class Toolkit:
     """Toolkit is the core module to register, manage and delete tool
     functions, MCP clients, Agent skills in AgentScope.
@@ -356,6 +363,18 @@ class Toolkit:
             function_schemas.append(tool.get_tool_schema())
 
         return function_schemas
+
+    @contextmanager
+    def tool_discovery_scope(self) -> Generator[None, None, None]:
+        """Reuse unchanged MCP catalogs across one reasoning-acting round."""
+        previous = _TOOL_DISCOVERY_SCOPE.get()
+        _TOOL_DISCOVERY_SCOPE.set({})
+        try:
+            yield
+        finally:
+            # Cleanup may run in another task, where resetting the
+            # producer task's ContextVar token would raise.
+            _TOOL_DISCOVERY_SCOPE.set(previous)
 
     async def call_tool(
         self,
@@ -720,8 +739,28 @@ class Toolkit:
         ) -> tuple[str, list[ToolBase]]:
             """Isolate discovery failures to the affected client."""
             try:
-                tools = await client.list_tools()
-                return group_name, sorted(tools, key=lambda tool: tool.name)
+                scope = _TOOL_DISCOVERY_SCOPE.get()
+                if scope is not None:
+                    revision = client.tool_discovery_revision()
+                    cached = scope.get(id(client))
+                    if (
+                        cached is not None
+                        and cached[0] is client
+                        and cached[1] == revision
+                    ):
+                        return group_name, cached[2]
+
+                tools = sorted(
+                    await client.list_tools(),
+                    key=lambda tool: tool.name,
+                )
+                if scope is not None:
+                    scope[id(client)] = (
+                        client,
+                        client.tool_discovery_revision(),
+                        tools,
+                    )
+                return group_name, tools
             except Exception as e:
                 logger.warning(
                     "Skipping MCP '%s' in group '%s': listing its "
