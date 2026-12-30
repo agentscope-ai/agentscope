@@ -1445,6 +1445,444 @@ class PPTParserSpeakerNotesTest(IsolatedAsyncioTestCase):
         self.assertEqual(sections, [])
 
 
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_A14_NS = "http://schemas.microsoft.com/office/drawing/2010/main"
+_M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_PPT_MATH_NS = (
+    f'xmlns:a="{_A_NS}" xmlns:a14="{_A14_NS}" '
+    f'xmlns:m="{_M_NS}" xmlns:mc="{_MC_NS}"'
+)
+
+
+def _math_run(text: str) -> str:
+    """Return an OMML math run (``m:r``) holding *text*."""
+    return f"<m:r><m:t>{text}</m:t></m:r>"
+
+
+def _a14_equation(content: str, *, display: bool = False) -> Any:
+    """Build an ``a14:m`` element wrapping *content* in ``m:oMath``."""
+    from lxml import etree
+
+    inner = f"<m:oMath>{content}</m:oMath>"
+    if display:
+        inner = f"<m:oMathPara>{inner}</m:oMathPara>"
+    return etree.fromstring(f"<a14:m {_PPT_MATH_NS}>{inner}</a14:m>")
+
+
+_EQ_E_MC2 = (
+    f"{_math_run('E=m')}<m:sSup><m:e>{_math_run('c')}</m:e>"
+    f"<m:sup>{_math_run('2')}</m:sup></m:sSup>"
+)
+_EQ_V_DT = (
+    f"{_math_run('v=')}<m:f><m:num>{_math_run('d')}</m:num>"
+    f"<m:den>{_math_run('t')}</m:den></m:f>"
+)
+
+
+@skipUnless(_HAS_PPTX, "python-pptx is not installed")
+class PPTParserEquationTest(IsolatedAsyncioTestCase):
+    """OMML equations in text boxes, tables, chart titles and notes."""
+
+    async def test_inline_and_display_equations_in_text_box(self) -> None:
+        """Keep inline equations in reading order, display equations on own
+        lines, and fold styled mathematical letters to plain characters."""
+        from lxml import etree
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        box = slide.shapes.add_textbox(0, 0, Inches(6), Inches(2))
+        first = box.text_frame.paragraphs[0]
+        first.add_run().text = "The energy is "
+        # pylint: disable-next=protected-access
+        first._p.append(_a14_equation(_EQ_E_MC2))
+        first.add_run().text = ", where "
+        # pylint: disable-next=protected-access
+        first._p.append(_a14_equation(_math_run("𝑐")))
+        first.add_run().text = " is the speed of light."
+        first.add_line_break()
+        first.add_run().text = "Area: "
+        area = (
+            f"{_math_run('𝐴=𝜋')}<m:sSup><m:e>{_math_run('𝑟')}</m:e>"
+            f"<m:sup>{_math_run('2')}</m:sup></m:sSup>"
+        )
+        # pylint: disable-next=protected-access
+        first._p.append(_a14_equation(area))
+
+        # Second paragraph: display equation only, followed by a field run.
+        second = box.text_frame.add_paragraph()
+        second._p.append(  # pylint: disable=protected-access
+            _a14_equation(_EQ_V_DT, display=True),
+        )
+        third = box.text_frame.add_paragraph()
+        third._p.append(  # pylint: disable=protected-access
+            etree.fromstring(
+                f'<a:fld xmlns:a="{_A_NS}" id="{{1}}" type="slidenum">'
+                "<a:t>Slide 1</a:t></a:fld>",
+            ),
+        )
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        sections = await PPTParser(include_image=False).parse(
+            buffer.getvalue(),
+            "equations.pptx",
+        )
+        self.assertEqual(
+            [section.content.text for section in sections],
+            [
+                "<slide index=1>\n"
+                "The energy is E=mc^2, where c is the speed of light.\n"
+                "Area: A=πr^2\n"
+                "v=d/t\n"
+                "Slide 1\n"
+                "</slide>",
+            ],
+        )
+
+    async def test_equations_in_table_cells(self) -> None:
+        """Both Markdown and JSON tables retain equations inside cells."""
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        table = slide.shapes.add_table(
+            rows=3,
+            cols=2,
+            left=0,
+            top=0,
+            width=Inches(6),
+            height=Inches(2),
+        ).table
+        table.cell(0, 0).text = "Quantity"
+        table.cell(0, 1).text = "Formula"
+        table.cell(1, 0).text = "Speed"
+        speed_para = table.cell(1, 1).text_frame.paragraphs[0]
+        # pylint: disable-next=protected-access
+        speed_para._p.append(_a14_equation(_EQ_V_DT))
+        table.cell(2, 0).text = "Norm"
+        abs_x = (
+            "<m:d><m:dPr><m:begChr m:val='|'/><m:endChr m:val='|'/>"
+            f"</m:dPr><m:e>{_math_run('x')}</m:e></m:d>"
+        )
+        norm_para = table.cell(2, 1).text_frame.paragraphs[0]
+        # pylint: disable-next=protected-access
+        norm_para._p.append(_a14_equation(abs_x))
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        data = buffer.getvalue()
+        expected: dict[Literal["markdown", "json"], str] = {
+            "markdown": (
+                "| Quantity | Formula |\n"
+                "| --- | --- |\n"
+                "| Speed | v=d/t |\n"
+                "| Norm | \\|x\\| |\n"
+            ),
+            "json": (
+                "<system-info>A table loaded as a JSON array:</system-info>\n"
+                '[["Quantity", "Formula"], ["Speed", "v=d/t"], '
+                '["Norm", "|x|"]]'
+            ),
+        }
+        for table_format, text in expected.items():
+            with self.subTest(table_format=table_format):
+                sections = await PPTParser(
+                    include_image=False,
+                    separate_table=True,
+                    slide_prefix=None,
+                    slide_suffix=None,
+                    table_format=table_format,
+                ).parse(data, "table_eq.pptx")
+                self.assertEqual(
+                    [section.content.text for section in sections],
+                    [text],
+                )
+
+    async def test_equation_in_chart_title(self) -> None:
+        """Chart titles keep OMML equations alongside plain text."""
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        data = CategoryChartData()
+        data.categories = ["Q1"]
+        data.add_series("Energy", (10,))
+        chart = slide.shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED,
+            0,
+            0,
+            Inches(5),
+            Inches(3),
+            data,
+        ).chart
+        chart.has_title = True
+        title_para = chart.chart_title.text_frame.paragraphs[0]
+        title_para.add_run().text = "Law: "
+        title_para._p.append(  # pylint: disable=protected-access
+            _a14_equation(_EQ_E_MC2),
+        )
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        sections = await PPTParser(
+            include_image=False,
+            slide_prefix=None,
+            slide_suffix=None,
+        ).parse(buffer.getvalue(), "chart_eq.pptx")
+        self.assertEqual(
+            [section.content.text for section in sections],
+            [
+                "Law: E=mc^2\n"
+                "| Category | Energy |\n"
+                "| --- | --- |\n"
+                "| Q1 | 10.0 |\n",
+            ],
+        )
+
+    async def test_equation_in_speaker_notes(self) -> None:
+        """Speaker notes keep inline OMML equations when enabled."""
+        from pptx import Presentation
+
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        notes_para = slide.notes_slide.notes_text_frame.paragraphs[0]
+        notes_para.add_run().text = "Derive "
+        notes_para._p.append(  # pylint: disable=protected-access
+            _a14_equation(_EQ_E_MC2),
+        )
+        notes_para.add_run().text = " on the board."
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        sections = await PPTParser(
+            include_image=False,
+            include_speaker_notes=True,
+        ).parse(buffer.getvalue(), "notes_eq.pptx")
+        self.assertEqual(
+            _section_values(sections),
+            [
+                (
+                    "text",
+                    "Derive E=mc^2 on the board.",
+                    "notes_eq.pptx",
+                    {"slide": 1, "speaker_notes": True},
+                ),
+            ],
+        )
+
+    async def test_alternate_content_choice_vs_fallback(self) -> None:
+        """Select mc:Choice without duplicating mc:Fallback, and fall back
+        when mc:Choice produces no readable text."""
+        from lxml import etree
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+
+        # 1. Paragraph-level mc:AlternateContent with Choice equation +
+        #    Fallback plain text, plus an empty-Choice fallback case.
+        box = slide.shapes.add_textbox(0, 0, Inches(6), Inches(1))
+        para = box.text_frame.paragraphs[0]
+        para.add_run().text = "Choice: "
+        para._p.append(  # pylint: disable=protected-access
+            etree.fromstring(
+                f"<mc:AlternateContent {_PPT_MATH_NS}>"
+                '<mc:Choice Requires="a14">'
+                f"<a14:m><m:oMath>{_EQ_E_MC2}</m:oMath></a14:m>"
+                "</mc:Choice>"
+                "<mc:Fallback><a:r><a:t>DUPLICATE</a:t></a:r></mc:Fallback>"
+                "</mc:AlternateContent>",
+            ),
+        )
+        para2 = box.text_frame.add_paragraph()
+        para2.add_run().text = "Fallback: "
+        para2._p.append(  # pylint: disable=protected-access
+            etree.fromstring(
+                f"<mc:AlternateContent {_PPT_MATH_NS}>"
+                '<mc:Choice Requires="unknown">'
+                "<a14:m><m:oMath/></a14:m>"
+                "</mc:Choice>"
+                "<mc:Fallback><a:r><a:t>plain copy</a:t></a:r></mc:Fallback>"
+                "</mc:AlternateContent>",
+            ),
+        )
+
+        # 2. Shape-level mc:AlternateContent whose Choice box holds ONLY
+        #    an equation and whose Fallback is a picture.
+        eq_box = slide.shapes.add_textbox(0, Inches(2), Inches(4), Inches(1))
+        eq_para = eq_box.text_frame.paragraphs[0]
+        # pylint: disable-next=protected-access
+        eq_para._p.append(_a14_equation(_EQ_V_DT, display=True))
+        pic = slide.shapes.add_picture(io.BytesIO(_PNG_PIXEL), 0, 0)
+        alternate = etree.Element(
+            f"{{{_MC_NS}}}AlternateContent",
+            nsmap={"mc": _MC_NS},
+        )
+        eq_box.element.addprevious(alternate)
+        etree.SubElement(
+            alternate,
+            f"{{{_MC_NS}}}Choice",
+            nsmap={"a14": _A14_NS},
+            Requires="a14",
+        ).append(eq_box.element)
+        etree.SubElement(alternate, f"{{{_MC_NS}}}Fallback").append(
+            pic.element,
+        )
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        sections = await PPTParser(
+            include_image=True,
+            slide_prefix=None,
+            slide_suffix=None,
+        ).parse(buffer.getvalue(), "alt_eq.pptx")
+        self.assertEqual(
+            _section_values(sections),
+            [
+                (
+                    "text",
+                    "Choice: E=mc^2\nFallback: plain copy\nv=d/t",
+                    "alt_eq.pptx",
+                    {"slide": 1},
+                ),
+            ],
+        )
+
+    async def test_blank_paragraphs_and_plain_slides_unchanged(self) -> None:
+        """Paragraphs without equations keep exact blank-paragraph rules."""
+        from pptx import Presentation
+        from pptx.util import Inches
+
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        box = slide.shapes.add_textbox(0, 0, Inches(4), Inches(2))
+        box.text_frame.text = "\n  Alpha  \n\n   \n  Beta\vGamma  \n"
+
+        buffer = io.BytesIO()
+        prs.save(buffer)
+        sections = await PPTParser(include_image=False).parse(
+            buffer.getvalue(),
+            "plain.pptx",
+        )
+        self.assertEqual(
+            [section.content.text for section in sections],
+            ["<slide index=1>\nAlpha\n\n\nBeta\nGamma\n</slide>"],
+        )
+
+    def test_omml_structures(self) -> None:
+        """Verify linear plain-text rendering across OMML structures."""
+        from lxml import etree
+
+        from agentscope.rag._parser._ppt import _math_text
+
+        cases = {
+            "sum with limits": (
+                "<m:nary><m:naryPr><m:chr m:val='∑'/></m:naryPr>"
+                f"<m:sub>{_math_run('i=1')}</m:sub>"
+                f"<m:sup>{_math_run('n')}</m:sup><m:e><m:sSub>"
+                f"<m:e>{_math_run('x')}</m:e><m:sub>{_math_run('i')}"
+                "</m:sub></m:sSub></m:e></m:nary>",
+                "∑_(i=1)^n x_i",
+            ),
+            "integral with hidden limits": (
+                "<m:nary><m:naryPr><m:subHide m:val='1'/>"
+                "<m:supHide m:val='1'/></m:naryPr>"
+                f"<m:sub>{_math_run('stale')}</m:sub><m:sup/>"
+                f"<m:e>{_math_run('f(x)dx')}</m:e></m:nary>",
+                "∫ f(x)dx",
+            ),
+            "quadratic formula": (
+                f"{_math_run('x=')}<m:f><m:num>{_math_run('−b±')}<m:rad>"
+                "<m:radPr><m:degHide m:val='1'/></m:radPr><m:deg/><m:e>"
+                f"<m:sSup><m:e>{_math_run('b')}</m:e><m:sup>"
+                f"{_math_run('2')}</m:sup></m:sSup>{_math_run('−4ac')}"
+                f"</m:e></m:rad></m:num><m:den>{_math_run('2a')}</m:den>"
+                "</m:f>",
+                "x=(−b±√(b^2−4ac))/(2a)",
+            ),
+            "sub-superscript": (
+                f"<m:sSubSup><m:e>{_math_run('x')}</m:e>"
+                f"<m:sub>{_math_run('i')}</m:sub>"
+                f"<m:sup>{_math_run('2')}</m:sup></m:sSubSup>",
+                "x_i^2",
+            ),
+            "pre-script": (
+                f"<m:sPre><m:sub>{_math_run('6')}</m:sub>"
+                f"<m:sup>{_math_run('14')}</m:sup>"
+                f"<m:e>{_math_run('C')}</m:e></m:sPre>",
+                "_6^14C",
+            ),
+            "binomial": (
+                "<m:d><m:e><m:f><m:fPr><m:type m:val='noBar'/></m:fPr>"
+                f"<m:num>{_math_run('n')}</m:num><m:den>{_math_run('k')}"
+                "</m:den></m:f></m:e></m:d>",
+                "(n¦k)",
+            ),
+            "limit": (
+                f"<m:func><m:fName><m:limLow><m:e>{_math_run('lim')}"
+                f"</m:e><m:lim>{_math_run('n→∞')}</m:lim></m:limLow>"
+                f"</m:fName><m:e><m:sSub><m:e>{_math_run('a')}</m:e>"
+                f"<m:sub>{_math_run('n')}</m:sub></m:sSub></m:e></m:func>",
+                "lim_(n→∞) a_n",
+            ),
+            "matrix": (
+                "<m:d><m:dPr><m:begChr m:val='['/><m:endChr m:val=']'/>"
+                "</m:dPr><m:e><m:m>"
+                f"<m:mr><m:e>{_math_run('1')}</m:e><m:e>{_math_run('0')}"
+                f"</m:e></m:mr><m:mr><m:e>{_math_run('0')}</m:e>"
+                f"<m:e>{_math_run('1')}</m:e></m:mr>"
+                "</m:m></m:e></m:d>",
+                "[1, 0; 0, 1]",
+            ),
+            "radicals": (
+                f"<m:rad><m:deg>{_math_run('3')}</m:deg>"
+                f"<m:e>{_math_run('x')}</m:e></m:rad>{_math_run('+')}"
+                f"<m:rad><m:deg>{_math_run('5')}</m:deg>"
+                f"<m:e>{_math_run('x+1')}</m:e></m:rad>",
+                "∛x+√(5&x+1)",
+            ),
+            "accent and styled unicode": (
+                "<m:acc><m:accPr><m:chr m:val='\u0305'/></m:accPr>"
+                f"<m:e>{_math_run('𝑥')}</m:e></m:acc>"
+                f"{_math_run('=𝜋+ℎ+ℝ+𝟏+x²')}",
+                "x\u0305=π+h+R+1+x²",
+            ),
+            "equation array": (
+                f"<m:eqArr><m:e>{_math_run('x+y=1')}</m:e>"
+                f"<m:e>{_math_run('x−y=0')}</m:e></m:eqArr>",
+                "x+y=1\nx−y=0",
+            ),
+            "unknown wrapper preserves m:t": (
+                f"<m:borderBox><m:e>{_math_run('a+b')}</m:e></m:borderBox>",
+                "a+b",
+            ),
+            "malformed and xml comment": (
+                "<!-- c --><m:f/><m:rad/><m:nary/>",
+                "/√∫",
+            ),
+        }
+        for name, (markup, expected) in cases.items():
+            with self.subTest(name=name):
+                elem = etree.fromstring(
+                    f"<m:oMath {_PPT_MATH_NS}>{markup}</m:oMath>",
+                )
+                self.assertEqual(_math_text(elem), expected)
+
+        with self.subTest(name="display oMathPara with two equations"):
+            display = etree.fromstring(
+                f"<m:oMathPara {_PPT_MATH_NS}>"
+                f"<m:oMath>{_math_run('a=1')}</m:oMath>"
+                f"<m:oMath>{_math_run('b=2')}</m:oMath></m:oMathPara>",
+            )
+            self.assertEqual(_math_text(display), "a=1\nb=2")
+
+
 @skipUnless(_HAS_PPTX, "python-pptx is not installed")
 class PPTChartTest(IsolatedAsyncioTestCase):
     """Chart data must survive parsing and downstream chunking."""

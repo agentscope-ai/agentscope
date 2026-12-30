@@ -15,6 +15,7 @@ long text stays intact inside a section and is split downstream by a
 """
 import base64
 import io
+import unicodedata
 from collections.abc import Callable, Iterator
 from typing import Any, Literal, NamedTuple
 
@@ -35,6 +36,15 @@ _SHAPE_TAGS = frozenset(
     "{http://schemas.openxmlformats.org/presentationml/2006/main}" + tag
     for tag in ("sp", "grpSp", "graphicFrame", "cxnSp", "pic")
 )
+_DRAWING_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_DRAWING_2010_NS = "{http://schemas.microsoft.com/office/drawing/2010/main}"
+_MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_MATH_TAGS = frozenset((_MATH_NS + "oMath", _MATH_NS + "oMathPara"))
+_MATH_CONTAINER_TAGS = _MATH_TAGS | {_DRAWING_2010_NS + "m"}
+_MATH_TEXT_TAGS = frozenset((_MATH_NS + "t", _DRAWING_NS + "t"))
+_MATH_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+_MC_BRANCH_TAGS = frozenset((_MC_NS + "Choice", _MC_NS + "Fallback"))
+_A_TEXT_RUN_TAGS = frozenset((_DRAWING_NS + "r", _DRAWING_NS + "fld"))
 
 
 class _ShapeContent(NamedTuple):
@@ -105,6 +115,259 @@ def _normalise_breaks(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\v", "\n")
 
 
+def _plain_math_text(text: str) -> str:
+    """Fold styled mathematical letters and digits to plain characters.
+
+    PowerPoint commonly stores variables such as italic ``π`` as Unicode
+    Mathematical Alphanumeric Symbols (e.g. U+1D70B) with a ``<font>``
+    compatibility decomposition.  Folding only ``<font>`` characters keeps
+    superscripts, fractions and operators intact while making equations
+    searchable with plain characters.
+    """
+    if text.isascii():
+        return text
+    return "".join(
+        unicodedata.normalize("NFKC", char)
+        if unicodedata.decomposition(char).startswith("<font>")
+        else char
+        for char in text
+    )
+
+
+def _math_group(text: str) -> str:
+    """Parenthesize a fraction, script or limit operand of several symbols.
+
+    A single symbol, a plain number, and an operand that is already one
+    balanced bracketed group are left unchanged.
+    """
+    if len(text) <= 1 or text.replace(".", "", 1).isdigit():
+        return text
+    closing = _MATH_BRACKETS.get(text[0])
+    if closing is not None and text[-1] == closing:
+        depth = 0
+        for index, char in enumerate(text):
+            if char == text[0]:
+                depth += 1
+            elif char == closing:
+                depth -= 1
+                if depth == 0:
+                    if index == len(text) - 1:
+                        return text
+                    break
+    return f"({text})"
+
+
+def _select_alternate_content(
+    element: Any,
+    extract: Callable[[Any], str],
+) -> str:
+    """Return text from the first readable Choice or Fallback branch."""
+    deferred = ""
+    for branch in element:
+        if branch.tag not in _MC_BRANCH_TAGS:
+            continue
+        text = extract(branch)
+        if text.strip():
+            return text
+        if not deferred and text:
+            deferred = text
+    return deferred
+
+
+def _math_text(element: Any) -> str:
+    """Render an OMML equation (``a14:m``, ``m:oMathPara``, ``m:oMath``)
+    as plain text in reading order.
+
+    Structures that plain characters cannot show are written out using the
+    same linear notation as Word equations: ``^`` for superscripts, ``_``
+    for subscripts and lower limits, ``/`` for fractions (``¦`` for a
+    barless stack), ``√`` / ``∛`` / ``∜`` for radicals, delimiters, n-ary
+    operators, accents, matrices and equation arrays.
+
+    Args:
+        element (`Any`):
+            An ``a14:m``, ``m:oMathPara``, ``m:oMath`` or descendant XML
+            element.
+
+    Returns:
+        `str`:
+            The equation rendered as plain text.
+    """
+
+    def tag(name: str) -> str:
+        return _MATH_NS + name
+
+    def part(node: Any, name: str) -> str:
+        child = node.find(tag(name))
+        return render(child) if child is not None else ""
+
+    def prop(node: Any, properties: str, name: str, default: str) -> str:
+        child = node.find(f"{tag(properties)}/{tag(name)}")
+        if child is None:
+            return default
+        return child.get(tag("val"), default)
+
+    def is_hidden(node: Any, properties: str, name: str) -> bool:
+        child = node.find(f"{tag(properties)}/{tag(name)}")
+        if child is None:
+            return False
+        return child.get(tag("val"), "1") not in ("0", "false", "off")
+
+    def scripts(
+        node: Any,
+        *,
+        hide_sub: bool = False,
+        hide_sup: bool = False,
+    ) -> str:
+        sub = "" if hide_sub else part(node, "sub")
+        sup = "" if hide_sup else part(node, "sup")
+        return (f"_{_math_group(sub)}" if sub else "") + (
+            f"^{_math_group(sup)}" if sup else ""
+        )
+
+    # One return per OMML structure.
+    # pylint: disable-next=too-many-return-statements
+    def render(node: Any) -> str:
+        name = node.tag
+        if name in _MATH_TEXT_TAGS:
+            return _plain_math_text(node.text or "")
+        if name == _MC_NS + "AlternateContent":
+            return _select_alternate_content(node, render)
+        if name == tag("oMathPara"):
+            return "\n".join(
+                render(child) for child in node if child.tag == tag("oMath")
+            )
+        if name == tag("f"):
+            stacked = prop(node, "fPr", "type", "bar") == "noBar"
+            divider = "¦" if stacked else "/"
+            numerator = _math_group(part(node, "num"))
+            return f"{numerator}{divider}{_math_group(part(node, 'den'))}"
+        if name in (tag("sSup"), tag("sSub"), tag("sSubSup")):
+            return part(node, "e") + scripts(node)
+        if name == tag("sPre"):
+            return scripts(node) + part(node, "e")
+        if name in (tag("limLow"), tag("limUpp")):
+            sep = "_" if name == tag("limLow") else "^"
+            return f"{part(node, 'e')}{sep}{_math_group(part(node, 'lim'))}"
+        if name == tag("nary"):
+            operator = prop(node, "naryPr", "chr", "∫") + scripts(
+                node,
+                hide_sub=is_hidden(node, "naryPr", "subHide"),
+                hide_sup=is_hidden(node, "naryPr", "supHide"),
+            )
+            body = part(node, "e")
+            return f"{operator} {body}" if body else operator
+        if name == tag("rad"):
+            hidden = is_hidden(node, "radPr", "degHide")
+            degree = "" if hidden else part(node, "deg")
+            radicand = part(node, "e")
+            root = {"": "√", "3": "∛", "4": "∜"}.get(degree)
+            if root is None:
+                return f"√({degree}&{radicand})"
+            return root + _math_group(radicand)
+        if name == tag("d"):
+            separator = prop(node, "dPr", "sepChr", "|")
+            items = separator.join(
+                render(child) for child in node if child.tag == tag("e")
+            )
+            return (
+                prop(node, "dPr", "begChr", "(")
+                + items
+                + prop(node, "dPr", "endChr", ")")
+            )
+        if name == tag("func"):
+            argument = part(node, "e")
+            if argument and not argument.startswith(tuple(_MATH_BRACKETS)):
+                argument = f" {argument}"
+            return part(node, "fName") + argument
+        if name == tag("acc"):
+            return part(node, "e") + prop(node, "accPr", "chr", "\u0302")
+        if name == tag("eqArr"):
+            return "\n".join(
+                render(child) for child in node if child.tag == tag("e")
+            )
+        if name == tag("m"):
+            return "; ".join(
+                ", ".join(render(cell) for cell in row if cell.tag == tag("e"))
+                for row in node
+                if row.tag == tag("mr")
+            )
+        return "".join(render(child) for child in node)
+
+    return render(element)
+
+
+def _extract_paragraph_children(parent: Any) -> str:
+    """Walk an ``a:p`` or ``mc:AlternateContent`` branch in document order."""
+    parts: list[str] = []
+    for child in parent:
+        tag = child.tag
+        if tag in _A_TEXT_RUN_TAGS:
+            text_elem = child.find(_DRAWING_NS + "t")
+            if text_elem is not None and text_elem.text:
+                parts.append(text_elem.text)
+        elif tag == _DRAWING_NS + "br":
+            parts.append("\n")
+        elif tag == _DRAWING_NS + "tab":
+            parts.append("\t")
+        elif tag in _MATH_CONTAINER_TAGS:
+            parts.append(_math_text(child))
+        elif tag == _MC_NS + "AlternateContent":
+            parts.append(
+                _select_alternate_content(child, _extract_paragraph_children),
+            )
+    return "".join(parts)
+
+
+def _extract_paragraph_text(para: Any) -> str:
+    """Return a paragraph's normalised text, including any OMML equations.
+
+    ``python-pptx``'s ``paragraph.text`` only joins ``a:r``, ``a:br`` and
+    ``a:fld`` children and silently skips ``a14:m`` / OMML equations.
+
+    Args:
+        para (`Any`):
+            A python-pptx ``_Paragraph`` object.
+
+    Returns:
+        `str`:
+            The paragraph text with line breaks normalised to ``\\n``.
+    """
+    p_elem = getattr(para, "_p", None)
+    if p_elem is None:
+        return _normalise_breaks(para.text)
+    return _normalise_breaks(_extract_paragraph_children(p_elem))
+
+
+def _extract_text_frame_text(
+    text_frame: Any,
+    *,
+    strip_paragraphs: bool = False,
+) -> str:
+    """Extract normalised text (including OMML equations) from a text frame.
+
+    Args:
+        text_frame (`Any`):
+            A python-pptx ``TextFrame`` object.
+        strip_paragraphs (`bool`, defaults to ``False``):
+            When ``True``, strip whitespace from each paragraph and trim
+            leading/trailing blank paragraphs while preserving interior
+            blank paragraphs.
+
+    Returns:
+        `str`:
+            The text frame's paragraphs joined with ``\\n``.
+    """
+    if strip_paragraphs:
+        return "\n".join(
+            _extract_paragraph_text(para).strip()
+            for para in text_frame.paragraphs
+        ).strip("\n")
+    return "\n".join(
+        _extract_paragraph_text(para) for para in text_frame.paragraphs
+    )
+
+
 def _extract_table_rows(table: Any, *, strip_cells: bool) -> list[list[str]]:
     """Read a python-pptx table into a 2-D ``list[list[str]]``.
 
@@ -132,8 +395,8 @@ def _extract_table_rows(table: Any, *, strip_cells: bool) -> list[list[str]]:
             if cell.is_spanned:
                 cells.append("")
                 continue
-            text = cell.text.strip() if strip_cells else cell.text
-            cells.append(_normalise_breaks(text))
+            text = _extract_text_frame_text(cell.text_frame)
+            cells.append(text.strip() if strip_cells else text)
         rows.append(cells)
     return rows
 
@@ -331,7 +594,7 @@ def _extract_chart_text(chart: Any, table_format: str) -> tuple[str, bool]:
     if chart.has_title:
         title = chart.chart_title
         if title.has_text_frame:
-            text = title.text_frame.text
+            text = _extract_text_frame_text(title.text_frame)
         else:
             # A linked title stores its last value in the string cache.
             # pylint: disable-next=protected-access
@@ -636,10 +899,10 @@ class PPTParser(ParserBase):
             # 3. Text frames.
             if getattr(shape, "has_text_frame", False):
                 try:
-                    text = "\n".join(
-                        _normalise_breaks(para.text).strip()
-                        for para in shape.text_frame.paragraphs
-                    ).strip("\n")
+                    text = _extract_text_frame_text(
+                        shape.text_frame,
+                        strip_paragraphs=True,
+                    )
                 except Exception as e:  # pylint: disable=broad-except
                     logger.warning(
                         "Failed to extract text from shape in slide %d: %s",
@@ -674,7 +937,7 @@ class PPTParser(ParserBase):
         if self.include_speaker_notes and slide.has_notes_slide:
             notes_frame = slide.notes_slide.notes_text_frame
             notes = (
-                _normalise_breaks(notes_frame.text).strip()
+                _extract_text_frame_text(notes_frame).strip()
                 if notes_frame is not None
                 else ""
             )
