@@ -1,6 +1,10 @@
 name: claude-opus-4-5
 label: Claude Opus 4.5
-status: active
+# https://platform.claude.com/docs/en/about-claude/model-deprecations
+status: deprecated
+deprecated_at: "2027-01-22T00:00:00"
+# Release date source: https://platform.claude.com/docs/en/release-notes/overview
+release_date: 2025-11-24
 
 input_types:
   - text/plain
@@ -9,6 +13,7 @@ input_types:
   - image/png
   - image/gif
   - image/webp
+  - application/pdf
 
 output_types:
   - text/plain
@@ -19,3 +24,16 @@ output_size: 65536
 
 parameter_overrides:
   max_tokens: {"maximum": 65536}
+  # Extended-thinking-only generation: adaptive mode is not accepted, and
+  # thinking display is already summarized by default here.
+  thinking_mode:
+    hidden: true
+  thinking_display:
+    hidden: true
+  # The oldest model accepting reasoning_effort at all; xhigh and max
+  # arrived with the 4.6 generation.
+  reasoning_effort:
+    anyOf:
+      - enum: [low, medium, high]
+        type: string
+      - type: "null"

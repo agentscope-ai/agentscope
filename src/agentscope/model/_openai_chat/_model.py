@@ -1,19 +1,48 @@
 # -*- coding: utf-8 -*-
 """The OpenAI Chat Completions model implementation."""
-import warnings
 import base64
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from openai import APIError
+from pydantic import Field
 
-from ..._utils._audio import _build_streaming_wav_header
+from ..._utils._audio import (
+    _build_streaming_wav_header,
+    _build_wav_header,
+)
 from ..._utils._common import _generate_id, _flatten_json_schema
 from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
-from .._model_response import ChatResponse, StructuredResponse
+from .._content_block import (
+    _normalize_openai_compatible_content_error,
+    _openai_compatible_response_block_error,
+)
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._oauth import (
+    blocked,
+    chat_failure,
+    client_for,
+    guard_chat_stream,
+    oauth_request,
+)
+from .._utils import (
+    _chat_choice,
+    _chat_finish_reason,
+    _iter_chat_choices,
+    _openai_provider,
+    _response_model,
+    _sdk_model_name,
+)
 from ...credential import OpenAICredential
+from ...credential._openai_oauth._credential import ChatOAuthCredential
+from ...exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ...formatter import FormatterBase, OpenAIChatFormatter
 from ...message import (
     Msg,
@@ -36,7 +65,9 @@ else:
 class OpenAIChatModel(ChatModelBase):
     """The OpenAI Chat Completions model."""
 
-    class Parameters(BaseModel):
+    _provider = "openai"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the OpenAI Chat model."""
 
         max_tokens: int | None = Field(
@@ -46,18 +77,21 @@ class OpenAIChatModel(ChatModelBase):
             gt=0,
         )
 
-        thinking_enable: bool = Field(
-            default=False,
+        thinking_enable: bool | None = Field(
+            default=None,
             title="Thinking",
             description=(
-                "Whether to enable reasoning for reasoning models "
-                "(e.g. o3, o4-mini, gpt-5.5). Use reasoning_effort to "
-                "control the depth of reasoning."
+                "None and True forward reasoning_effort when it is set, "
+                "including 'none'. If reasoning_effort is unset, neither "
+                "adds reasoning parameters; the provider default applies. "
+                "False overrides reasoning_effort with 'none' to request "
+                "that reasoning be disabled."
             ),
         )
 
         reasoning_effort: (
-            Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None
+            Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+            | None
         ) = Field(
             default=None,
             title="Reasoning Effort",
@@ -65,8 +99,11 @@ class OpenAIChatModel(ChatModelBase):
                 "Controls the depth of reasoning for reasoning models "
                 "(e.g. o3, o4-mini, gpt-5.5). Supported values are "
                 "model-dependent and may include: none, minimal, low, "
-                "medium, high, xhigh."
+                "medium, high, xhigh, max."
             ),
+            json_schema_extra={
+                "x-reset-hidden-on-change": {"thinking_enable": None},
+            },
         )
 
         temperature: float | None = Field(
@@ -111,7 +148,7 @@ class OpenAIChatModel(ChatModelBase):
 
     def __init__(
         self,
-        credential: OpenAICredential,
+        credential: OpenAICredential | ChatOAuthCredential,
         model: str,
         parameters: "OpenAIChatModel.Parameters | None" = None,
         stream: bool = True,
@@ -121,18 +158,24 @@ class OpenAIChatModel(ChatModelBase):
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
         extra_body: dict[str, Any] | None = None,
+        raise_on_refusal: bool = False,
+        raise_on_content_filter: bool = False,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the OpenAI chat model.
 
         Args:
-            credential (`OpenAICredential`):
-                The OpenAI credential used to authenticate API calls.
+            credential (`OpenAICredential | ChatOAuthCredential`):
+                The API key or browser grant used for authentication.
             model (`str`):
                 The OpenAI model name, e.g. ``gpt-4.1``.
             parameters (`OpenAIChatModel.Parameters | None`, defaults to \
             `None`):
                 The OpenAI Chat API parameters. When ``None``, the default
                 parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -151,6 +194,13 @@ class OpenAIChatModel(ChatModelBase):
             extra_body (`dict[str, Any] | None`, defaults to `None`):
                 Additional request body fields forwarded to
                 OpenAI-compatible APIs.
+            raise_on_refusal (`bool`, defaults to `False`):
+                Whether an explicit OpenAI refusal should raise a
+                ``ContentBlockedError`` instead of remaining normal output.
+            raise_on_content_filter (`bool`, defaults to `False`):
+                Raise ``ContentBlockedError`` for supported filter signals.
+                Disabled by default. See ``ChatModelBase.__init__`` for
+                compatibility, structured-output, and stream retry limits.
         """
         super().__init__(
             credential=credential,
@@ -158,8 +208,11 @@ class OpenAIChatModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
+            raise_on_content_filter=raise_on_content_filter,
+            raise_on_refusal=raise_on_refusal,
         )
         self.formatter = formatter or OpenAIChatFormatter()
         self.client_kwargs = client_kwargs or {}
@@ -167,12 +220,21 @@ class OpenAIChatModel(ChatModelBase):
 
         import openai
 
-        self.client: openai.AsyncClient = openai.AsyncClient(
+        if isinstance(credential, ChatOAuthCredential):
+            self.allow_agent_recovery = False
+            self.max_retries = 0
+            self._provider = credential.type.removesuffix("_oauth_credential")
+            self.client = client_for(credential, self.client_kwargs)
+            return
+
+        self.client = openai.AsyncClient(
             api_key=self.credential.api_key.get_secret_value(),
             organization=self.credential.organization,
             base_url=self.credential.base_url,
             **self.client_kwargs,
         )
+        if self._provider == "openai":
+            self._provider = _openai_provider(str(self.client.base_url))
 
     @classmethod
     def _get_retryable_exceptions(cls) -> tuple[Type[Exception], ...]:
@@ -184,6 +246,44 @@ class OpenAIChatModel(ChatModelBase):
             openai.RateLimitError,
             openai.InternalServerError,
         )
+
+    @classmethod
+    def _get_structured_output_fallback_exceptions(
+        cls,
+    ) -> tuple[Type[Exception], ...]:
+        import openai
+
+        return (openai.BadRequestError,)
+
+    def _normalize_exception(self, error: Exception) -> Exception:
+        """Normalize structured OpenAI content-filter errors."""
+        if isinstance(error, (ContentBlockedError, ModelGenerationError)):
+            return error
+        if not self.raise_on_content_filter:
+            return error
+        normalized = _normalize_openai_compatible_content_error(
+            error,
+            provider="openai",
+            blocked_codes={"content_filter"},
+            phase=ContentBlockedPhase.INPUT,
+        )
+        return normalized or error
+
+    def _oauth_error(self, error: Exception) -> Exception:
+        """Sanitize at the OAuth boundary before the base model sees it."""
+        normalized = self._normalize_exception(error)
+        if isinstance(normalized, ContentBlockedError):
+            return blocked(normalized, self._provider)
+        status = getattr(error, "status_code", None)
+        if isinstance(error, PermissionError):
+            status = 401
+        elif status is None and isinstance(error, APIError):
+            status = error.code
+        return chat_failure(self._provider, status)
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after SDK overrides."""
+        return _sdk_model_name(self.model, kwargs, self.extra_body)
 
     async def _call_api(
         self,
@@ -230,10 +330,9 @@ class OpenAIChatModel(ChatModelBase):
         if self.parameters.top_p is not None:
             kwargs["top_p"] = self.parameters.top_p
 
-        if (
-            self.parameters.thinking_enable
-            and self.parameters.reasoning_effort
-        ):
+        if self.parameters.thinking_enable is False:
+            kwargs["reasoning_effort"] = "none"
+        elif self.parameters.reasoning_effort is not None:
             kwargs["reasoning_effort"] = self.parameters.reasoning_effort
 
         if self.parameters.voice is not None:
@@ -264,18 +363,46 @@ class OpenAIChatModel(ChatModelBase):
             kwargs["tool_choice"] = fmt_tool_choice
 
         if self.stream:
-            kwargs["stream_options"] = {"include_usage": True}
-
-        start_datetime = datetime.now()
-        response = await self.client.chat.completions.create(**kwargs)
+            options = kwargs.get("stream_options", {})
+            if isinstance(options, Mapping):
+                kwargs["stream_options"] = {"include_usage": True, **options}
 
         audio_cfg = kwargs.get("audio")
+        extra_body = kwargs.get("extra_body")
+        if isinstance(extra_body, Mapping):
+            # The SDK merges extra_body over the request at the top level.
+            # Decode the format actually sent, including per-call overrides.
+            audio_cfg = extra_body.get("audio", audio_cfg)
         audio_fmt = (
             audio_cfg.get("format", "wav")
-            if isinstance(audio_cfg, dict)
+            if isinstance(audio_cfg, Mapping)
             else "wav"
         )
 
+        start_datetime = datetime.now()
+        if isinstance(self.credential, ChatOAuthCredential):
+            try:
+                async with oauth_request(self.client, self.credential) as sdk:
+                    response = await sdk.chat.completions.create(**kwargs)
+                    if self.stream:
+                        return guard_chat_stream(
+                            self._parse_stream_response(
+                                start_datetime,
+                                response,
+                            ),
+                            self.credential,
+                            sdk.api_key,
+                            self._oauth_error,
+                        )
+                    return self._parse_completion_response(
+                        start_datetime,
+                        response,
+                        audio_fmt,
+                    )
+            except Exception as exc:
+                raise self._oauth_error(exc) from None
+
+        response = await self.client.chat.completions.create(**kwargs)
         if self.stream:
             # Streaming wire format is always ``pcm16`` (forced above) and we
             # re-wrap it as WAV before yielding, so downstream sees ``wav``.
@@ -289,6 +416,53 @@ class OpenAIChatModel(ChatModelBase):
             response,
             audio_fmt,
         )
+
+    def _check_choice(
+        self,
+        response: Any,
+        choice: Any,
+        request_id: str | None,
+        partial_output: bool = False,
+    ) -> None:
+        """Prefer explicit output blocks over generic OAuth errors."""
+        block = _openai_compatible_response_block_error(
+            choice,
+            include_content_filter=self.raise_on_content_filter,
+            provider="openai",
+            request_id=request_id,
+            partial_output=partial_output,
+            include_refusal=self.raise_on_refusal,
+        )
+        if block is not None:
+            raise block
+        if not isinstance(
+            getattr(self, "credential", None),
+            ChatOAuthCredential,
+        ):
+            return
+        error = getattr(response, "error", None)
+        if error is None:
+            error = getattr(choice, "error", None)
+        if error is None:
+            return
+        code = (
+            error.get("code")
+            if isinstance(error, Mapping)
+            else getattr(error, "code", None)
+        )
+        if (
+            self.raise_on_content_filter
+            and str(code).casefold() == "content_filter"
+        ):
+            raise ContentBlockedError(
+                f"{self._provider} blocked the request.",
+                phase=ContentBlockedPhase.INPUT,
+                provider=self._provider,
+                original_code=code,
+                request_id=request_id,
+                partial_output=partial_output,
+            )
+        raise chat_failure(self._provider, code)
 
     async def _parse_stream_response(
         self,
@@ -326,10 +500,12 @@ class OpenAIChatModel(ChatModelBase):
         audio_id: str = _generate_id()
         # The mapping from index to (tool call id, tool call name)
         tool_call_mapping: dict = OrderedDict()
+        has_output = False
 
         async with response as stream:
-            async for chunk in stream:
+            async for chunk, choice, terminal in _iter_chat_choices(stream):
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -343,25 +519,32 @@ class OpenAIChatModel(ChatModelBase):
                     u = chunk.usage
                     details = getattr(u, "prompt_tokens_details", None)
                     usage = ChatUsage(
-                        input_tokens=u.prompt_tokens,
-                        output_tokens=u.completion_tokens,
+                        input_tokens=u.prompt_tokens or 0,
+                        output_tokens=u.completion_tokens or 0,
                         time=(datetime.now() - start_datetime).total_seconds(),
                         cache_input_tokens=getattr(
                             details,
                             "cached_tokens",
                             0,
                         )
+                        or 0
                         if details
                         else 0,
                     )
 
-                if not chunk.choices:
-                    if delta_res.content or usage:
+                if choice is None:
+                    if usage is not None or delta_res.response_model:
                         delta_res.usage = usage
                         yield delta_res
                     continue
 
-                choice = chunk.choices[0]
+                self._check_choice(chunk, choice, response_id, has_output)
+                if terminal:
+                    delta_res.finished_reason = _chat_finish_reason(
+                        choice,
+                        "openai",
+                        response_id,
+                    )
                 delta = choice.delta
 
                 # Thinking
@@ -376,6 +559,9 @@ class OpenAIChatModel(ChatModelBase):
 
                 # Text
                 delta_text = getattr(delta, "content", None) or ""
+                refusal = getattr(delta, "refusal", None)
+                if not delta_text and isinstance(refusal, str):
+                    delta_text = refusal
 
                 # Audio (delta.audio.data / delta.audio.transcript). Omni
                 # models deliver text via ``delta.audio.transcript`` rather
@@ -443,8 +629,14 @@ class OpenAIChatModel(ChatModelBase):
                         input=delta_args or "",
                     )
 
-                if delta_res.content or usage:
+                if (
+                    delta_res.content
+                    or delta_res.response_model
+                    or usage
+                    or delta_res.finished_reason != FinishedReason.COMPLETED
+                ):
                     delta_res.usage = usage
+                    has_output = has_output or bool(delta_res.content)
                     yield delta_res
 
     def _parse_completion_response(
@@ -472,8 +664,14 @@ class OpenAIChatModel(ChatModelBase):
             TextBlock | ToolCallBlock | ThinkingBlock | DataBlock
         ] = []
 
-        if response.choices:
-            choice = response.choices[0]
+        choice = _chat_choice(response)
+        self._check_choice(response, choice, getattr(response, "id", None))
+        reason = _chat_finish_reason(
+            choice,
+            "openai",
+            getattr(response, "id", None),
+        )
+        if choice is not None:
             reasoning = getattr(choice.message, "reasoning_content", None)
             if not isinstance(reasoning, str):
                 reasoning = getattr(choice.message, "reasoning", None)
@@ -482,6 +680,14 @@ class OpenAIChatModel(ChatModelBase):
 
             if choice.message.content:
                 content_blocks.append(TextBlock(text=choice.message.content))
+
+            refusal = getattr(choice.message, "refusal", None)
+            if (
+                not choice.message.content
+                and isinstance(refusal, str)
+                and refusal
+            ):
+                content_blocks.append(TextBlock(text=refusal))
 
             # Extract audio output (message.audio.data /
             # message.audio.transcript)
@@ -498,11 +704,22 @@ class OpenAIChatModel(ChatModelBase):
                 if not choice.message.content and audio_transcript:
                     content_blocks.append(TextBlock(text=audio_transcript))
                 if audio_data:
+                    payload = base64.b64decode(audio_data)
+                    media_type = f"audio/{audio_format}"
+                    if audio_format == "pcm16":
+                        # The request forces ``format: pcm16`` (see the
+                        # ``audio`` request block), which comes back as
+                        # headerless raw PCM. Wrap it so the block is a
+                        # playable WAV, matching the streaming path and the
+                        # documented intent.
+                        payload = _build_wav_header(len(payload)) + payload
+                        media_type = "audio/wav"
+                    encoded = base64.b64encode(payload).decode("ascii")
                     content_blocks.append(
                         DataBlock(
                             source=Base64Source(
-                                data=audio_data,
-                                media_type=f"audio/{audio_format}",
+                                data=encoded,
+                                media_type=media_type,
                             ),
                         ),
                     )
@@ -521,19 +738,22 @@ class OpenAIChatModel(ChatModelBase):
             u = response.usage
             details = getattr(u, "prompt_tokens_details", None)
             usage = ChatUsage(
-                input_tokens=u.prompt_tokens,
-                output_tokens=u.completion_tokens,
+                input_tokens=u.prompt_tokens or 0,
+                output_tokens=u.completion_tokens or 0,
                 time=(datetime.now() - start_datetime).total_seconds(),
                 cache_input_tokens=getattr(
                     details,
                     "cached_tokens",
                     0,
                 )
+                or 0
                 if details
                 else 0,
             )
 
         resp_kwargs: dict[str, Any] = {
+            "response_model": _response_model(response),
+            "finished_reason": reason,
             "content": content_blocks,
             "is_last": True,
             "usage": usage,
@@ -543,48 +763,6 @@ class OpenAIChatModel(ChatModelBase):
             resp_kwargs["id"] = response_id
 
         return ChatResponse(**resp_kwargs)
-
-    async def _call_api_with_structured_output(
-        self,
-        model_name: str,
-        messages: list[Msg],
-        structured_model: Type[BaseModel] | dict,
-        tool_choice: ToolChoice | None = None,
-        **kwargs: Any,
-    ) -> StructuredResponse:
-        """OpenAI-compatible override for structured output.
-
-        Some third-party providers that expose an OpenAI-compatible API (e.g.
-        DeepSeek via DashScope) reject forced ``tool_choice`` when thinking
-        mode is active.  When such a ``BadRequestError`` is encountered, this
-        method automatically retries with ``tool_choice="auto"``.
-        """
-        import openai
-
-        try:
-            return await super()._call_api_with_structured_output(
-                model_name=model_name,
-                messages=messages,
-                structured_model=structured_model,
-                tool_choice=tool_choice,
-                **kwargs,
-            )
-        except openai.BadRequestError as e:
-            if "tool_choice" not in str(e):
-                raise
-            # Thinking mode rejects forced tool_choice; fall back to auto
-            warnings.warn(
-                f"Forced tool_choice rejected by provider ({e}), "
-                "retrying with tool_choice='auto'.",
-                stacklevel=2,
-            )
-            return await super()._call_api_with_structured_output(
-                model_name=model_name,
-                messages=messages,
-                structured_model=structured_model,
-                tool_choice=ToolChoice(mode="auto"),
-                **kwargs,
-            )
 
     def _format_tools(
         self,

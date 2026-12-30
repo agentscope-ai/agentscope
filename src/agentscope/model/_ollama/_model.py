@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
 """The Ollama chat model implementation."""
+import inspect
 import json
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._utils._common import _generate_id
 from .._base import ChatModelBase
-from .._model_response import ChatResponse
+from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _response_model
 from ...credential import OllamaCredential
+from ...exception import ModelGenerationError
 from ...formatter import FormatterBase, OllamaChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -22,10 +25,28 @@ else:
     OllamaChatResponse = Any
 
 
+def _ollama_finish_reason(response: OllamaChatResponse) -> FinishedReason:
+    """Require done=true. Older servers may omit done_reason."""
+    reason = getattr(response, "done_reason", None)
+    if getattr(response, "done", False) is True:
+        if reason in (None, "stop"):
+            return FinishedReason.COMPLETED
+        if reason == "length":
+            return FinishedReason.LENGTH
+    raise ModelGenerationError(
+        f"Ollama returned no valid completion: {reason}.",
+        provider="ollama",
+        reason=reason,
+        request_id=getattr(response, "id", None),
+    )
+
+
 class OllamaChatModel(ChatModelBase):
     """The Ollama chat model."""
 
-    class Parameters(BaseModel):
+    _provider = "ollama"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the Ollama chat model."""
 
         max_tokens: int | None = Field(
@@ -35,11 +56,13 @@ class OllamaChatModel(ChatModelBase):
             gt=0,
         )
 
-        thinking_enable: bool = Field(
-            default=False,
+        thinking_enable: bool | None = Field(
+            default=None,
             title="Thinking",
             description="Whether to enable thinking"
-            " (for models like qwen3, deepseek-r1).",
+            " (for models like qwen3, deepseek-r1)."
+            " When None, the ``think`` option is not sent and the"
+            " model's default behavior applies.",
         )
 
         temperature: float | None = Field(
@@ -64,6 +87,8 @@ class OllamaChatModel(ChatModelBase):
         context_size: int = 32768,
         formatter: FormatterBase | None = None,
         client_kwargs: dict[str, Any] | None = None,
+        *,
+        max_continuations: int = 0,
     ) -> None:
         """Initialize the Ollama chat model.
 
@@ -77,6 +102,8 @@ class OllamaChatModel(ChatModelBase):
             `None`):
                 The Ollama API parameters. When ``None``, the default
                 parameters will be used.
+            max_continuations (`int`, defaults to `0`):
+                Maximum extra requests to continue length-truncated text.
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output.
             max_retries (`int`, defaults to `3`):
@@ -102,6 +129,7 @@ class OllamaChatModel(ChatModelBase):
             parameters=parameters or self.Parameters(),
             stream=stream,
             max_retries=max_retries,
+            max_continuations=max_continuations,
             retry_delay=retry_delay,
             context_size=context_size,
         )
@@ -109,7 +137,13 @@ class OllamaChatModel(ChatModelBase):
         self.formatter = formatter or OllamaChatFormatter()
         self.client_kwargs = client_kwargs or {}
 
-        import ollama
+        try:
+            import ollama
+        except ModuleNotFoundError as error:
+            raise ImportError(
+                "OllamaChatModel requires ollama. "
+                'Install it with: pip install "agentscope[model-ollama]"',
+            ) from error
 
         self.client: ollama.AsyncClient = ollama.AsyncClient(
             host=self.credential.host,
@@ -128,6 +162,11 @@ class OllamaChatModel(ChatModelBase):
             httpx.ReadTimeout,
             httpx.RemoteProtocolError,
         )
+
+    def _request_model_name(self, kwargs: dict) -> str:
+        """Resolve the model name after top-level overrides."""
+        model = kwargs.get("model")
+        return model if isinstance(model, str) else self.model
 
     async def _call_api(
         self,
@@ -173,7 +212,8 @@ class OllamaChatModel(ChatModelBase):
         if options:
             kwargs["options"] = options
 
-        kwargs["think"] = self.parameters.thinking_enable
+        if self.parameters.thinking_enable is not None:
+            kwargs["think"] = self.parameters.thinking_enable
 
         kwargs.update(generate_kwargs)
 
@@ -189,6 +229,10 @@ class OllamaChatModel(ChatModelBase):
             return self._parse_stream_response(start_datetime, response)
 
         return await self._parse_completion_response(start_datetime, response)
+
+    def _get_disable_thinking_kwargs(self) -> dict:
+        """Ollama uses a top-level ``think`` option."""
+        return {"think": False}
 
     def _format_tools(
         self,
@@ -249,48 +293,72 @@ class OllamaChatModel(ChatModelBase):
         text_id: str = _generate_id()
         thinking_id: str = _generate_id()
 
-        async for chunk in response:
-            delta_res = ChatResponse(
-                content=[],
-                is_last=False,
-                id=response_id,
-            )
-
-            msg = chunk.message
-
-            # Thinking
-            if getattr(msg, "thinking", None):
-                delta_res.append_thinking(
-                    block_id=thinking_id,
-                    thinking=msg.thinking,
+        finished = False
+        try:
+            async for chunk in response:
+                if finished:
+                    continue
+                finished = getattr(chunk, "done", False) is True
+                delta_res = ChatResponse(
+                    response_model=_response_model(chunk),
+                    content=[],
+                    is_last=False,
+                    id=response_id,
                 )
 
-            # Text
-            if msg.content:
-                delta_res.append_text(
-                    block_id=text_id,
-                    text=msg.content,
+                if finished:
+                    delta_res.finished_reason = _ollama_finish_reason(chunk)
+                elif getattr(chunk, "done_reason", None) == "length":
+                    delta_res.finished_reason = FinishedReason.LENGTH
+                msg = chunk.message
+
+                # Thinking
+                if getattr(msg, "thinking", None):
+                    delta_res.append_thinking(
+                        block_id=thinking_id,
+                        thinking=msg.thinking,
+                    )
+
+                # Text
+                if msg.content:
+                    delta_res.append_text(
+                        block_id=text_id,
+                        text=msg.content,
+                    )
+
+                # The client drops the server's call id; positions repeat
+                # in the next round, so allocate a fresh id per call.
+                for tool_call in msg.tool_calls or []:
+                    delta_res.append_tool_call(
+                        block_id=_generate_id(),
+                        name=tool_call.function.name,
+                        input=json.dumps(
+                            tool_call.function.arguments,
+                            ensure_ascii=False,
+                        ),
+                    )
+
+                current_time = (
+                    datetime.now() - start_datetime
+                ).total_seconds()
+                delta_res.usage = ChatUsage(
+                    input_tokens=getattr(chunk, "prompt_eval_count", 0) or 0,
+                    output_tokens=getattr(chunk, "eval_count", 0) or 0,
+                    time=current_time,
                 )
 
-            # Tool call
-            for idx, tool_call in enumerate(msg.tool_calls or []):
-                delta_res.append_tool_call(
-                    block_id=f"{idx}_{tool_call.function.name}",
-                    name=tool_call.function.name,
-                    input=json.dumps(
-                        tool_call.function.arguments,
-                        ensure_ascii=False,
-                    ),
-                )
+                yield delta_res
+        finally:
+            # Closing the parser does not implicitly close its delegated
+            # SDK generator. Await its response cleanup before returning.
+            aclose = getattr(response, "aclose", None)
+            if aclose is not None:
+                result = aclose()
+                if inspect.isawaitable(result):
+                    await result
 
-            current_time = (datetime.now() - start_datetime).total_seconds()
-            delta_res.usage = ChatUsage(
-                input_tokens=getattr(chunk, "prompt_eval_count", 0) or 0,
-                output_tokens=getattr(chunk, "eval_count", 0) or 0,
-                time=current_time,
-            )
-
-            yield delta_res
+        if not finished:
+            raise EOFError("Ollama stream ended without done=true.")
 
     async def _parse_completion_response(
         self,
@@ -309,6 +377,7 @@ class OllamaChatModel(ChatModelBase):
             `ChatResponse`:
                 A single ``ChatResponse`` with ``is_last=True``.
         """
+        reason = _ollama_finish_reason(response)
         content_blocks: List[TextBlock | ToolCallBlock | ThinkingBlock] = []
 
         message_thinking = getattr(response.message, "thinking", None)
@@ -318,10 +387,10 @@ class OllamaChatModel(ChatModelBase):
         if response.message.content:
             content_blocks.append(TextBlock(text=response.message.content))
 
-        for idx, tool_call in enumerate(response.message.tool_calls or []):
+        for tool_call in response.message.tool_calls or []:
             content_blocks.append(
                 ToolCallBlock(
-                    id=f"{idx}_{tool_call.function.name}",
+                    id=_generate_id(),
                     name=tool_call.function.name,
                     input=json.dumps(
                         tool_call.function.arguments,
@@ -341,7 +410,9 @@ class OllamaChatModel(ChatModelBase):
             )
 
         return ChatResponse(
+            response_model=_response_model(response),
             id=getattr(response, "id", None) or _generate_id(),
+            finished_reason=reason,
             content=content_blocks,
             is_last=True,
             usage=usage,

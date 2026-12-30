@@ -1,14 +1,16 @@
+import { format } from 'date-fns';
 import { Ellipsis, Files, FlaskConical, Pencil, Plus, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
 
-import type { KnowledgeBaseView } from '@/api';
+import type { KnowledgeBaseView, KnowledgeDocumentView } from '@/api';
 import { CreateCredentialDialog } from '@/components/dialog/CreateCredentialDialog.tsx';
 import { CreateKnowledgeBaseDialog } from '@/components/dialog/CreateKnowledgeBaseDialog.tsx';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog.tsx';
 import { EditKnowledgeBaseDialog } from '@/components/dialog/EditKnowledgeBaseDialog.tsx';
 import { KnowledgeSearchDrawer } from '@/components/drawer/KnowledgeSearchDrawer.tsx';
+import { ChunkerConfigSummary } from '@/components/knowledge/ChunkerConfigSummary';
 import { KnowledgeDocumentsPanel } from '@/components/knowledge/KnowledgeDocumentsPanel.tsx';
 import { Badge } from '@/components/ui/badge.tsx';
 import { Button } from '@/components/ui/button.tsx';
@@ -32,7 +34,6 @@ import {
 	SidebarContent,
 	SidebarFooter,
 	SidebarGroup,
-	SidebarGroupAction,
 	SidebarGroupContent,
 	SidebarGroupLabel,
 	SidebarHeader,
@@ -42,14 +43,18 @@ import {
 	SidebarMenuItem,
 } from '@/components/ui/sidebar.tsx';
 import { useKnowledgeBases } from '@/hooks/useKnowledgeBases.ts';
+import { useKnowledgeDocuments } from '@/hooks/useKnowledgeDocuments.ts';
 
 interface DetailPanelProps {
 	knowledgeBase?: KnowledgeBaseView;
 	onTest?: () => void;
+	onEdit?: () => void;
+	onDocumentsChange: (knowledgeBaseId: string) => Promise<void>;
 }
 
-function DetailPanel({ knowledgeBase, onTest }: DetailPanelProps) {
+function DetailPanel({ knowledgeBase, onTest, onEdit, onDocumentsChange }: DetailPanelProps) {
 	const { t } = useTranslation();
+	const documentState = useKnowledgeDocuments(knowledgeBase?.id ?? null);
 
 	if (!knowledgeBase) {
 		return (
@@ -65,12 +70,14 @@ function DetailPanel({ knowledgeBase, onTest }: DetailPanelProps) {
 	}
 
 	return (
-		<div className="flex flex-col gap-y-6 p-6 overflow-y-auto h-full">
+		<div className="flex h-full flex-col">
 			{/* Header */}
-			<div className="flex items-start justify-between gap-x-4">
+			<div className="shrink-0 flex items-start justify-between gap-x-4 p-[18px_18px_16px]">
 				<div className="flex flex-col gap-y-1 min-w-0">
 					<div className="flex items-center gap-x-2">
-						<h2 className="text-lg font-semibold truncate">{knowledgeBase.name}</h2>
+						<span className="truncate text-lg font-medium tracking-[-0.015em] text-foreground">
+							{knowledgeBase.name}
+						</span>
 						{!knowledgeBase.editable && (
 							<Badge variant="secondary" title={t('common.readOnlyTooltip')}>
 								{t('common.readOnly')}
@@ -78,7 +85,7 @@ function DetailPanel({ knowledgeBase, onTest }: DetailPanelProps) {
 						)}
 					</div>
 					{knowledgeBase.description ? (
-						<p className="text-sm text-muted-foreground">{knowledgeBase.description}</p>
+						<p className="text-sm text-text-data">{knowledgeBase.description}</p>
 					) : null}
 				</div>
 				<div className="flex items-center gap-x-2 shrink-0">
@@ -89,10 +96,126 @@ function DetailPanel({ knowledgeBase, onTest }: DetailPanelProps) {
 				</div>
 			</div>
 
-			<Separator />
+			<Separator className="shrink-0" />
 
-			{/* Documents */}
-			<KnowledgeDocumentsPanel knowledgeBaseId={knowledgeBase.id} />
+			{/* Configuration + documents */}
+			<div className="min-h-0 flex-1 overflow-y-auto p-[20px_18px_24px]">
+				<div className="flex flex-col gap-y-6">
+					<ConfigCard
+						knowledgeBase={knowledgeBase}
+						documents={documentState.documents}
+						onEdit={onEdit}
+					/>
+					<KnowledgeDocumentsPanel
+						documentState={documentState}
+						knowledgeBaseId={knowledgeBase.id}
+						editable={knowledgeBase.editable}
+						onDocumentsChange={onDocumentsChange}
+					/>
+				</div>
+			</div>
+		</div>
+	);
+}
+
+function ConfigItem({ label, value }: { label: string; value: string }) {
+	return (
+		<div className="flex min-w-0 flex-col gap-y-0.5">
+			<span className="text-muted-foreground text-xs">{label}</span>
+			<span className="truncate text-sm text-foreground" title={value}>
+				{value}
+			</span>
+		</div>
+	);
+}
+
+/**
+ * Configuration card surfacing the embedding model, current chunker,
+ * credential, plus aggregated counts derived from the knowledge base.
+ */
+function ConfigCard({
+	knowledgeBase,
+	documents,
+	onEdit,
+}: {
+	knowledgeBase: KnowledgeBaseView;
+	documents: KnowledgeDocumentView[] | null;
+	onEdit?: () => void;
+}) {
+	const { t } = useTranslation();
+	const embedding = knowledgeBase.embedding_model_config;
+	const chunker = knowledgeBase.chunker_config;
+
+	let counts = knowledgeBase.status_counts;
+	let chunks = knowledgeBase.chunk_count;
+	if (documents !== null) {
+		counts = { pending: 0, parsing: 0, chunking: 0, indexing: 0, ready: 0, error: 0 };
+		chunks = 0;
+		for (const doc of documents) {
+			counts[doc.status]++;
+			chunks += doc.chunk_count;
+		}
+	}
+	const unfinished = counts.pending + counts.parsing + counts.chunking + counts.indexing;
+	let statusValue = null;
+	if (knowledgeBase.reindex_pending) {
+		statusValue = t('knowledge.config.preparingReindex');
+	} else if (counts.error > 0 || unfinished > 0 || (knowledgeBase.reindex_id && counts.ready)) {
+		statusValue = t('knowledge.config.statusValue', {
+			ready: counts.ready,
+			indexing: unfinished,
+			failed: counts.error,
+		});
+	}
+
+	return (
+		<div className="flex flex-col gap-y-3">
+			<div className="flex min-h-6 items-center justify-between gap-x-3">
+				<h3 className="text-[13.5px] font-medium text-foreground">
+					{t('knowledge.config.title')}
+				</h3>
+				{knowledgeBase.editable && onEdit && (
+					<Button variant="ghost" size="xs" onClick={onEdit}>
+						<Pencil />
+						{t('common.edit')}
+					</Button>
+				)}
+			</div>
+			<div className="border-border bg-card grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border p-3 sm:grid-cols-3">
+				<ConfigItem label={t('knowledge.config.embeddingModel')} value={embedding.model} />
+				<ConfigItem
+					label={t('knowledge.config.dimensions')}
+					value={String(embedding.dimensions)}
+				/>
+				<ConfigItem
+					label={t('knowledge.config.credential')}
+					value={knowledgeBase.credential_name ?? embedding.credential_id}
+				/>
+				<div className="col-span-2 min-w-0 space-y-1.5 sm:col-span-3">
+					<span className="text-xs text-muted-foreground">
+						{t('knowledge.config.chunker')}
+					</span>
+					{chunker ? (
+						<ChunkerConfigSummary key={knowledgeBase.id} config={chunker} />
+					) : (
+						<span className="block text-sm">—</span>
+					)}
+				</div>
+				<ConfigItem
+					label={t('knowledge.config.counts')}
+					value={t('knowledge.config.countsValue', {
+						documents: documents?.length ?? knowledgeBase.document_count,
+						chunks,
+					})}
+				/>
+				{statusValue && (
+					<ConfigItem label={t('knowledge.config.status')} value={statusValue} />
+				)}
+				<ConfigItem
+					label={t('knowledge.config.createdAt')}
+					value={format(new Date(knowledgeBase.created_at), 'yyyy-MM-dd HH:mm')}
+				/>
+			</div>
 		</div>
 	);
 }
@@ -102,8 +225,9 @@ export const KnowledgePage = () => {
 	const { kbId: urlKbId } = useParams<{ kbId?: string }>();
 	const { t } = useTranslation();
 
-	const { knowledgeBases, remove, refetch } = useKnowledgeBases();
 	const [selectedKbId, setSelectedKbId] = useState<string | undefined>(urlKbId);
+	const { knowledgeBases, loading, error, remove, refetch, update, refreshKnowledgeBase } =
+		useKnowledgeBases(selectedKbId);
 	const [createDialogOpen, setCreateDialogOpen] = useState(false);
 	const [credentialOpen, setCredentialOpen] = useState(false);
 	const [credentialRefetchTrigger, setCredentialRefetchTrigger] = useState(0);
@@ -113,6 +237,16 @@ export const KnowledgePage = () => {
 	const [testOpen, setTestOpen] = useState(false);
 
 	const selectedKb = knowledgeBases.find((kb) => kb.id === selectedKbId);
+
+	// Default to the first knowledge base when none is selected (or the
+	// selected one no longer exists), mirroring the URL so refresh keeps it.
+	useEffect(() => {
+		if (loading || error || knowledgeBases.length === 0) return;
+		if (knowledgeBases.some((kb) => kb.id === selectedKbId)) return;
+		const first = knowledgeBases[0].id;
+		setSelectedKbId(first);
+		navigate(`/knowledge/${first}`, { replace: true });
+	}, [knowledgeBases, selectedKbId, navigate, loading, error]);
 
 	const handleCreated = async (knowledgeBaseId: string) => {
 		await refetch();
@@ -132,24 +266,30 @@ export const KnowledgePage = () => {
 	};
 
 	return (
-		<div className="flex size-full">
-			<Sidebar collapsible="none" className="border-r">
-				<SidebarHeader className={'flex flex-col mt-5 gap-y-1'}>
-					<div className="text-lg font-semibold">{t('common.knowledge')}</div>
-					<div className="text-muted-foreground text-xs">{t('knowledge.subtitle')}</div>
+		<div className="flex size-full flex-col gap-2 p-2 md:flex-row">
+			<Sidebar
+				collapsible="none"
+				className="rounded-[22px] max-md:h-auto max-md:max-h-[30%] max-md:w-full"
+			>
+				<SidebarHeader className="flex flex-col gap-y-1 p-[20px_18px_14px] max-md:hidden">
+					<div className="text-xl font-medium tracking-[-0.02em] text-foreground">
+						{t('common.knowledge')}
+					</div>
+					<div className="text-text-tertiary text-xs">{t('knowledge.subtitle')}</div>
 				</SidebarHeader>
-				<SidebarContent className="my-5">
-					<SidebarGroup>
-						<SidebarGroupLabel>{t('knowledge.list.label')}</SidebarGroupLabel>
-						<SidebarGroupAction>
+				<SidebarContent>
+					<SidebarGroup className="px-2 py-0 md:mt-6">
+						<SidebarGroupLabel className="justify-between">
+							{t('knowledge.list.label')}
 							<Button
+								variant="ghost"
 								size="icon-xs"
-								variant="default"
 								onClick={() => setCreateDialogOpen(true)}
+								title={t('knowledge.list.createButton')}
 							>
-								<Plus />
+								<Plus className="size-3.5" />
 							</Button>
-						</SidebarGroupAction>
+						</SidebarGroupLabel>
 						<SidebarGroupContent>
 							{knowledgeBases.length === 0 ? (
 								<Empty className="border-none py-4 min-h-50">
@@ -185,7 +325,9 @@ export const KnowledgePage = () => {
 														navigate(`/knowledge/${kb.id}`);
 													}}
 												>
-													<span className="truncate">{kb.name}</span>
+													<span className="min-w-0 flex-1 truncate">
+														{kb.name}
+													</span>
 													{!kb.editable && (
 														<Badge
 															variant="secondary"
@@ -237,8 +379,18 @@ export const KnowledgePage = () => {
 				</SidebarContent>
 				<SidebarFooter />
 			</Sidebar>
-			<main className="flex-1 min-h-0 overflow-hidden">
-				<DetailPanel knowledgeBase={selectedKb} onTest={() => setTestOpen(true)} />
+			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
+				<DetailPanel
+					key={JSON.stringify([
+						selectedKb?.id,
+						selectedKb?.reindex_id,
+						selectedKb?.reindex_pending,
+					])}
+					knowledgeBase={selectedKb}
+					onTest={() => setTestOpen(true)}
+					onEdit={selectedKb ? () => setEditTarget(selectedKb) : undefined}
+					onDocumentsChange={refreshKnowledgeBase}
+				/>
 			</main>
 			<CreateKnowledgeBaseDialog
 				open={createDialogOpen}
@@ -258,7 +410,7 @@ export const KnowledgePage = () => {
 					if (!open) setEditTarget(null);
 				}}
 				knowledgeBase={editTarget}
-				onUpdated={() => refetch()}
+				update={update}
 			/>
 			<DeleteDialog
 				open={deleteTarget !== null}

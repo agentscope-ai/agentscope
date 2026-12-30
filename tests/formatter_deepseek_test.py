@@ -2,6 +2,7 @@
 """Comprehensive formatter unit tests for DeepSeekChatFormatter and
 DeepSeekMultiAgentFormatter, with exact ground-truth comparisons.
 """
+import json
 from unittest import IsolatedAsyncioTestCase
 
 from agentscope.formatter import (
@@ -21,6 +22,9 @@ from agentscope.message import (
     ThinkingBlock,
     HintBlock,
 )
+
+
+_FIXED_ID = "TESTID1234567"
 
 
 class TestDeepSeekFormatter(IsolatedAsyncioTestCase):
@@ -213,6 +217,42 @@ class TestDeepSeekFormatter(IsolatedAsyncioTestCase):
         # Empty
         self.assertListEqual([], await fmt.format([]))
 
+    async def test_chat_formatter_preserves_user_images(self) -> None:
+        """User images are preserved, while images in other roles are
+        dropped since DeepSeek only accepts them in user messages."""
+        fmt = DeepSeekChatFormatter(input_types=["text/plain", "image/*"])
+        image = DataBlock(
+            source=Base64Source(
+                data="ZmFrZQ==",
+                media_type="image/png",
+            ),
+        )
+        msgs = [
+            UserMsg(
+                name="user",
+                content=[TextBlock(text="Inspect this image."), image],
+            ),
+            AssistantMsg(name="assistant", content=[image]),
+        ]
+
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Inspect this image."},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/png;base64,ZmFrZQ==",
+                            },
+                        },
+                    ],
+                },
+            ],
+            await fmt.format(msgs),
+        )
+
     async def test_chat_formatter_reasoning_content_always_present(
         self,
     ) -> None:
@@ -310,6 +350,57 @@ class TestDeepSeekFormatter(IsolatedAsyncioTestCase):
 
         # Empty
         self.assertListEqual([], await fmt.format([]))
+
+    async def test_multiagent_formatter_preserves_all_agent_images(
+        self,
+    ) -> None:
+        """Collapsed history preserves images regardless of source role."""
+        fmt = DeepSeekMultiAgentFormatter(
+            input_types=["text/plain", "image/png"],
+        )
+        msgs = [
+            UserMsg(name="user", content="Inspect the result."),
+            AssistantMsg(
+                name="analyst",
+                content=[
+                    TextBlock(text="Here is the screenshot."),
+                    DataBlock(
+                        source=Base64Source(
+                            data="ZmFrZQ==",
+                            media_type="image/png",
+                        ),
+                    ),
+                ],
+            ),
+        ]
+        prompt = fmt.conversation_history_prompt
+
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"{prompt}<history>\n"
+                                "user: Inspect the result.\n"
+                                "analyst: Here is the screenshot.\n"
+                                "analyst: "
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/png;base64,ZmFrZQ==",
+                            },
+                        },
+                        {"type": "text", "text": "\n</history>"},
+                    ],
+                },
+            ],
+            await fmt.format(msgs),
+        )
 
     async def test_chat_formatter_complex_multi_step(self) -> None:
         """Complex multi-step sequence with interleaved thinking, text,
@@ -495,6 +586,104 @@ class TestDeepSeekFormatter(IsolatedAsyncioTestCase):
             res,
         )
 
+    async def test_chat_formatter_promotes_tool_result_image(self) -> None:
+        """Tool-result images are promoted after the tool message."""
+        fmt = DeepSeekChatFormatter(
+            input_types=["text/plain", "image/png"],
+        )
+        msgs = [
+            AssistantMsg(
+                name="assistant",
+                content=[
+                    ToolCallBlock(
+                        id="call_image",
+                        name="capture",
+                        input="{}",
+                    ),
+                    ToolResultBlock(
+                        id="call_image",
+                        name="capture",
+                        output=[
+                            TextBlock(text="Screenshot captured."),
+                            DataBlock(
+                                id=_FIXED_ID,
+                                source=Base64Source(
+                                    data="ZmFrZQ==",
+                                    media_type="image/png",
+                                ),
+                            ),
+                        ],
+                        state=ToolResultState.SUCCESS,
+                    ),
+                    TextBlock(text="I can inspect it now."),
+                ],
+            ),
+        ]
+        tool_content = (
+            "Screenshot captured.\n"
+            "<system-reminder>A(n) image file is returned and will be "
+            "presented to you with the identifier "
+            f"[{_FIXED_ID}].</system-reminder>"
+        )
+
+        self.assertListEqual(
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning_content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_image",
+                            "type": "function",
+                            "function": {
+                                "name": "capture",
+                                "arguments": "{}",
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_image",
+                    "content": tool_content,
+                    "name": "capture",
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "<system-reminder>The multimodal data and "
+                                "their identifiers are listed as follows:"
+                            ),
+                        },
+                        {
+                            "type": "text",
+                            "text": f"- {_FIXED_ID} (image file): ",
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/png;base64,ZmFrZQ==",
+                            },
+                        },
+                        {
+                            "type": "text",
+                            "text": "</system-reminder>",
+                        },
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": "I can inspect it now.",
+                    "reasoning_content": "",
+                },
+            ],
+            await fmt.format(msgs),
+        )
+
     async def test_chat_formatter_hint_block_multimodal(self) -> None:
         """DeepSeek is text-only — DataBlock degrades to a placeholder
         string."""
@@ -530,3 +719,64 @@ class TestDeepSeekFormatter(IsolatedAsyncioTestCase):
             ],
             res,
         )
+
+    async def test_channel_hint_block_preserves_sender_name(self) -> None:
+        """Issue #5006: in-flight channel HintBlock keeps the sender prefix."""
+        source = json.dumps({"label": "channel", "sublabel": "Dana"})
+        hint_text = "Use the east hall for the meeting."
+        expected = [
+            {
+                "role": "user",
+                "content": f"Dana: {hint_text}",
+            },
+        ]
+        hints = (
+            hint_text,
+            [TextBlock(text=hint_text)],
+        )
+        for formatter in (
+            DeepSeekChatFormatter(),
+            DeepSeekMultiAgentFormatter(),
+        ):
+            for hint in hints:
+                with self.subTest(
+                    formatter=type(formatter).__name__,
+                    hint="str" if isinstance(hint, str) else "blocks",
+                ):
+                    res = await formatter.format(
+                        [
+                            AssistantMsg(
+                                name="assistant",
+                                content=[
+                                    HintBlock(hint=hint, source=source),
+                                ],
+                            ),
+                        ],
+                    )
+                    self.assertListEqual(expected, res)
+
+    async def test_hint_source_without_sender_keeps_bare_text(self) -> None:
+        """Invalid or empty source metadata must not invent a sender prefix."""
+        hint_text = "Use the east hall for the meeting."
+        expected = [{"role": "user", "content": hint_text}]
+        sources = (
+            None,
+            "",
+            "not-json",
+            json.dumps({"label": "channel"}),
+            json.dumps({"label": "channel", "sublabel": ""}),
+            json.dumps({"label": "channel", "sublabel": "   "}),
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                res = await DeepSeekMultiAgentFormatter().format(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                HintBlock(hint=hint_text, source=source),
+                            ],
+                        ),
+                    ],
+                )
+                self.assertListEqual(expected, res)

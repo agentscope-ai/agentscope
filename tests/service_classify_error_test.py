@@ -13,9 +13,10 @@ import unittest
 
 import httpx
 
-from agentscope.app._service._errors import (
+from agentscope.exception._classification import (
     _classify_error,
     _classify_type,
+    _extract_status,
     _GENERIC_MESSAGE,
 )
 from agentscope.exception import DeveloperOrientedException
@@ -57,6 +58,7 @@ class ClassifyErrorTest(unittest.TestCase):
         ``status``)."""
         cases = [
             (401, ErrorType.AUTHENTICATION),
+            (402, ErrorType.INVALID_REQUEST),
             (403, ErrorType.PERMISSION),
             (429, ErrorType.RATE_LIMIT),
             (400, ErrorType.INVALID_REQUEST),
@@ -78,6 +80,41 @@ class ClassifyErrorTest(unittest.TestCase):
                 self.assertEqual(
                     _classify_type(_AiohttpError(code)),
                     expected,
+                )
+
+    def test_payment_error_compatibility(self) -> None:
+        """Keep the existing wire type and generic API key message."""
+        self.assertEqual(
+            _classify_error(_httpx_status_error(402)).model_dump(mode="json"),
+            {
+                "type": "invalid_request",
+                "message": "The request to the model was rejected as invalid.",
+            },
+        )
+
+    def test_boolean_status_is_ignored(self) -> None:
+        """Ignore boolean values in every status field."""
+        for flag in (True, False):
+            for source, error in (
+                ("status_code", _StatusError(flag)),
+                ("status", _AiohttpError(flag)),
+                ("response.status_code", _httpx_status_error(flag)),
+            ):
+                with self.subTest(source=source, flag=flag):
+                    self.assertEqual(
+                        (_extract_status(error), _classify_type(error)),
+                        (None, ErrorType.UNKNOWN),
+                    )
+
+    def test_boolean_status_does_not_hide_cause(self) -> None:
+        """Find the cause's status after skipping a boolean flag."""
+        for flag in (True, False):
+            with self.subTest(flag=flag):
+                error = _StatusError(flag)
+                error.__cause__ = _StatusError(429)
+                self.assertEqual(
+                    (_extract_status(error), _classify_type(error)),
+                    (429, ErrorType.RATE_LIMIT),
                 )
 
     def test_httpx_connection_errors(self) -> None:

@@ -10,10 +10,16 @@ from pydantic import Field
 
 from ._team_tool_base import _TeamToolBase
 from .._types import SubAgentTemplate
-from ..message_bus import MessageBusKeys
-from .._bus_ops import enqueue_run_trigger
-from ..storage import AgentData, AgentRecord, SessionConfig, TeamMember
-from ..storage._utils import _ensure_team_members
+from .._bus_ops import deliver_to_inbox
+from ..storage import (
+    AgentData,
+    AgentRecord,
+    AgentChatConfig,
+    SessionConfig,
+    TeamMember,
+    TeamOrigin,
+)
+from ..storage._utils import _ensure_team_members, _resolve_team_leader
 from ...message import HintBlock, TextBlock, ToolResultState
 from ...permission import PermissionContext
 from ...state import AgentState
@@ -70,7 +76,7 @@ def _merge_leader_permissions(
       :attr:`PermissionContext.mode` wins; otherwise the worker
       inherits the leader's mode.
     - ``extend_leader_permission_rules``: if True, the leader's
-      allow/deny/ask rules are appended after the template's rules for
+      allow/ask rules are appended after the template's rules for
       each tool, so the worker doesn't re-prompt for permissions the
       user has already granted in the leader session. The template's
       rules appear first in each list, so the engine — which returns
@@ -80,6 +86,7 @@ def _merge_leader_permissions(
       working directories are merged in; on key (path) collisions the
       template's entry wins.
 
+    The worker inherits hard restrictions via AgentState.inherit_member_scope.
     The template fields are deep-copied so the returned context is
     independent of both the template and the leader state.
     """
@@ -87,6 +94,7 @@ def _merge_leader_permissions(
 
     if not template.override_leader_mode:
         merged.mode = leader_context.mode
+        merged.allow_workspace_edits = leader_context.allow_workspace_edits
 
     if template.extend_leader_working_directories:
         for path, wd in leader_context.working_directories.items():
@@ -96,7 +104,7 @@ def _merge_leader_permissions(
             )
 
     if template.extend_leader_permission_rules:
-        for attr in ("allow_rules", "deny_rules", "ask_rules"):
+        for attr in ("allow_rules", "ask_rules"):
             merged_rules: dict = getattr(merged, attr)
             for tool_name, rules in getattr(leader_context, attr).items():
                 merged_rules.setdefault(tool_name, []).extend(
@@ -185,12 +193,10 @@ overall communication topology unnecessarily complex.
         agent_id: str,
         sub_agent_templates: dict[str, SubAgentTemplate] | None = None,
     ) -> None:
-        """Bind request-scoped identifiers plus sub-agent templates.
+        """Bind the base dependencies plus the sub-agent templates.
 
-        Extends :meth:`_TeamToolBase.__init__` with the optional
-        template registry. The built-in ``"default"`` template is
-        always injected; extra templates unlock a ``subagent_type``
-        enum in the tool's input schema.
+        The built-in ``"default"`` template is always injected; extra
+        templates unlock a ``subagent_type`` enum in the input schema.
 
         Args:
             storage (`StorageBase`):
@@ -198,8 +204,8 @@ overall communication topology unnecessarily complex.
             message_bus (`MessageBus`):
                 Application message bus.
             workspace_manager (`WorkspaceManagerBase`):
-                Workspace manager (forwarded to base for uniform
-                team-tool wiring; currently unused here).
+                Forwarded to the base for uniform team-tool wiring;
+                unused here — a worker inherits the leader's workspace.
             user_id (`str`):
                 The owner user id.
             session_id (`str`):
@@ -292,52 +298,7 @@ optional):
                 error chunk on failure.
         """
         try:
-            session = await self._storage.get_session(
-                self._user_id,
-                self._agent_id,
-                self._session_id,
-            )
-            if session is None or session.team_id is None:
-                return ToolChunk(
-                    content=[
-                        TextBlock(
-                            text=(
-                                "AgentCreate: this session is not in "
-                                "any team — call TeamCreate first."
-                            ),
-                        ),
-                    ],
-                    state=ToolResultState.ERROR,
-                )
-            team = await self._storage.get_team(
-                self._user_id,
-                session.team_id,
-            )
-            if team is None:
-                return ToolChunk(
-                    content=[
-                        TextBlock(
-                            text=(
-                                "AgentCreate: team "
-                                f"{session.team_id} no longer exists."
-                            ),
-                        ),
-                    ],
-                    state=ToolResultState.ERROR,
-                )
-            if team.session_id != self._session_id:
-                return ToolChunk(
-                    content=[
-                        TextBlock(
-                            text=(
-                                "AgentCreate: only the team leader "
-                                "can add members; this session is a "
-                                "worker."
-                            ),
-                        ),
-                    ],
-                    state=ToolResultState.ERROR,
-                )
+            team = await self._require_leader_team("add members")
 
             # Look up leader session for chat-model inheritance + name.
             leader_session = await self._storage.get_session(
@@ -399,13 +360,15 @@ optional):
                     state=ToolResultState.ERROR,
                 )
 
-            leader_agent_record = await self._storage.get_agent(
+            leader = await _resolve_team_leader(
+                self._storage,
                 self._user_id,
-                leader_session.agent_id,
+                team,
             )
-            existing_names: set[str] = set()
-            if leader_agent_record is not None:
-                existing_names.add(leader_agent_record.data.name)
+            # Fall back to the id so a missing leader agent record does
+            # not block member creation.
+            leader_name = leader.name if leader else leader_session.agent_id
+            existing_names: set[str] = {leader_name}
             members = await _ensure_team_members(
                 self._storage,
                 self._user_id,
@@ -434,14 +397,6 @@ optional):
                     state=ToolResultState.ERROR,
                 )
 
-            # Resolve leader name early — needed both for the system
-            # prompt template and for the initial team-message hint.
-            leader_name = (
-                leader_agent_record.data.name
-                if leader_agent_record is not None
-                else leader_session.agent_id
-            )
-
             # 1. Build worker AgentRecord (source="team" so it's hidden
             #    from the global agent list).
             system_prompt = template.system_prompt_template.format(
@@ -457,12 +412,10 @@ optional):
                 data=AgentData(
                     name=name,
                     system_prompt=system_prompt,
-                    context_config=template.context_config.model_copy(
-                        deep=True,
-                    ),
-                    react_config=template.react_config.model_copy(
-                        deep=True,
-                    ),
+                    chat_config=AgentChatConfig(
+                        context_config=template.context_config,
+                        react_config=template.react_config,
+                    ).model_copy(deep=True),
                 ),
             )
             await self._storage.upsert_agent(self._user_id, worker_agent)
@@ -473,20 +426,24 @@ optional):
             #    and/or working directories according to the template's
             #    inherit-from-leader flags. See
             #    :func:`_merge_leader_permissions` for the policy.
-            leader_permission_context = (
-                _agent_state.permission_context
+            leader_state = (
+                _agent_state
                 if _agent_state is not None
-                else leader_session.state.permission_context
+                else leader_session.state
             )
             worker_permission_context = _merge_leader_permissions(
                 template,
-                leader_permission_context,
+                leader_state.effective_permission_context,
             )
             worker_state = AgentState(
                 permission_context=worker_permission_context,
                 tasks_context=template.tasks_context.model_copy(
                     deep=True,
                 ),
+            )
+            worker_state.inherit_member_scope(
+                leader_state,
+                key=leader_session.id,
             )
             worker_session = await self._storage.upsert_session(
                 user_id=self._user_id,
@@ -502,6 +459,7 @@ optional):
                     ),
                 ),
                 state=worker_state,
+                origin=TeamOrigin(),
             )
             await self._storage.set_session_team_id(
                 self._user_id,
@@ -527,6 +485,7 @@ optional):
                     agent_id=worker_agent.id,
                     session_id=worker_session.id,
                     role="created",
+                    override_leader_mode=template.override_leader_mode,
                 ),
             ]
             await self._storage.upsert_team(self._user_id, team)
@@ -546,15 +505,12 @@ optional):
                     ensure_ascii=False,
                 ),
             )
-            await self._message_bus.queue_push(
-                MessageBusKeys.inbox(worker_session.id),
-                hint.model_dump(mode="json"),
-            )
-            await enqueue_run_trigger(
+            await deliver_to_inbox(
                 self._message_bus,
                 user_id=self._user_id,
                 session_id=worker_session.id,
                 agent_id=worker_agent.id,
+                payload=hint.model_dump(mode="json"),
             )
 
             return ToolChunk(

@@ -7,8 +7,11 @@ from pydantic import BaseModel
 
 from agentscope.app.workspace_manager import WorkspaceManagerBase
 from agentscope.credential import CredentialBase
-from agentscope.message import Msg
+from agentscope.formatter import FormatterBase, OpenAIChatFormatter
+from agentscope.message import Msg, ToolCallBlock
 from agentscope.model import ChatModelBase, ChatResponse, StructuredResponse
+from agentscope.state import AgentState
+from agentscope.tool import ToolBase, Toolkit
 from agentscope.workspace import WorkspaceBase
 
 
@@ -38,6 +41,56 @@ class AnyValue:
         return "<AnyValue>"
 
 
+async def tool_results(tool: ToolBase, /, **kwargs: Any) -> list[dict]:
+    """Collect every chunk and the final response from a JSON tool call."""
+    call = ToolCallBlock(id="1", name=tool.name, input=json.dumps(kwargs))
+    toolkit = Toolkit(tools=[tool])
+    return [
+        item.model_dump()
+        async for item in toolkit.call_tool(call, AgentState())
+    ]
+
+
+def expected_tool_chunk(text: str) -> dict:
+    """Return the full dump of a single text chunk."""
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": text,
+                "id": AnyString(),
+                "created_at": AnyString(),
+                "finished_at": None,
+            },
+        ],
+        "state": "running",
+        "is_last": True,
+        "metadata": {},
+        "id": AnyString(),
+    }
+
+
+def expected_tool_results(
+    call_id: str,
+    text: str,
+    *,
+    error: bool = False,
+) -> list[dict]:
+    """Expect one text chunk followed by the completed tool response."""
+    chunk = expected_tool_chunk(text)
+    if error:
+        chunk["state"] = "error"
+    return [
+        chunk,
+        {
+            "content": chunk["content"],
+            "state": "error" if error else "success",
+            "metadata": {},
+            "id": call_id,
+        },
+    ]
+
+
 class MockCredential(CredentialBase):
     """The mock credential class."""
 
@@ -60,6 +113,8 @@ class MockModel(ChatModelBase):
         context_size: int = 1000,
         mock_chat_responses: list | None = None,
         mock_structured_response: Any = None,
+        formatter: FormatterBase | None = None,
+        max_retries: int = 3,
     ) -> None:
         """Initialize the mock model."""
         super().__init__(
@@ -68,7 +123,11 @@ class MockModel(ChatModelBase):
             stream=stream,
             parameters=MockModel.Parameters(),
             context_size=context_size,
+            max_retries=max_retries,
         )
+        # Mirror real models, which each expose a formatter; the agent reads
+        # ``formatter.supported_input_media_types`` on every incoming message.
+        self.formatter = formatter or OpenAIChatFormatter()
         self.mock_chat_responses = mock_chat_responses or []
         self.mock_structured_response = mock_structured_response
         self.cnt = 0
@@ -185,3 +244,22 @@ class FakeWorkspaceManager(WorkspaceManagerBase):
 
     async def close_all(self) -> None:
         """No-op."""
+
+
+def expected_hitl_messages(base: dict, messages: list[dict]) -> list[dict]:
+    """Include the outstanding prompt IDs in the expected reply metadata."""
+    result = []
+    for message in messages:
+        item = {**base, **message}
+        pending = {
+            call["id"]: AnyString()
+            for call in item["content"]
+            if call.get("type") == "tool_call" and call["state"] == "asking"
+        }
+        if pending:
+            item["metadata"] = {
+                **item["metadata"],
+                "pending_confirmations": pending,
+            }
+        result.append(item)
+    return result

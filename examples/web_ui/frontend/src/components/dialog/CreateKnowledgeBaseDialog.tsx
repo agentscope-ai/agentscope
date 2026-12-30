@@ -1,7 +1,19 @@
 import { CircleAlert, Info, Loader2, PlusCircle } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import type { EmbeddingModelCard, EmbeddingModelConfig } from '@/api';
+import type {
+	ChunkerConfig,
+	ChunkerInfo,
+	EmbeddingModelCard,
+	EmbeddingModelConfig,
+	JSONSchema,
+} from '@/api';
+import {
+	type SchemaFormValue,
+	SchemaForm,
+	defaultValuesFromSchema,
+} from '@/components/form/SchemaForm';
+import { ChunkerSelect } from '@/components/select/ChunkerSelect';
 import { DimensionSelect } from '@/components/select/DimensionSelect';
 import { EmbeddingSelect } from '@/components/select/EmbeddingSelect';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert.tsx';
@@ -16,10 +28,15 @@ import {
 } from '@/components/ui/dialog.tsx';
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field.tsx';
 import { Input } from '@/components/ui/input.tsx';
+import { Separator } from '@/components/ui/separator.tsx';
 import { Textarea } from '@/components/ui/textarea.tsx';
+import { useChunkers } from '@/hooks/useChunkers';
 import { useKbEmbeddingModels } from '@/hooks/useKbEmbeddingModels';
 import { useKnowledgeBases } from '@/hooks/useKnowledgeBases';
 import { useTranslation } from '@/i18n/useI18n.ts';
+import { chunkerRequestParameters } from '@/lib/chunker-parameters';
+import { explicitChunkerSeparators, formatChunkerSeparator } from '@/utils/chunker';
+import { isStringArray } from '@/utils/common';
 
 interface Props {
 	open: boolean;
@@ -32,6 +49,10 @@ interface Props {
 	 */
 	credentialRefetchTrigger?: number;
 }
+
+const NO_SKIP = new Set<string>();
+/** Same control width for every label-left field, as in the schedule dialog. */
+const HORIZONTAL_FIELD_WIDTH = '[&>[data-orientation=horizontal]>:last-child]:w-48';
 
 interface SelectedEmbedding {
 	type: string;
@@ -50,13 +71,70 @@ export function CreateKnowledgeBaseDialog({
 	const { t } = useTranslation();
 	const { create } = useKnowledgeBases();
 	const { providers, policy, loading } = useKbEmbeddingModels(credentialRefetchTrigger);
+	const { chunkers } = useChunkers();
 
 	const [name, setName] = useState('');
 	const [description, setDescription] = useState('');
 	const [selected, setSelected] = useState<SelectedEmbedding | null>(null);
 	const [dimension, setDimension] = useState<number | null>(null);
+	const [selectedChunkerType, setSelectedChunkerType] = useState<string>('');
+	const [chunkerParams, setChunkerParams] = useState<Record<string, SchemaFormValue>>({});
 	const [submitting, setSubmitting] = useState(false);
 	const [errorKey, setErrorKey] = useState<string | null>(null);
+
+	const selectedChunker = useMemo<ChunkerInfo | null>(
+		() => chunkers.find((c) => c.type === selectedChunkerType) ?? null,
+		[chunkers, selectedChunkerType],
+	);
+
+	const chunkerParamSchema = useMemo<JSONSchema | null>(() => {
+		const schema = selectedChunker?.parameter_schema;
+		if (!schema) return null;
+		if (selectedChunker.type !== 'recursive_token' || !schema.properties?.separators) {
+			return schema;
+		}
+		const { separators } = schema.properties;
+		return {
+			...schema,
+			properties: {
+				...schema.properties,
+				// Reserve the last slot for the automatic fallback.
+				separators: {
+					...separators,
+					minItems: 0,
+					maxItems:
+						separators.maxItems === undefined ? undefined : separators.maxItems - 1,
+				},
+			},
+		};
+	}, [selectedChunker]);
+
+	const handleSelectChunker = useCallback(
+		(type: string) => {
+			setSelectedChunkerType(type);
+			const info = chunkers.find((c) => c.type === type);
+			const schema = info?.parameter_schema;
+			const values = schema ? defaultValuesFromSchema(schema, NO_SKIP) : {};
+			if (type === 'recursive_token' && isStringArray(values.separators)) {
+				values.separators = explicitChunkerSeparators(values.separators);
+			}
+			setChunkerParams(values);
+		},
+		[chunkers],
+	);
+
+	const handleChunkerParamChange = useCallback((key: string, value: SchemaFormValue) => {
+		setChunkerParams((prev) => ({ ...prev, [key]: value }));
+	}, []);
+
+	// Default to the first available chunker so the form is submittable
+	// without an explicit pick; re-pick when the list changes underneath.
+	useEffect(() => {
+		if (!open || chunkers.length === 0) return;
+		if (!chunkers.some((c) => c.type === selectedChunkerType)) {
+			handleSelectChunker(chunkers[0].type);
+		}
+	}, [open, chunkers, selectedChunkerType, handleSelectChunker]);
 
 	useEffect(() => {
 		if (!open) {
@@ -64,6 +142,8 @@ export function CreateKnowledgeBaseDialog({
 			setDescription('');
 			setSelected(null);
 			setDimension(null);
+			setSelectedChunkerType('');
+			setChunkerParams({});
 			setErrorKey(null);
 			setSubmitting(false);
 		}
@@ -100,6 +180,10 @@ export function CreateKnowledgeBaseDialog({
 			setErrorKey('dialog-knowledge-base-create.errors.dimensionRequired');
 			return;
 		}
+		if (!selectedChunkerType) {
+			setErrorKey('dialog-knowledge-base-create.errors.chunkerRequired');
+			return;
+		}
 		setErrorKey(null);
 		setSubmitting(true);
 		try {
@@ -110,10 +194,29 @@ export function CreateKnowledgeBaseDialog({
 				dimensions: dimension,
 				parameters: {},
 			};
+			const params: Record<string, SchemaFormValue> = {};
+			for (const [k, v] of Object.entries(chunkerParams)) {
+				if (v !== undefined && v !== null && v !== '') params[k] = v;
+			}
+			if (
+				selectedChunkerType === 'recursive_token' &&
+				isStringArray(chunkerParams.separators)
+			) {
+				// Empty editor rows are drafts; the fallback is always last.
+				params.separators = [
+					...chunkerParams.separators.filter((value) => value !== ''),
+					'',
+				];
+			}
+			const chunkerConfig: ChunkerConfig = {
+				type: selectedChunkerType,
+				parameters: chunkerRequestParameters(chunkerParamSchema, {}, params),
+			};
 			const knowledgeBaseId = await create({
 				name: name.trim(),
 				description: description.trim(),
 				embedding_model_config: config,
+				chunker_config: chunkerConfig,
 			});
 			onCreated?.(knowledgeBaseId);
 			onOpenChange(false);
@@ -127,7 +230,7 @@ export function CreateKnowledgeBaseDialog({
 
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
-			<DialogContent className="!w-[500px] !max-w-[500px]">
+			<DialogContent className="max-h-[calc(100vh-2rem)] !w-[calc(100vw-2rem)] !max-w-[500px] overflow-y-auto">
 				<DialogHeader>
 					<DialogTitle>{t('dialog-knowledge-base-create.title')}</DialogTitle>
 					<DialogDescription>
@@ -167,7 +270,7 @@ export function CreateKnowledgeBaseDialog({
 					</Alert>
 				)}
 
-				<FieldGroup>
+				<FieldGroup className={HORIZONTAL_FIELD_WIDTH}>
 					<Field>
 						<FieldLabel>{t('dialog-knowledge-base-create.name.label')}</FieldLabel>
 						<Input
@@ -191,6 +294,9 @@ export function CreateKnowledgeBaseDialog({
 							rows={3}
 						/>
 					</Field>
+
+					<Separator />
+
 					<Field orientation="horizontal">
 						<FieldLabel>
 							{t('dialog-knowledge-base-create.embeddingModel.label')}
@@ -220,6 +326,66 @@ export function CreateKnowledgeBaseDialog({
 							disabled={submitting}
 						/>
 					</Field>
+
+					{chunkers.length > 0 && (
+						<>
+							<Separator />
+
+							<Field orientation="horizontal">
+								<FieldLabel>
+									{t('dialog-knowledge-base-create.chunker.label')}
+								</FieldLabel>
+								<ChunkerSelect
+									value={selectedChunkerType}
+									chunkers={chunkers}
+									onChange={handleSelectChunker}
+									disabled={submitting}
+								/>
+							</Field>
+
+							{chunkerParamSchema && (
+								<SchemaForm
+									schema={chunkerParamSchema}
+									values={chunkerParams}
+									onChange={handleChunkerParamChange}
+									arrayItemDescriptionFor={(key, value) =>
+										selectedChunkerType === 'recursive_token' &&
+										key === 'separators'
+											? value === ''
+												? t('chunker-summary.enterSeparator')
+												: formatChunkerSeparator(value, t)
+											: undefined
+									}
+									skipFields={NO_SKIP}
+									idPrefix="chunker-param"
+									orientation="horizontal"
+									className={HORIZONTAL_FIELD_WIDTH}
+									labelFor={(key, prop) =>
+										t(
+											`chunker-types.${selectedChunkerType}.params.${key}.label`,
+											{ defaultValue: '' },
+										) ||
+										prop.title ||
+										undefined
+									}
+									descriptionFor={(key, prop) =>
+										t(
+											`chunker-types.${selectedChunkerType}.params.${key}.description`,
+											{ defaultValue: '' },
+										) ||
+										prop.description ||
+										undefined
+									}
+								/>
+							)}
+							{selectedChunkerType === 'recursive_token' && (
+								<p className="text-xs text-muted-foreground">
+									{t('chunker-summary.automaticFallback')}
+								</p>
+							)}
+						</>
+					)}
+
 					{errorKey && <p className="text-destructive text-sm">{t(errorKey)}</p>}
 				</FieldGroup>
 				<DialogFooter>

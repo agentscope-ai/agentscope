@@ -3,7 +3,7 @@
 import inspect
 from typing import Any, Dict, TYPE_CHECKING
 
-from ...message import Msg, ToolCallBlock
+from ...message import HintBlock, Msg, TextBlock, ToolCallBlock
 
 from ._attributes import (
     SpanAttributes,
@@ -12,7 +12,7 @@ from ._attributes import (
 )
 from ._converter import _convert_block_to_part
 from ._utils import _serialize_to_str
-from ...model import ChatResponse, ChatModelBase
+from ...model import ChatResponse, ChatModelBase, FinishedReason
 from ...event import (
     ExternalExecutionResultEvent,
     UserConfirmResultEvent,
@@ -22,7 +22,9 @@ if TYPE_CHECKING:
     from ...agent import Agent
     from ...tool import Toolkit, ToolChoice
 
-_CLASS_NAME_MAP = {
+_PROVIDER_NAMES = {
+    "azure_openai": ProviderNameValues.AZURE_AI_OPENAI,
+    "bedrock": ProviderNameValues.AWS_BEDROCK,
     "dashscope": ProviderNameValues.DASHSCOPE,
     "openai": ProviderNameValues.OPENAI,
     "anthropic": ProviderNameValues.ANTHROPIC,
@@ -31,19 +33,10 @@ _CLASS_NAME_MAP = {
     "deepseek": ProviderNameValues.DEEPSEEK,
     "xai": ProviderNameValues.XAI,
     "moonshot": ProviderNameValues.MOONSHOT,
+    "minimax": ProviderNameValues.MINIMAX,
+    "volcengine": ProviderNameValues.VOLCENGINE,
+    "zhipu": ProviderNameValues.ZHIPU,
 }
-
-# Map base URL fragments to provider names for OpenAI-compatible APIs
-_BASE_URL_PROVIDER_MAP = [
-    ("api.openai.com", ProviderNameValues.OPENAI),
-    ("dashscope", ProviderNameValues.DASHSCOPE),
-    ("deepseek", ProviderNameValues.DEEPSEEK),
-    ("moonshot", ProviderNameValues.MOONSHOT),
-    ("generativelanguage.googleapis.com", ProviderNameValues.GCP_GEMINI),
-    ("openai.azure.com", ProviderNameValues.AZURE_AI_OPENAI),
-    ("amazonaws.com", ProviderNameValues.AWS_BEDROCK),
-    ("api.x.ai", ProviderNameValues.XAI),
-]
 
 
 def _get_common_attributes(session_id: str = "") -> Dict[str, str]:
@@ -67,9 +60,8 @@ def _get_common_attributes(session_id: str = "") -> Dict[str, str]:
 def _get_provider_name(instance: "ChatModelBase") -> str:
     """Get provider name from ChatModelBase instance.
 
-    Maps ChatModelBase class names to provider names, with special handling
-    for OpenAI-compatible APIs that may use different base URLs.
-    This follows the implementation pattern from agentscope-java PR #73.
+    Prefer the adapter's provider, including compatible endpoints.
+    Fall back to the class name for models without a provider identifier.
 
     Args:
         instance (`ChatModelBase`):
@@ -79,6 +71,10 @@ def _get_provider_name(instance: "ChatModelBase") -> str:
         `str`:
             Provider name (e.g., "openai", "dashscope", "anthropic")
     """
+    provider = instance._provider  # pylint: disable=protected-access
+    if provider:
+        return _PROVIDER_NAMES.get(provider, provider)
+
     classname = instance.__class__.__name__
 
     # For other model types, use direct mapping
@@ -89,18 +85,16 @@ def _get_provider_name(instance: "ChatModelBase") -> str:
         .lower()
     )
 
-    # Special handling for OpenAI-compatible models — inspect base_url
-    # from credential to distinguish the actual provider.
-    if prefix_key == "openai":
-        base_url = getattr(instance.credential, "base_url", None)
-        if base_url:
-            base_url = str(base_url)
-            for url_fragment, provider_name in _BASE_URL_PROVIDER_MAP:
-                if url_fragment in base_url:
-                    return provider_name
-        return ProviderNameValues.OPENAI
+    return _PROVIDER_NAMES.get(prefix_key, "unknown")
 
-    return _CLASS_NAME_MAP.get(prefix_key, "unknown")
+
+def _get_response_provider(response: ChatResponse) -> str | None:
+    """Resolve the provider for usage after routing or continuation."""
+    if response.has_mixed_provider_usage:
+        return "mixed"
+    if response.provider:
+        return _PROVIDER_NAMES.get(response.provider, response.provider)
+    return None
 
 
 def _get_tool_definitions(
@@ -177,16 +171,18 @@ def _get_llm_request_attributes(
         instance (`ChatModelBase`):
             The chat model instance making the request.
         kwargs (`Dict[str, Any]`):
-            Keyword arguments including generation parameters such as
-            temperature, top_p, top_k, max_tokens, presence_penalty,
-            frequency_penalty, stop_sequences, seed, tools, and tool_choice.
+            Keyword arguments including input messages, tools, tool choice,
+            and generation parameters such as temperature, top_p, top_k,
+            max_tokens, presence_penalty, frequency_penalty, stop sequences,
+            and seed.
 
     Returns:
         `Dict[str, Any]`:
             OpenTelemetry GenAI attributes with mixed-type values (``str``,
             ``int``, ``float``, or ``list``), including operation name,
-            provider name, model name, generation parameters (e.g.
-            temperature, max_tokens, stop_sequences), and tool definitions.
+            provider name, model name, input messages, generation parameters
+            (e.g. temperature, max_tokens, stop sequences), and tool
+            definitions.
     """
 
     attributes = {
@@ -194,11 +190,19 @@ def _get_llm_request_attributes(
         SpanAttributes.GEN_AI_OPERATION_NAME: OperationNameValues.CHAT,
         SpanAttributes.GEN_AI_PROVIDER_NAME: _get_provider_name(instance),
         # conditionally required attributes
-        SpanAttributes.GEN_AI_REQUEST_MODEL: instance.model,
+        # pylint: disable-next=protected-access
+        SpanAttributes.GEN_AI_REQUEST_MODEL: instance._request_model_name(
+            kwargs,
+        ),
         # recommended attributes
         SpanAttributes.GEN_AI_REQUEST_TEMPERATURE: kwargs.get("temperature"),
-        SpanAttributes.GEN_AI_REQUEST_TOP_P: kwargs.get("p")
-        or kwargs.get("top_p"),
+        # ``or`` would drop a falsy-but-valid value such as ``p=0``
+        # (greedy decoding), so fall back on None instead.
+        SpanAttributes.GEN_AI_REQUEST_TOP_P: (
+            kwargs.get("p")
+            if kwargs.get("p") is not None
+            else kwargs.get("top_p")
+        ),
         SpanAttributes.GEN_AI_REQUEST_TOP_K: kwargs.get("top_k"),
         SpanAttributes.GEN_AI_REQUEST_MAX_TOKENS: kwargs.get("max_tokens"),
         SpanAttributes.GEN_AI_REQUEST_PRESENCE_PENALTY: kwargs.get(
@@ -220,6 +224,14 @@ def _get_llm_request_attributes(
     )
     if tool_definitions:
         attributes[SpanAttributes.GEN_AI_TOOL_DEFINITIONS] = tool_definitions
+
+    messages = kwargs.get("messages")
+    if isinstance(messages, (Msg, list)):
+        input_messages = _get_agent_messages(messages)
+        if input_messages:
+            attributes[
+                SpanAttributes.GEN_AI_INPUT_MESSAGES
+            ] = _serialize_to_str(input_messages)
 
     return {k: v for k, v in attributes.items() if v is not None}
 
@@ -245,6 +257,7 @@ def _get_llm_span_name(attributes: Dict[str, str]) -> str:
 
 def _get_llm_output_messages(
     chat_response: ChatResponse | None,
+    finish_reason: str | None,
 ) -> list[dict[str, Any]]:
     """Extract and format LLM output messages for tracing.
 
@@ -255,58 +268,49 @@ def _get_llm_output_messages(
         chat_response (` ChatResponse | None`):
             Chat response object with content blocks. Should be a ChatResponse
             instance containing content blocks (text, tool_use, etc.).
+        finish_reason (`str | None`): Finish reason for a final response.
 
     Returns:
         `list[dict[str, Any]]`:
-            List containing a single formatted message dictionary with role,
-            parts, and finish_reason. Returns the original response if it's
-            not a ChatResponse instance, or an error message format if
-            conversion fails.
+            A formatted assistant message, or an empty list when no
+            response content can be recorded.
     """
+    if not isinstance(chat_response, ChatResponse):
+        return []
+
     try:
-        if not isinstance(chat_response, ChatResponse):
-            return [
-                {
-                    "role": "assistant",
-                    "parts": [
-                        {
-                            "type": "text",
-                            "content": str(chat_response),
-                        },
-                    ],
-                    "finish_reason": "unknown",
-                },
-            ]
-
         parts = []
-        finish_reason = "stop"  # Default finish reason
-
         for block in chat_response.content:
+            if isinstance(block, TextBlock) and not block.text:
+                continue
             part = _convert_block_to_part(block)
             if part:
                 parts.append(part)
 
-        output_message = {
-            "role": "assistant",
-            "parts": parts,
-            "finish_reason": finish_reason,
-        }
-
-        return [output_message]
-
     except Exception:
-        return [
-            {
-                "role": "assistant",
-                "parts": [
-                    {
-                        "type": "text",
-                        "content": "<error processing response>",
-                    },
-                ],
-                "finish_reason": "error",
-            },
-        ]
+        return []
+
+    if not parts:
+        return []
+
+    output_message = {"role": "assistant", "parts": parts}
+    if finish_reason is not None:
+        output_message["finish_reason"] = finish_reason
+    return [output_message]
+
+
+def _get_chat_response_finish_reason(
+    chat_response: ChatResponse | None,
+) -> str | None:
+    """Get the finish reason to record for a chat response."""
+    if not isinstance(chat_response, ChatResponse):
+        return "unknown"
+    if not chat_response.is_last:
+        return None
+
+    if chat_response.finished_reason == FinishedReason.COMPLETED:
+        return "stop"
+    return chat_response.finished_reason
 
 
 def _get_llm_response_attributes(
@@ -334,9 +338,20 @@ def _get_llm_response_attributes(
             "id",
             "unknown_id",
         ),
-        # FIXME: finish reason should be capture in chat response
-        SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS: '["stop"]',
     }
+    if (
+        isinstance(chat_response, ChatResponse)
+        and chat_response.response_model
+        and not chat_response.has_mixed_model_usage
+    ):
+        attributes[
+            SpanAttributes.GEN_AI_RESPONSE_MODEL
+        ] = chat_response.response_model
+    finish_reason = _get_chat_response_finish_reason(chat_response)
+    if finish_reason is not None:
+        attributes[
+            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS
+        ] = _serialize_to_str([finish_reason])
     if hasattr(chat_response, "usage") and chat_response.usage:
         usage = chat_response.usage
         attributes[
@@ -358,7 +373,7 @@ def _get_llm_response_attributes(
                 SpanAttributes.AGENTSCOPE_CACHE_CREATION_INPUT_TOKENS
             ] = cache_creation
 
-    output_messages = _get_llm_output_messages(chat_response)
+    output_messages = _get_llm_output_messages(chat_response, finish_reason)
     if output_messages:
         attributes[SpanAttributes.GEN_AI_OUTPUT_MESSAGES] = _serialize_to_str(
             output_messages,
@@ -372,7 +387,9 @@ def _get_agent_messages(
 ) -> list[dict[str, Any]]:
     """Convert AgentScope message(s) to standardized parts format.
 
-    Transforms Msg objects into OpenTelemetry GenAI format.
+    Transforms Msg objects into OpenTelemetry GenAI format. AgentScope stores
+    tool results inside assistant messages; split them into tool-role
+    messages without reordering their content.
 
     Args:
         msg (`Msg | list[Msg]`):
@@ -381,8 +398,8 @@ def _get_agent_messages(
 
     Returns:
         `list[dict[str, Any]]`:
-            List of formatted message dictionaries with role, parts, name,
-            and finish_reason.
+            Messages with role and parts. Non-tool messages also retain
+            the original sender and legacy finish reason.
     """
     try:
         if isinstance(msg, Msg):
@@ -390,18 +407,33 @@ def _get_agent_messages(
 
         formatted_msgs = []
         for m in msg:
-            parts = []
+            current_role = None
+            parts: list[dict[str, Any]] = []
             for block in m.get_content_blocks():
+                if isinstance(block, HintBlock):
+                    if current_role == "tool":
+                        current_role = None
+                    continue
+                if (
+                    m.role == "assistant"
+                    and isinstance(block, TextBlock)
+                    and not block.text
+                ):
+                    continue
                 part = _convert_block_to_part(block)
-                if part:
-                    parts.append(part)
-            formatted_msg = {
-                "role": m.role,
-                "parts": parts,
-                "name": m.name,
-                "finish_reason": "stop",
-            }
-            formatted_msgs.append(formatted_msg)
+                if part is None:
+                    continue
+                role = (
+                    "tool" if part["type"] == "tool_call_response" else m.role
+                )
+                if current_role != role:
+                    current_role = role
+                    parts = []
+                    message: dict[str, Any] = {"role": role, "parts": parts}
+                    if role != "tool":
+                        message.update(name=m.name, finish_reason="stop")
+                    formatted_msgs.append(message)
+                parts.append(part)
 
         return formatted_msgs
     except Exception:
@@ -463,9 +495,10 @@ def _get_agent_request_attributes(
     if inputs is not None:
         if isinstance(inputs, (Msg, list)):
             input_messages = _get_agent_messages(inputs)
-            attributes[
-                SpanAttributes.GEN_AI_INPUT_MESSAGES
-            ] = _serialize_to_str(input_messages)
+            if input_messages:
+                attributes[
+                    SpanAttributes.GEN_AI_INPUT_MESSAGES
+                ] = _serialize_to_str(input_messages)
         elif isinstance(inputs, UserConfirmResultEvent):
             attributes[
                 SpanAttributes.AGENTSCOPE_INCOMING_EVENT_TYPE
@@ -510,12 +543,14 @@ def _get_agent_response_attributes(
         `Dict[str, str]`:
             OpenTelemetry GenAI response attributes including output messages.
     """
-    attributes = {
+    output_messages = _get_agent_messages(agent_response)
+    if not output_messages:
+        return {}
+    return {
         SpanAttributes.GEN_AI_OUTPUT_MESSAGES: _serialize_to_str(
-            _get_agent_messages(agent_response),
+            output_messages,
         ),
     }
-    return attributes
 
 
 def _get_tool_request_attributes(

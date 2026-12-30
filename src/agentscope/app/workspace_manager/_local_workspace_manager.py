@@ -63,7 +63,9 @@ class LocalWorkspaceManager(WorkspaceManagerBase):
         unrelated ``get_workspace`` callers.
         """
         expired_ids = [
-            wid for wid, (_, ts) in self._cache.items() if now - ts > self._ttl
+            wid
+            for wid, (_, ts) in self._cache.items()
+            if now - ts > self._ttl and not self._is_held(wid)
         ]
         return [self._cache.pop(wid)[0] for wid in expired_ids]
 
@@ -85,11 +87,9 @@ class LocalWorkspaceManager(WorkspaceManagerBase):
         cache misses for the same ``workspace_id`` cannot create two
         workspaces.
         """
-        del user_id  # accepted for interface parity; not used here
-
-        if workspace_id is None:
-            workspace_id = self.assign_workspace_id(
-                user_id="",
+        if not workspace_id:
+            workspace_id = await self.assign_workspace_id(
+                user_id=user_id,
                 agent_id=agent_id,
                 session_id="",
             )

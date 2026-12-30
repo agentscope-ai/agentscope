@@ -6,24 +6,200 @@ Validates that the three backend primitives (``exec_shell``,
 ``read_file``, ``write_file``) and the inherited shell-based filesystem
 helpers behave correctly inside a real E2B cloud sandbox.
 
-The whole module is skipped unless the ``E2B_API_KEY`` environment
-variable is set, because every test requires a live E2B sandbox.  CI
-runs without E2B credentials are therefore unaffected; when a key *is*
-present the tests exercise the real ``commands.run`` / ``files.*`` APIs.
+Only the live tests require ``E2B_API_KEY``. Unit tests exercise SDK
+error handling without connecting to a sandbox.
 
 A live sandbox is obtained by initializing an :class:`E2BWorkspace` and
 reusing its already-wired :class:`E2BBackend` (``ws._backend``), which
 avoids duplicating the sandbox bring-up logic here.
 """
 
+import asyncio
 import os
 import unittest
-from unittest.async_case import IsolatedAsyncioTestCase
+from importlib.util import find_spec
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from sandbox_test_support import CheckoutWheelTestCase
 
 from agentscope.tool import ExecResult
 from agentscope.workspace import E2BWorkspace
 from agentscope.workspace import E2BBackend
 from agentscope.workspace._e2b._constants import SANDBOX_WORKDIR
+
+
+@unittest.skipUnless(find_spec("e2b"), "e2b SDK is not installed")
+class TestE2BBackendUnit(unittest.IsolatedAsyncioTestCase):
+    """Test E2B error handling without a live sandbox."""
+
+    async def test_sdk_stream_deadline_after_start(self) -> None:
+        """Run the SDK against a local envd stream with no end event."""
+        from e2b import AsyncSandbox, ConnectionConfig
+        from e2b.envd.versions import Version
+
+        async def serve(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                if scenario == "gateway":
+                    writer.write(
+                        b"HTTP/1.1 504 Gateway Timeout\r\n"
+                        b"Content-Type: text/plain\r\n"
+                        b"Connection: close\r\n\r\nGateway Timeout",
+                    )
+                    await writer.drain()
+                    return
+                if scenario == "started":
+                    # Connect frames contain flags, length and JSON payload.
+                    event = b'{"event":{"start":{"pid":123}}}'
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/connect+json\r\n"
+                        b"Connection: close\r\n\r\n",
+                    )
+                    frame = b"\x00" + len(event).to_bytes(4, "big") + event
+                    writer.write(frame)
+                    await writer.drain()
+                await reader.read()
+            finally:
+                writer.close()
+
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with patch.dict(os.environ, E2B_HTTP_VERSION="1.1"):
+                config = ConnectionConfig(
+                    api_key="local",
+                    sandbox_url=f"http://127.0.0.1:{port}",
+                    request_timeout=5,
+                )
+            sandbox = AsyncSandbox(
+                sandbox_id="local",
+                sandbox_domain=None,
+                envd_version=Version("0.6.0"),
+                envd_access_token=None,
+                connection_config=config,
+            )
+            backend = E2BBackend(sandbox, "/home/user")
+            for scenario in ("gateway", "opening", "started"):
+                with self.subTest(scenario=scenario):
+                    async with asyncio.timeout(3):
+                        result = await backend.exec_shell(["pwd"], timeout=0.3)
+                    if scenario == "gateway":
+                        self.assertIn(b"Gateway Timeout", result.stderr)
+                    elif scenario == "opening":
+                        self.assertEqual(result.exit_code, -1)
+                        self.assertNotEqual(result.stderr, b"timed out")
+                    else:
+                        self.assertEqual(
+                            result,
+                            ExecResult(-1, b"", b"timed out"),
+                        )
+
+    async def test_started_command_deadline_on_coarse_clock(self) -> None:
+        """Allow one clock tick of early delivery for a running command."""
+        from e2b import TimeoutException
+
+        loop = asyncio.get_running_loop()
+        tick = 1 / 64
+        handle = SimpleNamespace(wait=AsyncMock())
+        commands = SimpleNamespace(run=AsyncMock(return_value=handle))
+        backend = E2BBackend(SimpleNamespace(commands=commands), "/home/user")
+        for elapsed, status, stderr in (
+            (19 * tick, None, b"timed out"),
+            (18 * tick, None, b"Request timed out"),
+            (19 * tick, 504, b"Request timed out"),
+        ):
+            with self.subTest(elapsed=elapsed, status=status):
+                error = TimeoutException("Request timed out")
+                error.status_code = status
+                handle.wait.side_effect = error
+                with (
+                    patch("time.get_clock_info") as clock_info,
+                    patch.object(loop, "time", side_effect=(0.0, elapsed)),
+                ):
+                    clock_info.return_value.resolution = tick
+                    result = await backend.exec_shell(["pwd"], timeout=0.3)
+                self.assertEqual(result, ExecResult(-1, b"", stderr))
+
+    async def test_e2b_command_timeout_uses_sentinel(self) -> None:
+        """Only explicit command deadlines match the builtin contract."""
+        from e2b import TimeoutException
+
+        commands = SimpleNamespace(run=AsyncMock())
+        backend = E2BBackend(SimpleNamespace(commands=commands), "/home/user")
+        for message, stderr in (
+            ("Timeout: command stream deadline exceeded", b"timed out"),
+            ("Execution timed out", b"timed out"),
+            (
+                "Execution timed out — the 'timeout' option can be used "
+                "to increase this timeout",
+                b"timed out",
+            ),
+            ("Unknown timeout", b"Unknown timeout"),
+        ):
+            with self.subTest(message=message):
+                commands.run.side_effect = TimeoutException(message)
+                result = await backend.exec_shell(["pwd"], timeout=1)
+                self.assertEqual(
+                    result,
+                    ExecResult(exit_code=-1, stdout=b"", stderr=stderr),
+                )
+
+    async def test_e2b_rpc_timeouts_keep_diagnostics(self) -> None:
+        """HTTP 504 and command deadlines share the same RPC status."""
+        from e2b import TimeoutException
+
+        class RpcDeadline(Exception):
+            """Model the old SDK's chained status without private imports."""
+
+            status = "deadline_exceeded"
+
+        commands = SimpleNamespace(run=AsyncMock())
+        backend = E2BBackend(SimpleNamespace(commands=commands), "/home/user")
+        hint = "This error is likely due to exceeding 'timeout'"
+        for message in (
+            f"HTTP 504: {hint}",
+            f"Gateway Timeout: {hint} or 'request_timeout'.",
+            f"Request timed out: {hint}",
+            "The request was cancelled by the server or a proxy",
+            "Sandbox unavailable",
+        ):
+            with self.subTest(message=message):
+                error = TimeoutException(message)
+                commands.run.side_effect = error
+                result = await backend.exec_shell(["pwd"], timeout=120)
+                self.assertEqual(
+                    result,
+                    ExecResult(-1, b"", message.encode("utf-8")),
+                )
+
+        error = TimeoutException("RPC deadline exceeded")
+        error.__context__ = RpcDeadline()
+        commands.run.side_effect = error
+        self.assertEqual(
+            await backend.exec_shell(["pwd"], timeout=120),
+            ExecResult(-1, b"", b"RPC deadline exceeded"),
+        )
+
+        error = TimeoutException("Execution timed out")
+        error.status_code = 504
+        commands.run.side_effect = error
+        self.assertEqual(
+            await backend.exec_shell(["pwd"], timeout=120),
+            ExecResult(-1, b"", b"Execution timed out"),
+        )
+
+        # A proxy can also cancel a running stream before its deadline.
+        error = TimeoutException("Stream cancelled by proxy")
+        handle = SimpleNamespace(wait=AsyncMock(side_effect=error))
+        commands.run = AsyncMock(return_value=handle)
+        self.assertEqual(
+            await backend.exec_shell(["pwd"], timeout=120),
+            ExecResult(-1, b"", b"Stream cancelled by proxy"),
+        )
 
 
 # ── E2B availability check ─────────────────────────────────────────
@@ -33,12 +209,14 @@ _SKIP_REASON = "E2B_API_KEY environment variable is not set"
 
 
 @unittest.skipUnless(_E2B_API_KEY, _SKIP_REASON)
-class TestE2BBackend(IsolatedAsyncioTestCase):
+class TestE2BBackend(CheckoutWheelTestCase):
     """Test cases for ``E2BBackend`` against a live sandbox.
 
     Each test creates a real E2B cloud sandbox via ``E2BWorkspace`` and
     tears it down (``close`` → sandbox pause) afterwards.
     """
+
+    workspace_type = E2BWorkspace
 
     async def asyncSetUp(self) -> None:
         """Start a workspace and reuse its wired backend."""
