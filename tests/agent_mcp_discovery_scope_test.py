@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Exercise MCP catalog reuse across one Agent reasoning-acting round."""
+import asyncio
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
@@ -15,6 +16,7 @@ from agentscope.message import (
 )
 from agentscope.model import ChatResponse
 from agentscope.tool import Toolkit
+from agentscope.mcp._mcp_client import _StatelessToolConnection
 
 
 def _sdk() -> AsyncMock:
@@ -125,11 +127,61 @@ class AgentMCPDiscoveryScopeTest(IsolatedAsyncioTestCase):
             MCPClient,
             "_create_sdk_client",
             return_value=sdk,
+        ), patch.object(
+            _StatelessToolConnection,
+            "bind",
+            return_value=lambda: sdk,
         ):
             await agent.reply(UserMsg("user", "run both"))
 
         self.assertEqual(sdk.list_tools.await_count, 2)
         self.assertEqual(sdk.call_tool.await_count, 2)
+
+    async def test_cancelled_round_releases_catalog(self) -> None:
+        """A cancelled generator must leave no catalog in the caller's task."""
+        sdk = _sdk()
+        toolkit = Toolkit(
+            mcps=[
+                MCPClient(
+                    name="example",
+                    is_stateful=False,
+                    trust_annotations=True,
+                    mcp_config=HttpMCPConfig(
+                        url="https://example.invalid/mcp",
+                    ),
+                ),
+            ],
+        )
+        agent = Agent(
+            "agent",
+            "test",
+            MockModel(context_size=100000),
+            toolkit=toolkit,
+        )
+
+        async def cancel_after_discovery() -> None:
+            await toolkit.get_tool_schemas()
+            raise asyncio.CancelledError()
+
+        with patch.object(
+            MCPClient,
+            "_create_sdk_client",
+            return_value=sdk,
+        ), patch.object(
+            agent,
+            "compress_context",
+            side_effect=cancel_after_discovery,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                # pylint: disable-next=protected-access
+                async for _ in agent._reply_impl(
+                    UserMsg("user", "hello"),
+                    open_tools={},
+                ):
+                    pass
+            await toolkit.get_tool_schemas()
+
+        self.assertEqual(sdk.list_tools.await_count, 2)
 
     async def test_invalidation_replaces_a_scoped_catalog(self) -> None:
         """A header invalidation bypasses the scoped snapshot."""

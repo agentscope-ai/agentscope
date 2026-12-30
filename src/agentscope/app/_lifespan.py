@@ -109,6 +109,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             storage=storage,
             policy=resource_access_policy,
         )
+        if getattr(app.state, "oauth", None):
+            resource_access_service.oauth = app.state.oauth
+            stack.push_async_callback(app.state.oauth.close)
         app.state.resource_access_service = resource_access_service
 
         # Channel wiring is built here (before ChatService) so the chat
@@ -177,6 +180,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             custom_subagent_templates=app.state.custom_subagent_templates,
             custom_agent_cls=app.state.custom_agent_cls,
             tool_offload_timeout_secs=app.state.tool_offload_timeout_secs,
+            tool_offload_timeouts=app.state.tool_offload_timeouts,
             channel_clients=channel_clients,
             chat_run_registry=chat_run_registry,
         )

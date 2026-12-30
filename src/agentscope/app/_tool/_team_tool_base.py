@@ -29,17 +29,17 @@ class _TeamToolBase(ToolBase):
     its work directly via those dependencies — there is no intermediate
     service layer.
 
-    Permissions: all team tools allow themselves unconditionally —
-    which tools get attached is already role-gated in
-    :func:`get_toolkit`, and the leader-side ones re-check their
-    precondition at call time via :meth:`_require_leader_team`.
+    Team management changes persistent records, so the engine blocks it
+    in read-only sessions. Tool attachment is role-gated in
+    :func:`get_toolkit`, and leader tools re-check their preconditions
+    at call time via :meth:`_require_leader_team`.
     """
 
     name: str
     description: str
     input_schema: dict[str, Any]
     is_concurrency_safe: bool = False
-    is_read_only: bool = True
+    is_read_only: bool = False
     is_state_injected: bool = False
     is_external_tool: bool = False
     is_mcp: bool = False

@@ -6,9 +6,13 @@ A live smoke suite exercises the real SDK mapping and is skipped unless
 ``DAYTONA_API_KEY`` is set.
 """
 
+import inspect
 import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from importlib.util import find_spec
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from _daytona_live_utils import (
     DAYTONA_API_KEY,
@@ -20,7 +24,38 @@ from _daytona_live_utils import (
 
 from sandbox_test_support import CheckoutWheelTestCase
 
+from agentscope.tool import ExecResult
 from agentscope.workspace import DaytonaBackend, DaytonaWorkspace
+
+
+@unittest.skipUnless(find_spec("daytona"), "daytona SDK is not installed")
+class TestDaytonaBackend(unittest.IsolatedAsyncioTestCase):
+    """Test Daytona error handling without a live sandbox."""
+
+    async def test_daytona_process_error_codes(self) -> None:
+        """Only process timeouts use the sentinel across SDK versions."""
+        from daytona import DaytonaError
+
+        process = SimpleNamespace(exec=AsyncMock())
+        sandbox = SimpleNamespace(process=process)
+        backend = DaytonaBackend(sandbox, "/home/daytona")
+        params = inspect.signature(DaytonaError).parameters
+        field = "code" if "code" in params else "error_code"
+        for code, stderr in (
+            ("PROCESS_EXECUTION_TIMEOUT", b"timed out"),
+            ("UNKNOWN", b"process failed"),
+            (None, b"process failed"),
+        ):
+            with self.subTest(field=field, code=code):
+                process.exec.side_effect = DaytonaError(
+                    "process failed",
+                    **{field: code},
+                )
+                result = await backend.exec_shell(["pwd"], timeout=1)
+                self.assertEqual(
+                    result,
+                    ExecResult(exit_code=-1, stdout=b"", stderr=stderr),
+                )
 
 
 @unittest.skipUnless(DAYTONA_API_KEY, SKIP_REASON)

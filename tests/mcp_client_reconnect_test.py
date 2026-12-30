@@ -621,7 +621,7 @@ server.run(transport="stdio")
             ),
         )
         with patch(
-            "agentscope.mcp._mcp_client.create_mcp_http_client",
+            "agentscope.mcp._mcp_client.StatefulToolHTTPClient",
             return_value=http,
         ):
             async with asyncio.timeout(5):
@@ -728,7 +728,7 @@ server.run(transport="stdio")
             mcp_config=HttpMCPConfig(url="https://test.invalid", timeout=0.2),
         )
         with patch(
-            "agentscope.mcp._mcp_client.create_mcp_http_client",
+            "agentscope.mcp._mcp_client.StatefulToolHTTPClient",
             return_value=http,
         ):
             connecting = asyncio.create_task(client.connect())
@@ -1011,7 +1011,7 @@ class MCPClientLifecycleErrorTest(IsolatedAsyncioTestCase):
         )
         http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
         with patch(
-            "agentscope.mcp._mcp_client.create_mcp_http_client",
+            "agentscope.mcp._mcp_client.StatefulToolHTTPClient",
             return_value=http,
         ):
             async with asyncio.timeout(5):

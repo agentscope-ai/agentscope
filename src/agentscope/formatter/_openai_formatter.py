@@ -369,18 +369,19 @@ class OpenAIChatFormatter(_OpenAIFormatterBase):
                         content_blocks = []
                         tool_calls = []
 
-                    if isinstance(block.hint, str):
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
                         append_non_tool_message(
                             {
                                 "role": "user",
                                 "content": [
-                                    {"type": "text", "text": block.hint},
+                                    {"type": "text", "text": hint},
                                 ],
                             },
                         )
                     else:
                         hint_parts: list[dict] = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 hint_parts.append(
                                     {"type": "text", "text": sub.text},

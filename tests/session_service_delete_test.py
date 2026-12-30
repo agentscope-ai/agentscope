@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from typing import Any, Coroutine
 
 from fastapi import HTTPException
@@ -315,7 +315,7 @@ class SessionDeleteTest(IsolatedAsyncioTestCase):
         )
         await middleware._deliver_result(  # pylint: disable=protected-access
             self.session.id,
-            HintBlock(hint="old result"),
+            AsyncMock(return_value=HintBlock(hint="old result")),
         )
 
     async def test_recreated_session_rejects_old_result(self) -> None:

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice browser demo · AgentScope</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100svh; padding: 24px; display: grid;
+      place-items: center; background: #f5f6f2; color: #17312b;
+      font: 17px/1.5 system-ui, sans-serif;
+    }
+    main { width: min(100%, 620px); }
+    header {
+      display: flex; justify-content: space-between; color: #44655a;
+      padding-bottom: 16px; border-bottom: 1px solid #cdd8d1;
+      font-size: 13px; font-weight: 600; letter-spacing: .04em;
+    }
+    h1 { font-size: clamp(32px, 6vw, 52px); letter-spacing: -.04em;
+      line-height: 1.12; margin: 48px 0 16px; font-weight: 550; }
+    p { color: #486058; max-width: 46ch; }
+    section { display: grid; grid-template-columns: repeat(2, 1fr);
+      gap: 12px; margin-top: 32px; }
+    button { font: inherit; font-weight: 550; padding: 18px 12px;
+      border-radius: 12px; border: 1px solid #b6c8bf; color: inherit;
+      background: white; cursor: pointer; font-variant-numeric: tabular-nums; }
+    button:hover { background: #e1ebe4; }
+    button:focus-visible { outline: 3px solid #278064; outline-offset: 3px; }
+    button:only-child, .target { background: #155c49; color: white; }
+    button:only-child:hover, .target:hover { background: #0d4636; }
+    @media (max-width: 440px) { section { grid-template-columns: 1fr; } }
+    @media (max-height: 390px) {
+      body { padding: 16px; font-size: 14px; }
+      header { font-size: 11px; padding-bottom: 10px; }
+      h1 { font-size: 26px; margin: 16px 0 8px; }
+      p { margin: 8px 0; }
+      section { margin-top: 12px; }
+      button { padding: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>AgentScope <span>Voice browser demo</span></header>
+    <h1>Page 1</h1>
+    <p>Start page</p>
+    <section><button id="next">Turn page</button></section>
+  </main>
+  <script>
+    const title = document.querySelector("h1");
+    const caption = document.querySelector("p");
+    const controls = document.querySelector("section");
+
+    document.querySelector("#next").onclick = () => {
+      title.textContent = "Page 2";
+      caption.textContent = "Four options · No selection";
+      controls.replaceChildren();
+      const codes = new Set();
+      while (codes.size < 4) codes.add(Math.floor(1000 + Math.random() * 9000));
+      const target = [...codes][Math.floor(Math.random() * codes.size)];
+      for (const code of codes) {
+        const button = document.createElement("button");
+        button.textContent = (code === target ? "Target " : "Option ") + code;
+        if (code === target) button.className = "target";
+        button.onclick = () => {
+          title.textContent = "Selected " + code;
+          caption.textContent = code === target ? "Correct target." : "Incorrect selection.";
+          const reset = document.createElement("button");
+          reset.textContent = "Start again";
+          reset.onclick = () => location.reload();
+          controls.replaceChildren(reset);
+        };
+        controls.append(button);
+      }
+    };
+  </script>
+</body>
+</html>

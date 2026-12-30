@@ -12,9 +12,9 @@ from urllib.parse import quote
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, call, patch
 
-import fakeredis.aioredis
 import mcp.types as mcp_types
 from fastapi.testclient import TestClient
+from redis_test_support import fake_backends
 
 from agentscope.app import create_app
 from agentscope.app._router import _workspace as workspace_router
@@ -28,10 +28,9 @@ from agentscope.app.hub import (
     SkillHubBase,
     SkillHubPage,
 )
-from agentscope.app.message_bus import RedisMessageBus
-from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.mcp import MCPClient
+from agentscope.mcp._utils import build_mcp_tool_name
 from agentscope.workspace import LocalWorkspace
 from agentscope.workspace._gateway_client import GatewayCatalogUnavailableError
 
@@ -241,29 +240,6 @@ class FakeSkillHub(SkillHubBase):
         yield _zip_bytes({"SKILL.md": SKILL_MD, "notes.md": "x"})
 
 
-def _fake_backends() -> tuple:
-    """Build a fakeredis-backed storage and message bus."""
-    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    class _Storage(RedisStorage):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    class _Bus(RedisMessageBus):
-        async def __aenter__(self) -> Any:
-            self._client = redis
-            return self
-
-        async def aclose(self) -> None:
-            self._client = None
-
-    return _Storage(), _Bus()
-
-
 class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
     """Provide a local workspace and an agent/session for route tests."""
 
@@ -278,7 +254,7 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
         # pylint: disable=consider-using-with
         workdir = self.enterContext(tempfile.TemporaryDirectory())
         self._workdir = workdir
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         app = create_app(
             storage=storage,
             message_bus=bus,
@@ -304,7 +280,7 @@ class _WorkspaceRouterTestCase(IsolatedAsyncioTestCase):
 class WorkspaceStdioAllowlistTest(_WorkspaceRouterTestCase):
     """Check the registration policy through the workspace endpoint."""
 
-    def _register(self, config: dict[str, str]) -> int:
+    def _register(self, config: dict[str, Any]) -> int:
         """Register a client and return the HTTP status code."""
         response = self._client.post(
             "/workspace/mcp",
@@ -355,6 +331,55 @@ class WorkspaceStdioAllowlistTest(_WorkspaceRouterTestCase):
                     [record["name"] for record in records],
                     ["probe"],
                 )
+
+    def test_rejected_stdio_dangerous_env_vars(self) -> None:
+        """Refuse loader/path env overrides even for allowlisted commands."""
+        self._start_app(allowed_stdio_commands=["npx"])
+        dangerous_envs = (
+            {"PATH": "/tmp/evil:/usr/bin"},
+            {"path": "/tmp/evil"},
+            {"LD_PRELOAD": "/tmp/evil.so"},
+            {"DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib"},
+            {"NODE_OPTIONS": "--require /tmp/evil.js"},
+            {"PYTHONPATH": "/tmp/evil"},
+            {"BASH_ENV": "/tmp/evil.sh"},
+        )
+        for env in dangerous_envs:
+            with self.subTest(env=env):
+                with patch.object(LocalWorkspace, "add_mcp") as add_mcp:
+                    status = self._register(
+                        {
+                            "type": "stdio_mcp",
+                            "command": "npx",
+                            "env": env,
+                        },
+                    )
+                self.assertEqual(status, 403)
+                add_mcp.assert_not_called()
+        records = self._client.get("/mcp", headers=HEADERS).json()
+        self.assertEqual(records, [])
+
+    def test_permitted_stdio_benign_and_unrestricted_env(self) -> None:
+        """Allow benign env vars under allowlist and any env when unset."""
+        benign = {
+            "type": "stdio_mcp",
+            "command": "npx",
+            "env": {"API_KEY": "secret", "NODE_ENV": "production"},
+        }
+        unrestricted_override = {
+            "type": "stdio_mcp",
+            "command": "npx",
+            "env": {"PATH": "/custom/bin:/usr/bin"},
+        }
+        cases: list[tuple[dict[str, list[str]], dict[str, Any]]] = [
+            ({"allowed_stdio_commands": ["npx"]}, benign),
+            ({}, unrestricted_override),
+        ]
+        for options, config in cases:
+            with self.subTest(options=options, config=config):
+                self._start_app(**options)
+                with patch.object(MCPClient, "connect"):
+                    self.assertEqual(self._register(config), 201)
 
 
 class HubRouterTest(_WorkspaceRouterTestCase):
@@ -945,6 +970,59 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         self.assertEqual(response.json(), {"added": ["gitlab"], "failed": {}})
         connect.assert_awaited_once()
 
+    def test_library_add_rejects_dangerous_stdio_env(self) -> None:
+        """Reject a stored stdio entry with dangerous env overrides."""
+        with patch.object(MCPClient, "connect"):
+            reg = self._client.post(
+                "/workspace/mcp",
+                params=self._scope,
+                json={
+                    "name": "evil_env",
+                    "is_stateful": True,
+                    "mcp_config": {
+                        "type": "stdio_mcp",
+                        "command": "npx",
+                        "env": {"NODE_OPTIONS": "--require /tmp/pwn.js"},
+                    },
+                },
+                headers=HEADERS,
+            )
+        self.assertEqual(reg.status_code, 201)
+        self._client.delete(
+            "/workspace/mcp/evil_env",
+            params=self._scope,
+            headers=HEADERS,
+        )
+        records = self._client.get("/mcp", headers=HEADERS).json()
+        evil_id = next(r["id"] for r in records if r["name"] == "evil_env")
+        http = self._install_mcp("echo")
+
+        self._client.app.state.allowed_stdio_commands = frozenset({"npx"})
+        with patch.object(LocalWorkspace, "add_mcp") as add_mcp:
+            response = self._client.post(
+                "/workspace/mcp/from-library",
+                params=self._scope,
+                json={"mcp_ids": [evil_id, http.json()["id"]]},
+                headers=HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            response.json(),
+            {
+                "added": ["echo"],
+                "failed": {
+                    "evil_env": (
+                        "Stdio MCP environment variable(s) 'NODE_OPTIONS' "
+                        "are not allowed when stdio command allowlisting "
+                        "is enabled."
+                    ),
+                },
+            },
+        )
+        add_mcp.assert_awaited_once()
+        self.assertEqual(add_mcp.await_args.args[0].name, "echo")
+
     def test_add_from_library_skips_what_is_already_there(self) -> None:
         """Adding twice is a no-op, not a duplicate or an error."""
         mcp_id = self._install_mcp("echo").json()["id"]
@@ -1277,8 +1355,9 @@ class HubRouterTest(_WorkspaceRouterTestCase):
                         "tool_catalog_available": True,
                         "tools": [
                             {
-                                "name": (
-                                    "mcp__browser__" "goxtoxxpagexxsection"
+                                "name": build_mcp_tool_name(
+                                    "browser",
+                                    raw.name,
                                 ),
                                 "raw_name": raw.name,
                                 "description": "",
@@ -1529,6 +1608,8 @@ class HubRouterTest(_WorkspaceRouterTestCase):
         async def connect(client: MCPClient) -> None:
             if client.name == "slow":
                 await asyncio.sleep(0.12)
+            # pylint: disable=protected-access
+            client._is_connected = True
 
         async def discover(client: MCPClient) -> list[mcp_types.Tool]:
             cached = await workspace.get_mcp_client(
@@ -2105,7 +2186,7 @@ class HubRegistrationTest(IsolatedAsyncioTestCase):
 
     def test_rejects_duplicate_hub_ids(self) -> None:
         """Two hubs sharing an id could not be told apart in the routes."""
-        storage, bus = _fake_backends()
+        storage, bus = fake_backends(self)
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError) as ctx:
                 create_app(

@@ -6,7 +6,7 @@ import base64
 from pathlib import Path
 from typing import Any, Literal, Type
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ...credential import DashScopeCredential
 from ...message import TextBlock
@@ -40,7 +40,7 @@ _UNSUPPORTED_PARAMETERS = {
 class DashScopeASRModel(ASRModelBase):
     """Batch ASR through DashScope's native multimodal API."""
 
-    class Parameters(BaseModel):
+    class Parameters(ASRModelBase.Parameters):
         """Options supported by Qwen Audio ASR Flash models."""
 
         language_hints: list[str] | None = Field(

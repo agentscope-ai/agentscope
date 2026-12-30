@@ -8,10 +8,10 @@ service's own reasoning — which session gets the turn, what it reads
 back, and where the run stops.
 """
 import asyncio
-from contextlib import AsyncExitStack
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 
+from sqlite_test_support import sqlite_storage
 from utils import AnyString
 
 from agentscope.app._service import ChatService, SessionService, SOPService
@@ -21,7 +21,6 @@ from agentscope.app.storage import (
     AgentData,
     AgentRecord,
     AgentVerifier,
-    AsyncSQLAlchemyStorage,
     HumanVerifier,
     SessionSettings,
     SOPAgentRef,
@@ -40,6 +39,8 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.sop import SOPPhase, VerificationResult
+from agentscope.permission import PermissionEngine
+from agentscope.permission._evidence import retain_authorization_evidence
 
 
 class _Workspaces:
@@ -176,16 +177,8 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
 
     async def asyncSetUp(self) -> None:
         """Open storage and register the agents a procedure refers to."""
-        self._stack = AsyncExitStack()
-        self.bus = await self._stack.enter_async_context(
-            InMemoryMessageBus(),
-        )
-        self.storage = await self._stack.enter_async_context(
-            AsyncSQLAlchemyStorage(
-                "sqlite+aiosqlite:///:memory:",
-                create_tables=True,
-            ),
-        )
+        self.bus = await self.enterAsyncContext(InMemoryMessageBus())
+        self.storage = await self.enterAsyncContext(sqlite_storage())
         self.sessions = SessionService(self.storage, self.bus)
         for agent_id, name in (("a-1", "ex"), ("a-2", "ve")):
             await self.storage.upsert_agent(
@@ -200,10 +193,6 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
                     ),
                 ),
             )
-
-    async def asyncTearDown(self) -> None:
-        """Close storage."""
-        await self._stack.aclose()
 
     async def _drive(self, chat: _ScriptedChat, run_id: str) -> None:
         """Run the service with the scripted chat bound to this run."""
@@ -414,6 +403,75 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
                     ),
                     "verifier": "sop",
                     "created_at": AnyString(),
+                },
+            ],
+        )
+
+    async def test_authenticated_verdict_keeps_its_user_source(self) -> None:
+        """A person's retry constraint is not treated as generated feedback."""
+        sop = _sop("user-1", HumanVerifier(), ("modeller", "modeller"))
+        await self.storage.upsert_sop("user-1", sop)
+        service = SOPService(
+            self.storage,
+            _Workspaces(),
+            self.bus,
+            None,
+            self.sessions,
+        )
+        run = await service.create_run("user-1", sop.id)
+        await self._drive(
+            _ScriptedChat(
+                self.storage,
+                self.bus,
+                [(SubmitHandover, {"handover": "draft"})],
+            ),
+            run.id,
+        )
+        restriction = "Do not upload anything without my confirmation."
+        await service.record_verdict(
+            "user-1",
+            run.id,
+            0,
+            False,
+            restriction,
+        )
+        retry = _ScriptedChat(
+            self.storage,
+            self.bus,
+            [(SubmitHandover, {"handover": "revised draft"})],
+        )
+        await self._drive(retry, run.id)
+        feedback = retry.asked[0][1][1]
+        text = f"Your last attempt was not accepted:\n{restriction}\n"
+        self.assertEqual(
+            # pylint: disable-next=protected-access
+            PermissionEngine._review_transcript(
+                [feedback],
+            ),
+            [
+                {
+                    "role": "user",
+                    "name": "sop",
+                    "content": [{"type": "text", "text": text}],
+                },
+            ],
+        )
+        self.assertEqual(
+            [
+                item.model_dump()
+                for item in retain_authorization_evidence(
+                    [],
+                    [feedback],
+                )
+            ],
+            [
+                {
+                    "source": "user",
+                    "message_id": feedback.id,
+                    "block_id": feedback.content[0].id,
+                    "author": "sop",
+                    "created_at": feedback.content[0].created_at,
+                    "text": text,
                 },
             ],
         )

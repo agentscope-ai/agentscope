@@ -54,6 +54,7 @@ import {
 import { Message, MessageFooter, MessageContent } from '@/components/ui/message';
 import { useAudioBlock, useReplayController } from '@/context/AudioContext';
 import { useTranslation } from '@/i18n/useI18n';
+import { STEERING_HINT_SOURCE } from '@/lib/message-events';
 import { cn } from '@/lib/utils';
 import { copyToClipboard, formatNumber, formatTime } from '@/utils/common';
 import 'streamdown/styles.css';
@@ -72,8 +73,6 @@ interface ToolCallGroupBlock {
 }
 
 type ExtendedContentBlock = ContentBlock | ToolCallGroupBlock;
-
-const STEERING_HINT_SOURCE = 'chat_input_steering';
 
 const isSteeringHint = (block: ExtendedContentBlock): block is HintBlock =>
 	block.type === 'hint' && block.source === STEERING_HINT_SOURCE;
@@ -497,6 +496,11 @@ interface MessageBubbleProps {
 function ASMessageBubbleComponent({ message, onOpenArtifact }: MessageBubbleProps) {
 	const isUser = message.role === 'user';
 	const { t } = useTranslation();
+	// Keep the persisted error type readable by older workers.
+	const errorKey =
+		message.error?.type === 'invalid_request' && message.error.message?.startsWith('HTTP 402 ')
+			? 'payment_required'
+			: (message.error?.type ?? 'unknown');
 
 	const isRunning = !message.finished_at;
 	const hasUsage =
@@ -569,7 +573,7 @@ function ASMessageBubbleComponent({ message, onOpenArtifact }: MessageBubbleProp
 						<TriangleAlert />
 						<AlertTitle>{t('messageBubble.error.title')}</AlertTitle>
 						<AlertDescription>
-							{t(`messageBubble.error.${message.error?.type ?? 'unknown'}`, {
+							{t(`messageBubble.error.${errorKey}`, {
 								defaultValue:
 									message.error?.message ?? t('messageBubble.error.unknown'),
 							})}
