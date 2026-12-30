@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import io
 from collections.abc import Iterator
+from copy import deepcopy
 from typing import Any, Literal, TYPE_CHECKING
 
 from ..._logging import logger
@@ -204,6 +205,21 @@ def _extract_text_from_paragraph(
     return "\n".join(block for block in blocks if block)
 
 
+def _has_deleted_paragraph_mark(element: Any) -> bool:
+    """Check for a deleted paragraph mark, distinct from deleted runs."""
+    return element.pPr is not None and bool(
+        element.xpath("./w:pPr/w:rPr/w:del"),
+    )
+
+
+def _join_paragraphs(first: Any, second: Any) -> None:
+    """Move the runs into the first paragraph, keeping the last properties."""
+    first.remove(first.pPr)
+    if second.pPr is not None:
+        first.insert(0, second.pPr)
+    first.extend(list(second))
+
+
 def _is_blank_paragraph(para: DocxParagraph) -> bool:
     """Return whether Word renders *para* as a blank line.
 
@@ -217,7 +233,7 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
 
     root = para._element
     # A deleted paragraph mark joins this paragraph to the next one.
-    if root.xpath("./w:pPr/w:rPr/w:del"):
+    if _has_deleted_paragraph_mark(root):
         return False
     for tag in ("w:drawing", "w:pict", "w:object"):
         if root.findall(".//" + qn(tag)):
@@ -255,10 +271,43 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
     return True
 
 
+def _table_cell_blocks(tc: Any) -> Iterator[tuple[Any, Any]]:
+    """Yield (cell, block) pairs with a None cell for nested tables."""
+    from docx.oxml import CT_P
+
+    blocks = f"{_TABLE_PARAGRAPHS} | .//w:tbl[not(ancestor::w:p)]"
+    pending = None
+    pending_cell = None
+    for block in tc.xpath(blocks):
+        cell = None
+        if isinstance(block, CT_P):
+            cell = next(block.iterancestors(_CELL_TAG), None)
+        if pending is not None and cell is not pending_cell:
+            yield pending_cell, pending
+            pending = None
+
+        join_next = cell is not None and _has_deleted_paragraph_mark(block)
+        # The image pass still needs the original paragraph order.
+        if pending is not None or join_next:
+            block = deepcopy(block)
+        if pending is not None:
+            _join_paragraphs(pending, block)
+            block = pending
+        if join_next:
+            pending = block
+            pending_cell = cell
+        else:
+            yield cell, block
+            pending = None
+    if pending is not None:
+        yield pending_cell, pending
+
+
 def _extract_table_data(table: DocxTable) -> list[list[str]]:
     """Extract table data from a python-docx Table, preserving line breaks
     and run-level tabs within cells. Blank paragraphs between text
-    paragraphs in the same cell are preserved.
+    paragraphs in the same cell are preserved. A tracked deletion of a
+    paragraph mark joins the two paragraphs only within that cell.
 
     Horizontal merges (``w:gridSpan``) are expanded with empty strings so
     that every row has the same number of columns. Omitted leading and
@@ -286,8 +335,6 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     deleted_tag = qn("w:del")
     break_tags = {qn("w:br"), qn("w:cr")}
     move_source_tag = qn("w:moveFrom")
-    table_tag = qn("w:tbl")
-    cell_blocks = f"{_TABLE_PARAGRAPHS} | .//w:tbl[not(ancestor::w:p)]"
     grid_span_path = f"{qn('w:tcPr')}/{qn('w:gridSpan')}"
     table_data: list[list[str]] = []
     deleted_slots: set[int] = set()
@@ -320,17 +367,14 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
             paragraphs: list[str] = []
             last_text_cell = None
             pending_blanks = 0
-            for p_elem in tc.xpath(cell_blocks):
-                # A nested table can have no visible rows or paragraphs.
-                if p_elem.tag == table_tag:
-                    last_text_cell = None
-                    pending_blanks = 0
-                    continue
+            for cell, p_elem in _table_cell_blocks(tc):
                 # Do not carry blank lines across nested cell boundaries.
-                cell = next(p_elem.iterancestors(_CELL_TAG))
                 if cell is not last_text_cell:
                     last_text_cell = None
                     pending_blanks = 0
+                # A nested table can have no visible rows or paragraphs.
+                if cell is None:
+                    continue
                 if p_elem.xpath(
                     ".//w:txbxContent[not(ancestor::w:del"
                     " or ancestor::w:moveFrom)]",
@@ -592,16 +636,9 @@ def _merge_deleted_paragraph_marks(
         if include_image and _has_visible_drawing(element):
             # A drawing can be a text box without any pictures.
             pictures = _extract_image_blocks(Paragraph(element, doc), filename)
-        join_next = (
-            not pictures
-            and element.pPr is not None
-            and element.xpath("./w:pPr/w:rPr/w:del")
-        )
+        join_next = not pictures and _has_deleted_paragraph_mark(element)
         if pending is not None:
-            pending.remove(pending.pPr)
-            if element.pPr is not None:
-                pending.insert(0, element.pPr)
-            pending.extend(list(element))
+            _join_paragraphs(pending, element)
             element = pending
 
         if join_next:
