@@ -753,6 +753,54 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                 await model(["hello"], encoding_format="base64")
             self.assertEqual(list(Path(cache_dir).iterdir()), [])
 
+    @patch("openai.AsyncClient")
+    async def test_non_finite_vectors_are_not_cached(
+        self,
+        mock_client: Any,
+    ) -> None:
+        """Reject the whole batch if one coordinate is not finite."""
+        import base64
+        import struct
+
+        for value in (float("nan"), float("inf"), float("-inf")):
+            vectors = [[0.5], [value]]
+            encoded = [
+                base64.b64encode(struct.pack("<f", item)).decode()
+                for item in (0.5, value)
+            ]
+            for fmt, response in (
+                ("float", _make_response(vectors)),
+                ("base64", _make_response(encoded)),
+            ):
+                with self.subTest(value=value, encoding=fmt):
+                    create = AsyncMock(return_value=response)
+                    mock_client.return_value.embeddings.create = create
+                    with TemporaryDirectory() as directory:
+                        model = self._cached_model(directory)
+                        with self.assertRaisesRegex(ValueError, "non-finite"):
+                            await model(["a", "b"], encoding_format=fmt)
+                        self.assertEqual(list(Path(directory).iterdir()), [])
+                    create.assert_awaited_once()
+
+    @patch("openai.AsyncClient")
+    async def test_non_finite_cache_hit(self, mock_client: Any) -> None:
+        """A previously cached invalid vector must not reach the caller."""
+        import base64
+        import struct
+
+        encoded = base64.b64encode(struct.pack("<f", float("inf"))).decode()
+        with TemporaryDirectory() as directory:
+            model = self._cached_model(directory)
+            for cached in ([[float("nan")]], [encoded]):
+                with self.subTest(cached=cached), patch.object(
+                    FileEmbeddingCache,
+                    "retrieve",
+                    return_value=cached,
+                ):
+                    with self.assertRaisesRegex(ValueError, "non-finite"):
+                        await model(["a"], encoding_format="base64")
+        mock_client.return_value.embeddings.create.assert_not_called()
+
     async def test_base64_encoding_is_decoded_from_cache(self) -> None:
         """A cached base64 response is returned as float vectors too."""
         import base64

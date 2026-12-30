@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import struct
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -171,7 +172,8 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
             the elapsed time is still recorded.
 
         Raises:
-            `ValueError`: An input has no non-empty embedding vector.
+            `ValueError`: An input has no non-empty embedding vector or
+                a vector contains a non-finite value.
         """
         api_kwargs: dict[str, Any] = {
             "input": inputs,
@@ -269,13 +271,15 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
 
 
 def _decode_embedding(value: list[float] | str) -> list[float]:
-    """Decode base64 vectors from the API or a legacy cache."""
-    if not isinstance(value, str):
-        return value
-    raw = base64.b64decode(value, validate=True)
-    if len(raw) % 4 != 0:
-        raise ValueError(
-            "base64 embedding payload is not a multiple of 4 bytes: "
-            f"{len(raw)} bytes",
-        )
-    return list(struct.unpack(f"<{len(raw) // 4}f", raw))
+    """Decode and validate a vector from the API or cache."""
+    if isinstance(value, str):
+        raw = base64.b64decode(value, validate=True)
+        if len(raw) % 4 != 0:
+            raise ValueError(
+                "base64 embedding payload is not a multiple of 4 bytes: "
+                f"{len(raw)} bytes",
+            )
+        value = list(struct.unpack(f"<{len(raw) // 4}f", raw))
+    if not all(map(math.isfinite, value)):
+        raise ValueError("Embedding vector contains a non-finite value.")
+    return value
