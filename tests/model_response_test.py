@@ -2,12 +2,16 @@
 """Unit tests for :class:`agentscope.model.ChatResponse` and its
 ``append_*`` helpers."""
 import base64
+import io
+import wave
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import AnyString
 
+from agentscope._utils._audio import _build_streaming_wav_header
 from agentscope.message import TextBlock
 from agentscope.model import ChatResponse, FinishedReason, ChatUsage
+from agentscope.model._utils import _StreamAccumulator
 
 
 def _dump(chat_response: ChatResponse) -> dict:
@@ -571,3 +575,37 @@ class ChatResponseAudioMimeTest(IsolatedAsyncioTestCase):
             base64.b64decode(result.content[1].source.data),
             b"bb",
         )
+
+    async def test_stream_accumulator_finalizes_parameterized_wav_mime(
+        self,
+    ) -> None:
+        """RFC 2045: WAV sizes are rewritten for parameterized MIME types.
+
+        ``_normalize_media_type`` keeps parameters such as ``;rate=16000``,
+        so the type/subtype must be compared after stripping them — matching
+        ``message/_base.py``.
+        """
+        header = _build_streaming_wav_header(sample_rate=16000)
+        pcm = bytes(range(8))
+        for media_type in ("audio/wav;rate=16000", "AUDIO/WAV;rate=16000"):
+            with self.subTest(media_type=media_type):
+                acc = _StreamAccumulator()
+                for chunk in (header + pcm[:2], pcm[2:]):
+                    delta = ChatResponse(content=[], is_last=False)
+                    delta.append_data_block("voice", chunk, media_type)
+                    acc.append_chat_response(delta)
+
+                block = acc.build().content[0]
+                audio = base64.b64decode(block.source.data)
+                self.assertEqual(block.source.media_type, media_type)
+                with wave.open(io.BytesIO(audio), "rb") as wav:
+                    self.assertEqual(wav.getnframes(), len(pcm) // 2)
+                    self.assertEqual(wav.getframerate(), 16000)
+                    self.assertEqual(
+                        wav.readframes(wav.getnframes()),
+                        pcm,
+                    )
+                self.assertEqual(
+                    int.from_bytes(audio[4:8], "little"),
+                    len(audio) - 8,
+                )
