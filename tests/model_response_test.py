@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 """Unit tests for :class:`agentscope.model.ChatResponse` and its
 ``append_*`` helpers."""
+import base64
+import io
+import wave
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import AnyString
 
+from agentscope._utils._audio import _build_streaming_wav_header
 from agentscope.message import TextBlock
 from agentscope.model import ChatResponse, FinishedReason, ChatUsage
+from agentscope.model._utils import _StreamAccumulator
 
 
 def _dump(chat_response: ChatResponse) -> dict:
@@ -477,3 +482,130 @@ class ChatResponseAppendTest(IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
+
+
+class ChatResponseAudioMimeTest(IsolatedAsyncioTestCase):
+    """RFC 2045 §5.1 audio MIME matching for ``ChatResponse``.
+
+    Split from ``ChatResponseAppendTest`` so that class stays under
+    pylint's public-method limit.
+    """
+
+    async def test_append_chat_response_audio_mime_case_insensitive(
+        self,
+    ) -> None:
+        """RFC 2045 §5.1: type and subtype are case-insensitive.
+
+        Mixed-case ``audio/*`` MIME types with the same parameters must
+        accumulate bytes instead of dropping earlier fragments. The first
+        fragment's MIME spelling is preserved.
+        """
+
+        def replay(types: list[str]) -> tuple[bytes, str]:
+            result = ChatResponse(content=[], is_last=False)
+            for mime, raw in zip(types, [b"aa", b"bb", b"cc"]):
+                delta = ChatResponse(content=[], is_last=False)
+                delta.append_data_block("voice", raw, mime)
+                result.append_chat_response(delta)
+            block = result.content[0]
+            return (
+                base64.b64decode(block.source.data),
+                block.source.media_type,
+            )
+
+        lower = "audio/l16;rate=16000"
+        upper = "Audio/L16;rate=16000"
+        for types, expected_mime in (
+            ([lower] * 3, lower),
+            ([upper] * 3, upper),
+            ([lower, upper, lower], lower),
+            (["AUDIO/PCM", "audio/pcm", "Audio/PCM"], "AUDIO/PCM"),
+        ):
+            with self.subTest(types=types):
+                data, mime = replay(types)
+                self.assertEqual(data, b"aabbcc")
+                self.assertEqual(mime, expected_mime)
+
+    async def test_append_chat_response_audio_rate_mismatch_is_new_stream(
+        self,
+    ) -> None:
+        """Different sample-rate parameters remain distinct streams."""
+        result = ChatResponse(content=[], is_last=False)
+        for mime, raw in (
+            ("audio/l16;rate=16000", b"aa"),
+            ("audio/l16;rate=24000", b"bb"),
+        ):
+            delta = ChatResponse(content=[], is_last=False)
+            delta.append_data_block("voice", raw, mime)
+            result.append_chat_response(delta)
+
+        block = result.content[0]
+        self.assertEqual(base64.b64decode(block.source.data), b"bb")
+        self.assertEqual(block.source.media_type, "audio/l16;rate=24000")
+
+    async def test_append_data_block_audio_mime_case_insensitive(
+        self,
+    ) -> None:
+        """``append_data_block`` matches type/subtype case-insensitively
+        and keeps the first fragment's MIME spelling."""
+        result = ChatResponse(content=[], is_last=False)
+        result.append_data_block("voice", b"aa", "audio/l16;rate=16000")
+        result.append_data_block("voice", b"bb", "Audio/L16;rate=16000")
+        result.append_data_block("voice", b"cc", "AUDIO/L16;rate=16000")
+
+        self.assertEqual(len(result.content), 1)
+        block = result.content[0]
+        self.assertEqual(base64.b64decode(block.source.data), b"aabbcc")
+        self.assertEqual(block.source.media_type, "audio/l16;rate=16000")
+
+    async def test_append_data_block_audio_rate_mismatch_is_separate(
+        self,
+    ) -> None:
+        """Different sample rates must not concatenate under one block."""
+        result = ChatResponse(content=[], is_last=False)
+        result.append_data_block("voice", b"aa", "audio/l16;rate=16000")
+        result.append_data_block("voice", b"bb", "audio/l16;rate=24000")
+
+        self.assertEqual(len(result.content), 2)
+        self.assertEqual(
+            base64.b64decode(result.content[0].source.data),
+            b"aa",
+        )
+        self.assertEqual(
+            base64.b64decode(result.content[1].source.data),
+            b"bb",
+        )
+
+    async def test_stream_accumulator_finalizes_parameterized_wav_mime(
+        self,
+    ) -> None:
+        """RFC 2045: WAV sizes are rewritten for parameterized MIME types.
+
+        ``_normalize_media_type`` keeps parameters such as ``;rate=16000``,
+        so the type/subtype must be compared after stripping them — matching
+        ``message/_base.py``.
+        """
+        header = _build_streaming_wav_header(sample_rate=16000)
+        pcm = bytes(range(8))
+        for media_type in ("audio/wav;rate=16000", "AUDIO/WAV;rate=16000"):
+            with self.subTest(media_type=media_type):
+                acc = _StreamAccumulator()
+                for chunk in (header + pcm[:2], pcm[2:]):
+                    delta = ChatResponse(content=[], is_last=False)
+                    delta.append_data_block("voice", chunk, media_type)
+                    acc.append_chat_response(delta)
+
+                block = acc.build().content[0]
+                audio = base64.b64decode(block.source.data)
+                self.assertEqual(block.source.media_type, media_type)
+                with wave.open(io.BytesIO(audio), "rb") as wav:
+                    self.assertEqual(wav.getnframes(), len(pcm) // 2)
+                    self.assertEqual(wav.getframerate(), 16000)
+                    self.assertEqual(
+                        wav.readframes(wav.getnframes()),
+                        pcm,
+                    )
+                self.assertEqual(
+                    int.from_bytes(audio[4:8], "little"),
+                    len(audio) - 8,
+                )

@@ -2451,3 +2451,58 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
 
     async def asyncTearDown(self) -> None:
         """The async teardown method."""
+
+
+class AgentAudioContextFilterTest(  # pylint: disable=protected-access
+    IsolatedAsyncioTestCase,
+):
+    """Assistant audio is dropped before it reaches conversation memory."""
+
+    async def asyncSetUp(self) -> None:
+        """Build an agent with no middleware or runtime-state injection."""
+        self.agent = Agent(
+            name="Friday",
+            system_prompt="You are a helpful assistant.",
+            model=MockModel(),
+            toolkit=Toolkit(),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+    def test_mixed_case_audio_l16_is_filtered_before_append_context(
+        self,
+    ) -> None:
+        """RFC 2045: mixed-case ``Audio/L16`` is not persisted.
+
+        ``_AccBase64Source.build`` keeps the first delta's spelling, so
+        ``Audio/L16;rate=16000`` must still be recognized as audio and
+        filtered out before ``append_context``.
+        """
+        audio = DataBlock(
+            id="voice",
+            source=Base64Source(
+                data="YQ==",
+                media_type="Audio/L16;rate=16000",
+            ),
+        )
+        text = TextBlock(text="hello")
+        self.agent._save_to_context([audio, text])
+
+        reply = self.agent.state.get_reply_message(self.agent.name)
+        self.assertIsNotNone(reply)
+        self.assertEqual(len(reply.content), 1)
+        self.assertIsInstance(reply.content[0], TextBlock)
+        self.assertEqual(reply.content[0].text, "hello")
+
+    def test_mixed_case_audio_only_skips_append_context(self) -> None:
+        """An audio-only save must not create a memory message."""
+        audio = DataBlock(
+            id="voice",
+            source=Base64Source(
+                data="YQ==",
+                media_type="Audio/L16;rate=16000",
+            ),
+        )
+        self.agent._save_to_context([audio])
+
+        self.assertIsNone(self.agent.state.get_reply_message(self.agent.name))
+        self.assertEqual(self.agent.state.context, [])
