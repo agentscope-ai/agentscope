@@ -9,6 +9,8 @@ from typing import Type, TYPE_CHECKING, Any
 from pydantic import TypeAdapter
 
 from ._lifespan import lifespan
+from ._oauth import OAuthBoundary, OpenAIOAuthConfig
+from ._service._oauth import OAuthService
 from .access import DenyAllResourceAccessPolicy, ResourceAccessPolicyBase
 from .hub import HubBase, HubError, MCPHubBase, SkillHubBase
 from ._service._session import SessionBusyError
@@ -99,8 +101,8 @@ def _load_realtime_ice_servers(
     """Load and validate browser-compatible ICE server dictionaries."""
     servers: Any = configured
     if servers is None:
-        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS")
-        if not raw:
+        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS", "")
+        if not raw.strip():
             return []
         try:
             servers = json.loads(raw)
@@ -131,11 +133,13 @@ def create_app(
     enable_chunker_updates: bool = False,
     enable_channel_worker: bool = True,
     enable_scheduler: bool = True,
+    openai_oauth: OpenAIOAuthConfig | None = None,
     extra_credentials: list[Type[CredentialBase]] | None = None,
     extra_middlewares: list[FastAPIMiddleware] | None = None,
     extra_agent_middlewares: AgentMiddlewareFactory | None = None,
     extra_agent_tools: AgentToolFactory | None = None,
     tool_offload_timeout_secs: float | None = 10.0,
+    tool_offload_timeouts: dict[str, float | None] | None = None,
     custom_subagent_templates: list[SubAgentTemplate] | None = None,
     custom_agent_cls: Type[Agent] | None = None,
     resource_access_policy: ResourceAccessPolicyBase | None = None,
@@ -272,6 +276,9 @@ def create_app(
             ``False`` on all but one. The schedule API and the agent's
             schedule tools stay available either way; those processes
             persist the record and notify the owner over the bus.
+        openai_oauth (OpenAIOAuthConfig | None):
+            Opt-in model sign-in. Local profiles may share one trusted
+            desktop. Gateway mode requires a fixed authenticated owner.
         extra_credentials (`list[Type[CredentialBase]] | None`, optional):
             Additional :class:`~agentscope.credential.CredentialBase`
             subclasses to register before the app starts.  Equivalent to
@@ -281,8 +288,12 @@ def create_app(
             Executables that callers may add to a workspace as stdio
             MCPs. A stdio server runs a local process, so unrestricted
             registration can execute code as the service's OS user.
-            Commands match exactly, including any path. Direct
-            registration rejects a disallowed command with HTTP 403.
+            Commands match exactly, including any path. When an
+            allowlist is configured, dangerous loader/path environment
+            overrides (such as ``PATH``, ``LD_PRELOAD``, ``NODE_OPTIONS``,
+            and ``PYTHONPATH``) are also rejected. Direct registration
+            rejects a disallowed command or environment variable with
+            HTTP 403.
             Adding from the library, including from an installed hub
             card, reports each rejected entry in ``failed``.
             ``None`` (the default) allows any command. An empty list
@@ -315,6 +326,19 @@ def create_app(
             availability depends on the caller (per-tenant integrations,
             user-specific credentials).  The returned tools are added to
             the workspace-derived tools in the toolkit's ``"basic"`` group.
+            For a bound method whose instance cannot be weakly referenced,
+            return the same :class:`~agentscope.tool.FunctionTool` instance
+            when resuming a pending approval. Rewrapping the method will
+            prompt the user again.
+        tool_offload_timeout_secs (`float | None`, defaults to ``10.0``):
+            Seconds to wait before moving a tool call to the background.
+            Set to ``None`` to disable offloading for all tools, including
+            those with individual timeouts.
+        tool_offload_timeouts (`dict[str, float | None] | None`, optional):
+            Override the wait in seconds by tool name. For example,
+            ``{"Bash": 60.0, "Submit": None}`` waits up to a minute for
+            Bash and always waits for Submit. Tools that forbid background
+            execution always stay in the foreground.
         custom_subagent_templates (`list[SubAgentTemplate] | None`, optional):
             Reusable blueprints for sub-agent creation within teams.
             Each template defines a sub-agent *type* (e.g. ``"researcher"``,
@@ -379,9 +403,13 @@ def create_app(
     workspace_manager.bind_storage(storage)
     app.state.workspace_manager = workspace_manager
     app.state.knowledge_base_manager = knowledge_base_manager
+    app.state.oauth = (
+        OAuthService(openai_oauth, storage) if openai_oauth else None
+    )
     app.state.extra_agent_middlewares = extra_agent_middlewares
     app.state.extra_agent_tools = extra_agent_tools
     app.state.tool_offload_timeout_secs = tool_offload_timeout_secs
+    app.state.tool_offload_timeouts = tool_offload_timeouts
     app.state.custom_agent_cls = custom_agent_cls
     app.state.resource_access_policy = (
         resource_access_policy or DenyAllResourceAccessPolicy()
@@ -547,5 +575,7 @@ def create_app(
     # Optional extra middlewares
     for middleware in extra_middlewares or []:
         app.add_middleware(middleware.cls, **middleware.kwargs)
+    if openai_oauth:
+        app.add_middleware(OAuthBoundary, config=openai_oauth)
 
     return app

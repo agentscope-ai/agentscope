@@ -10,7 +10,7 @@ literal assertions) of the Redis backend's tests so both backends
 stay behavioural equivalents.
 """
 import asyncio
-from contextlib import AsyncExitStack, ExitStack
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
@@ -32,6 +32,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.dml import Insert
 
+from sqlite_test_support import sqlite_storage
 from utils import AnyString
 
 from agentscope.app.storage._sql._mappers import _to_record
@@ -215,19 +216,7 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
     in-memory SQLite."""
 
     async def asyncSetUp(self) -> None:
-        # ``:memory:`` gives a private DB per connection; using a
-        # shared-cache URI would too, but per-test isolation is what
-        # we want here.
-        self._stack = AsyncExitStack()
-        self.storage = await self._stack.enter_async_context(
-            AsyncSQLAlchemyStorage(
-                "sqlite+aiosqlite:///:memory:",
-                create_tables=True,
-            ),
-        )
-
-    async def asyncTearDown(self) -> None:
-        await self._stack.aclose()
+        self.storage = await self.enterAsyncContext(sqlite_storage())
 
     async def _collapse_timestamps(self, row_cls: Any) -> None:
         """Give every row of *row_cls* the same ``created_at``.
@@ -1770,6 +1759,13 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
         await self.storage.upsert_schedule("user-2", s2)
 
         self.assertEqual(
+            await self.storage.get_schedules(
+                "user-1",
+                [s1.id, s2.id, "missing"],
+            ),
+            {s1.id: s1},
+        )
+        self.assertEqual(
             sorted(x.id for x in await self.storage.list_schedules("user-1")),
             [s1.id],
         )
@@ -1937,7 +1933,10 @@ class AsyncSQLAlchemyStorageTest(IsolatedAsyncioTestCase):
                         "parameters": {},
                     },
                     "fallback_chat_model_config": None,
-                    "permission_mode": "default",
+                    "permission_mode": "ask",
+                    "read_only": False,
+                    "allow_workspace_edits": False,
+                    "interactive": True,
                 },
                 "created_at": AnyString(),
                 "updated_at": AnyString(),
@@ -2359,14 +2358,7 @@ class ChannelSessionLookupTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """Open a storage on an in-memory database."""
-        self._stack = AsyncExitStack()
-        self.storage = await self._stack.enter_async_context(
-            AsyncSQLAlchemyStorage(url="sqlite+aiosqlite:///:memory:"),
-        )
-
-    async def asyncTearDown(self) -> None:
-        """Close it."""
-        await self._stack.aclose()
+        self.storage = await self.enterAsyncContext(sqlite_storage())
 
     async def test_both_shapes_come_back(self) -> None:
         """One session written each way, both found by their channel."""

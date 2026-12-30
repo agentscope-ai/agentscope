@@ -5,6 +5,7 @@
 # widgets because the public ChatUI composes them internally.
 # pylint: disable=missing-class-docstring,missing-function-docstring
 # pylint: disable=protected-access
+# pylint: disable=too-many-public-methods
 
 import asyncio
 from collections.abc import AsyncGenerator
@@ -782,6 +783,22 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(editor.text, "draft")
             self.assertTrue(editor.has_focus)
 
+            # The same call can receive a second prompt after MCP discovery.
+            first = value.confirm_results[0].tool_call
+            prompt = RequireUserConfirmEvent.issue("r1", first.model_copy())
+            await _publish(chat, prompt)
+            await pilot.pause()
+            self.assertTrue(hitl.display)
+            self.assertFalse(options.disabled)
+            await pilot.press("enter")
+            await pilot.pause()
+            second = observed[-1].value.confirm_results[0]
+            self.assertEqual(
+                second.request_id,
+                prompt.id,
+            )
+            self.assertNotEqual(value.confirm_results[0].request_id, prompt.id)
+
     async def test_next_hitl_request_keeps_keyboard_focus(self) -> None:
         observed: list[ChatUI.Confirmed] = []
 
@@ -899,6 +916,7 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
                                 ),
                             ],
                         ),
+                        "prompt",
                     ),
                 ],
             )
@@ -1073,6 +1091,46 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
             await AskUser().check_external_result(result)
             self.assertFalse(ask_user.display)
             self.assertTrue(app.query_one(ComposerUI).display)
+
+    async def test_ask_user_renders_markup_literally(self) -> None:
+        """Render model-generated question and context as literal text."""
+        question = "[bold red]Approve[/] the deployment?"
+        context = "[link=https://evil.example]Click here[/link]"
+        questions = [
+            {
+                "header": "Approval",
+                "question": question,
+                "context": context,
+                "options": [
+                    {"label": "Yes", "description": "Proceed."},
+                    {"label": "No", "description": "Cancel."},
+                ],
+            },
+        ]
+        app = _ChatApp(
+            [
+                AssistantMsg(
+                    name="agent",
+                    id="reply",
+                    content=[
+                        ToolCallBlock(
+                            id="ask",
+                            name="AskUser",
+                            input=json.dumps({"questions": questions}),
+                            state="submitted",
+                        ),
+                    ],
+                ),
+            ],
+        )
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            question_widget = app.query_one(".as-ask-user-question", Static)
+            context_widget = app.query_one(".as-ask-user-context", Static)
+            # Malformed markup used to raise MarkupError during update(), while
+            # valid tags were stripped and turned into styling.
+            self.assertEqual(str(question_widget.render()), question)
+            self.assertEqual(str(context_widget.render()), context)
 
     async def test_ask_user_accepts_other_text(self) -> None:
         observed: list[ChatUI.ExternalExecutionSubmitted] = []
@@ -1837,6 +1895,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
                 AssistantMsg(
                     name="Friday",
                     id="reply",
+                    metadata={"pending_confirmations": {"call": "prompt"}},
                     content=[
                         ToolCallBlock(
                             id="call",
@@ -1853,6 +1912,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
             reply_id="reply",
             confirm_results=[
                 ConfirmResult(
+                    request_id="prompt",
                     tool_call=ToolCallBlock(
                         id="call",
                         name="Bash",
@@ -1911,6 +1971,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
                                     "created_at": AnyString(),
                                     "finished_at": None,
                                 },
+                                "request_id": "prompt",
                                 "rules": None,
                             },
                         ],
@@ -1943,6 +2004,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
                 AssistantMsg(
                     name="Friday",
                     id="reply",
+                    metadata={"pending_confirmations": {"call": "prompt"}},
                     content=[
                         ToolCallBlock(
                             id="call",
@@ -1962,6 +2024,7 @@ class RealtimeLauncherTest(unittest.IsolatedAsyncioTestCase):
                     reply_id="reply",
                     confirm_results=[
                         ConfirmResult(
+                            request_id="prompt",
                             tool_call=ToolCallBlock(
                                 id="call",
                                 name="Bash",

@@ -52,8 +52,11 @@ from agentscope.app.storage import (
 )
 from agentscope.event import (
     EventType,
+    ExternalExecutionResultEvent,
     ReplyStartEvent,
     RequireUserConfirmEvent,
+    ToolResultEndEvent,
+    ToolResultTextDeltaEvent,
     UserInterruptEvent,
 )
 from agentscope.message import (
@@ -61,6 +64,8 @@ from agentscope.message import (
     TextBlock,
     ToolCallBlock,
     ToolCallState,
+    ToolResultBlock,
+    ToolResultState,
     UserMsg,
 )
 from agentscope.state import AgentState
@@ -352,6 +357,11 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
         in the bus and survive a continuation of the same reply."""
         bus = InMemoryMessageBus()
         clients = self._clients(bus)
+        (call,) = clients._storage.state.get_awaiting_tool_calls("assistant")
+        clients._storage.state.context[-1].set_confirmation_request(
+            call.id,
+            "current",
+        )
         await remember_reply_requester(
             bus,
             session_id="s-1",
@@ -367,14 +377,16 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
                     name="assistant",
                 ),
                 RequireUserConfirmEvent(
+                    id="previous",
                     reply_id="reply-1",
                     tool_calls=[
-                        ToolCallBlock(
-                            id="tool-1",
-                            name="Bash",
-                            input="{}",
-                        ),
+                        call,
                     ],
+                ),
+                RequireUserConfirmEvent(
+                    id="current",
+                    reply_id="reply-1",
+                    tool_calls=[call],
                 ),
             ):
                 yield event.model_dump(mode="json")
@@ -389,6 +401,14 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
                 session_id="s-1",
             )
         ]
+        self.assertEqual(
+            [
+                raw["id"]
+                for raw in first
+                if raw["type"] == "REQUIRE_USER_CONFIRM"
+            ],
+            ["current"],
+        )
         approval_id = first[1]["metadata"]["channel_approval_ids"]["tool-1"]
         self.assertRegex(approval_id, r"^s-1:[0-9a-f]{32}$")
         approval = await load_approval(bus, approval_id)
@@ -402,6 +422,7 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
                 "session_id": "s-1",
                 "reply_id": "reply-1",
                 "tool_call_id": "tool-1",
+                "confirmation_id": "current",
                 "requester_id": "requester-1",
             },
         )
@@ -430,6 +451,7 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
                 "session_id": "s-1",
                 "reply_id": "reply-1",
                 "tool_call_id": "tool-1",
+                "confirmation_id": "current",
                 "requester_id": "requester-1",
             },
         )
@@ -505,6 +527,19 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
             ["pending"],
         )
 
+        # Reusing the same call id for a fresh prompt retires its old card.
+        clients._storage.state.context[-1].set_confirmation_request(
+            calls[1].id,
+            "replacement",
+        )
+        await prune_session_approvals(
+            bus,
+            "s-1",
+            clients._storage.state,
+            "assistant",
+        )
+        self.assertIsNone(await load_approval(bus, ids["pending"]))
+
         # A delivery delayed until after deletion cannot recreate records.
         clients._storage.state = None
         self.assertListEqual(await deliver(), [])
@@ -553,6 +588,58 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
             ),
             "requester-1",
         )
+
+    async def test_external_result_reaches_the_reply_once(self) -> None:
+        """The resumed run streams the output its receipt already holds."""
+        clients = self._clients(InMemoryMessageBus())
+        result = ToolResultBlock(
+            id="tool-1",
+            name="AskUser",
+            output=[TextBlock(text="Yes")],
+            state=ToolResultState.SUCCESS,
+        )
+        receipt = ExternalExecutionResultEvent(
+            reply_id="reply-1",
+            execution_results=[result],
+        )
+        delta = ToolResultTextDeltaEvent(
+            reply_id=receipt.reply_id,
+            tool_call_id=result.id,
+            delta="Yes",
+        )
+
+        async def events(end: ToolResultEndEvent) -> AsyncIterator[dict]:
+            for event in (receipt, delta, end):
+                yield event.model_dump(mode="json")
+
+        for request_id, state in (
+            (receipt.id, ToolResultState.SUCCESS),
+            ("other", ToolResultState.SUCCESS),
+            (None, ToolResultState.INTERRUPTED),
+            (None, ToolResultState.DENIED),
+        ):
+            with self.subTest(request_id=request_id, state=state):
+                end = ToolResultEndEvent(
+                    reply_id=receipt.reply_id,
+                    tool_call_id=result.id,
+                    state=state,
+                    external_request_id=request_id,
+                )
+                delivered = [
+                    raw
+                    async for raw in clients._approval_events(
+                        events(end),
+                        channel_id="chan-1",
+                        chat_id="chat-1",
+                        agent_id="agent-x",
+                        session_id="s-1",
+                    )
+                ]
+                expected = [receipt, end] if request_id == receipt.id else []
+                self.assertEqual(
+                    delivered,
+                    [event.model_dump(mode="json") for event in expected],
+                )
 
     async def test_reply_end_waits_for_persistence_to_remove_requester(
         self,
@@ -608,7 +695,7 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
     ) -> None:
         """Web UI and background runs have no platform requester identity."""
         bus = InMemoryMessageBus()
-        message = UserMsg(name="user", content="hello")
+        message = UserMsg(name="platform-user", content="hello")
         for run_input in (None, message, [message], []):
             with self.subTest(run_input=run_input):
                 self.assertEqual(
@@ -656,7 +743,7 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
         )
 
     async def test_requester_is_resolved_from_run_input(self) -> None:
-        """Fresh messages name the requester; resume events recover it."""
+        """Resolve fresh and resumed runs from trusted requester records."""
         bus = InMemoryMessageBus()
         message = UserMsg(
             name="requester-1",
@@ -667,6 +754,7 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
                 bus,
                 "s-1",
                 message,
+                channel_requester_id="requester-1",
             ),
             "requester-1",
         )
@@ -753,6 +841,75 @@ class ChannelUpdateTest(IsolatedAsyncioTestCase):
                 self.publish.assert_awaited_with(
                     MessageBusKeys.channel_lifecycle(),
                     {"channel_id": self.record.id},
+                )
+
+    async def _patch_session(self, **settings: Any) -> SessionSettings:
+        response = await update_channel(
+            self.record.id,
+            UpdateChannelRequest.model_validate(
+                {
+                    "session": {
+                        "chat_model_config": {"type": "new"},
+                        **settings,
+                    },
+                },
+            ),
+            storage=self.storage,
+            service=self.service,
+            registry=self.registry,
+            user_id=self.record.user_id,
+        )
+        self.assertEqual(self.storage.record.session, response.session)
+        return response.session
+
+    async def test_session_patch_preserves_omitted_permissions(self) -> None:
+        """Changing the channel model must not lift session restrictions."""
+        self.record.session = SessionSettings(
+            chat_model_config={"type": "old"},
+            permission_mode="bypass",
+            read_only=True,
+            allow_workspace_edits=True,
+            interactive=False,
+        )
+        changes: list[dict[str, Any]] = [
+            {"permission_mode": "bypass"},
+            {"allow_workspace_edits": False},
+            {"read_only": False, "interactive": True},
+        ]
+        for change in changes:
+            with self.subTest(change=change):
+                expected = {
+                    **self.storage.record.session.model_dump(mode="json"),
+                    "chat_model_config": {"type": "new"},
+                    **change,
+                }
+                updated = await self._patch_session(**change)
+                self.assertEqual(updated.model_dump(mode="json"), expected)
+
+    async def test_legacy_channel_preset_switches(self) -> None:
+        """EXPLORE restricts the channel until explicitly lifted."""
+        cases: list[tuple[str, dict[str, bool], tuple[bool, bool, bool]]] = [
+            ("accept_edits", {}, (False, False, True)),
+            ("default", {}, (False, False, True)),
+            ("explore", {}, (True, False, True)),
+            ("dont_ask", {}, (True, False, True)),
+            ("default", {"read_only": False}, (False, False, True)),
+            ("explore", {"read_only": True}, (True, False, True)),
+            ("default", {}, (True, False, True)),
+        ]
+        for mode, extra, expected in cases:
+            with self.subTest(mode=mode, extra=extra):
+                settings = await self._patch_session(
+                    permission_mode=mode,
+                    **extra,
+                )
+                self.assertEqual(
+                    (
+                        settings.read_only,
+                        settings.allow_workspace_edits,
+                        settings.interactive,
+                    ),
+                    expected,
                 )
 
     async def test_router_maps_invalid_update_to_422(self) -> None:
@@ -906,6 +1063,7 @@ class ApprovalTokenStorageTest(IsolatedAsyncioTestCase):
             tool_call_id="call",
             requester_id="requester",
         )
+        self.assertNotIn("confirmation_id", record.model_dump())
         await store_approval(bus, token, record)
         self.assertDictEqual(
             await bus.registry_getall(

@@ -158,6 +158,9 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
     and resolving ``..`` segments to the parent directory.
     Supports ``*`` (any characters within a segment),
     ``?`` (single character), and ``**`` (zero or more directories).
+    Absolute patterns start at the filesystem or drive root. For both
+    relative and absolute patterns, the filesystem resolves directory
+    links in the literal prefix. Wildcard traversal skips directory links.
 
     Args:
         pattern: Glob pattern such as ``"**/*.py"`` or
@@ -165,14 +168,40 @@ def glob_match(pattern: str, base_dir: str) -> list[str]:
         base_dir: Absolute path of the directory to search from.
 
     Returns:
-        A list of absolute file paths that match *pattern*.  The
-        list is unsorted; callers should sort as needed (e.g. by
-        modification time).
+        A list of unique absolute file paths that match *pattern*.
+        When overlapping ``**`` segments match a path more than once,
+        its first occurrence is kept.  Callers can sort the paths as
+        needed (e.g. by modification time).
     """
-    results: list[str] = []
+    absolute = os.path.isabs(pattern)
+    if absolute:
+        drive, pattern = os.path.splitdrive(pattern)
+        base_dir = drive + os.sep
     parts = [p for p in re.split(r"[\\/]+", pattern) if p and p != "."]
-    _match_parts(parts, 0, base_dir, results)
-    return results
+    # Consecutive ``**`` segments match the same directories as one,
+    # but recursing through each of them reports files repeatedly.
+    parts = [
+        part
+        for index, part in enumerate(parts)
+        if part != "**" or index == 0 or parts[index - 1] != "**"
+    ]
+    start = 0
+    for part in parts[:-1]:
+        # Joining a drive-relative segment like D:src on Windows could
+        # replace the search directory with a different drive's cwd.
+        if "*" in part or "?" in part or os.path.splitdrive(part)[0]:
+            break
+        # Windows can collapse missing/.. before checking the directory
+        # that relative traversal used to visit.
+        if not absolute and part == ".." and not os.path.isdir(base_dir):
+            return []
+        base_dir = os.path.join(base_dir, part)
+        start += 1
+
+    results: list[str] = []
+    _match_parts(parts, start, base_dir, results)
+    # Non-adjacent globstars can still overlap, e.g. ``**/subdir/**``.
+    return list(dict.fromkeys(results))
 
 
 # ── entry point ───────────────────────────────────────────────────

@@ -8,14 +8,17 @@ section (in Markdown or JSON format); embedded images (when enabled)
 are emitted as their own :class:`DataBlock` sections.
 
 Supported options: ``include_sheet_names``, ``include_cell_coordinates``,
-``include_image``, ``separate_sheet``, ``table_format``.  Chunking is
-**not** done here — long text stays intact inside a section and is split
-downstream by a :class:`~agentscope.rag.ChunkerBase`.
+``include_image``, ``separate_sheet``, ``table_format`` and
+``fill_merged_cells``.  Chunking is **not** done here — long text stays
+intact inside a section and is split downstream by a
+:class:`~agentscope.rag.ChunkerBase`.
 """
 import base64
 import io
 import json
+from collections.abc import Iterator
 from typing import Any, Literal
+from zipfile import is_zipfile
 
 from ..._logging import logger
 from ...message import Base64Source, DataBlock, TextBlock
@@ -312,6 +315,77 @@ def _sheet_is_visible(excel_file: Any, sheet_name: str) -> bool:
     return True
 
 
+def _iter_merged_ranges(worksheet: Any) -> Iterator[Any]:
+    """Read merges from one worksheet without loading other sheets."""
+    if not hasattr(worksheet, "_get_source"):
+        merged = getattr(worksheet, "merged_cells", None)
+        yield from getattr(merged, "ranges", ())
+        return
+
+    # ReadOnlyWorksheet omits merge metadata but exposes the sheet XML.
+    from openpyxl.worksheet.cell_range import CellRange
+    from openpyxl.xml.constants import SHEET_MAIN_NS
+    from openpyxl.xml.functions import iterparse
+
+    merge_tag = f"{{{SHEET_MAIN_NS}}}mergeCell"
+    with worksheet._get_source() as source:
+        for _, element in iterparse(source):
+            if element.tag == merge_tag:
+                yield CellRange(element.attrib["ref"])
+            element.clear()
+
+
+def _fill_merged_cells(
+    df: Any,
+    worksheet: Any = None,
+    xls_sheet: Any = None,
+) -> None:
+    """Copy the value of each merged range's top-left cell into every
+    cell the range covers.
+
+    Excel keeps the value of a merged range only in its top-left cell,
+    so pandas leaves the other cells of the range empty: a header merged
+    across three columns would lose its label in two of them. The ranges
+    are read from the openpyxl worksheet or the xlrd sheet. Both
+    sources are optional.
+
+    Args:
+        df (`pandas.DataFrame`):
+            Sheet data read with ``header=None``, modified in place.
+        worksheet (`Any`, defaults to ``None``):
+            An openpyxl worksheet, or ``None``.
+        xls_sheet (`Any`, defaults to ``None``):
+            An xlrd sheet, or ``None``.
+    """
+    n_rows, n_cols = df.shape
+    # Zero-based, half-open ``(row, column, row_end, column_end)`` ranges.
+    ranges: list[tuple[int, int, int, int]] = []
+
+    for cell_range in _iter_merged_ranges(worksheet):
+        try:
+            ranges.append(
+                (
+                    int(cell_range.min_row) - 1,
+                    int(cell_range.min_col) - 1,
+                    int(cell_range.max_row),
+                    int(cell_range.max_col),
+                ),
+            )
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("Failed to read a merged cell range: %s", e)
+
+    for rlo, rhi, clo, chi in getattr(xls_sheet, "merged_cells", None) or []:
+        ranges.append((int(rlo), int(clo), int(rhi), int(chi)))
+
+    for row, col, row_end, col_end in ranges:
+        if row >= n_rows or col >= n_cols:
+            continue
+        df.iloc[
+            row : min(row_end, n_rows),
+            col : min(col_end, n_cols),
+        ] = df.iat[row, col]
+
+
 class ExcelParser(ParserBase):
     """Parser for Excel ``.xlsx``, ``.xlsm`` and ``.xls`` files.
 
@@ -328,6 +402,9 @@ class ExcelParser(ParserBase):
     When ``visible_sheets_only=True`` hidden and very hidden
     worksheets are skipped, so only the sheets a reader sees in the
     workbook are indexed.
+    When ``fill_merged_cells=True`` the value of a merged range is
+    repeated in every cell it covers, so a label merged across several
+    columns is not lost from the columns after the first one.
 
     .. note:: The table content can be extracted in Markdown or JSON format.
 
@@ -362,6 +439,7 @@ class ExcelParser(ParserBase):
         separate_sheet: bool = False,
         table_format: Literal["markdown", "json"] = "markdown",
         visible_sheets_only: bool = False,
+        fill_merged_cells: bool = False,
     ) -> None:
         """Initialize the Excel parser.
 
@@ -383,6 +461,10 @@ class ExcelParser(ParserBase):
             visible_sheets_only (`bool`, defaults to ``False``):
                 If ``True``, skip hidden and very hidden worksheets
                 instead of indexing every worksheet.
+            fill_merged_cells (`bool`, defaults to ``False``):
+                If ``True``, repeat the value of a merged cell range in
+                every cell the range covers. Requires ``openpyxl`` for
+                ``.xlsx`` files.
 
         Raises:
             `ValueError`: If ``table_format`` is not ``"markdown"``
@@ -399,6 +481,7 @@ class ExcelParser(ParserBase):
         self.separate_sheet = separate_sheet
         self.table_format = table_format
         self.visible_sheets_only = visible_sheets_only
+        self.fill_merged_cells = fill_merged_cells
 
     async def parse(
         self,
@@ -453,28 +536,49 @@ class ExcelParser(ParserBase):
             ) from e
 
         workbook = None
+        xls_book = None
         try:
+            engine = getattr(excel_file, "engine", None)
+            # Calamine handles both binary and ZIP-based Excel workbooks.
+            is_xls = engine == "xlrd" or (
+                engine == "calamine" and not is_zipfile(io.BytesIO(file))
+            )
+            needs_workbook = self.include_image or self.fill_merged_cells
             if (
-                self.include_image
+                needs_workbook
                 and self.visible_sheets_only
-                and excel_file.engine == "openpyxl"
+                and engine == "openpyxl"
             ):
                 # A second, eager load would read hidden drawings too.
                 workbook = excel_file.book
-            elif self.include_image:
+            elif needs_workbook and not is_xls:
                 try:
                     from openpyxl import load_workbook
 
-                    if isinstance(file, str):
-                        workbook = load_workbook(file)
-                    else:
-                        workbook = load_workbook(io.BytesIO(file))
+                    workbook = load_workbook(io.BytesIO(file))
                 except ImportError:
                     logger.warning(
-                        "openpyxl not available, image extraction disabled.",
+                        "openpyxl not available, image extraction and "
+                        "merged cell filling are disabled.",
                     )
                 except Exception as e:
-                    logger.warning("Failed to load workbook for images: %s", e)
+                    logger.warning(
+                        "Failed to load workbook for images or merged "
+                        "cells: %s",
+                        e,
+                    )
+
+            # xlrd only records merged cells with ``formatting_info=True``.
+            if self.fill_merged_cells and is_xls:
+                try:
+                    import xlrd
+
+                    xls_book = xlrd.open_workbook(
+                        file_contents=file,
+                        formatting_info=True,
+                    )
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.warning("Failed to read merged cells: %s", e)
 
             sections: list[Section] = []
 
@@ -489,6 +593,7 @@ class ExcelParser(ParserBase):
                     sheet_name,
                     filename,
                     workbook,
+                    xls_book,
                 )
                 sections.extend(sheet_sections)
 
@@ -511,6 +616,7 @@ class ExcelParser(ParserBase):
         sheet_name: str,
         filename: str,
         workbook: Any = None,
+        xls_book: Any = None,
     ) -> list[Section]:
         """Parse a single sheet and return its sections."""
         import pandas as pd
@@ -545,6 +651,19 @@ class ExcelParser(ParserBase):
                     sheet_name,
                     e,
                 )
+            if self.fill_merged_cells:
+                worksheet = workbook[sheet_name] if workbook else None
+                xls_sheet = (
+                    xls_book.sheet_by_name(sheet_name) if xls_book else None
+                )
+                try:
+                    _fill_merged_cells(df, worksheet, xls_sheet)
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.warning(
+                        "Failed to fill merged cells in sheet '%s': %s",
+                        sheet_name,
+                        e,
+                    )
             table_data = _extract_table_data(df)
 
             if self.table_format == "markdown":

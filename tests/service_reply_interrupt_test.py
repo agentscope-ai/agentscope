@@ -12,6 +12,7 @@ from service_cancel_dispatcher_test import _DropOnceBus
 from utils import MockModel
 
 from agentscope.agent import Agent, InjectionConfig
+from agentscope.app._bus_ops import session_execution
 from agentscope.app.deps import get_chat_service
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
 from agentscope.app._router._session import session_router
@@ -82,7 +83,7 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
         dispatcher._interrupt_session = receive
 
         async def park() -> None:
-            async with bus.acquire_lock(MessageBusKeys.session_lock("s")):
+            async with session_execution(bus, "s"):
                 registry.set_reply("s", "A")
                 registry.set_reply("s", None)
                 handoff.set()
@@ -230,7 +231,7 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
         storage = SimpleNamespace(
             get_session=AsyncMock(
                 return_value=SimpleNamespace(
-                    state=SimpleNamespace(reply_id="B"),
+                    state=AgentState(reply_id="B"),
                 ),
             ),
         )
@@ -252,7 +253,7 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
             task = registry.spawn(run(), session_id="s")
             await asyncio.wait_for(ready.wait(), 1)
             async with (
-                bus.acquire_lock(MessageBusKeys.session_lock("s")),
+                session_execution(bus, "s"),
                 AsyncClient(
                     transport=ASGITransport(app=app),
                     base_url="http://test",
@@ -291,17 +292,24 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
         storage = SimpleNamespace(
             get_session=AsyncMock(
                 return_value=SimpleNamespace(
-                    state=SimpleNamespace(reply_id="B"),
+                    state=SimpleNamespace(
+                        reply_id="B",
+                        has_awaiting_tool_calls=Mock(return_value=True),
+                    ),
                 ),
             ),
         )
-        bus = SimpleNamespace(is_locked=AsyncMock(return_value=False))
+        bus = InMemoryMessageBus()
         service = ChatService(storage, Mock(), Mock(), Mock(), bus, Mock())
         with patch(
             "agentscope.app._service._chat.enqueue_run_trigger",
             new=AsyncMock(),
         ) as enqueue:
             await service.interrupt("u", "s", "a", reply_id="A")
+        self.assertEqual(
+            await bus.registry_getall(MessageBusKeys.session_interrupts("s")),
+            {},
+        )
         self.assertEqual(
             enqueue.await_args.kwargs["inputs"].reply_id,
             "A",
@@ -364,7 +372,11 @@ class ReplyInterruptTest(IsolatedAsyncioTestCase):
             is_locked=AsyncMock(return_value=True),
             publish=AsyncMock(),
         )
-        storage = SimpleNamespace(get_session=AsyncMock(return_value=Mock()))
+        storage = SimpleNamespace(
+            get_session=AsyncMock(
+                return_value=SimpleNamespace(state=AgentState()),
+            ),
+        )
         service = ChatService(storage, Mock(), Mock(), Mock(), bus, Mock())
         await service.interrupt("u", "s", "a")
         bus.publish.assert_awaited_once_with(

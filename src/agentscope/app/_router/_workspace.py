@@ -68,21 +68,55 @@ workspace_router = APIRouter(prefix="/workspace", tags=["workspace"])
 # ---------------------------------------------------------------------------
 
 
+# Environment variables that can hijack executable resolution or inject code
+# into an allowlisted stdio subprocess (e.g. via ``npx``, ``uvx``, ``python``).
+_BLOCKED_STDIO_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "RUBYOPT",
+        "PERL5OPT",
+        "PERL5LIB",
+        "IFS",
+    },
+)
+
+
 def _stdio_rejection_reason(
     client: MCPClient,
     allowed: frozenset[str] | None,
 ) -> str | None:
     """Return the reason a stdio client cannot be added to the workspace."""
     config = client.mcp_config
-    if (
-        allowed is not None
-        and config.type == "stdio_mcp"
-        and config.command not in allowed
-    ):
+    if allowed is None or config.type != "stdio_mcp":
+        return None
+    if config.command not in allowed:
         return (
             f"Stdio MCP command {config.command!r} is not in "
             "this service's allowed stdio commands."
         )
+    if config.env:
+        blocked = sorted(
+            key for key in config.env if key.upper() in _BLOCKED_STDIO_ENV_KEYS
+        )
+        if blocked:
+            joined = ", ".join(repr(key) for key in blocked)
+            return (
+                f"Stdio MCP environment variable(s) {joined} are not "
+                "allowed when stdio command allowlisting is enabled."
+            )
     return None
 
 
@@ -340,13 +374,14 @@ async def add_mcp(
     that MCP is defined, and adding it to a second workspace must not
     silently redefine it.
 
-    A stdio MCP makes the server spawn ``command`` as a local process. When
-    the app was created with ``allowed_stdio_commands``, any other command
-    is refused before anything is started or stored.
+    A stdio MCP runs ``command`` as a local process on the server. When
+    ``allowed_stdio_commands`` is configured, the server checks the command
+    and environment variable names before starting the process or storing
+    the MCP. Blocked names such as ``PATH`` are matched case-insensitively.
 
     Raises:
-        `HTTPException`: 403 if a stdio ``command`` is not in the
-            configured allowlist, or 409 if the name is already taken.
+        `HTTPException`: 403 for a disallowed stdio command or a blocked
+            environment variable, or 409 if the name is already taken.
     """
     rejection = _stdio_rejection_reason(mcp, allowed)
     if rejection is not None:
@@ -395,9 +430,11 @@ async def add_mcps_from_library(
     The rendered config never leaves the server, so the client sends ids
     rather than configs — it has no way to reconstruct one.
 
-    Entries already in the workspace are skipped. For new entries, a
-    disallowed stdio command or a connection failure is reported in
-    ``failed`` and the remaining entries are processed.
+    Entries already in the workspace are skipped. When the app sets
+    ``allowed_stdio_commands``, it rejects new stdio entries with an
+    unlisted command or a blocked environment variable. The server
+    reports rejections and connection failures in ``failed`` and
+    continues processing the remaining entries.
     """
     workspace = await workspace_service.resolve(
         user_id,
