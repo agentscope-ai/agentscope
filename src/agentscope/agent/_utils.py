@@ -1,15 +1,26 @@
 # -*- coding: utf-8 -*-
 """The utility classes used in building the agent class."""
 import asyncio
+import json
 from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, AsyncGenerator, Callable, Iterator, Literal
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Literal,
+)
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel
+import jsonschema
 
-from ..tool import ToolChoice
+from ..permission import PermissionBehavior, PermissionDecision
+from ..permission._engine import ApprovalRecheck
+from ..tool import AskUser, AskUserParams, ToolBase, ToolChoice
 from ..message import ToolCallBlock, HintBlock, Msg, ThinkingBlock
 from ..event import (
     AgentEvent,
@@ -19,11 +30,13 @@ from ..event import (
     ThinkingBlockStartEvent,
 )
 from ..exception import (
+    AgentOrientedException,
     ContentBlockedError,
     ContentBlockedPhase,
     ModelGenerationError,
 )
 from ..model import ChatResponse
+from ..state import ReplyContext
 from ..types import JSONSerializableObject, ReplyFinishedReason
 from .._logging import logger
 from .._utils._common import _generate_id
@@ -297,6 +310,113 @@ async def _stream_through_middleware(
         async with aclosing(hook(next_handler)) as own:
             async for item in own:
                 yield item
+
+
+def _replace_updated_input(
+    tool: ToolBase,
+    decision: PermissionDecision,
+    arguments: dict[str, Any],
+) -> bool:
+    """Validate and apply an ``ALLOW`` decision's ``updated_input`` in place.
+
+    Args:
+        tool (`ToolBase`):
+            The tool whose schema the rewritten input must satisfy.
+        decision (`PermissionDecision`):
+            The permission decision to consume.
+        arguments (`dict[str, Any]`):
+            The mutable input arguments to replace when rewritten.
+
+    Returns:
+        `bool`:
+            ``True`` if ``arguments`` was replaced, otherwise ``False``.
+
+    Raises:
+        `AgentOrientedException`:
+            If ``updated_input`` is not a valid input object for ``tool``.
+    """
+    if (
+        decision.behavior != PermissionBehavior.ALLOW
+        or decision.updated_input is None
+    ):
+        return False
+    updated = deepcopy(decision.updated_input)
+    if updated == arguments:
+        return False
+    try:
+        if not isinstance(updated, dict):
+            raise ValueError("Permission updated_input must be a dict")
+        jsonschema.validate(updated, tool.input_schema)
+        if isinstance(tool, AskUser):
+            AskUserParams.model_validate(updated)
+    except (jsonschema.ValidationError, ValueError) as exc:
+        raise AgentOrientedException(
+            f"Invalid updated_input in permission decision: {exc}",
+        ) from exc
+    arguments.clear()
+    arguments.update(updated)
+    return True
+
+
+async def _initial_permission(
+    check_permission: Callable[..., Awaitable[PermissionDecision]],
+    reply_context: ReplyContext,
+    tool_call: ToolCallBlock,
+    tool: ToolBase,
+    parsed_input: dict,
+    rechecks: list[ApprovalRecheck],
+) -> tuple[ToolCallBlock, bool, PermissionDecision, str | None]:
+    """Run initial permission check and apply granted input rewrite.
+
+    Args:
+        check_permission (`Callable`):
+            The agent permission-check coroutine function.
+        reply_context (`ReplyContext`):
+            The current reply context tracking user confirmations.
+        tool_call (`ToolCallBlock`):
+            The original tool call block.
+        tool (`ToolBase`):
+            The resolved tool instance.
+        parsed_input (`dict`):
+            The parsed input, updated in place if rewritten.
+        rechecks (`list[ApprovalRecheck]`):
+            The recheck list to populate and clear on rewrite.
+
+    Returns:
+        `tuple[ToolCallBlock, bool, PermissionDecision, str | None]`:
+            The execution invocation, prior confirmation flag, decision,
+            and rewritten input string when changed.
+    """
+    invocation = tool_call.model_copy(
+        update={
+            "name": tool.name,
+            "input": json.dumps(parsed_input, ensure_ascii=False),
+        },
+    )
+    was_confirmed = reply_context.has_user_confirmation(invocation)
+    decision = await check_permission(
+        tool_call,
+        tool,
+        parsed_input,
+        rechecks,
+    )
+    rewritten_input = None
+    if decision.behavior == PermissionBehavior.ALLOW:
+        try:
+            if _replace_updated_input(tool, decision, parsed_input):
+                invocation.input = json.dumps(
+                    parsed_input,
+                    ensure_ascii=False,
+                )
+                rewritten_input = invocation.input
+                tool_call.input = rewritten_input
+                rechecks.clear()
+        except AgentOrientedException as exc:
+            decision = PermissionDecision(
+                behavior=PermissionBehavior.DENY,
+                message=exc.message,
+            )
+    return invocation, was_confirmed, decision, rewritten_input
 
 
 def _apply_reply_end(msg: Msg, end_event: ReplyEndEvent | None) -> None:
