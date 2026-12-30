@@ -6,7 +6,11 @@ from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
 from pydantic import Field
 
-from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
+from .._base import (
+    ChatModelBase,
+    _TOOL_CHOICE_LITERAL_MODES,
+    _guard_unread_response,
+)
 from .._content_block import (
     _openai_compatible_response_block_error,
 )
@@ -292,7 +296,10 @@ class DeepSeekChatModel(ChatModelBase):
         response = await client.chat.completions.create(**kwargs)
 
         if self.stream:
-            return self._parse_stream_response(start_datetime, response)
+            return await _guard_unread_response(
+                response,
+                self._parse_stream_response(start_datetime, response),
+            )
 
         return self._parse_completion_response(start_datetime, response)
 

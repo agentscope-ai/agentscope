@@ -4,6 +4,7 @@
 
 import asyncio
 import base64
+from collections.abc import AsyncIterator
 import hashlib
 import json
 import os
@@ -754,6 +755,32 @@ class ChatOAuthTest(IsolatedAsyncioTestCase):
                 "provider detail",
                 "".join(traceback.format_exception(error)),
             )
+
+    async def test_close_unread_chat_stream(self) -> None:
+        """Closing an unread OAuth stream releases its HTTP response."""
+        await self._login_hf()
+        model = OpenAIChatModel(self.hf, "org/chat")
+        self.addAsyncCleanup(model.client.close)
+
+        async def body() -> AsyncIterator[bytes]:
+            yield b"data: [DONE]\n\n"
+
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=body(),
+        )
+        self.addAsyncCleanup(response.aclose)
+
+        async def send(request: httpx.Request, **_: object) -> httpx.Response:
+            response.request = request
+            return response
+
+        with patch.object(httpx.AsyncClient, "send", side_effect=send):
+            stream = await model([UserMsg("user", "hi")])
+            self.assertFalse(response.is_closed)
+            await stream.aclose()
+            self.assertTrue(response.is_closed)
 
     async def test_stream_rejection_after_rotation(self) -> None:
         """An old stream can only invalidate its own bearer token."""

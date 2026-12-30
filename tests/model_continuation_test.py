@@ -3,6 +3,7 @@
 # pylint: disable=protected-access
 import asyncio
 from collections.abc import AsyncIterator
+import inspect
 import json
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
@@ -44,6 +45,74 @@ from agentscope.tool import FunctionTool, Toolkit
 
 class ContinuationTest(IsolatedAsyncioTestCase):
     """Exercise each provider's real SDK using a local HTTP transport."""
+
+    async def test_close_before_first_chunk(self) -> None:
+        """Close the eager response without reading any of its body."""
+        responses = []
+        reads = []
+
+        async def body() -> AsyncIterator[bytes]:
+            reads.append(True)
+            yield b"data: [DONE]\n\n"
+
+        def respond(_: httpx.Request) -> httpx.Response:
+            response = httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=body(),
+            )
+            responses.append(response)
+            return response
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ) as client:
+            for cls, credential in (
+                (DeepSeekChatModel, DeepSeekCredential(api_key="test")),
+                (OpenAIChatModel, OpenAICredential(api_key="test")),
+            ):
+                for limit in (0, 1):
+                    with self.subTest(model=cls.__name__, limit=limit):
+                        model = cls(
+                            model="test",
+                            credential=credential,
+                            client_kwargs={"http_client": client},
+                            stream=True,
+                            max_continuations=limit,
+                        )
+                        before = len(responses)
+                        stream = await model([UserMsg("user", "hello")])
+                        self.assertTrue(inspect.isasyncgen(stream))
+                        self.assertEqual(len(responses), before + 1)
+                        response = responses[-1]
+                        try:
+                            self.assertFalse(response.is_closed)
+                            await stream.aclose()
+                            self.assertTrue(response.is_closed)
+                            self.assertFalse(reads)
+                        finally:
+                            await response.aclose()
+
+    async def test_cancel_before_and_after_first_chunk(self) -> None:
+        """Only a started call can produce an interrupted response."""
+        model = MockModel(stream=True)
+        first = ChatResponse([TextBlock(text="prefix")], False)
+        model.set_responses([[first], [first]])
+        unread = await model([])
+        with self.assertRaises(asyncio.CancelledError):
+            await unread.athrow(asyncio.CancelledError())
+
+        started = await model([])
+        await anext(started)
+        try:
+            partial = await started.athrow(asyncio.CancelledError())
+            self.assertEqual(
+                partial.finished_reason,
+                FinishedReason.INTERRUPTED,
+            )
+            self.assertEqual(partial.content[0].text, "prefix")
+        finally:
+            await started.aclose()
 
     async def test_wire_model_identity(self) -> None:
         """Compare attribution to the SDK body, including replacement."""
