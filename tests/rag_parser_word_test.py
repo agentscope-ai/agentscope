@@ -506,6 +506,132 @@ def _make_docx_with_alternate_picture(
     return buffer.getvalue()
 
 
+def _make_docx_with_smartart(
+    *,
+    text: bool = True,
+    wrap: bool = False,
+    data_id: str | None = None,
+) -> bytes:
+    """Build a DOCX with a SmartArt diagram between two paragraphs.
+
+    python-docx cannot author SmartArt, so the drawing and its related
+    ``diagramData`` part are written by hand. The diagram holds a ``Plan``
+    point with ``Build`` (two paragraphs) and ``Run`` children, or no text
+    when *text* is false.
+
+    Args:
+        text (`bool`, defaults to ``True``):
+            Whether the diagram points carry text.
+        wrap (`bool`, defaults to ``False``):
+            Whether to wrap the diagram in ``mc:AlternateContent`` with a
+            picture as the fallback.
+        data_id (`str | None`, defaults to ``None``):
+            Overrides the relationship id written into ``dgm:relIds``.
+
+    Returns:
+        `bytes`: The DOCX file.
+    """
+    import docx
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    from lxml import etree
+
+    mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    dgm = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    wp = (
+        "http://schemas.openxmlformats.org/"
+        "drawingml/2006/wordprocessingDrawing"
+    )
+
+    def point(
+        model_id: int,
+        *paragraphs: str,
+        kind: str = "node",
+    ) -> str:
+        body = "".join(
+            f"<a:p><a:r><a:t>{paragraph}</a:t></a:r></a:p>"
+            for paragraph in paragraphs
+        )
+        if not body:
+            body = "<a:bodyPr/>"
+        return (
+            f'<dgm:pt modelId="{model_id}" type="{kind}">'
+            f"<dgm:t>{body}</dgm:t></dgm:pt>"
+        )
+
+    words = (
+        (("Plan",), ("Build", "second para"), ("Run",))
+        if text
+        else ((), (), ())
+    )
+    points = point(0, kind="doc") + "".join(
+        point(index, *paragraphs)
+        for index, paragraphs in enumerate(words, start=1)
+    )
+    data_xml = (
+        f'<dgm:dataModel xmlns:dgm="{dgm}" xmlns:a="{a}">'
+        f"<dgm:ptLst>{points}</dgm:ptLst>"
+        '<dgm:cxnLst><dgm:cxn srcId="0" destId="1"/>'
+        '<dgm:cxn srcId="1" destId="2"/>'
+        '<dgm:cxn srcId="1" destId="3"/></dgm:cxnLst>'
+        "</dgm:dataModel>"
+    )
+
+    document = docx.Document()
+    document.add_paragraph("Before")
+    paragraph = document.add_paragraph()
+    diagram_part = Part(
+        PackURI("/word/diagrams/data1.xml"),
+        "application/vnd.openxmlformats-officedocument"
+        ".drawingml.diagramData+xml",
+        data_xml.encode("utf-8"),
+        document.part.package,
+    )
+    data_rel = document.part.relate_to(diagram_part, RT.DIAGRAM_DATA)
+    ns = (
+        f'xmlns:w="{w}" xmlns:a="{a}" xmlns:dgm="{dgm}" '
+        f'xmlns:r="{rel}" xmlns:wp="{wp}" xmlns:mc="{mc}"'
+    )
+    drawing_xml = (
+        f"<w:drawing {ns}>"
+        '<wp:inline distT="0" distB="0" distL="0" distR="0">'
+        '<wp:extent cx="3000000" cy="2000000"/>'
+        '<wp:docPr id="1" name="Diagram 1"/>'
+        f'<a:graphic><a:graphicData uri="{dgm}">'
+        f'<dgm:relIds r:dm="{data_id or data_rel}" r:lo="{data_rel}" '
+        f'r:qs="{data_rel}" r:cs="{data_rel}"/>'
+        "</a:graphicData></a:graphic></wp:inline></w:drawing>"
+    )
+    if wrap:
+        image_rel = document.part.get_or_add_image(
+            io.BytesIO(_PNG_PIXEL),
+        )[0]
+        picture = _DOCX_PICTURE.format(
+            ns=_DOCX_PICTURE_NS,
+            shape_id=2,
+            rid=image_rel,
+        ).strip()
+        run_xml = (
+            f"<w:r {ns}><mc:AlternateContent>"
+            f'<mc:Choice Requires="dgm14">{drawing_xml}</mc:Choice>'
+            f"<mc:Fallback>{picture}</mc:Fallback>"
+            "</mc:AlternateContent></w:r>"
+        )
+    else:
+        run_xml = f"<w:r {ns}>{drawing_xml}</w:r>"
+    # pylint: disable-next=protected-access
+    paragraph._p.append(etree.fromstring(run_xml))
+    document.add_paragraph("After")
+
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
 def _expected_word_picture_sections(
     text: str,
     images: list[tuple[str, str]],
@@ -2909,3 +3035,63 @@ class WordParserContentControlTest(IsolatedAsyncioTestCase):
             [(s.content.text, s.source, s.metadata) for s in wrapped],
             [(s.content.text, s.source, s.metadata) for s in plain],
         )
+
+
+class WordParserSmartArtTest(IsolatedAsyncioTestCase):
+    """Regression coverage for Word SmartArt diagrams."""
+
+    _EXPECTED_TEXT = "Before\nPlan\n  Build\n  second para\n  Run\nAfter"
+
+    async def test_smartart_text_is_indexed(self) -> None:
+        """Every diagram point is kept, including multiple paragraphs."""
+        for include_image in (False, True):
+            with self.subTest(include_image=include_image):
+                sections = await WordParser(
+                    include_image=include_image,
+                ).parse(
+                    _make_docx_with_smartart(),
+                    "smartart.docx",
+                )
+                self.assertEqual(
+                    [section.content.text for section in sections],
+                    [self._EXPECTED_TEXT],
+                )
+
+    async def test_wrapped_diagram_prefers_its_text(self) -> None:
+        """Readable diagram text wins over the fallback picture."""
+        sections = await WordParser(include_image=True).parse(
+            _make_docx_with_smartart(wrap=True),
+            "smartart.docx",
+        )
+        self.assertEqual(
+            [section.content.type for section in sections],
+            ["text"],
+        )
+        self.assertEqual(sections[0].content.text, self._EXPECTED_TEXT)
+
+    async def test_diagram_without_text_uses_fallback_picture(self) -> None:
+        """A textless diagram falls back to its picture when enabled."""
+        sections = await WordParser(include_image=True).parse(
+            _make_docx_with_smartart(text=False, wrap=True),
+            "smartart.docx",
+        )
+        self.assertEqual(
+            [section.content.type for section in sections],
+            ["text", "data", "text"],
+        )
+        self.assertEqual(sections[0].content.text, "Before")
+        self.assertEqual(sections[1].metadata["media_type"], "image/png")
+        self.assertEqual(sections[2].content.text, "After")
+
+    async def test_missing_data_part_is_skipped(self) -> None:
+        """A dangling SmartArt relationship does not hide surrounding text."""
+        with self.assertLogs("as", level="WARNING") as logs:
+            sections = await WordParser(include_image=False).parse(
+                _make_docx_with_smartart(data_id="rId99"),
+                "smartart.docx",
+            )
+        self.assertEqual(
+            [section.content.text for section in sections],
+            ["Before\nAfter"],
+        )
+        self.assertTrue(any("SmartArt" in line for line in logs.output))

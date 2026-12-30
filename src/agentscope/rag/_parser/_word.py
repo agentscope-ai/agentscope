@@ -37,6 +37,10 @@ if TYPE_CHECKING:
 _VML_NS = "{urn:schemas-microsoft-com:vml}"
 _MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_DGM_NS = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
+_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_SMARTART_URI = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
 _RANGE_MARKERS = {
     _W_NS + "bookmarkStart",
     _W_NS + "bookmarkEnd",
@@ -66,6 +70,140 @@ def _is_deleted_table_element(element: Any) -> bool:
     return element.tag == _ROW_TAG and element.find(_ROW_DELETION) is not None
 
 
+def _extract_smartart_text(graphic_data: Any, part: Any) -> str | None:
+    """Return the text of a Word SmartArt diagram, or ``None``.
+
+    Word stores SmartArt points in a related ``diagramData`` part. Every
+    point with text becomes one or more lines, indented by its depth in the
+    diagram (a connection runs from the parent point to its child; the
+    ``doc`` root point does not count as a level). Diagrams without text
+    return ``None`` so that an ``mc:Fallback`` picture can still be used.
+
+    Args:
+        graphic_data (`Any`):
+            The ``a:graphicData`` element for the drawing.
+        part (`Any`):
+            The document part that owns the drawing relationship.
+
+    Returns:
+        `str | None`:
+            The diagram text, or ``None`` when this diagram has no text.
+    """
+    rel_ids = graphic_data.find(_DGM_NS + "relIds")
+    data_id = None if rel_ids is None else rel_ids.get(_R_NS + "dm")
+    if not data_id:
+        logger.warning("SmartArt diagram without a data part is skipped.")
+        return None
+
+    from lxml import etree
+
+    try:
+        root = etree.fromstring(part.related_parts[data_id].blob)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("Failed to extract SmartArt diagram: %s", e)
+        return None
+
+    # The ``doc`` point is the diagram root rather than a visible node, so
+    # its children are not indented.
+    roots = {
+        point.get("modelId")
+        for point in root.iter(_DGM_NS + "pt")
+        if point.get("type") == "doc"
+    }
+    parents: dict[str, str] = {}
+    for connection in root.iter(_DGM_NS + "cxn"):
+        source = connection.get("srcId")
+        dest = connection.get("destId")
+        if source is None or dest is None or source in roots:
+            continue
+        parents.setdefault(dest, source)
+
+    lines: list[str] = []
+    depths: dict[str, int] = {}
+    for point in root.iter(_DGM_NS + "pt"):
+        paragraphs: list[str] = []
+        for para in point.iter(_A_NS + "p"):
+            text = "".join(
+                run.text or "" for run in para.iter(_A_NS + "t")
+            ).strip()
+            if text:
+                paragraphs.append(text)
+        if not paragraphs:
+            continue
+        model_id = point.get("modelId")
+        chain: list[str] = []
+        current = model_id
+        while (
+            current in parents
+            and current not in depths
+            and current not in chain
+        ):
+            chain.append(current)
+            current = parents[current]
+        base = depths.get(current, 0)
+        for level, node in enumerate(reversed(chain), 1):
+            depths[node] = base + level
+        depths.setdefault(model_id, 0)
+        indent = "  " * depths[model_id]
+        lines.extend(indent + paragraph for paragraph in paragraphs)
+    if not lines:
+        return None
+    return "\n".join(lines)
+
+
+def _extract_smartart_texts(element: Any, part: Any) -> list[str]:
+    """Return visible SmartArt diagram text blocks under *element*.
+
+    ``mc:AlternateContent`` is treated like Word's copy of a drawing: the
+    first branch holding a SmartArt diagram is authoritative. Deleted and
+    moved-away drawings are skipped.
+
+    Args:
+        element (`Any`):
+            The XML element to scan.
+        part (`Any`):
+            The document part that owns the drawing relationships.
+
+    Returns:
+        `list[str]`:
+            One text block per visible SmartArt diagram.
+    """
+    from docx.oxml.ns import qn
+
+    drawing_tag = qn("w:drawing")
+    graphic_data_tag = _A_NS + "graphicData"
+    removed_tags = {qn("w:del"), qn("w:moveFrom")}
+
+    def iter_graphic_data(
+        node: Any,
+        in_drawing: bool = False,
+    ) -> Iterator[Any]:
+        """Visit the diagram graphic data of one readable branch."""
+        if node.tag in removed_tags or _is_deleted_table_element(node):
+            return
+        if node.tag == graphic_data_tag:
+            if in_drawing and node.get("uri") == _SMARTART_URI:
+                yield node
+            return
+        if node.tag == _MC_ALTERNATE_CONTENT:
+            for branch in node:
+                graphics = list(iter_graphic_data(branch, in_drawing))
+                if graphics:
+                    yield from graphics
+                    break
+            return
+        in_drawing = in_drawing or node.tag == drawing_tag
+        for child in node:
+            yield from iter_graphic_data(child, in_drawing)
+
+    texts: list[str] = []
+    for graphic_data in iter_graphic_data(element):
+        text = _extract_smartart_text(graphic_data, part)
+        if text is not None:
+            texts.append(text)
+    return texts
+
+
 def _extract_text_from_paragraph(
     para: DocxParagraph,
     *,
@@ -74,9 +212,11 @@ def _extract_text_from_paragraph(
     """Extract text from a paragraph, including any text box anchored to it.
 
     The paragraph's own runs come first, then each text box once, as its own
-    line. Reading every ``w:t`` under the paragraph in one pass would splice a
-    text box into the middle of the surrounding sentence, and would read the
-    ``mc:Fallback`` copy of a text box as a second occurrence of the same text.
+    line. Each SmartArt diagram contributes its point text as a separate block,
+    indented by the diagram's parent-child connections. Reading every ``w:t``
+    under the paragraph in one pass would splice a text box into the middle of
+    the surrounding sentence, and would read the ``mc:Fallback`` copy of a text
+    box as a second occurrence of the same text.
     Each ``mc:AlternateContent`` containing a text box uses the first branch
     with readable Word text, retaining the fallback when its choices cannot
     supply any text. Every ``w:tab``, ``w:ptab``, ``w:cr``, ``w:br`` and
@@ -196,6 +336,7 @@ def _extract_text_from_paragraph(
         blocks.append(
             "\n".join("".join(parts) for parts in paragraphs.values()),
         )
+    blocks.extend(_extract_smartart_texts(root, para.part))
     if not preserve_whitespace:
         blocks = [block.strip() for block in blocks]
         if not any(blocks):
@@ -470,6 +611,10 @@ def _extract_image_blocks(
                 pictures = list(iter_pictures(branch, in_drawing, in_pict))
                 if pictures:
                     yield from pictures
+                    break
+                if _extract_smartart_texts(branch, para.part):
+                    # A diagram with text already represents the fallback
+                    # picture's visible content.
                     break
         else:
             in_drawing = in_drawing or element.tag == drawing_tag
