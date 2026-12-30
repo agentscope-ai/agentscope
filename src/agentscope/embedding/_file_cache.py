@@ -171,7 +171,11 @@ class FileEmbeddingCache(EmbeddingCacheBase):
             if filename.endswith(".npy"):
                 path_file = os.path.join(self.cache_dir, filename)
                 if os.path.islink(path_file) or os.path.isfile(path_file):
-                    os.remove(path_file)
+                    try:
+                        os.remove(path_file)
+                    except FileNotFoundError:
+                        # Another worker has already cleared this entry.
+                        continue
 
     def _get_cache_size(self) -> float:
         """Get the current size of the cache directory in MB."""
