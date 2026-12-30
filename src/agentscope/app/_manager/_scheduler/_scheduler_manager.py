@@ -15,7 +15,7 @@ from ...._logging import logger
 from ...._utils._common import _generate_id
 from ._tools import ScheduleCreate, ScheduleDelete, ScheduleList, ScheduleView
 from ...message_bus import MessageBus, MessageBusKeys
-from ..._oauth import OAUTH
+from ..._oauth import OAUTH_TYPES
 from ...workspace_manager import WorkspaceManagerBase
 from ..._bus_ops import (
     SCHEDULE_POLICY_ID,
@@ -450,8 +450,8 @@ class SchedulerManager:
         from apscheduler.triggers.cron import CronTrigger
         from apscheduler.triggers.combining import OrTrigger
 
-        if record.data.chat_model_config.type == OAUTH:
-            raise ValueError("ChatGPT OAuth cannot run scheduled tasks.")
+        if record.data.chat_model_config.type in OAUTH_TYPES:
+            raise ValueError("OAuth models cannot run scheduled tasks.")
 
         fields = record.data.cron_expression.split()
         if len(fields) != 5:
@@ -755,7 +755,10 @@ class SchedulerManager:
                 storage=self._storage,
             ),
         ]
-        if chat_model_config is not None and chat_model_config.type != OAUTH:
+        if (
+            chat_model_config is not None
+            and chat_model_config.type not in OAUTH_TYPES
+        ):
             tools.insert(
                 0,
                 ScheduleCreate(

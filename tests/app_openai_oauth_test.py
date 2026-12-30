@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Exercise the App's OAuth boundary without real accounts or model calls."""
 import asyncio
+import os
 import time
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -19,6 +20,7 @@ from model_openai_oauth_test import _completed, _events, _TEXT
 
 from agentscope.app import OpenAIOAuthConfig, create_app
 from agentscope.app._bus_ops import enqueue_chat_input
+from agentscope.app._service import _chat
 from agentscope.app._service._model import get_model, get_oauth_model
 from agentscope.app._service._oauth import OAUTH
 from agentscope.app._types import AgentMiddlewareFactory
@@ -27,12 +29,14 @@ from agentscope.app.storage import (
     AgentRecord,
     AsyncSQLAlchemyStorage,
     ChatModelConfig,
+    ChatModelSnapshot,
 )
 from agentscope.message import AssistantMsg, Base64Source, DataBlock, UserMsg
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.credential import OpenAIOAuthCredential
 from agentscope.credential._openai_oauth import _session, _storage
 from agentscope.credential._openai_oauth._credential import OAuthModel
+from agentscope.exception import ModelGenerationError
 
 _ROOT = "/credential/openai-oauth"
 _ORIGIN = "https://agent.example"
@@ -185,6 +189,49 @@ class _OAuthTestCase(IsolatedAsyncioTestCase):
                 },
             )
             exchange.assert_called_once()
+
+    async def _router_login(self, cid: str | None = None) -> str:
+        """Complete one OpenRouter grant through the manual callback."""
+        body = (
+            {"credential_id": cid}
+            if cid
+            else {
+                "name": "personal",
+                "provider": "openrouter_oauth_credential",
+            }
+        )
+        start = self.client.post(f"{_ROOT}/login", json=body)
+        self.assertEqual(start.status_code, 202, start.text)
+        data = start.json()
+        url = f"{_ROOT}/{data['credential_id']}"
+        target = urlsplit(data["authorization_url"])
+        self.assertEqual(
+            (target.netloc, target.path),
+            ("openrouter.ai", "/auth"),
+        )
+        query = parse_qs(target.query)
+        redirect = query["callback_url"][0]
+        params = urlencode({"code": "grant", "state": query["state"][0]})
+        with patch.object(
+            httpx,
+            "post",
+            return_value=httpx.Response(200, json={"key": data["attempt_id"]}),
+        ):
+            response = self.client.post(
+                f"{url}/complete",
+                json={
+                    "callback_url": f"{redirect}?{params}",
+                    "attempt_id": data["attempt_id"],
+                },
+            )
+            self.assertEqual(response.status_code, 202, response.text)
+            for _ in range(100):
+                state = self.client.get(f"{url}/status").json()
+                if state["attempt"]["phase"] == "succeeded":
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(state["connection"], "connected")
+        return data["credential_id"]
 
 
 class LocalProfileTest(_OAuthTestCase):
@@ -792,6 +839,296 @@ class AppOAuthTest(_OAuthTestCase):
             self.assertEqual(retry_body, first_body)
             self.assertNotIn("authorization_url", retry_body)
 
+    async def test_chat_providers(self) -> None:
+        """Route a private grant to the matching provider and chat model."""
+        self.setup_app()
+        router = "openrouter_oauth_credential"
+        hf = "huggingface_oauth_credential"
+        with patch.dict(os.environ, AGENTSCOPE_HF_CLIENT_ID=""):
+            self.assertEqual(
+                self.client.get(f"{_ROOT}/providers").json(),
+                {"providers": [OAUTH, router]},
+            )
+            for provider in (hf, "unknown"):
+                denied = self.client.post(
+                    f"{_ROOT}/login",
+                    json={"name": "test", "provider": provider},
+                )
+                self.assertEqual(denied.status_code, 422)
+        with patch.dict(os.environ, AGENTSCOPE_HF_CLIENT_ID="test-client"):
+            self.assertEqual(
+                self.client.get(f"{_ROOT}/providers").json(),
+                {"providers": [OAUTH, router, hf]},
+            )
+        self.cid = await self._router_login()
+        self.url = f"{_ROOT}/{self.cid}"
+        view = self.client.get("/credential/").json()["credentials"][0]
+        self.assertEqual(view["data"], {"type": router, "name": "personal"})
+        for provider in (router, hf):
+            denied = self.client.post(
+                "/credential/",
+                json={"data": {"type": provider, "profile": "app_other"}},
+            )
+            self.assertEqual(denied.status_code, 400)
+        access = self.app.state.resource_access_service
+        config = ChatModelConfig(
+            type=router,
+            credential_id=self.cid,
+            model="org/text",
+            model_class="openai_chat",
+            parameters={},
+        )
+        with patch.object(
+            httpx.AsyncClient,
+            "get",
+            return_value=httpx.Response(
+                200,
+                json={"data": [{"id": "org/text", "context_length": 32768}]},
+            ),
+        ):
+            self.assertEqual(
+                self.client.get(f"{self.url}/models").json(),
+                {
+                    "models": [
+                        {
+                            "name": "org/text",
+                            "label": "org/text",
+                            "model_class": "openai_chat",
+                            "card": None,
+                        },
+                    ],
+                },
+            )
+            async with AsyncExitStack() as stack:
+                for changes in (
+                    {"type": hf},
+                    {"model_class": "openai_response"},
+                    {"model": "absent"},
+                ):
+                    with self.assertRaises(HTTPException):
+                        await get_oauth_model(
+                            "owner",
+                            config.model_copy(update=changes),
+                            None,
+                            access,
+                            stack,
+                        )
+                with self.assertRaises(HTTPException):
+                    await get_model("owner", config, access)
+                model = await get_oauth_model(
+                    "owner",
+                    config,
+                    None,
+                    access,
+                    stack,
+                )
+                self.assertEqual(
+                    (model.type, model.credential.type, model.model),
+                    ("openai_chat", router, "org/text"),
+                )
+                self.assertEqual(model.context_size, 32768)
+            await self._check_router_stream_error_log(config)
+        self.assertEqual(
+            self.client.post(f"{self.url}/logout").json(),
+            {"local_signed_out": True, "revocation_confirmed": False},
+        )
+        self.check_delete(confirmed=False)
+
+    async def _check_router_stream_error_log(
+        self,
+        config: ChatModelConfig,
+    ) -> None:
+        """Log the classified failure without the upstream SSE message."""
+        agent, _ = self._agent_and_config()
+        session = self.client.post(
+            "/sessions/",
+            json={
+                "agent_id": agent,
+                "chat_model_config": config.model_dump(mode="json"),
+            },
+        )
+        message = {
+            "agent_id": agent,
+            "session_id": session.json()["session_id"],
+            "input": UserMsg("user", "hello").model_dump(mode="json"),
+        }
+        stream = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                'data: {"choices":[{"index":0,"delta":{"content":"a"}}]}\n\n'
+                'data: {"error":{"code":429,"message":"private detail"}}\n\n'
+            ),
+        )
+
+        started = asyncio.Event()
+
+        async def send(request: httpx.Request, **_: object) -> httpx.Response:
+            stream.request = request
+            started.set()
+            return stream
+
+        async def wait_for_reply() -> None:
+            # The error is logged before the run releases its credential.
+            await started.wait()
+            task = self.app.state.chat_run_registry.get(message["session_id"])
+            if task is not None:
+                await asyncio.shield(task)
+
+        with (
+            self.assertLogs(_chat.logger, level="ERROR") as logs,
+            patch.object(httpx.AsyncClient, "send", side_effect=send),
+        ):
+            response = self.client.post("/chat/", json=message)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.client.portal.call(asyncio.wait_for, wait_for_reply(), 5)
+        output = "\n".join(logs.output)
+        self.assertIn("openrouter request failed (http_429)", output)
+        self.assertNotIn("private detail", output)
+
+    async def test_router_reconnect_snapshot(self) -> None:
+        """A queued reply cannot charge the replacement account."""
+        self.setup_app(sql=True)
+        old = self.cid = await self._router_login()
+        agent, _ = self._agent_and_config()
+        snapshot = ChatModelSnapshot(
+            primary=ChatModelConfig(
+                type="openrouter_oauth_credential",
+                credential_id=old,
+                model="org/text",
+                model_class="openai_chat",
+                parameters={},
+            ),
+        )
+        session = self.client.post(
+            "/sessions/",
+            json={
+                "agent_id": agent,
+                "chat_model_config": snapshot.primary.model_dump(mode="json"),
+            },
+        )
+        self.assertEqual(session.status_code, 201, session.text)
+        denied = self.client.post(
+            f"{_ROOT}/login",
+            json={"credential_id": old},
+        )
+        self.assertEqual(denied.status_code, 409)
+        self.assertEqual(denied.json()["detail"]["code"], "logout_required")
+        self.client.post(f"{_ROOT}/{old}/logout").raise_for_status()
+        state = self.client.get(f"{_ROOT}/{old}/status").json()
+        self.assertTrue(state["new_profile_required"])
+        new = await self._router_login(old)
+        self.assertNotEqual(old, new)
+        blocked = self.client.post(
+            "/chat/",
+            json={
+                "agent_id": agent,
+                "session_id": session.json()["session_id"],
+                "input": UserMsg("user", "hello").model_dump(mode="json"),
+            },
+        )
+        self.assertEqual(blocked.status_code, 401, blocked.text)
+        self.assertEqual(blocked.json()["detail"]["code"], "login_required")
+        access = self.app.state.resource_access_service
+        async with AsyncExitStack() as stack:
+            with patch.object(httpx.AsyncClient, "get") as catalog:
+                with self.assertRaises(HTTPException) as failure:
+                    await get_oauth_model(
+                        "owner",
+                        snapshot.primary,
+                        None,
+                        access,
+                        stack,
+                    )
+                self.assertEqual(
+                    failure.exception.detail["code"],
+                    "login_required",
+                )
+                catalog.assert_not_called()
+        for cid, expected in ((old, "disconnected"), (new, "connected")):
+            status = self.client.get(f"{_ROOT}/{cid}/status")
+            self.assertEqual(status.json()["connection"], expected)
+
+    async def test_chatgpt_inference_invalidates_cached_grant(self) -> None:
+        """A rejected Responses request must stop the next cached turn."""
+        _, raw = await self._chat_setup()
+        config = ChatModelConfig.model_validate(raw)
+        access = self.app.state.resource_access_service
+        calls = []
+
+        async def send(request: httpx.Request, **_: object) -> httpx.Response:
+            calls.append(request.url.path)
+            if request.method == "GET":
+                item = {"slug": "selected", "visibility": "list"}
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={"models": [item]},
+                )
+            return httpx.Response(
+                401,
+                request=request,
+                json={"error": {"code": "invalid_api_key"}},
+            )
+
+        with patch.object(httpx.AsyncClient, "send", side_effect=send):
+            async with AsyncExitStack() as stack:
+                model = await get_oauth_model(
+                    "owner",
+                    config,
+                    None,
+                    access,
+                    stack,
+                )
+                with self.assertRaises(ModelGenerationError):
+                    await model([UserMsg("user", "hello")])
+                with self.assertRaises(HTTPException) as denied:
+                    await get_oauth_model("owner", config, None, access, stack)
+                self.assertEqual(
+                    denied.exception.detail["code"],
+                    "login_required",
+                )
+        self.assertEqual(calls, ["/v1/models", "/v1/responses"])
+        state = self.client.get(f"{self.url}/status").json()
+        self.assertEqual(state["connection"], "disconnected")
+
+    async def test_late_chatgpt_rejection(self) -> None:
+        """A delayed 401 cannot disconnect a newly rotated bearer token."""
+        _, raw = await self._chat_setup()
+        config = ChatModelConfig.model_validate(raw)
+        access = self.app.state.resource_access_service
+
+        async def reject(
+            request: httpx.Request,
+            **_: object,
+        ) -> httpx.Response:
+            store = _storage.storage(model.credential.profile)
+            assert store
+            with store.locked() as record:
+                record["tokens"]["access"] = "replacement"
+                store.save(record)
+            return httpx.Response(401, request=request, json={})
+
+        with (
+            patch.object(
+                OpenAIOAuthCredential,
+                "fetch_models",
+                return_value=[OAuthModel("selected", "Test", None)],
+            ),
+            patch.object(httpx.AsyncClient, "send", side_effect=reject),
+        ):
+            async with AsyncExitStack() as stack:
+                model = await get_oauth_model(
+                    "owner",
+                    config,
+                    None,
+                    access,
+                    stack,
+                )
+                with self.assertRaises(ModelGenerationError):
+                    await model([UserMsg("user", "hi")])
+                self.assertTrue((await model.credential.status())["signed_in"])
+
     async def test_catalog_and_billing(self) -> None:
         """Only the leased interactive primary accepts this credential."""
         self.setup_app()
@@ -1067,6 +1404,31 @@ class AppOAuthTest(_OAuthTestCase):
         await self.authorize()
         await self._check_queued_reply(message, config)
 
+    async def test_queued_failure_credential(self) -> None:
+        """Carry the effective credential even after the selection changes."""
+        agent, config = await self._chat_setup()
+        result = self.client.post(
+            "/sessions/",
+            json={"agent_id": agent, "chat_model_config": config},
+        )
+        message = {
+            "agent_id": agent,
+            "session_id": result.json()["session_id"],
+            "input": UserMsg("user", "hello").model_dump(mode="json"),
+        }
+        with patch.object(
+            _chat,
+            "publish_session_event",
+            wraps=_chat.publish_session_event,
+        ) as publish:
+            await self._check_queued_reply(message, config, reject=True)
+        errors = [
+            call.args[2]["metadata"]
+            for call in publish.await_args_list
+            if call.args[2].get("finished_reason") == "error"
+        ]
+        self.assertEqual(errors, [{"oauth_credential_id": self.cid}])
+
     async def test_switch_after_admission(self) -> None:
         """An accepted local turn must keep the original account."""
         turns = []
@@ -1115,6 +1477,7 @@ class AppOAuthTest(_OAuthTestCase):
         message: dict,
         config: dict,
         switch: bool = False,
+        reject: bool = False,
     ) -> None:
         """Change the live selection while the original turn is queued."""
         storage = self.app.state.storage
@@ -1149,6 +1512,8 @@ class AppOAuthTest(_OAuthTestCase):
 
         async def send(request: httpx.Request, **_: object) -> httpx.Response:
             responses.append(str(request.url))
+            if reject:
+                return httpx.Response(401, request=request, json={})
             reply = _events(_TEXT, _completed())
             reply.request = request
             return reply
@@ -1181,10 +1546,443 @@ class AppOAuthTest(_OAuthTestCase):
                 await asyncio.sleep(0.02)
             self.assertEqual(
                 [m.get_text_content() for m in messages],
-                ["hello", "done"],
+                ["hello", "" if reject else "done"],
             )
             ordinary_model.assert_not_called()
             self.assertEqual(
                 responses,
                 ["https://api.openai.com/v1/responses"],
             )
+
+
+class OAuthCatalogTest(_OAuthTestCase):
+    """Check provider capabilities, grant lifetimes and discovery caching."""
+
+    async def test_catalog_cache(self) -> None:
+        """Share discovery across the menu and replies, never accounts."""
+        self.setup_app(sql=True)
+        first = await self._router_login()
+        second = await self._router_login()
+        url = f"{_ROOT}/{first}/models"
+        config = ChatModelConfig(
+            type="openrouter_oauth_credential",
+            credential_id=first,
+            model="org/text",
+            model_class="openai_chat",
+            parameters={},
+        )
+        access = self.app.state.resource_access_service
+
+        async def prepare() -> None:
+            async with AsyncExitStack() as stack:
+                await get_oauth_model("owner", config, None, access, stack)
+
+        response = httpx.Response(200, json={"data": [{"id": "org/text"}]})
+        with (
+            patch.object(
+                httpx.AsyncClient,
+                "get",
+                return_value=response,
+            ) as discover,
+            patch("agentscope.app._service._oauth.time") as clock,
+        ):
+            clock.time.side_effect = time.time
+            clock.monotonic.return_value = 100
+            self.client.get(url).raise_for_status()
+            await prepare()
+            await prepare()
+            self.assertEqual(discover.await_count, 1)
+            self.client.get(f"{_ROOT}/{second}/models").raise_for_status()
+            self.assertEqual(discover.await_count, 2)
+            self.client.get(url, params={"refresh": True}).raise_for_status()
+            self.assertEqual(discover.await_count, 3)
+            clock.monotonic.return_value = 131
+            await asyncio.gather(prepare(), prepare())
+            self.assertEqual(discover.await_count, 4)
+            credential = await self.app.state.oauth.credential("owner", first)
+            await credential.logout()
+            with self.assertRaises(HTTPException) as blocked:
+                await prepare()
+            self.assertEqual(blocked.exception.status_code, 401)
+            self.assertEqual(discover.await_count, 4)
+            self.assertEqual(self.client.get(url).status_code, 409)
+
+    async def test_catalog_shared_failure(self) -> None:
+        """Concurrent callers share one failure and may retry afterwards."""
+        self.setup_app()
+        cid = await self._router_login()
+        service = self.app.state.oauth
+        credential = await service.credential("owner", cid)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def limited(*_: object, **__: object) -> httpx.Response:
+            started.set()
+            await release.wait()
+            return httpx.Response(429)
+
+        async def lookup() -> str:
+            try:
+                await service.catalog("owner", credential, login_status=401)
+            except HTTPException as error:
+                return error.detail["code"]
+            return "ok"
+
+        with patch.object(
+            httpx.AsyncClient,
+            "get",
+            side_effect=limited,
+        ) as discover:
+            pending = [asyncio.create_task(lookup()) for _ in range(4)]
+            await asyncio.wait_for(started.wait(), timeout=5)
+            pending[0].cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending[0]
+            self.assertEqual(
+                await asyncio.gather(*pending[1:]),
+                ["provider_rate_limited"] * 3,
+            )
+            self.assertEqual(discover.await_count, 1)
+            discover.side_effect = None
+            discover.return_value = httpx.Response(200, json={"data": []})
+            self.assertEqual(await lookup(), "ok")
+            self.assertEqual(discover.await_count, 2)
+
+    async def test_catalog_overlapping_batches(self) -> None:
+        """Slow grant checks must not block new catalog batches."""
+        self.setup_app()
+        service = self.app.state.oauth
+        cid = await self._router_login()
+        credential = await service.credential("owner", cid)
+        original = credential.authorized_revision
+
+        async def lookup(refresh: bool = False) -> list[str]:
+            try:
+                models = await service.catalog(
+                    "owner",
+                    credential,
+                    login_status=401,
+                    refresh=refresh,
+                )
+            except HTTPException as error:
+                return [error.detail["code"]]
+            return [model.name for model in models]
+
+        async def check_case(case: str) -> None:
+            started = asyncio.Event()
+            checking = asyncio.Event()
+            release = asyncio.Event()
+
+            async def revision() -> str | None:
+                if asyncio.current_task() is slow:
+                    checking.set()
+                    await release.wait()
+                return await original()
+
+            async def fetch(*_: object, **__: object) -> httpx.Response:
+                if not started.is_set():
+                    started.set()
+                    await checking.wait()
+                    if case == "failure":
+                        return httpx.Response(429)
+                    return httpx.Response(200, json={"data": [{"id": "old"}]})
+                return httpx.Response(200, json={"data": [{"id": "new"}]})
+
+            slow = None
+            with (
+                patch.object(
+                    type(credential),
+                    "authorized_revision",
+                    side_effect=revision,
+                ),
+                patch.object(
+                    httpx.AsyncClient,
+                    "get",
+                    side_effect=fetch,
+                ) as get,
+                patch("agentscope.app._service._oauth.time") as clock,
+            ):
+                clock.monotonic.return_value = 100
+                first = asyncio.create_task(lookup(True))
+                await asyncio.wait_for(started.wait(), timeout=5)
+                slow = asyncio.create_task(lookup(True))
+                try:
+                    expected = (
+                        ["provider_rate_limited"]
+                        if case == "failure"
+                        else ["old"]
+                    )
+                    self.assertEqual(
+                        await asyncio.wait_for(first, 5),
+                        expected,
+                    )
+                    if case == "expired":
+                        clock.monotonic.return_value = 131
+                    self.assertEqual(await lookup(case == "manual"), ["new"])
+                finally:
+                    release.set()
+                    delayed = await asyncio.wait_for(slow, 5)
+                self.assertEqual(delayed, expected)
+                self.assertEqual(await lookup(), ["new"])
+                self.assertEqual(get.await_count, 2)
+
+        for case in ("failure", "manual", "expired"):
+            with self.subTest(case=case):
+                await check_case(case)
+
+    async def test_manual_catalog_capabilities(self) -> None:
+        """Apply tool requirements per turn without filtering the cache."""
+        self.setup_app()
+        cid = await self._router_login()
+        config = ChatModelConfig(
+            type="openrouter_oauth_credential",
+            credential_id=cid,
+            model="plain",
+            model_class="openai_chat",
+            parameters={},
+        )
+        access = self.app.state.resource_access_service
+        rows = [{"id": "plain", "supported_parameters": ["temperature"]}]
+        with patch.object(
+            httpx.AsyncClient,
+            "get",
+            return_value=httpx.Response(200, json={"data": rows}),
+        ) as discover:
+            models = self.client.get(f"{_ROOT}/{cid}/models").json()
+            self.assertEqual(
+                models,
+                {
+                    "models": [
+                        {
+                            "name": "plain",
+                            "label": "plain",
+                            "model_class": "openai_chat",
+                            "supports_tools": False,
+                            "card": None,
+                        },
+                    ],
+                },
+            )
+            async with AsyncExitStack() as stack:
+                with self.assertRaises(HTTPException) as denied:
+                    await get_oauth_model(
+                        "owner",
+                        config,
+                        None,
+                        access,
+                        stack,
+                        require_tools=True,
+                    )
+                self.assertEqual(
+                    denied.exception.detail["code"],
+                    "model_unavailable",
+                )
+                model = await get_oauth_model(
+                    "owner",
+                    config,
+                    None,
+                    access,
+                    stack,
+                )
+                self.assertEqual(model.model, "plain")
+            discover.assert_awaited_once()
+
+    async def test_catalog_rotation(self) -> None:
+        """A token refresh during discovery must not invalidate its result."""
+        self.setup_app()
+        self.begin()
+        await self.authorize()
+        service = self.app.state.oauth
+        credential = await service.credential("owner", self.cid)
+        store = _storage.storage(credential.profile)
+        assert store
+        with store.locked() as record:
+            record["tokens"]["expires"] = 0
+            store.save(record)
+        token = {
+            "access_token": "fresh",
+            "refresh_token": "renew",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        }
+        with (
+            patch.object(
+                httpx,
+                "post",
+                return_value=httpx.Response(200, json=token),
+            ) as refresh,
+            patch.object(
+                httpx.AsyncClient,
+                "get",
+                return_value=httpx.Response(200, json={"models": []}),
+            ) as discover,
+        ):
+            for _ in range(2):
+                self.client.get(f"{self.url}/models").raise_for_status()
+            refresh.assert_called_once()
+            discover.assert_awaited_once()
+
+    async def test_catalog_late_result(self) -> None:
+        """An SDK sign-in must isolate even an in-flight old lookup."""
+        self.setup_app()
+        self.begin()
+        await self.authorize()
+        service = self.app.state.oauth
+        credential = await service.credential("owner", self.cid)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        current = [OAuthModel("new", "New", None)]
+
+        async def discover() -> list[OAuthModel]:
+            if started.is_set():
+                return current
+            started.set()
+            await release.wait()
+            return [OAuthModel("old", "Old", None)]
+
+        async def lookup() -> list[OAuthModel]:
+            return await service.catalog("owner", credential, login_status=401)
+
+        with patch.object(
+            OpenAIOAuthCredential,
+            "fetch_models",
+            side_effect=discover,
+        ) as fetch:
+            old = asyncio.create_task(lookup())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            grant = {
+                "access": "new",
+                "identity": "identity",
+                "expires": time.time() + 3600,
+                "scope": _session.DIRECT,
+            }
+            with (
+                patch.object(_session, "_exchange", return_value=grant),
+                patch.object(_session, "verify", return_value="person"),
+            ):
+                pending = credential.pending_login()
+                await pending.commit(("issued", "nonce", {}))
+            try:
+                self.assertEqual(
+                    await asyncio.wait_for(lookup(), timeout=2),
+                    current,
+                )
+            finally:
+                release.set()
+                with self.assertRaises(HTTPException) as blocked:
+                    await old
+                self.assertEqual(blocked.exception.status_code, 401)
+            self.assertEqual(await lookup(), current)
+            self.assertEqual(fetch.await_count, 2)
+
+    async def test_catalog_reauthorization(self) -> None:
+        """Do not reuse cached models across grants on the same profile."""
+        self.setup_app()
+        self.begin()
+        await self.authorize()
+        url = f"{self.url}/models"
+        with patch.object(
+            OpenAIOAuthCredential,
+            "fetch_models",
+            side_effect=[
+                [OAuthModel("old", "Old", None)],
+                [OAuthModel("new", "New", None)],
+            ],
+        ) as discover:
+            self.assertEqual(
+                self.client.get(url).json()["models"][0]["name"],
+                "old",
+            )
+            self.begin(self.cid)
+            await self.authorize()
+            self.assertEqual(
+                self.client.get(url).json()["models"][0]["name"],
+                "new",
+            )
+            self.assertEqual(discover.await_count, 2)
+
+    async def test_catalog_auth_failure(self) -> None:
+        """Only an invalid grant should take a connection offline."""
+        self.setup_app()
+        cid = await self._router_login()
+        await self._check_catalog_errors(cid, router=True)
+        self.assertNotEqual(await self._router_login(cid), cid)
+
+    async def test_chatgpt_catalog_errors(self) -> None:
+        """ChatGPT reports the same discovery errors and can reconnect."""
+        self.setup_app()
+        self.begin()
+        await self.authorize()
+        await self._check_catalog_errors(self.cid, router=False)
+        self.begin(self.cid)
+        await self.authorize()
+
+    async def _check_catalog_errors(self, cid: str, router: bool) -> None:
+        url = f"{_ROOT}/{cid}"
+        for code, reason in (
+            (402, "provider_payment_required"),
+            (403, "provider_permission_denied"),
+            (429, "provider_rate_limited"),
+            (503, "catalog_unavailable"),
+            (401, "login_required"),
+        ):
+            with patch.object(
+                httpx.AsyncClient,
+                "get",
+                return_value=httpx.Response(code),
+            ):
+                response = self.client.get(f"{url}/models")
+            state = self.client.get(f"{url}/status").json()
+            self.assertEqual(
+                state["connection"],
+                "disconnected" if code == 401 else "connected",
+            )
+            self.assertEqual(
+                response.json()["detail"]["code"],
+                reason,
+            )
+            self.assertEqual(
+                state.get("new_profile_required", False),
+                router and code == 401,
+            )
+        with self.assertRaises(HTTPException) as failure:
+            await self.app.state.oauth.require_connected(
+                "owner",
+                cid,
+                "openrouter_oauth_credential" if router else OAUTH,
+            )
+        self.assertEqual(failure.exception.status_code, 401)
+
+    def test_router_denied_without_state(self) -> None:
+        """A denial must release the pending slot without a token exchange."""
+        self.setup_app()
+        body = {"name": "work", "provider": "openrouter_oauth_credential"}
+        data = self.client.post(f"{_ROOT}/login", json=body).json()
+        query = parse_qs(urlsplit(data["authorization_url"]).query)
+        url = f"{_ROOT}/{data['credential_id']}/complete"
+
+        def submit(params: str) -> httpx.Response:
+            return self.client.post(
+                url,
+                json={
+                    "attempt_id": data["attempt_id"],
+                    "callback_url": query["callback_url"][0] + "?" + params,
+                },
+            )
+
+        with patch.object(httpx, "post") as exchange:
+            for params in (
+                "code=x",
+                "error=access_denied&code=x",
+                "error=access_denied&state=wrong",
+                "error=access_denied&error=other",
+                "error=other",
+            ):
+                self.assertEqual(submit(params).status_code, 400)
+            declined = submit("error=access_denied").json()
+            self.assertEqual(declined["phase"], "failed")
+            self.assertEqual(declined["error_code"], "access_denied")
+            exchange.assert_not_called()
+        retry = self.client.post(f"{_ROOT}/login", json=body)
+        self.assertEqual(retry.status_code, 202)

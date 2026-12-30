@@ -6,17 +6,76 @@ import asyncio
 import secrets
 import time
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import AsyncIterator, TYPE_CHECKING
 
-from .._oauth import OAUTH, OpenAIOAuthConfig, failure
+from fastapi import HTTPException
+
+from .._oauth import OAUTH, OAUTH_TYPES, OpenAIOAuthConfig, failure
 from ..storage import StorageBase
-from ...credential import OpenAIOAuthCredential
-from ...credential._openai_oauth._credential import _runtime
+from ...credential._openai_oauth._credential import (
+    OAuthCredential,
+    OAuthModel,
+    OAuthProviderError,
+    _runtime,
+)
 
 if TYPE_CHECKING:
-    from ...credential._openai_oauth._auth import Authorization
+    from ...credential._openai_oauth._auth import PKCE
+    from ...credential._openai_oauth._providers import (
+        PendingLogin as ChatLogin,
+    )
     from ...credential._openai_oauth._session import PendingLogin
+
+
+@dataclass
+class _Catalog:
+    """Share a single lookup and cache only successful model lists."""
+
+    revision: str | None = None
+    expires_at: float = 0
+    models: list[OAuthModel] = field(default_factory=list)
+    pending: asyncio.Task[list[OAuthModel]] | None = None
+    waiters: int = 0
+
+    async def load(self, credential: OAuthCredential) -> list[OAuthModel]:
+        """Discard results if the account changed during the request."""
+        models = await credential.fetch_models()
+        if self.revision != await _authorized_revision(credential):
+            raise PermissionError("Authorization changed during discovery.")
+        self.models = models
+        self.expires_at = time.monotonic() + 30
+        return models
+
+    async def get(
+        self,
+        credential: OAuthCredential,
+        refresh: bool,
+    ) -> list[OAuthModel]:
+        """Allow one caller to leave without cancelling the other callers."""
+        if not refresh and self.expires_at > time.monotonic():
+            return self.models
+        if self.pending is None:
+            self.pending = asyncio.create_task(self.load(credential))
+        return await asyncio.shield(self.pending)
+
+    def release(self) -> None:
+        """Keep a result until all callers finish their local grant checks."""
+        self.waiters -= 1
+        if not self.waiters and self.pending is not None:
+            self.pending.cancel()
+            self.pending = None
+
+
+async def _authorized_revision(credential: OAuthCredential) -> str:
+    """Read the active grant without exposing provider or storage errors."""
+    try:
+        revision = await credential.authorized_revision()
+    except Exception:
+        raise failure("storage_unavailable", 503) from None
+    if not revision:
+        raise PermissionError("Sign in again.")
+    return revision
 
 
 @dataclass(repr=False)
@@ -27,8 +86,8 @@ class Attempt:
     session: str
     attempt_id: str
     expires_at: float
-    pending: PendingLogin | None
-    manual: Authorization | None
+    pending: PendingLogin | ChatLogin | None
+    manual: PKCE | None
     phase: str = "waiting"
     error_code: str | None = None
     task: asyncio.Task | None = None
@@ -60,11 +119,77 @@ class OAuthService:
     ) -> None:
         self.config = config
         self.storage = storage
+        self._catalogs: dict[tuple[str, str], _Catalog] = {}
         self._starting: set[str] = set()
         self._attempts: dict[str, Attempt] = {}
         self._busy: set[tuple[str, str]] = set()
         self._readers: dict[tuple[str, str], int] = {}
-        self._runtime = _runtime()
+        _runtime()
+
+    @property
+    def providers(self) -> list[str]:
+        """Only advertise public clients configured by the operator."""
+        return [key for key, cls in OAUTH_TYPES.items() if cls.is_configured()]
+
+    async def catalog(
+        self,
+        user_id: str,
+        credential: OAuthCredential,
+        *,
+        login_status: int,
+        refresh: bool = False,
+        require_tools: bool = False,
+    ) -> list[OAuthModel]:
+        """Reuse discovery only for the current authorized revision."""
+        now = time.monotonic()
+        for key, entry in list(self._catalogs.items()):
+            if entry.expires_at <= now and not entry.waiters:
+                del self._catalogs[key]
+        key = (user_id, credential.id)
+        # Count callers before the first await. Reading the local grant
+        # can take longer than a fast upstream rejection.
+        entry = self._catalogs.setdefault(key, _Catalog())
+        if entry.pending is not None and entry.pending.done():
+            # Earlier callers still hold the finished batch while checking
+            # their grants. New callers inherit only its successful cache.
+            entry = self._catalogs[key] = replace(
+                entry,
+                pending=None,
+                waiters=0,
+            )
+        entry.waiters += 1
+        try:
+            revision = await _authorized_revision(credential)
+            if entry.revision is None:
+                entry.revision = revision
+            elif entry.revision != revision:
+                entry.release()
+                current = self._catalogs.get(key)
+                if current is None or current.revision != revision:
+                    current = self._catalogs[key] = _Catalog(revision)
+                entry = current
+                entry.waiters += 1
+            models = await entry.get(credential, refresh)
+            if require_tools or self.config.mode == "local_browser":
+                return [m for m in models if m.supports_tools is not False]
+            return models
+        except HTTPException:
+            raise
+        except PermissionError:
+            raise failure("login_required", login_status) from None
+        except OAuthProviderError as exc:
+            reason = {
+                402: "provider_payment_required",
+                403: "provider_permission_denied",
+                429: "provider_rate_limited",
+            }.get(exc.status_code)
+            if reason:
+                raise failure(reason, exc.status_code) from None
+        except Exception:
+            pass
+        finally:
+            entry.release()
+        raise failure("catalog_unavailable", 502)
 
     def _check_user(self, user_id: str) -> None:
         if not user_id or self.config.user_id not in (None, user_id):
@@ -89,18 +214,18 @@ class OAuthService:
         self,
         user_id: str,
         cid: str,
-    ) -> OpenAIOAuthCredential:
+    ) -> OAuthCredential:
         """Never resolve shared profiles or adopt a default SDK profile."""
         self._check_user(user_id)
         row = await self.storage.get_credential(user_id, cid)
         if (
             not row
             or row.user_id != user_id
-            or row.data.get("type") != OAUTH
+            or row.data.get("type") not in OAUTH_TYPES
             or not str(row.data.get("profile")).startswith("app_")
         ):
             raise failure("credential_not_found", 404)
-        return OpenAIOAuthCredential.model_validate(row.data)
+        return OAUTH_TYPES[row.data["type"]].model_validate(row.data)
 
     @asynccontextmanager
     async def use(
@@ -109,7 +234,7 @@ class OAuthService:
         cid: str,
         *,
         exclusive: bool = False,
-    ) -> AsyncIterator[OpenAIOAuthCredential]:
+    ) -> AsyncIterator[OAuthCredential]:
         """Hold a lease for a reply, catalog lookup or destructive change."""
         key = (user_id, cid)
         current = self._active(user_id)
@@ -121,6 +246,7 @@ class OAuthService:
             raise failure("credential_busy")
         if exclusive:
             self._busy.add(key)
+            self._catalogs.pop(key, None)
         else:
             self._readers[key] = self._readers.get(key, 0) + 1
         try:
@@ -137,15 +263,16 @@ class OAuthService:
         self,
         user_id: str,
         credential_id: str,
+        provider: str = OAUTH,
     ) -> None:
         """Check local plan access without making a provider request."""
         async with self.use(user_id, credential_id) as credential:
+            if credential.type != provider:
+                raise failure("invalid_oauth_configuration", 422)
             try:
-                info = await credential.status()
-            except Exception:
-                raise failure("storage_unavailable", 503) from None
-            if not info["signed_in"] or not info["plan_enabled"]:
-                raise failure("login_required", 401)
+                await _authorized_revision(credential)
+            except PermissionError:
+                raise failure("login_required", 401) from None
 
     @staticmethod
     def _start_response(attempt: Attempt) -> dict:
@@ -164,8 +291,9 @@ class OAuthService:
         session: str,
         name: str | None,
         cid: str | None,
+        provider: str = OAUTH,
     ) -> dict:
-        """Allocate a stable App record before opening the browser."""
+        """Keep unverifiable replacement accounts off old chat snapshots."""
         self._check_user(user_id)
         self._prune()
         if user_id in self._starting:
@@ -177,20 +305,33 @@ class OAuthService:
                 if current.session == session and current.credential_id == cid:
                     return self._start_response(current)
                 raise failure("login_busy")
-            if cid is None:
-                new = OpenAIOAuthCredential(
-                    name=name,
-                    profile=f"app_{secrets.token_hex(16)}",
-                )
-                lease = nullcontext(new)
-            else:
-                lease = self.use(user_id, cid, exclusive=True)
+            lease = (
+                self.use(user_id, cid, exclusive=True)
+                if cid is not None
+                else nullcontext(None)
+            )
             async with lease as credential:
+                if credential is not None:
+                    provider, name = credential.type, credential.name
+                if provider not in self.providers:
+                    raise failure("provider_unavailable", 422)
                 try:
+                    if credential is not None:
+                        action = await credential.reconnect_action()
+                        if action == "logout":
+                            raise failure("logout_required")
+                        if action == "replace":
+                            cid = None
+                    if credential is None or cid is None:
+                        credential = OAUTH_TYPES[provider](
+                            name=name,
+                            profile=f"app_{secrets.token_hex(16)}",
+                        )
                     pending = await asyncio.to_thread(
-                        self._runtime.PendingLogin.start,
-                        credential.profile,
+                        credential.pending_login,
                     )
+                except HTTPException:
+                    raise
                 except Exception:
                     raise failure("storage_unavailable", 503) from None
                 if cid is None:
@@ -312,3 +453,4 @@ class OAuthService:
             elif item.task:
                 await asyncio.shield(item.task)
         self._attempts.clear()
+        self._catalogs.clear()

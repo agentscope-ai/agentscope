@@ -22,7 +22,7 @@ from agentscope.app.message_bus import InMemoryMessageBus
 from agentscope.app.rag.knowledge_base_manager import CollectionPerKbManager
 from agentscope.app.storage import RedisStorage
 from agentscope.app.workspace_manager import LocalWorkspaceManager
-from agentscope.credential import OpenAIOAuthCredential
+from agentscope.credential import OAuthCredential
 from agentscope.mcp import MCPClient, StdioMCPConfig, HttpMCPConfig
 from agentscope.middleware import AgenticMemoryMiddleware, MiddlewareBase
 from agentscope.permission import PermissionContext, PermissionMode
@@ -66,7 +66,7 @@ vector_store = QdrantStore(location=":memory:")
 
 
 class ServiceMemory(AgenticMemoryMiddleware):
-    """Keep the memory index without spending a second ChatGPT request."""
+    """Keep the memory index without spending a second OAuth request."""
 
     async def on_reply(
         self,
@@ -75,7 +75,7 @@ class ServiceMemory(AgenticMemoryMiddleware):
         next_handler: Callable[..., AsyncGenerator],
     ) -> AsyncGenerator:
         """Use the actual model selected for this queued turn."""
-        if isinstance(agent.model.credential, OpenAIOAuthCredential):
+        if isinstance(agent.model.credential, OAuthCredential):
             stream = next_handler(**input_kwargs)
         else:
             stream = super().on_reply(agent, input_kwargs, next_handler)
@@ -122,8 +122,8 @@ def oauth_config(mode: str | None) -> OpenAIOAuthConfig | None:
             "http://localhost:5173",
         ),
     )
-    if not OpenAIOAuthCredential.is_available():
-        message = "Install agentscope[model-openai-oauth] for ChatGPT sign-in."
+    if not OAuthCredential.is_available():
+        message = "Install agentscope[model-openai-oauth] for model sign-in."
         if mode is not None:
             raise ImportError(message)
         warnings.warn(message, stacklevel=2)

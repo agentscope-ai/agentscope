@@ -448,8 +448,15 @@ class BackgroundTaskManager:
         completion = asyncio.create_task(
             self._finish_task(BackgroundTaskRecord.model_validate(bg_task)),
         )
-        self._completion_tasks.add(completion)
-        completion.add_done_callback(self._completion_tasks.discard)
+        self.track_completion(completion)
+
+    def track_completion(self, task: asyncio.Task[None]) -> None:
+        """Keep finalization and delivery tasks alive through shutdown."""
+        if self._closed:
+            task.cancel()
+            return
+        self._completion_tasks.add(task)
+        task.add_done_callback(self._completion_tasks.discard)
 
     async def _store_record(self, record: BackgroundTaskRecord) -> None:
         """Publish a snapshot with an expiry independent of the user hash."""

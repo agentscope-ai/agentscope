@@ -805,11 +805,24 @@ class TestLockPrimitive(IsolatedAsyncioTestCase):
 
     async def test_heartbeat_does_not_renew_another_owner(self) -> None:
         """A stale holder cannot extend or delete a replacement lease."""
-        with self.assertRaisesRegex(RuntimeError, "Lost Redis lock"):
-            async with self.bus.acquire_lock("ownership", ttl_secs=1):
-                await self.fr.set("ownership", "replacement", ex=20)
-                await asyncio.wait_for(asyncio.Event().wait(), 2)
-        self.assertGreater(await self.fr.ttl("ownership"), 10)
+        replaced = asyncio.Event()
+
+        async def wait_for_replacement(_delay: float) -> None:
+            await replaced.wait()
+
+        # Trigger the real renewal only after the new owner has taken over.
+        with patch(
+            "agentscope.app.message_bus._redis_message_bus.asyncio",
+            wraps=asyncio,
+        ) as runtime:
+            runtime.sleep = wait_for_replacement
+            async with asyncio.timeout(10):
+                with self.assertRaisesRegex(RuntimeError, "Lost Redis lock"):
+                    async with self.bus.acquire_lock("ownership", ttl_secs=60):
+                        await self.fr.set("ownership", "replacement", ex=120)
+                        replaced.set()
+                        await asyncio.Event().wait()
+        self.assertGreater(await self.fr.ttl("ownership"), 60)
         self.assertEqual(await self.fr.get("ownership"), "replacement")
 
     async def test_stalled_renewal_interrupts_holder_at_expiry(self) -> None:

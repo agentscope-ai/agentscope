@@ -41,7 +41,7 @@ from ...tool import (
 from ...workspace import WorkspaceBase
 from ..access import ResourceKind
 from ._access import ResourceAccessService
-from .._oauth import OAUTH
+from .._oauth import OAUTH_TYPES
 
 
 async def get_toolkit(
@@ -173,7 +173,9 @@ optional):
     )
 
     config = session_record.config.chat_model_config
-    oauth_turn = oauth_turn or (config is not None and config.type == OAUTH)
+    oauth_turn = oauth_turn or (
+        config is not None and config.type in OAUTH_TYPES
+    )
     if config is not None or oauth_turn:
         tool_groups.append(
             ToolGroup(

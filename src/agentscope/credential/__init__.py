@@ -10,7 +10,12 @@ from ._minimax import MiniMaxCredential
 from ._moonshot import MoonshotCredential
 from ._ollama import OllamaCredential
 from ._openai import OpenAICredential
-from ._openai_oauth import OpenAIOAuthCredential
+from ._openai_oauth._credential import (
+    HuggingFaceOAuthCredential,
+    OAuthCredential,
+    OpenAIOAuthCredential,
+    OpenRouterOAuthCredential,
+)
 from ._typesafe import TypeSafeCredential
 from ._xai import XAICredential
 from ._volcengine import VolcengineCredential
@@ -28,7 +33,10 @@ __all__ = [
     "MoonshotCredential",
     "OllamaCredential",
     "OpenAICredential",
+    "HuggingFaceOAuthCredential",
+    "OAuthCredential",
     "OpenAIOAuthCredential",
+    "OpenRouterOAuthCredential",
     "TypeSafeCredential",
     "XAICredential",
     "VolcengineCredential",

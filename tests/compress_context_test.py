@@ -47,6 +47,7 @@ from agentscope.message import (
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
+    ToolCallState,
     ToolResultBlock,
     ToolResultState,
     HintBlock,
@@ -328,6 +329,59 @@ def _has_instruction_hint(
             if hint_block.id == instructions.id:
                 return hint_block.hint == instructions.hint
     return False
+
+
+def _make_file_cache_compression_agent(context: list[Msg]) -> Agent:
+    """Build a compression agent with a deterministic summary."""
+    model = MockModel(
+        context_size=500,
+        mock_structured_response=StructuredResponse(
+            content={
+                "task_overview": "1",
+                "current_state": "2",
+                "important_discoveries": "3",
+                "next_steps": "4",
+                "context_to_preserve": "5",
+            },
+        ),
+    )
+    return Agent(
+        name="Friday",
+        system_prompt="Compress the conversation.",
+        model=model,
+        context_config=ContextConfig(trigger_ratio=0.7, reserve_ratio=0.6),
+        state=AgentState(context=context),
+        toolkit=Toolkit(),
+    )
+
+
+def _read_cache_pair(
+    call_id: str,
+    file_path: str,
+    state: ToolResultState = ToolResultState.SUCCESS,
+    output: str = "     1\tcontent",
+    **parameters: Any,
+) -> list[ToolCallBlock | ToolResultBlock]:
+    """Create the call and result blocks for one completed Read."""
+    return [
+        ToolCallBlock(
+            id=call_id,
+            name="Read",
+            input=json.dumps({"file_path": file_path, **parameters}),
+            state=ToolCallState.FINISHED,
+        ),
+        ToolResultBlock(id=call_id, name="Read", output=output, state=state),
+    ]
+
+
+def _retained_tool_call_ids(agent: Agent) -> list[str]:
+    """Return the tool call IDs in the compressed context in order."""
+    return [
+        block.id
+        for msg in agent.state.context
+        for block in msg.content
+        if isinstance(block, ToolCallBlock)
+    ]
 
 
 def _thinking(block_id: str, size: int = 8, **kwargs: Any) -> ThinkingBlock:
@@ -1478,6 +1532,148 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 await agent.state.tool_context.get_cache(file_path),
             )
 
+    async def test_context_compression_clears_failed_read_cache(self) -> None:
+        """A failed Read cannot preserve the cache from an evicted Read."""
+        file_path = "/test.txt"
+        failure_cases: list[tuple[ToolResultState, str, dict[str, int]]] = [
+            (
+                ToolResultState.ERROR,
+                "Error: offset must be at least 1, got: 0.",
+                {"offset": 0},
+            ),
+            (ToolResultState.DENIED, "Permission denied.", {}),
+            (ToolResultState.INTERRUPTED, "Read interrupted.", {}),
+        ]
+        for (state, output, args), split in product(
+            failure_cases,
+            (False, True),
+        ):
+            with self.subTest(state=state, split=split):
+                failed_read = _read_cache_pair(
+                    "failed-read",
+                    file_path,
+                    state,
+                    output,
+                    **args,
+                )
+                if split:
+                    replies = [
+                        AssistantMsg("Friday", [block])
+                        for block in failed_read
+                    ]
+                else:
+                    replies = [AssistantMsg("Friday", failed_read)]
+                agent = _make_file_cache_compression_agent(
+                    [
+                        AssistantMsg(
+                            "Friday",
+                            _read_cache_pair("evicted-read", file_path),
+                        ),
+                        UserMsg("User", "x" * 1600),
+                        *replies,
+                    ],
+                )
+                cache = agent.state.tool_context
+                await cache.cache_file(file_path, ["content\n"], mtime=1.0)
+                self.assertIsNotNone(
+                    await cache.get_cache(file_path, mtime=1.0),
+                )
+
+                await agent.compress_context()
+
+                self.assertEqual(
+                    _retained_tool_call_ids(agent),
+                    ["failed-read"],
+                )
+                self.assertEqual(
+                    agent.state.context[-1].get_content_blocks("tool_result"),
+                    [failed_read[1]],
+                )
+                self.assertIsNone(
+                    await cache.get_cache(file_path, mtime=1.0),
+                )
+
+    async def test_context_compression_ignores_unrelated_read_results(
+        self,
+    ) -> None:
+        """A failed result cannot invalidate a different turn or agent."""
+        path = "/test.txt"
+        call, result = _read_cache_pair("shared", path, ToolResultState.ERROR)
+        for later in (
+            [UserMsg("User", "Next turn"), AssistantMsg("Friday", [result])],
+            [AssistantMsg("Other", [result])],
+        ):
+            with self.subTest(sender=later[-1].name):
+                agent = _make_file_cache_compression_agent(
+                    [
+                        UserMsg("User", "x" * 1600),
+                        AssistantMsg("Friday", [call]),
+                        *later,
+                    ],
+                )
+                cache = agent.state.tool_context
+                await cache.cache_file(path, ["content\n"], mtime=1.0)
+
+                await agent.compress_context()
+
+                self.assertEqual(_retained_tool_call_ids(agent), ["shared"])
+                self.assertIsNotNone(await cache.get_cache(path, mtime=1.0))
+
+    async def test_context_compression_pairs_reused_read_ids(self) -> None:
+        """A result belongs to its own call even when IDs recur in context."""
+        failed_path = "/failed.txt"
+        good_path = "/good.txt"
+        bare_path = "/bare.txt"
+        denied = ToolResultState.DENIED
+        bare_read = ToolCallBlock(
+            id="reused",
+            name="Read",
+            input=json.dumps({"file_path": bare_path}),
+        )
+        agent = _make_file_cache_compression_agent(
+            [
+                AssistantMsg(
+                    "Friday",
+                    _read_cache_pair("evicted-read", failed_path),
+                ),
+                UserMsg("User", "x" * 1600),
+                AssistantMsg(
+                    "Friday",
+                    [
+                        *_read_cache_pair("reused", good_path),
+                        *_read_cache_pair(
+                            "reused",
+                            failed_path,
+                            denied,
+                            "Permission denied.",
+                        ),
+                        *_read_cache_pair(
+                            "retry",
+                            good_path,
+                            denied,
+                            "Permission denied.",
+                        ),
+                    ],
+                ),
+                UserMsg("User", "Check another file."),
+                AssistantMsg("Friday", [bare_read]),
+            ],
+        )
+        cache = agent.state.tool_context
+        for path in (failed_path, good_path, bare_path):
+            await cache.cache_file(path, ["content\n"], mtime=1.0)
+
+        await agent.compress_context()
+
+        self.assertEqual(
+            _retained_tool_call_ids(agent),
+            ["reused", "reused", "retry", "reused"],
+        )
+        self.assertEqual(
+            {entry.file_path for entry in cache.read_file_cache},
+            {good_path, bare_path},
+        )
+
     async def test_context_compression_keeps_reserved_write_cache(
         self,
     ) -> None:
@@ -1503,10 +1699,9 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 ),
             ]
 
-        evicted, written, interrupted = (
-            os.path.abspath(name)
-            for name in ("evicted.txt", "written.txt", "interrupted.txt")
-        )
+        evicted = "/evicted.txt"
+        written = "/written.txt"
+        interrupted = "/interrupted.txt"
         state.context = [
             AssistantMsg(
                 "Friday",
@@ -1520,6 +1715,12 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 "Friday",
                 [
                     *file_call("Write", written, "new-write"),
+                    *_read_cache_pair(
+                        "failed-read",
+                        written,
+                        ToolResultState.DENIED,
+                        "Permission denied.",
+                    ),
                     *file_call(
                         "Write",
                         interrupted,
@@ -1566,7 +1767,7 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                 for call in msg.content
                 if isinstance(call, ToolCallBlock)
             ],
-            ["new-write", "interrupted-write"],
+            ["new-write", "failed-read", "interrupted-write"],
         )
         self.assertEqual(
             [

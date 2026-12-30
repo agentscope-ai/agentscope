@@ -31,7 +31,7 @@ import type {
 	UpdateSessionRequest,
 } from '@/api';
 import { asrApi, sessionApi } from '@/api';
-import { oauthType, useOAuthStatus } from '@/api/oauth';
+import { isOAuth, oauthProviders, useOAuthStatus } from '@/api/oauth';
 import MCPSvg from '@/assets/images/mcp.svg?react';
 import { ChatContent } from '@/components/chat/ChatContent.tsx';
 import { SubagentHitlCard } from '@/components/chat/SubagentHitlCard';
@@ -99,6 +99,7 @@ const REALTIME_EXCLUDED_ENUM_VALUES: Record<string, unknown[]> = {
 type SessionPermissions = PermissionContext & PermissionConstraints;
 
 interface ChatViewportProps {
+	compressionToolEnabled?: boolean;
 	onBackToLatest: () => void;
 	/**
 	 * The agent that owns the session being viewed. May be the
@@ -215,6 +216,7 @@ function closePanelInLayout(layout: PanelKey[][], key: PanelKey): PanelKey[][] {
  * @returns The right-side main JSX of the chat page.
  */
 export function ChatViewport({
+	compressionToolEnabled,
 	agentId,
 	sessionId,
 	onSessionsChanged,
@@ -228,8 +230,9 @@ export function ChatViewport({
 	const { groups: asrGroups, loading: asrModelsLoading } = useAvailableASRModels();
 
 	const [selectedModel, setSelectedModel] = useState<ChatModelConfig | null>(null);
-	const usingOAuth = selectedModel?.type === oauthType;
-	const oauthCredentialId = usingOAuth ? selectedModel.credential_id : undefined;
+	const provider = isOAuth(selectedModel?.type) ? oauthProviders[selectedModel.type] : null;
+	const usingOAuth = !!provider;
+	const oauthCredentialId = usingOAuth ? selectedModel?.credential_id : undefined;
 	const connection = useOAuthStatus(oauthCredentialId);
 	const oauthBlocked =
 		usingOAuth && (connection.isError || connection.data?.connection !== 'connected');
@@ -888,7 +891,7 @@ export function ChatViewport({
 	 *   no credentials / models are configured.
 	 */
 	const getFirstAvailableModel = useCallback((): ChatModelConfig | null => {
-		const firstType = Object.keys(groups).find((type) => type !== oauthType);
+		const firstType = Object.keys(groups).find((type) => !isOAuth(type));
 		if (!firstType) return null;
 		const items = groups[firstType];
 		if (!items || items.length === 0) return null;
@@ -935,7 +938,7 @@ export function ChatViewport({
 		if (sessionModel) {
 			setSelectedModel(sessionModel);
 		} else {
-			// A missing inherited ChatGPT connection requires an explicit choice.
+			// A missing inherited OAuth connection requires an explicit choice.
 			const firstModel =
 				view.session.config.auto_select_chat_model === false
 					? null
@@ -977,7 +980,7 @@ export function ChatViewport({
 	 */
 	const handleLlmChange = async (config: ChatModelConfig | null) => {
 		if (!config) return;
-		if (config.type === oauthType) {
+		if (isOAuth(config.type)) {
 			if (
 				(selectedFallbackModel ||
 					selectedTTSModel ||
@@ -1215,6 +1218,7 @@ export function ChatViewport({
 										</>
 									)}
 									<LlmSelect
+										requireTools={compressionToolEnabled}
 										allowOAuth={
 											view?.session.origin.type === 'user' &&
 											!view?.session.team_id
@@ -1227,18 +1231,18 @@ export function ChatViewport({
 										onAddCredential={() => setCredentialOpen(true)}
 										disabled={configPending || voiceBusy}
 									/>
-									{usingOAuth && (
+									{provider && (
 										<a
 											className="shrink-0 text-xs underline"
-											href={
-												oauthBlocked
-													? '/credential'
-													: 'https://chatgpt.com/settings/usage'
-											}
+											href={oauthBlocked ? '/credential' : provider.manage}
 											target={oauthBlocked ? undefined : '_blank'}
 											rel="noreferrer"
 										>
-											{t(oauthBlocked ? 'oauth.reconnect' : 'oauth.manage')}
+											{t(
+												oauthBlocked
+													? 'oauth.reconnect'
+													: provider.manageLabel,
+											)}
 										</a>
 									)}
 									{!usingOAuth && (

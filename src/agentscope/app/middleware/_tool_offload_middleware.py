@@ -27,18 +27,28 @@ import json
 import time
 from contextlib import AsyncExitStack, aclosing, nullcontext
 from copy import deepcopy
-from typing import Any, AsyncGenerator, Callable, TYPE_CHECKING
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    TYPE_CHECKING,
+    cast,
+)
 
 from .._manager import BackgroundTaskManager
 from ...middleware import MiddlewareBase
+from ...exception import ToolGroupInactiveError, ToolNotFoundError
 from ...tool import ToolChunk, ToolResponse
 from ...message import (
     DataBlock,
     HintBlock,
     TextBlock,
+    ToolResultBlock,
     ToolResultState,
 )
 from ...agent import Agent
+from ...agent._compression import truncate_tool_result
 from ...agent._tool_dispatch import wait_for_tool_dispatch
 from ..message_bus import MessageBus, MessageBusKeys
 from .._bus_ops import deliver_to_inbox
@@ -55,6 +65,7 @@ _QUEUE_SENTINEL = object()
 _CANCEL_GRACE_SECS = 1.0
 _CANCELLING_TASKS: set[asyncio.Task] = set()
 
+_DELIVERY_RETRY_DELAYS = (0.25, 1.0)
 _SUMMARY_MAX_LEN = 128
 
 
@@ -198,6 +209,10 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         timeout_secs (`float`, defaults to ``10.0``):
             Maximum seconds to wait for a tool execution before
             offloading it to the background.
+        tool_timeouts (`dict[str, float | None] | None`, optional):
+            Override ``timeout_secs`` by tool name. A ``None`` entry keeps
+            the tool in the foreground. A timeout cannot override a tool's
+            ``is_offloadable=False`` setting.
         storage (`StorageBase | None`, optional):
             Session storage used to discard results after deletion.
         session_generation (`str | None`, optional):
@@ -212,6 +227,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         agent_id: str,
         timeout_secs: float = 10.0,
         *,
+        tool_timeouts: dict[str, float | None] | None = None,
         storage: "StorageBase | None" = None,
         session_generation: str | None = None,
     ) -> None:
@@ -228,6 +244,9 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 Agent record id (not the display name).
             timeout_secs (`float`, defaults to ``10.0``):
                 Tool execution timeout before offloading to background.
+            tool_timeouts (`dict[str, float | None] | None`, optional):
+                Seconds to wait by tool name. A ``None`` entry disables
+                offloading for that name.
             storage (`StorageBase | None`, optional):
                 Session storage used to discard results after deletion.
             session_generation (`str | None`, optional):
@@ -238,11 +257,57 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         self._user_id = user_id
         self._agent_id = agent_id
         self._timeout_secs = timeout_secs
+        self._tool_timeouts = tool_timeouts or {}
         self._storage = storage
         self._session_generation = session_generation
 
-    async def _deliver_result(self, session_id: str, hint: HintBlock) -> None:
-        """Serialize the session check and inbox write with deletion."""
+    async def _deliver_result(
+        self,
+        session_id: str,
+        build_hint: Callable[[], Awaitable[HintBlock]],
+    ) -> None:
+        """Retry only while the inbox append is known not to have started."""
+        payload: dict | None = None
+
+        async def _get_payload() -> dict:
+            """Build the hint once, as building it may save a file."""
+            nonlocal payload
+            if payload is None:
+                payload = (await build_hint()).model_dump(mode="json")
+            return payload
+
+        push_started = asyncio.Event()
+        for delay in (*_DELIVERY_RETRY_DELAYS, None):
+            try:
+                await self._deliver_once(
+                    session_id,
+                    _get_payload,
+                    push_started,
+                )
+                return
+            except Exception:  # pylint: disable=broad-except
+                if push_started.is_set() or delay is None:
+                    raise
+                logger.warning(
+                    "Retrying background tool delivery before inbox write: "
+                    "session_id=%s",
+                    session_id,
+                    exc_info=True,
+                )
+            # Release both locks before waiting and recheck the session.
+            await asyncio.sleep(delay)
+
+    async def _deliver_once(
+        self,
+        session_id: str,
+        get_payload: Callable[[], Awaitable[dict]],
+        push_started: asyncio.Event,
+    ) -> None:
+        """Serialize the session check and inbox write with deletion.
+
+        Only the session's deletion cleans up a file saved for the payload,
+        so the payload is built after the check.
+        """
         async with (
             self._message_bus.acquire_lock(
                 MessageBusKeys.session_config_lock(session_id),
@@ -266,8 +331,9 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 user_id=self._user_id,
                 session_id=session_id,
                 agent_id=self._agent_id,
-                payload=hint.model_dump(mode="json"),
+                payload=await get_payload(),
                 session_generation=self._session_generation,
+                push_started=push_started,
             )
 
     # ------------------------------------------------------------------
@@ -301,8 +367,8 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         within the cleanup grace period, otherwise propagate cancellation.
 
         .. note::
-            Tools with ``is_state_injected=True`` or ``is_external_tool=True``
-            bypass this logic and are always executed synchronously.
+            State-injected tools, external tools and tools with
+            ``is_offloadable=False`` always stay in the foreground.
 
         Args:
             agent (`Agent`):
@@ -320,7 +386,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         tool_call = input_kwargs["tool_call"]
 
         # ----------------------------------------------------------------
-        # Guard: state-injected tools and external tools are never offloaded.
+        # Tool constraints take precedence over application timeouts.
         # - is_state_injected: the tool receives the live agent.state object;
         #   running it concurrently in a background task could cause race
         #   conditions on agent.state. For now, we fall back to synchronous
@@ -329,9 +395,25 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         # - is_external_tool: external tools wait for a human/external system
         #   to push a result back; offloading them makes no sense because the
         #   agent would lose track of the pending confirmation.
-        tool = await agent.toolkit.get_tool(tool_call.name)
-        if tool is not None and (
-            tool.is_state_injected or tool.is_external_tool
+        # Match dispatch even when an inactive group has a namesake.
+        try:
+            tool = await agent.toolkit.check_tool_available(
+                tool_call.name,
+                agent.state.tool_context.activated_groups,
+            )
+        except (ToolGroupInactiveError, ToolNotFoundError):
+            # Let the toolkit report unavailable tools in the foreground.
+            tool = None
+        timeout_secs = self._tool_timeouts.get(
+            tool_call.name,
+            self._timeout_secs,
+        )
+        if (
+            timeout_secs is None
+            or tool is None
+            or tool.is_state_injected
+            or tool.is_external_tool
+            or not tool.is_offloadable
         ):
             async for item in next_handler(**input_kwargs):
                 yield item
@@ -343,6 +425,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 input_kwargs,
                 next_handler,
                 foreground,
+                timeout_secs,
             )
             async with aclosing(stream):
                 async for item in stream:
@@ -354,6 +437,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         input_kwargs: dict,
         next_handler: Callable[..., AsyncGenerator],
         foreground: AsyncExitStack,
+        timeout_secs: float,
     ) -> AsyncGenerator:
         """Keep the foreground responsible until registration succeeds."""
         tool_call = input_kwargs["tool_call"]
@@ -406,7 +490,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
             items = await _collect_foreground(
                 drain_task,
                 queue,
-                self._timeout_secs,
+                timeout_secs,
             )
         finally:
             # Offloaded tools and slow cancellation cleanup have no queue
@@ -422,13 +506,14 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         # Timeout path: register drain_task, spawn deliverer, yield synthetic
         # ----------------------------------------------------------------
         session_id = agent.state.session_id
+        offloader = agent.offloader
         tool_name = tool_call.name
 
         logger.info(
-            "Tool '%s' timed out after %.1fs, offloading to background: "
+            "Tool '%s' timed out after %s seconds, offloading to background: "
             "session_id=%s, agent_id=%s",
             tool_name,
-            self._timeout_secs,
+            timeout_secs,
             session_id,
             agent.name,
         )
@@ -437,13 +522,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         notification_id = tool_call.id
 
         async def _deliver_when_done() -> None:
-            """Wait for the offloaded tool to finish, then push its
-            result to the session inbox + enqueue a wakeup.
-
-            On cancellation (e.g. ``ToolStop``) or unhandled exception
-            no result is delivered — the agent is left without a
-            completion notification in those edge cases.
-            """
+            """Report delivery failures separately from tool execution."""
             try:
                 response: ToolResponse | None = await drain_task
             except asyncio.CancelledError:
@@ -464,6 +543,22 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 )
                 return
 
+            try:
+                await _push_completion_to_inbox(response)
+            except Exception:  # pylint: disable=broad-except
+                logger.warning(
+                    "Failed to deliver the completion of background tool "
+                    "'%s': session_id=%s, task_id=%s",
+                    tool_name,
+                    session_id,
+                    notification_id,
+                    exc_info=True,
+                )
+
+        async def _push_completion_to_inbox(
+            response: ToolResponse | None,
+        ) -> None:
+            """Build and deliver the completion hint."""
             outcome = "completed"
             if response is not None:
                 if response.state == ToolResultState.ERROR:
@@ -481,22 +576,37 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 ensure_ascii=False,
             )
 
-            if response is None or len(response.content) == 0:
-                hint = HintBlock(
-                    hint=(
-                        f"<system-notification>"
-                        f"Tool '{tool_name}' running in background "
-                        f"(id={notification_id}) has {outcome} with no output."
-                        f"</system-notification>"
-                    ),
-                    source=hint_source,
-                )
+            async def _build_hint() -> HintBlock:
+                """Describe the outcome with the result within the limit."""
+                if response is None or len(response.content) == 0:
+                    return HintBlock(
+                        hint=(
+                            f"<system-notification>"
+                            f"Tool '{tool_name}' running in background "
+                            f"(id={notification_id}) has {outcome} "
+                            f"with no output."
+                            f"</system-notification>"
+                        ),
+                        source=hint_source,
+                    )
 
-            else:
-                # Preserve all content blocks (text + multimodal) from
-                # the tool response so nothing is lost.
-                content_blocks: list[TextBlock | DataBlock] = deepcopy(
-                    response.content,
+                # The hint only needs content. Tool metadata can have keys
+                # that are invalid for ToolResultBlock.
+                result = await truncate_tool_result(
+                    agent,
+                    ToolResultBlock(
+                        id=tool_call_id,
+                        name=tool_name,
+                        output=response.content,
+                        state=response.state,
+                    ),
+                    session_id=session_id,
+                    offloader=offloader,
+                )
+                # A list stays a list when it is truncated.
+                content_blocks = cast(
+                    list[TextBlock | DataBlock],
+                    deepcopy(result.output),
                 )
 
                 prefix = (
@@ -521,7 +631,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                         TextBlock(text=suffix),
                     )
 
-                hint = HintBlock(
+                return HintBlock(
                     hint=content_blocks,
                     source=hint_source,
                 )
@@ -532,7 +642,12 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
                 outcome,
                 session_id,
             )
-            await self._deliver_result(session_id, hint)
+            await self._deliver_result(session_id, _build_hint)
+
+        def _start_delivery() -> None:
+            self._bg_manager.track_completion(
+                asyncio.create_task(_deliver_when_done()),
+            )
 
         try:
             task_id = await self._bg_manager.register_task(
@@ -547,11 +662,11 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         except BaseException:
             # A tool may already have finished while registration was pending.
             if drain_task.done():
-                asyncio.create_task(_deliver_when_done())
+                _start_delivery()
             raise
         notification_id = task_id
         foreground.pop_all()
-        asyncio.create_task(_deliver_when_done())
+        _start_delivery()
 
         logger.info(
             "Synthetic ToolResponse yielded for offloaded tool '%s': "
@@ -563,7 +678,7 @@ class ToolOffloadMiddleware(MiddlewareBase):  # pylint: disable=abstract-method
         )
 
         placeholder_text = f"""<system-reminder>Tool '{tool_name}' is \
-running in background (id={task_id}) for over {self._timeout_secs}s. \
+running in background (id={task_id}) for over {timeout_secs}s. \
 You will be notified automatically when it finishes, so **DO NOT** poll, \
 query, or wait for the result yourself. **DO NOT** call any waiting tool \
 such as `bash sleep`. You have exactly two valid options:

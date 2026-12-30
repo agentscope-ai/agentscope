@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=too-many-lines
 """The unified agent class in AgentScope library."""
 import asyncio
 import collections
@@ -65,7 +66,7 @@ from ..permission._evidence import contains_authorization_media
 from ..permission._engine import ApprovalRecheck
 from ..permission._review import ReviewInstructions
 from ..permission.reviewer import ChatPermissionReviewer
-from ._utils import _ToolCallBatch, Acting, Exit, Reasoning
+from ._utils import _apply_reply_end, _ToolCallBatch, Acting, Exit, Reasoning
 from ._utils import (
     _ModelAttempts,
     _model_retry_action,
@@ -125,6 +126,7 @@ from ..model import (
     ChatModelBase,
     FinishedReason,
 )
+from ..model._base import _fit_tool_result_prefix
 from ..state._state import ActingRewrite
 from ..message import (
     Msg,
@@ -167,6 +169,8 @@ from ..workspace import Offloader, WorkspaceBase
 _COMPRESSION_TOOL_NAME = "CompressContext"
 _EXTERNAL_REQUEST_ID = "_agentscope_external_request_id"
 _ToolProgress = list[ToolResultStartEvent | ToolResultDataDeltaEvent | str]
+# Keep the original counter to detect runtime overrides on the base class.
+_DEFAULT_COUNT_TOKENS = ChatModelBase.count_tokens
 
 if TYPE_CHECKING:
     from ..middleware import MiddlewareBase
@@ -313,6 +317,11 @@ class Agent:
         self._model_call_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_model_call")
         ]
+        self._model_input_recorders = [
+            mw._record_model_input  # pylint: disable=protected-access
+            for mw in middlewares
+            if mw.is_implemented("_record_model_input")
+        ]
         self._system_prompt_middlewares = [
             _ for _ in middlewares if _.is_implemented("on_system_prompt")
         ]
@@ -328,7 +337,7 @@ class Agent:
 
         # Set when a `ReplyEndEvent` escapes the reply middleware chain; the
         # reply loop only exits after the event is delivered (not swallowed)
-        self._receive_reply_end: bool = False
+        self._released_reply_end: ReplyEndEvent | None = None
 
     def _validate_configs(self) -> None:
         """Validate the config combinations that a single config class cannot
@@ -1084,9 +1093,13 @@ class Agent:
                                     )
                                 else:
                                     open_tools[item.tool_call_id].append(item)
+                        elif isinstance(item, Msg):
+                            _apply_reply_end(item, self._released_reply_end)
                         yield item
             except asyncio.CancelledError:
                 for item in self._interruption_events(open_tools.keys()):
+                    if isinstance(item, Msg):
+                        _apply_reply_end(item, self._released_reply_end)
                     yield item
                 if self.react_config.interruption_raise_cancelled_error:
                     raise
@@ -1136,12 +1149,12 @@ class Agent:
 
             agen = execute_chain()
 
-        self._receive_reply_end = False
+        self._released_reply_end = None
         async with aclosing(agen):
             async for item in agen:
                 # Set before yielding so the suspended loop can observe it.
                 if isinstance(item, ReplyEndEvent):
-                    self._receive_reply_end = True
+                    self._released_reply_end = item
                     # A rejected tool result ends this attempt, but the
                     # parked reply still needs its inputs for a retry.
                     if (
@@ -1362,7 +1375,7 @@ class Agent:
 
                         # Exit unless a middleware swallowed the ReplyEndEvent
                         # to force another reasoning-acting round
-                        if self._receive_reply_end:
+                        if self._released_reply_end:
                             yield exit_msg
                             return
 
@@ -1471,7 +1484,7 @@ class Agent:
                     self.state.cur_iter += 1
 
         except Exception as exc:
-            if (reply_active or is_awaiting) and not self._receive_reply_end:
+            if (reply_active or is_awaiting) and not self._released_reply_end:
                 if reply_active:
                     for cleanup_event in await self._close_failed_tool_calls(
                         open_tools,
@@ -2453,6 +2466,12 @@ class Agent:
                         },
                     )
 
+                # A failed offload must leave the replay prefix untouched.
+                (
+                    reserved,
+                    remainder,
+                ) = await self._split_tool_result_for_compression(tool_result)
+                await self._offload_tool_result(reserved, remainder)
                 async for evt in self._convert_tool_chunk_to_event(
                     tool_result.id,
                     remaining.get(tool_result.id, tool_result.output),
@@ -2461,9 +2480,9 @@ class Agent:
 
                 if tool_result.id in running:
                     index, _ = running[tool_result.id]
-                    last_msg.content[index] = tool_result
+                    last_msg.content[index] = reserved
                 else:
-                    self._save_to_context([tool_result])
+                    self._save_to_context([reserved])
                 self._update_tool_call_state(
                     tool_result.id,
                     ToolCallState.FINISHED,
@@ -3769,7 +3788,9 @@ class Agent:
         self,
         msgs_to_reserve: list[Msg],
     ) -> None:
-        """Keep caches referenced by reserved Reads or successful Writes."""
+        """Keep caches for retained Reads without a known failure and for
+        successful Writes.
+        """
         successful_writes = {
             result.id
             for msg in msgs_to_reserve
@@ -3777,11 +3798,35 @@ class Agent:
             if result.name == "Write"
             and result.state == ToolResultState.SUCCESS
         }
+        failed_read_states = (
+            ToolResultState.ERROR,
+            ToolResultState.DENIED,
+            ToolResultState.INTERRUPTED,
+        )
         reserved_paths: set[str] = set()
-        for msg in msgs_to_reserve:
-            for block in msg.get_content_blocks("tool_call"):
-                if block.name != "Read" and not (
-                    block.name == "Write" and block.id in successful_writes
+        # A Read result can follow its call in a later assistant message.
+        # Match backwards once per result, within the same turn and agent.
+        read_results: dict[tuple[str, str], ToolResultState] = {}
+        for msg in reversed(msgs_to_reserve):
+            if msg.role != "assistant":
+                read_results.clear()
+                continue
+
+            for block in reversed(msg.get_content_blocks()):
+                if isinstance(block, ToolResultBlock):
+                    if block.name == "Read":
+                        read_results[msg.name, block.id] = block.state
+                    continue
+
+                if not isinstance(block, ToolCallBlock):
+                    continue
+
+                if block.name == "Read":
+                    result_state = read_results.pop((msg.name, block.id), None)
+                    if result_state in failed_read_states:
+                        continue
+                elif (
+                    block.name != "Write" or block.id not in successful_writes
                 ):
                     continue
 
@@ -3798,23 +3843,34 @@ class Agent:
             reserved_file_paths=reserved_paths,
         )
 
+    async def _offload_tool_result(
+        self,
+        reserved: ToolResultBlock,
+        remainder: ToolResultBlock | None,
+    ) -> None:
+        """Store omitted output and mark the prefix kept in context."""
+        if remainder is None:
+            return
+        path = None
+        if self.offloader:
+            if remainder.state == ToolResultState.RUNNING:
+                # The history prefix stays open until the closing events.
+                remainder.state = ToolResultState.INTERRUPTED
+            path = await self.offloader.offload_tool_result(
+                self.state.session_id,
+                remainder,
+            )
+        _append_truncation_notice(reserved, path)
+
     async def _save_tool_result(self, result: ToolResultBlock) -> None:
         """Save the bounded output before the reply adds failure notices."""
         reserved = None
-        path = None
         try:
             (
                 reserved,
                 remainder,
             ) = await self._split_tool_result_for_compression(result)
-            if remainder is not None and self.offloader:
-                if remainder.state == ToolResultState.RUNNING:
-                    # The history prefix stays open until the closing events.
-                    remainder.state = ToolResultState.INTERRUPTED
-                path = await self.offloader.offload_tool_result(
-                    self.state.session_id,
-                    remainder,
-                )
+            await self._offload_tool_result(reserved, remainder)
         except (Exception, asyncio.CancelledError):
             # Close this result in the reply's error handler. If counting
             # failed there is no known safe prefix.
@@ -3824,9 +3880,6 @@ class Agent:
             _append_truncation_notice(reserved, None)
             self._save_to_context([reserved])
             raise
-
-        if remainder is not None:
-            _append_truncation_notice(reserved, path)
         self._save_to_context([reserved])
 
     async def _split_tool_result_for_compression(
@@ -3854,45 +3907,44 @@ class Agent:
         if n_tokens <= limit:
             return tool_result, None
 
-        # Use a copied block for token counting
-        copied_tool_result = deepcopy(tool_result)
-
-        # Normalized into content blocks
-        if isinstance(copied_tool_result.output, str):
-            copied_tool_result.output = [
-                TextBlock(text=copied_tool_result.output),
-            ]
+        blocks = tool_result.output
+        if isinstance(blocks, str):
+            blocks = [TextBlock(text=blocks)]
 
         # Keep the longest prefix of whole blocks that fits the limit.
-        boundary_index = 0
-        budget_exhausted = False
-        for i in range(len(copied_tool_result.output) - 1, 0, -1):
-            copied_tool_result.output = tool_result.output[:i]
-            cur_tokens = await self.model.count_tokens(
-                [
-                    AssistantMsg(
-                        self.name,
-                        content=copied_tool_result.output,
-                    ),
-                ],
-                None,
+        counter = getattr(self.model.count_tokens, "__func__", None)
+        if counter is _DEFAULT_COUNT_TOKENS:
+            # Adding blocks never lowers the built-in estimate, so we can
+            # stop as soon as a prefix exceeds the limit.
+            boundary_index, budget_exhausted = _fit_tool_result_prefix(
+                blocks,
+                limit,
             )
-            if cur_tokens <= limit:
-                boundary_index = i
-                budget_exhausted = cur_tokens == limit
-                break
+        else:
+            # With a custom counter, a longer prefix may fit even when a
+            # shorter one exceeds the limit. Search backwards so the first
+            # prefix that fits is the longest.
+            boundary_index = 0
+            budget_exhausted = False
+            for i in range(len(blocks) - 1, 0, -1):
+                cur_tokens = await self.model.count_tokens(
+                    [AssistantMsg(self.name, content=blocks[:i])],
+                    None,
+                )
+                if cur_tokens <= limit:
+                    boundary_index = i
+                    budget_exhausted = cur_tokens == limit
+                    break
 
         # The blocks to reserve and offload (deep copy to avoid
         # modifying original)
-        reserved_blocks: list = [
-            deepcopy(b) for b in tool_result.output[:boundary_index]
-        ]
+        reserved_blocks: list = [deepcopy(b) for b in blocks[:boundary_index]]
         offload_blocks: list = [
-            deepcopy(b) for b in tool_result.output[boundary_index + 1 :]
+            deepcopy(b) for b in blocks[boundary_index + 1 :]
         ]
 
         # Only split the next text block if there is still room for it.
-        boundary_block = tool_result.output[boundary_index]
+        boundary_block = blocks[boundary_index]
         if isinstance(boundary_block, TextBlock) and not budget_exhausted:
             # Truncate it
             truncated_text = boundary_block.text
@@ -4190,6 +4242,14 @@ class Agent:
         await attempts.aclose()
         return result
 
+    def _snapshot_system_texts(self, messages: list[Msg]) -> tuple[str, ...]:
+        """Capture system text before middleware can restore mutable inputs."""
+        if not self._model_input_recorders:
+            return ()
+        return tuple(
+            msg.get_text_content() for msg in messages if msg.role == "system"
+        )
+
     async def _model_attempts(
         self,
         messages: list[Msg],
@@ -4230,6 +4290,7 @@ class Agent:
                 try:
                     # Apply middleware to wrap the actual model() call
                     if not self._model_call_middlewares:
+                        system_texts = self._snapshot_system_texts(messages)
                         result = await model(
                             messages=messages,
                             tools=tools,
@@ -4237,6 +4298,10 @@ class Agent:
                             **continuation_options(model),
                         )
                     else:
+                        # A middleware may replace messages or return a
+                        # response without ever calling a model.
+                        system_texts = ()
+
                         # pylint: disable=cell-var-from-loop
                         async def execute_chain(
                             index: int = 0,
@@ -4246,7 +4311,7 @@ class Agent:
                             tool_choice: ToolChoice = tool_choice,
                         ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
                             """A routed model can only restrict recovery."""
-                            nonlocal allow_recovery
+                            nonlocal allow_recovery, system_texts
                             if not getattr(
                                 current_model,
                                 "allow_agent_recovery",
@@ -4254,12 +4319,17 @@ class Agent:
                             ):
                                 allow_recovery = False
                             if index >= len(self._model_call_middlewares):
-                                return await current_model(
+                                snapshot = self._snapshot_system_texts(
+                                    messages,
+                                )
+                                response = await current_model(
                                     messages=messages,
                                     tools=tools,
                                     tool_choice=tool_choice,
                                     **continuation_options(current_model),
                                 )
+                                system_texts = snapshot
+                                return response
                             else:
                                 mw = self._model_call_middlewares[index]
                                 input_kwargs = {
@@ -4289,6 +4359,8 @@ class Agent:
 
                         result = await execute_chain()
 
+                    for record in self._model_input_recorders:
+                        record(self, system_texts)
                     if inspect.isasyncgen(result):
                         result = self._observe_model_stream(result, model)
                     yield result

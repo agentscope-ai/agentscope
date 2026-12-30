@@ -332,6 +332,13 @@ class MiniMaxTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    def test_credential_schema_title(self) -> None:
+        """The credential picker displays the MiniMax API label."""
+        self.assertEqual(
+            MiniMaxCredential.model_json_schema()["title"],
+            "MiniMax API",
+        )
+
     def test_default_base_url(self) -> None:
         """The credential defaults to the Anthropic-compatible endpoint."""
         self.assertEqual(
