@@ -310,16 +310,24 @@ class TestActingMiddleware(IsolatedAsyncioTestCase):
                 )
 
                 events: list[AgentEvent | Msg] = []
+
+                async def consume() -> None:
+                    """Drive the agent until the reply stream finishes."""
+                    async for evt in agent.reply_stream(
+                        UserMsg("user", "run"),
+                    ):
+                        events.append(evt)
+
                 expected_exc: type[Exception] = (
                     ExceptionGroup
                     if concurrency_safe
                     else DeveloperOrientedException
                 )
                 with self.assertRaises(expected_exc) as caught:
-                    async for evt in agent.reply_stream(
-                        UserMsg("user", "run"),
-                    ):
-                        events.append(evt)
+                    # Without the fix this loops forever, so bound the
+                    # wait to fail fast instead of hanging until CI times
+                    # out.
+                    await asyncio.wait_for(consume(), timeout=5)
 
                 if isinstance(caught.exception, ExceptionGroup):
                     self.assertEqual(len(caught.exception.exceptions), 1)
@@ -338,6 +346,11 @@ class TestActingMiddleware(IsolatedAsyncioTestCase):
                     [],
                 )
                 self.assertIsInstance(events[-2], ToolResultEndEvent)
+                assert isinstance(events[-2], ToolResultEndEvent)
+                self.assertEqual(
+                    events[-2].state,
+                    ToolResultState.INTERRUPTED,
+                )
                 self.assertIsInstance(events[-1], ReplyEndEvent)
                 assert isinstance(events[-1], ReplyEndEvent)
                 self.assertEqual(events[-1].finished_reason, "error")
