@@ -197,7 +197,8 @@ async def _ask_user(input_json: str) -> tuple[str, dict]:
             try:
                 indexes = {int(part) for part in parts}
             except ValueError:
-                continue
+                selected, other = [], raw
+                break
             if not indexes <= set(range(1, other_index + 1)) or (
                 not question.multi_select and len(indexes) > 1
             ):
