@@ -10,11 +10,40 @@ from ..._client_external_tool import (
     ClientBuiltinToolName,
     ClientExternalToolDefinition,
 )
-from ....message import Msg, ToolResultState
+from ....message import (
+    ContentBlock,
+    DataBlock,
+    HintBlock,
+    Msg,
+    ToolResultBlock,
+    ToolResultState,
+    URLSource,
+)
 from ....tool import AskUser, AskUserMetadata
 from ....event import UserConfirmResultEvent, ExternalExecutionResultEvent
 
 NonEmptyMsgList: TypeAlias = Annotated[list[Msg], Field(min_length=1)]
+
+
+def _reject_file_url_sources(blocks: list[ContentBlock]) -> None:
+    """Reject local-file data sources supplied through the chat API."""
+    for block in blocks:
+        if isinstance(block, DataBlock):
+            if (
+                isinstance(block.source, URLSource)
+                and block.source.url.scheme == "file"
+            ):
+                raise ValueError(
+                    "file:// URL sources are not accepted by the chat API. "
+                    "Upload content as base64 instead.",
+                )
+        elif isinstance(block, HintBlock) and isinstance(block.hint, list):
+            _reject_file_url_sources(block.hint)
+        elif isinstance(block, ToolResultBlock) and isinstance(
+            block.output,
+            list,
+        ):
+            _reject_file_url_sources(block.output)
 
 
 class ChatRequest(BaseModel):
@@ -97,6 +126,20 @@ class ChatRequest(BaseModel):
                     and result.state == ToolResultState.SUCCESS
                 ):
                     AskUserMetadata.model_validate(result.metadata)
+        return self
+
+    @model_validator(mode="after")
+    def reject_file_url_sources(self) -> "ChatRequest":
+        """Keep request data sources from reading files on the service host."""
+        if isinstance(self.input, Msg):
+            _reject_file_url_sources(self.input.content)
+        elif isinstance(self.input, list):
+            for msg in self.input:
+                _reject_file_url_sources(msg.content)
+        elif isinstance(self.input, ExternalExecutionResultEvent):
+            for result in self.input.execution_results:
+                if isinstance(result.output, list):
+                    _reject_file_url_sources(result.output)
         return self
 
 
