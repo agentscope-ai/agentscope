@@ -1029,9 +1029,8 @@ class RedisStorage(StorageBase):
     ) -> list[SessionRecord]:
         """Return all session records for a given (user, agent) pair.
 
-        Reads the per-agent session index Set to obtain all session ids, then
-        fetches each record individually. Records whose keys have expired or
-        been deleted externally are silently skipped.
+        Fetch records from the per-agent session index in bounded pipelines.
+        Skip records whose keys have expired or been deleted externally.
 
         Args:
             user_id (`str`): The owner user id.
@@ -1046,18 +1045,24 @@ class RedisStorage(StorageBase):
             user_id=user_id,
             agent_id=agent_id,
         )
-        ids = await self._client.smembers(index_key)
+        ids = iter(await self._client.smembers(index_key))
         records = []
-        for session_id in ids:
-            raw = await self._client.get(
-                self._key(
-                    self.key_config.session,
-                    user_id=user_id,
-                    session_id=session_id,
-                ),
-            )
-            if raw:
-                records.append(SessionRecord.model_validate_json(raw))
+        # Sessions can contain full transcripts and cached files. Bound the
+        # raw replies in memory and keep GET's wrong-type errors (MGET would
+        # treat a non-string key as a missing session).
+        while batch := list(islice(ids, 16)):
+            async with self._client.pipeline(transaction=False) as pipe:
+                for session_id in batch:
+                    pipe.get(
+                        self._key(
+                            self.key_config.session,
+                            user_id=user_id,
+                            session_id=_index_member(session_id),
+                        ),
+                    )
+                for raw in await pipe.execute():
+                    if raw:
+                        records.append(SessionRecord.model_validate_json(raw))
         # ``(created_at, id)`` mirrors the SQL backend: ties on the
         # timestamp used to fall back to the index set's iteration
         # order, which no caller can predict and which changes as the

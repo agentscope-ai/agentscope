@@ -58,6 +58,7 @@ class ClassifyErrorTest(unittest.TestCase):
         ``status``)."""
         cases = [
             (401, ErrorType.AUTHENTICATION),
+            (402, ErrorType.INVALID_REQUEST),
             (403, ErrorType.PERMISSION),
             (429, ErrorType.RATE_LIMIT),
             (400, ErrorType.INVALID_REQUEST),
@@ -80,6 +81,16 @@ class ClassifyErrorTest(unittest.TestCase):
                     _classify_type(_AiohttpError(code)),
                     expected,
                 )
+
+    def test_payment_error_compatibility(self) -> None:
+        """Keep the existing wire type and generic API key message."""
+        self.assertEqual(
+            _classify_error(_httpx_status_error(402)).model_dump(mode="json"),
+            {
+                "type": "invalid_request",
+                "message": "The request to the model was rejected as invalid.",
+            },
+        )
 
     def test_boolean_status_is_ignored(self) -> None:
         """Ignore boolean values in every status field."""

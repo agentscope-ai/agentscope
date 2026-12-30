@@ -53,6 +53,61 @@ from ..tool import ToolChoice
 
 _TOOL_CHOICE_LITERAL_MODES = {"auto", "none", "required"}
 _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE = 2000
+_STRUCTURAL_ASCII = b"""{}[]():,;=<>"'_+-*/%\n"""
+_DIGIT_MASK = bytes(i in b"0123456789" for i in range(256))
+
+
+class _TokenEstimate:
+    """Accumulate text statistics as if all text blocks were joined."""
+
+    def __init__(self) -> None:
+        self._text_bytes = 0
+        self._non_ascii = 0
+        self._ordinary = 0
+        self._punctuation = 0
+        self._digits = 0
+        self._runs = 0
+        self._ends_in_digit = False
+
+    def add_text(self, text: str) -> None:
+        """Extend the estimate without rounding at block boundaries."""
+        if not text:
+            return
+        ascii_text = text.encode("ascii", errors="ignore")
+        non_ascii = len(text) - len(ascii_text)
+        non_digits = ascii_text.translate(None, b"0123456789")
+        digits = len(ascii_text) - len(non_digits)
+        ordinary = len(non_digits.translate(None, _STRUCTURAL_ASCII))
+
+        self._text_bytes += len(text.encode("utf-8"))
+        self._non_ascii += non_ascii
+        self._ordinary += ordinary
+        self._punctuation += len(non_digits) - ordinary
+        self._digits += digits
+        if digits:
+            # Preserve separators in "1年2月" and runs spanning blocks.
+            if non_ascii:
+                ascii_text = text.encode("ascii", errors="replace")
+            mask = ascii_text.translate(_DIGIT_MASK)
+            if mask[0] and not self._ends_in_digit:
+                self._runs += 1
+            self._runs += mask.count(b"\x00\x01")
+        self._ends_in_digit = "0" <= text[-1] <= "9"
+
+    def count(self, data_blocks: int) -> int:
+        """Apply the text weights and UTF-8 lower bound to the full prefix."""
+        prose = self._ordinary / 4
+        structured = 0.65 * self._punctuation
+        # Separate fields in CSV and JSON break up mergeable digit runs.
+        numeric = 0.8 * self._digits
+        if self._digits:
+            numeric += 0.7 * (self._runs - 1)
+        weighted = int(self._non_ascii + prose + structured + numeric + 0.5)
+        baseline = (self._text_bytes + 2) // 4
+        return (
+            max(weighted, baseline)
+            + data_blocks * _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE
+        )
 
 
 def _skip_model_retry(
@@ -125,6 +180,38 @@ _structured_input_preparer: ContextVar[
 ] = ContextVar("structured_input_preparer", default=None)
 
 
+def _fit_tool_result_prefix(
+    blocks: list[TextBlock | DataBlock],
+    limit: int,
+) -> tuple[int, bool]:
+    """Find the longest prefix of whole blocks that fits the token limit.
+
+    Returns:
+        `tuple[int, bool]`:
+            The number of whole blocks to keep and whether they use
+            the entire token budget.
+    """
+    counter = _TokenEstimate()
+    data_blocks = 0
+    boundary_index = 0
+    budget_exhausted = False
+
+    # The caller already counted the full result and found it too large.
+    for index in range(len(blocks) - 1):
+        block = blocks[index]
+        if isinstance(block, TextBlock):
+            counter.add_text(block.text)
+        else:
+            data_blocks += 1
+        estimate = counter.count(data_blocks)
+        if estimate > limit:
+            break
+        boundary_index = index + 1
+        budget_exhausted = estimate == limit
+
+    return boundary_index, budget_exhausted
+
+
 def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
     """Repair incomplete tool arguments in a final model response."""
     if not response.is_last or (
@@ -141,7 +228,7 @@ def _repair_tool_call_arguments(response: ChatResponse) -> ChatResponse:
             parsed = json.loads(block.input)
             if isinstance(parsed, dict):
                 continue
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             pass
 
         try:
@@ -815,12 +902,11 @@ class ChatModelBase:
         messages: list[Msg],
         tools: list[dict] | None,
     ) -> int:
-        """A quick and unified method to estimate the token count of the
-        model input by dividing the total input size in bytes by 4.
+        """Estimate input tokens without a model-specific tokenizer.
 
-        Note a standard way to count the tokens is first formatting the input
-        messages into the API required format, then use the tokenizer of the
-        underlying API to count the tokens.
+        The fallback gives extra weight to digits, structural punctuation,
+        line breaks and non-ASCII characters. It does not include provider
+        chat templates.
 
         Subclasses may override this method to provide a more accurate
         implementation tailored to their specific tokenizer.
@@ -835,8 +921,6 @@ class ChatModelBase:
             `int`:
                 The number of tokens in the model.
         """
-        cnt = 0
-
         acc_texts = []
         data_blocks = []
         for msg in messages:
@@ -890,13 +974,9 @@ class ChatModelBase:
         # Add the multimodal tokens. Binary payloads are not consumed by
         # multimodal models as base64 text, and file URLs should not count as
         # only a path string. Use a stable flat estimate for all DataBlocks.
-        cnt += len(data_blocks) * _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE
-
-        # Count the text tokens
-        acc_text = "".join(acc_texts)
-        cnt += int(len(acc_text.encode("utf-8")) / 4 + 0.5)
-
-        return cnt
+        counter = _TokenEstimate()
+        counter.add_text("".join(acc_texts))
+        return counter.count(len(data_blocks))
 
     async def generate_structured_output(
         self,

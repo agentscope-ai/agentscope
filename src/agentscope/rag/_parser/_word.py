@@ -46,10 +46,13 @@ _RANGE_MARKERS = {
 }
 _ROW_TAG = _W_NS + "tr"
 _ROW_DELETION = _W_NS + "trPr/" + _W_NS + "del"
-# Text boxes are read by their outer paragraph. A row deletion lives in
-# the row properties, so its paragraphs have no enclosing w:del element.
+_CELL_TAG = _W_NS + "tc"
+_CELL_DELETION = _W_NS + "tcPr/" + _W_NS + "cellDel"
+# Text boxes are read by their outer paragraph. Row and cell deletions
+# live in properties, so their paragraphs have no enclosing w:del.
 _TABLE_PARAGRAPHS = (
-    ".//w:p[not(ancestor::w:p or ancestor::w:tr[w:trPr/w:del])]"
+    ".//w:p[not(ancestor::w:p or ancestor::w:tr[w:trPr/w:del]"
+    " or ancestor::w:tc[w:tcPr/w:cellDel])]"
 )
 _MC_ALTERNATE_CONTENT = (
     "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
@@ -57,8 +60,10 @@ _MC_ALTERNATE_CONTENT = (
 )
 
 
-def _is_deleted_row(element: Any) -> bool:
-    """Skip a tracked-deleted row before walking its cells."""
+def _is_deleted_table_element(element: Any) -> bool:
+    """Skip tracked-deleted rows and cells before reading their contents."""
+    if element.tag == _CELL_TAG:
+        return element.find(_CELL_DELETION) is not None
     return element.tag == _ROW_TAG and element.find(_ROW_DELETION) is not None
 
 
@@ -110,7 +115,7 @@ def _extract_text_from_paragraph(
         if element.tag in removed_tags:
             # Deleted and moved-away runs do not belong to the current text.
             return
-        if _is_deleted_row(element):
+        if _is_deleted_table_element(element):
             return
         if element.tag in (text_tag, no_break_hyphen_tag) or (
             element.tag in separator_tags
@@ -269,16 +274,14 @@ def _is_blank_paragraph(para: DocxParagraph) -> bool:
 def _table_cell_blocks(tc: Any) -> Iterator[tuple[Any, Any]]:
     """Yield (cell, block) pairs with a None cell for nested tables."""
     from docx.oxml import CT_P
-    from docx.oxml.ns import qn
 
-    cell_tag = qn("w:tc")
     blocks = f"{_TABLE_PARAGRAPHS} | .//w:tbl[not(ancestor::w:p)]"
     pending = None
     pending_cell = None
     for block in tc.xpath(blocks):
         cell = None
         if isinstance(block, CT_P):
-            cell = next(block.iterancestors(cell_tag), None)
+            cell = next(block.iterancestors(_CELL_TAG), None)
         if pending is not None and cell is not pending_cell:
             yield pending_cell, pending
             pending = None
@@ -312,7 +315,8 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     preserve their grid positions. A row whose deletion was tracked in
     Word (``<w:del>`` directly under ``<w:trPr>``) is omitted: Word does
     not show it, and its cell XML is only a record of the removed
-    content. Vertically merged
+    content. Likewise, cells marked with ``w:tcPr/w:cellDel`` are
+    skipped, retaining grid positions used by other cells. Vertically merged
     continuation cells (``w:vMerge`` without ``val="restart"``) are kept
     as-is — their XML content is typically empty, which is the desired
     behaviour for downstream renderers.
@@ -331,20 +335,35 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
     deleted_tag = qn("w:del")
     break_tags = {qn("w:br"), qn("w:cr")}
     move_source_tag = qn("w:moveFrom")
-    cell_tag = qn("w:tc")
+    grid_span_path = f"{qn('w:tcPr')}/{qn('w:gridSpan')}"
     table_data: list[list[str]] = []
+    deleted_slots: set[int] = set()
+    live_starts: set[int] = set()
     # Content controls (``w:sdt``) can wrap whole rows and cells; read
     # through them as ``_body_elements`` does for the document body.
     for tr in _body_elements(table._element):
-        if tr.tag != _ROW_TAG or _is_deleted_row(tr):
+        if tr.tag != _ROW_TAG or _is_deleted_table_element(tr):
             continue
         row_data: list[str] = []
         grid_before = tr.find(f"{qn('w:trPr')}/{qn('w:gridBefore')}")
         if grid_before is not None:
             row_data.extend([""] * int(grid_before.get(qn("w:val"), "0")))
         for tc in _body_elements(tr):
-            if tc.tag != cell_tag:
+            if tc.tag != _CELL_TAG:
                 continue
+            grid_span = tc.find(grid_span_path)
+            span = 1
+            if grid_span is not None:
+                span = int(
+                    grid_span.get(qn("w:val"), grid_span.get("val", "1")),
+                )
+            start = len(row_data)
+            if _is_deleted_table_element(tc):
+                # Keep subsequent cells at their original grid positions.
+                deleted_slots.update(range(start, start + span))
+                row_data.extend([""] * span)
+                continue
+            live_starts.add(start)
             paragraphs: list[str] = []
             last_text_cell = None
             pending_blanks = 0
@@ -426,20 +445,20 @@ def _extract_table_data(table: DocxTable) -> list[list[str]]:
                 ):
                     pending_blanks += 1
             row_data.append("\n".join(paragraphs))
-
-            tc_pr = tc.find(qn("w:tcPr"))
-            if tc_pr is not None:
-                gs = tc_pr.find(qn("w:gridSpan"))
-                if gs is not None:
-                    span = int(
-                        gs.get(qn("w:val"), gs.get("val", "1")),
-                    )
-                    row_data.extend([""] * (span - 1))
+            row_data.extend([""] * (span - 1))
 
         grid_after = tr.find(f"{qn('w:trPr')}/{qn('w:gridAfter')}")
         if grid_after is not None:
             row_data.extend([""] * int(grid_after.get(qn("w:val"), "0")))
         table_data.append(row_data)
+
+    # Word Compare can span adjacent cells across a deleted column.
+    # Only a cell starting there (even an empty one) needs its own slot.
+    removed = deleted_slots - live_starts
+    if removed:
+        for row in table_data:
+            row[:] = [cell for i, cell in enumerate(row) if i not in removed]
+        return [row for row in table_data if row]
     return table_data
 
 
@@ -482,7 +501,7 @@ def _extract_image_blocks(
         in_pict: bool = False,
     ) -> Iterator[Any]:
         """Visit the pictures of one readable branch, each once."""
-        if element.tag in removed_tags or _is_deleted_row(element):
+        if element.tag in removed_tags or _is_deleted_table_element(element):
             return
         if element.tag == blip_tag:
             if in_drawing and element.get(qn("r:embed")):

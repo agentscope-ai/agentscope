@@ -8,10 +8,10 @@ service's own reasoning — which session gets the turn, what it reads
 back, and where the run stops.
 """
 import asyncio
-from contextlib import AsyncExitStack
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 
+from sqlite_test_support import sqlite_storage
 from utils import AnyString
 
 from agentscope.app._service import ChatService, SessionService, SOPService
@@ -21,7 +21,6 @@ from agentscope.app.storage import (
     AgentData,
     AgentRecord,
     AgentVerifier,
-    AsyncSQLAlchemyStorage,
     HumanVerifier,
     SessionSettings,
     SOPAgentRef,
@@ -178,16 +177,8 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
 
     async def asyncSetUp(self) -> None:
         """Open storage and register the agents a procedure refers to."""
-        self._stack = AsyncExitStack()
-        self.bus = await self._stack.enter_async_context(
-            InMemoryMessageBus(),
-        )
-        self.storage = await self._stack.enter_async_context(
-            AsyncSQLAlchemyStorage(
-                "sqlite+aiosqlite:///:memory:",
-                create_tables=True,
-            ),
-        )
+        self.bus = await self.enterAsyncContext(InMemoryMessageBus())
+        self.storage = await self.enterAsyncContext(sqlite_storage())
         self.sessions = SessionService(self.storage, self.bus)
         for agent_id, name in (("a-1", "ex"), ("a-2", "ve")):
             await self.storage.upsert_agent(
@@ -202,10 +193,6 @@ class SOPServiceTest(  # pylint: disable=too-many-public-methods
                     ),
                 ),
             )
-
-    async def asyncTearDown(self) -> None:
-        """Close storage."""
-        await self._stack.aclose()
 
     async def _drive(self, chat: _ScriptedChat, run_id: str) -> None:
         """Run the service with the scripted chat bound to this run."""

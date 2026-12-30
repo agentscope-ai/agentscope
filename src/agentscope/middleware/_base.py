@@ -81,6 +81,10 @@ class MiddlewareBase:  # pylint: disable=unused-argument
         first (e.g. adjust ``cur_iter`` or ``max_iters``). Interrupted
         ends cannot be swallowed to continue the reply.
 
+        Yielding a different ``ReplyEndEvent`` in its place changes how the
+        reply ends: the final ``Msg`` takes its ``finished_reason`` and
+        ``error`` from the event that escapes.
+
         Args:
             agent: The Agent instance executing this middleware
             input_kwargs: Dictionary containing:
@@ -219,6 +223,13 @@ class MiddlewareBase:  # pylint: disable=unused-argument
         raise RuntimeError(
             f"{type(self).__name__} does not implement on_check_permission",
         )
+
+    def _record_model_input(
+        self,
+        agent: "Agent",
+        system_texts: tuple[str, ...],
+    ) -> None:
+        """Stage the system text for this attempt, replacing any prior one."""
 
     async def on_model_call(
         self,
