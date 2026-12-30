@@ -651,6 +651,43 @@ class ChatUITest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query_one(ComposerUI).display)
             self.assertTrue(app.query_one(_ComposerTextArea).disabled)
 
+    async def test_input_enabled_watcher_honors_disabled_flag(self) -> None:
+        class _DisabledChatApp(App):
+            def __init__(self, input_enabled: bool) -> None:
+                super().__init__()
+                self.initial_input_enabled = input_enabled
+
+            def compose(self) -> ComposeResult:
+                yield ChatUI(
+                    id="chat",
+                    disabled=True,
+                    input_enabled=self.initial_input_enabled,
+                )
+
+        app = _DisabledChatApp(False)
+        async with app.run_test() as pilot:
+            chat = app.query_one(ChatUI)
+            editor = app.query_one(_ComposerTextArea)
+            self.assertTrue(editor.disabled)
+            chat.input_enabled = True
+            await pilot.pause()
+            self.assertTrue(editor.disabled)
+            self.assertIn(
+                "Input disabled",
+                str(app.query_one("#as-composer-hint", Static).render()),
+            )
+
+        app = _DisabledChatApp(True)
+        async with app.run_test() as pilot:
+            chat = app.query_one(ChatUI)
+            editor = app.query_one(_ComposerTextArea)
+            self.assertTrue(editor.disabled)
+            chat.input_enabled = False
+            await pilot.pause()
+            chat.input_enabled = True
+            await pilot.pause()
+            self.assertTrue(editor.disabled)
+
     async def test_shift_enter_inserts_newline_before_submit(self) -> None:
         observed: list[ChatUI.Submitted] = []
 
