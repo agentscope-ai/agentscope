@@ -6,17 +6,25 @@ from typing import (
     Any,
 )
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 
 from agentscope import _config
-from agentscope.agent import AgentBase
+from agentscope.agent import AgentBase, ReActAgent
 from agentscope.embedding import EmbeddingModelBase
-from agentscope.formatter import FormatterBase
+from agentscope.formatter import DashScopeChatFormatter, FormatterBase
 from agentscope.message import (
     TextBlock,
     Msg,
     ToolUseBlock,
 )
 from agentscope.model import ChatModelBase, ChatResponse
+from agentscope.model._model_usage import ChatUsage
 from agentscope.tool import Toolkit, ToolResponse
 from agentscope.tracing import (
     trace,
@@ -33,6 +41,54 @@ class TracingTest(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         """Set up the environment"""
         _config.trace_enabled = True
+
+    async def test_react_stream_usage_before_final_chunk(self) -> None:
+        """Export the latest usage even if the last chunk has no usage."""
+
+        class Model(ChatModelBase):
+            @trace_llm
+            async def __call__(
+                self,
+                messages: list[dict],
+                **kwargs: Any,
+            ) -> AsyncGenerator[ChatResponse, None]:
+                async def stream() -> AsyncGenerator[ChatResponse, None]:
+                    for count in (1, 3, None):
+                        yield ChatResponse(
+                            content=[TextBlock(type="text", text="answer")],
+                            usage=(
+                                ChatUsage(12, count, 0.5)
+                                if count is not None
+                                else None
+                            ),
+                        )
+
+                return stream()
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent = ReActAgent(
+            name="Friday",
+            sys_prompt="Help the user.",
+            model=Model("test", stream=True),
+            formatter=DashScopeChatFormatter(),
+        )
+        with patch(
+            "agentscope.tracing._trace._get_tracer",
+            return_value=provider.get_tracer(__name__),
+        ):
+            reply = await agent(Msg("user", "Hello", "user"))
+        self.assertEqual(reply.get_text_content(), "answer")
+        spans = [
+            span
+            for span in exporter.get_finished_spans()
+            if span.attributes.get("gen_ai.operation.name") == "chat"
+        ]
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0].attributes["gen_ai.usage.input_tokens"], 12)
+        self.assertEqual(spans[0].attributes["gen_ai.usage.output_tokens"], 3)
 
     async def test_trace(self) -> None:
         """Test the basic tracing functionality"""

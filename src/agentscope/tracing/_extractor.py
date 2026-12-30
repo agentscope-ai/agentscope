@@ -7,6 +7,7 @@ from .. import _config
 from ..embedding import EmbeddingModelBase
 from ..message import Msg, ToolUseBlock
 from ..model import ChatModelBase
+from ..model._model_usage import ChatUsage
 
 from ._attributes import (
     SpanAttributes,
@@ -345,6 +346,7 @@ def _get_llm_output_messages(
 
 def _get_llm_response_attributes(
     chat_response: Any,
+    fallback_usage: ChatUsage | None = None,
 ) -> Dict[str, Any]:
     """Get LLM response attributes for OpenTelemetry tracing.
 
@@ -355,6 +357,8 @@ def _get_llm_response_attributes(
             Chat response object with data and usage info. Should have
             attributes like id, usage (with input_tokens and output_tokens),
             and content blocks.
+        fallback_usage (`ChatUsage | None`, optional):
+            Latest reported usage when the final stream chunk omits it.
 
     Returns:
         `Dict[str, Any]`:
@@ -371,13 +375,14 @@ def _get_llm_response_attributes(
         # FIXME: finish reason should be capture in chat response
         SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS: '["stop"]',
     }
-    if hasattr(chat_response, "usage") and chat_response.usage:
+    usage = getattr(chat_response, "usage", None) or fallback_usage
+    if usage is not None:
         attributes[
             SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS
-        ] = chat_response.usage.input_tokens
+        ] = usage.input_tokens
         attributes[
             SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS
-        ] = chat_response.usage.output_tokens
+        ] = usage.output_tokens
 
     output_messages = _get_llm_output_messages(chat_response)
     if output_messages:
