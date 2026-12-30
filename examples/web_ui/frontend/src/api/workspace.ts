@@ -285,7 +285,7 @@ export const workspaceApi = {
 			),
 
 		remove: (skillName: string, agentId: string, sessionId: string) =>
-			client.delete(`/workspace/skill/${skillName}`, {
+			client.delete(`/workspace/skill/${encodeURIComponent(skillName)}`, {
 				agent_id: agentId,
 				session_id: sessionId,
 			}),
