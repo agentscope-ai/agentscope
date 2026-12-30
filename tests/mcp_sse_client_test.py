@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
+# pylint: disable=protected-access
 """The MCP client test module in agentscope."""
 import json
+from unittest import TestCase
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from http_server_test_support import serve_http
@@ -298,6 +300,27 @@ class SseMCPClientTest(IsolatedAsyncioTestCase):
             res.content[0].text,
             "arg1: 123, arg2: [1, 2, 3]",
         )
+
+
+class SseUrlDetectionTest(TestCase):
+    """SSE transport detection tolerates a trailing slash on the path."""
+
+    def test_trailing_slash_variants(self) -> None:
+        for url in (
+            "https://host/sse/",
+            "https://host/api/messages",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(MCPClient._is_sse_url(url))
+
+    def test_existing_url_shapes_are_unchanged(self) -> None:
+        for url in (
+            "https://host/sse?key=1",
+            "https://host/mcp/messages/",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(MCPClient._is_sse_url(url))
+        self.assertFalse(MCPClient._is_sse_url("https://host/mcp"))
 
 
 class SseSchemaDefsPreservationTest(IsolatedAsyncioTestCase):

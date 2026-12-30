@@ -356,8 +356,8 @@ class MCPClient(BaseModel):
 
     @staticmethod
     def _is_sse_url(url: str) -> bool:
-        path = urlsplit(url).path
-        return path.endswith("/sse") or path.endswith("/messages/")
+        path = urlsplit(url).path.rstrip("/")
+        return path.endswith("/sse") or path.endswith("/messages")
 
     @asynccontextmanager
     async def _create_streamable_http_client(
