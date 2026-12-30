@@ -841,6 +841,17 @@ class Toolkit:
         )
         registered_tool = all_tools.get(tool_name)
         if registered_tool is None:
+            visible_skills = await self._get_available_skills(
+                activated_groups,
+            )
+            if tool_name in visible_skills:
+                raise ToolNotFoundError(
+                    f"ToolNotFoundError: The tool named '{tool_name}' "
+                    f"doesn't exist. '{tool_name}' is an agent skill, not a "
+                    f"tool: call the '{self.builtin_skill_viewer.tool.name}' "
+                    f"tool with skill='{tool_name}' to read its "
+                    f"instructions, then follow them.",
+                )
             raise ToolNotFoundError(
                 f"ToolNotFoundError: The tool named '{tool_name}' doesn't "
                 f"exist.",
