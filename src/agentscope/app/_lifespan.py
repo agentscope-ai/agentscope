@@ -180,6 +180,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             custom_subagent_templates=app.state.custom_subagent_templates,
             custom_agent_cls=app.state.custom_agent_cls,
             tool_offload_timeout_secs=app.state.tool_offload_timeout_secs,
+            tool_offload_timeouts=app.state.tool_offload_timeouts,
             channel_clients=channel_clients,
             chat_run_registry=chat_run_registry,
         )

@@ -7,6 +7,7 @@ from typing import Literal, Any, AsyncGenerator, List, TYPE_CHECKING, Type
 from pydantic import Field
 
 from . import _oauth
+from .._oauth import client_for
 from .._utils import (
     _openai_provider,
     _response_model,
@@ -231,6 +232,16 @@ def _dump_reasoning_item(item: Any) -> dict[str, Any]:
     )
 
 
+def _with_thinking_replay(response: ChatResponse) -> ChatResponse:
+    """Track each part from its first delta, before the final item arrives."""
+    if any(isinstance(b, ThinkingBlock) for b in response.content):
+        response.metadata["agentscope.thinking_replay_fields"] = [
+            "reasoning_item_id",
+            "reasoning_item_raw",
+        ]
+    return response
+
+
 class OpenAIResponseModel(ChatModelBase):
     """The OpenAI Responses API chat model.
 
@@ -363,7 +374,7 @@ class OpenAIResponseModel(ChatModelBase):
 
         if isinstance(credential, OpenAIOAuthCredential):
             self.allow_agent_recovery = False
-            self.client = _oauth.client_for(credential, self.client_kwargs)
+            self.client = client_for(credential, self.client_kwargs)
         else:
             self.client = openai.AsyncClient(
                 api_key=credential.api_key.get_secret_value(),
@@ -508,6 +519,7 @@ class OpenAIResponseModel(ChatModelBase):
             started = datetime.now()
             response = await _oauth.create(
                 self.client,
+                self.credential,
                 api_kwargs,
                 self._normalize_exception,
             )
@@ -516,7 +528,9 @@ class OpenAIResponseModel(ChatModelBase):
             )
             if self.stream:
                 return chunks
-            return await _StreamAccumulator.collect(chunks)
+            return _with_thinking_replay(
+                await _StreamAccumulator.collect(chunks),
+            )
 
         fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
         if fmt_tools is not None:
@@ -830,7 +844,7 @@ class OpenAIResponseModel(ChatModelBase):
                 if delta_res.content or delta_res.response_model or finished:
                     has_output = has_output or bool(delta_res.content)
                     delta_res.usage = usage
-                    yield delta_res
+                    yield _with_thinking_replay(delta_res)
 
         if not finished:
             pending = ChatResponse(content=[], is_last=False, id=response_id)
@@ -960,7 +974,7 @@ class OpenAIResponseModel(ChatModelBase):
         if response_id:
             resp_kwargs["id"] = response_id
 
-        return ChatResponse(**resp_kwargs)
+        return _with_thinking_replay(ChatResponse(**resp_kwargs))
 
     def _format_tools(
         self,

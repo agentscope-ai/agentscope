@@ -2,6 +2,7 @@
 """Browser sign-in and OIDC verification for Sign in with ChatGPT."""
 import asyncio
 import base64
+from collections.abc import Callable
 import hashlib
 from dataclasses import dataclass
 import secrets
@@ -71,44 +72,34 @@ def verify(
 
 
 @dataclass(repr=False)
-class Authorization:
-    """Single-use PKCE and identity context for one exact redirect."""
+class PKCE:
+    """Bind a single authorization response to a loopback redirect."""
 
-    host: str
-    client_id: str | None
-    consent: bool
     redirect: str
 
     def __post_init__(self) -> None:
         self.state = secrets.token_urlsafe(32)
-        self.nonce = secrets.token_urlsafe(32)
         self.verifier = secrets.token_urlsafe(48)
 
     def url(self) -> str:
-        """Build the URL only from the current registration."""
-        digest = hashlib.sha256(self.verifier.encode()).digest()
-        challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
-        params = {
-            "client_id": self.client_id or _REGISTER,
-            "response_type": "code",
-            "ext_agent_host_id": self.host,
-            "redirect_uri": self.redirect,
-            "scope": (
-                f"openid profile email offline_access resource.invoke {DIRECT}"
-            ),
-            "resource": RESOURCE,
-            "state": self.state,
-            "nonce": self.nonce,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        }
-        if not self.client_id:
-            params["agent_name_hint"] = "AgentScope"
-        elif self.consent:
-            params["prompt"] = "consent"
-        return ISSUER + "/api/accounts/authorize?" + urlencode(params)
+        """Build the provider's authorization URL."""
+        raise NotImplementedError
 
-    def parse(self, url: str) -> tuple[str, str, dict[str, str]]:
+    def parse(self, url: str) -> tuple:
+        """Collect the grant bound to this attempt."""
+        raise NotImplementedError
+
+    def challenge(self) -> str:
+        """Return the S256 challenge without disclosing the verifier."""
+        digest = hashlib.sha256(self.verifier.encode()).digest()
+        return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+    def query(
+        self,
+        url: str,
+        *,
+        allow_stateless_denial: bool = False,
+    ) -> dict[str, list[str]]:
         """Validate the response as data. Never visit a supplied URL."""
         if (
             url.partition("?")[0] != self.redirect
@@ -125,6 +116,13 @@ class Authorization:
         )
         if any(len(values) != 1 for values in query.values()):
             raise ValueError
+        if (
+            allow_stateless_denial
+            and "state" not in query
+            and "code" not in query
+            and query.get("error") == ["access_denied"]
+        ):
+            raise PermissionError("OAuth authorization declined.")
         if not secrets.compare_digest(
             query.get("state", [""])[0].encode(),
             self.state.encode(),
@@ -134,13 +132,59 @@ class Authorization:
             if "code" in query:
                 raise ValueError
             raise PermissionError("OAuth authorization declined.")
+        if not query.get("code", [""])[0]:
+            raise ValueError
+        return query
+
+
+@dataclass(repr=False, init=False)
+class Authorization(PKCE):
+    """Include the ChatGPT registration and OIDC nonce."""
+
+    def __init__(
+        self,
+        host: str,
+        client_id: str | None,
+        consent: bool,
+        redirect: str,
+    ) -> None:
+        super().__init__(redirect)
+        self.host = host
+        self.client_id = client_id
+        self.consent = consent
+        self.nonce = secrets.token_urlsafe(32)
+
+    def url(self) -> str:
+        """Build the URL only from the current registration."""
+        params = {
+            "client_id": self.client_id or _REGISTER,
+            "response_type": "code",
+            "ext_agent_host_id": self.host,
+            "redirect_uri": self.redirect,
+            "scope": (
+                f"openid profile email offline_access resource.invoke {DIRECT}"
+            ),
+            "resource": RESOURCE,
+            "state": self.state,
+            "nonce": self.nonce,
+            "code_challenge": self.challenge(),
+            "code_challenge_method": "S256",
+        }
+        if not self.client_id:
+            params["agent_name_hint"] = "AgentScope"
+        elif self.consent:
+            params["prompt"] = "consent"
+        return ISSUER + "/api/accounts/authorize?" + urlencode(params)
+
+    def parse(self, url: str) -> tuple[str, str, dict[str, str]]:
+        """Require the expected ChatGPT client registration."""
+        query = self.query(url)
         issued = query.get("client_id", [self.client_id])[0]
         code = query.get("code", [""])[0]
         if (
             not issued
             or issued == _REGISTER
             or (self.client_id and issued != self.client_id)
-            or not code
         ):
             raise ValueError
         return (
@@ -160,6 +204,15 @@ async def authorize(
     client_id: str | None,
     consent: bool,
 ) -> tuple[str, str, dict[str, str]]:
+    """Authorize a ChatGPT registration."""
+    return await browser_login(
+        lambda url: Authorization(host, client_id, consent, url),
+    )
+
+
+async def browser_login(
+    factory: Callable[[str], PKCE],
+) -> tuple:
     """Open a one-shot loopback listener before launching the browser."""
     result = asyncio.get_running_loop().create_future()
 
@@ -186,12 +239,7 @@ async def authorize(
     try:
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         address = f"127.0.0.1:{runner.addresses[0][1]}"
-        attempt = Authorization(
-            host,
-            client_id,
-            consent,
-            f"http://{address}{_CALLBACK}",
-        )
+        attempt = factory(f"http://{address}{_CALLBACK}")
         async with asyncio.timeout(180):
             if not await asyncio.to_thread(webbrowser.open, attempt.url()):
                 raise RuntimeError("Could not open the sign-in browser.")

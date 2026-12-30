@@ -20,7 +20,7 @@ import { toast } from 'sonner';
 import { chatApi, sessionApi, takeFreshlyCreated } from '@/api';
 import type { ChatQueueItem } from '@/api/chat';
 import { ApiError, type ApiRequestOptions } from '@/api/client';
-import { invalidateOAuthStatusOnError } from '@/api/oauth';
+import { invalidateOAuthStatus, invalidateOAuthStatusOnError } from '@/api/oauth';
 import { useAudioManager, useReplayController } from '@/context/AudioContext';
 import {
 	getQueueMessages,
@@ -573,6 +573,14 @@ export function useMessages(
 					setActiveReplyId((active) =>
 						!event.reply_id || active === event.reply_id ? null : active,
 					);
+				}
+				// A queued reply may belong to a previous model selection.
+				if (
+					event.type === EventType.REPLY_END &&
+					event.finished_reason === ReplyFinishedReason.ERROR
+				) {
+					const id = event.metadata?.oauth_credential_id;
+					if (typeof id === 'string' && id) invalidateOAuthStatus(queryClient, id);
 				}
 				if (
 					event.type === EventType.REPLY_END &&

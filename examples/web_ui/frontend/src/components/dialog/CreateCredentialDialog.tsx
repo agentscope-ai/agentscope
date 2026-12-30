@@ -1,10 +1,10 @@
 import { CircleAlert, Loader2, PlusCircle } from 'lucide-react';
 import { useState, useEffect } from 'react';
 
-import { ChatGPTConnection } from './ChatGPTConnection';
+import { OAuthConnection } from './OAuthConnection';
 import { credentialApi } from '@/api';
 import type { CredentialSchema } from '@/api';
-import { oauthType, useOAuthMode } from '@/api/oauth';
+import { isOAuth, oauthProviders, useOAuthProviders } from '@/api/oauth';
 import { SchemaForm, type SchemaFormValue } from '@/components/form/SchemaForm';
 import { Button } from '@/components/ui/button';
 import {
@@ -35,7 +35,7 @@ interface Props {
 
 export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultType }: Props) {
 	const { create } = useCredentials();
-	const mode = useOAuthMode();
+	const providers = useOAuthProviders();
 	const { t } = useTranslation();
 	const [schemas, setSchemas] = useState<CredentialSchema[]>([]);
 	const [loadingSchemas, setLoadingSchemas] = useState(false);
@@ -110,9 +110,11 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 								/>
 							</SelectTrigger>
 							<SelectContent>
-								{mode !== 'disabled' && (
-									<SelectItem value={oauthType}>ChatGPT OAuth</SelectItem>
-								)}
+								{providers.map((type) => (
+									<SelectItem key={type} value={type}>
+										{oauthProviders[type].label} OAuth
+									</SelectItem>
+								))}
 								{schemas.map((s) => (
 									<SelectItem
 										key={s.properties.type?.const as string}
@@ -124,8 +126,12 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 							</SelectContent>
 						</Select>
 					</Field>
-					{open && selectedType === oauthType && (
-						<ChatGPTConnection onChange={() => onCreated?.()} />
+					{open && isOAuth(selectedType) && (
+						<OAuthConnection
+							key={selectedType}
+							provider={selectedType}
+							onChange={() => onCreated?.()}
+						/>
 					)}
 					{selectedSchema && (
 						<SchemaForm
@@ -135,7 +141,7 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 						/>
 					)}
 				</FieldGroup>
-				{selectedType !== oauthType && (
+				{!isOAuth(selectedType) && (
 					<DialogFooter>
 						<Button
 							variant="ghost"

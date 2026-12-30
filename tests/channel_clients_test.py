@@ -52,8 +52,11 @@ from agentscope.app.storage import (
 )
 from agentscope.event import (
     EventType,
+    ExternalExecutionResultEvent,
     ReplyStartEvent,
     RequireUserConfirmEvent,
+    ToolResultEndEvent,
+    ToolResultTextDeltaEvent,
     UserInterruptEvent,
 )
 from agentscope.message import (
@@ -61,6 +64,8 @@ from agentscope.message import (
     TextBlock,
     ToolCallBlock,
     ToolCallState,
+    ToolResultBlock,
+    ToolResultState,
     UserMsg,
 )
 from agentscope.state import AgentState
@@ -583,6 +588,58 @@ class ChannelDeliveryTest(IsolatedAsyncioTestCase):
             ),
             "requester-1",
         )
+
+    async def test_external_result_reaches_the_reply_once(self) -> None:
+        """The resumed run streams the output its receipt already holds."""
+        clients = self._clients(InMemoryMessageBus())
+        result = ToolResultBlock(
+            id="tool-1",
+            name="AskUser",
+            output=[TextBlock(text="Yes")],
+            state=ToolResultState.SUCCESS,
+        )
+        receipt = ExternalExecutionResultEvent(
+            reply_id="reply-1",
+            execution_results=[result],
+        )
+        delta = ToolResultTextDeltaEvent(
+            reply_id=receipt.reply_id,
+            tool_call_id=result.id,
+            delta="Yes",
+        )
+
+        async def events(end: ToolResultEndEvent) -> AsyncIterator[dict]:
+            for event in (receipt, delta, end):
+                yield event.model_dump(mode="json")
+
+        for request_id, state in (
+            (receipt.id, ToolResultState.SUCCESS),
+            ("other", ToolResultState.SUCCESS),
+            (None, ToolResultState.INTERRUPTED),
+            (None, ToolResultState.DENIED),
+        ):
+            with self.subTest(request_id=request_id, state=state):
+                end = ToolResultEndEvent(
+                    reply_id=receipt.reply_id,
+                    tool_call_id=result.id,
+                    state=state,
+                    external_request_id=request_id,
+                )
+                delivered = [
+                    raw
+                    async for raw in clients._approval_events(
+                        events(end),
+                        channel_id="chan-1",
+                        chat_id="chat-1",
+                        agent_id="agent-x",
+                        session_id="s-1",
+                    )
+                ]
+                expected = [receipt, end] if request_id == receipt.id else []
+                self.assertEqual(
+                    delivered,
+                    [event.model_dump(mode="json") for event in expected],
+                )
 
     async def test_reply_end_waits_for_persistence_to_remove_requester(
         self,

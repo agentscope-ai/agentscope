@@ -106,13 +106,14 @@ class DeepSeekChatFormatter(_OpenAIFormatterBase):
                         reasoning_content_blocks = []
                         tool_calls = []
 
-                    if isinstance(block.hint, str):
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
                         messages.append(
-                            {"role": "user", "content": block.hint},
+                            {"role": "user", "content": hint},
                         )
                     else:
                         hint_parts: list[dict[str, Any]] = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 hint_parts.append(
                                     {"type": "text", "text": sub.text},

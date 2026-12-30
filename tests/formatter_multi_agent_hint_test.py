@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Regression tests for HintBlock handling in multi-agent formatters."""
+import json
 from unittest import IsolatedAsyncioTestCase
 
 from agentscope.formatter import (
@@ -23,6 +24,8 @@ from agentscope.formatter import (
     OpenAIResponseMultiAgentFormatter,
     VolcengineChatFormatter,
     VolcengineMultiAgentFormatter,
+    ZhipuChatFormatter,
+    ZhipuMultiAgentFormatter,
 )
 from agentscope.message import (
     AssistantMsg,
@@ -46,6 +49,41 @@ FORMATTER_PAIRS = (
     (OpenAIResponseMultiAgentFormatter, OpenAIResponseFormatter),
     (VolcengineMultiAgentFormatter, VolcengineChatFormatter),
 )
+
+SENDER_FORMATTER_PAIRS = (
+    *FORMATTER_PAIRS,
+    (ZhipuMultiAgentFormatter, ZhipuChatFormatter),
+)
+
+_CHANNEL_HINT_TEXT = "Use the east hall for the meeting."
+_CHANNEL_SOURCE = json.dumps({"label": "channel", "sublabel": "Dana"})
+_CHANNEL_PREFIXED = f"Dana: {_CHANNEL_HINT_TEXT}"
+
+_SOURCE_WITHOUT_SENDER = (
+    None,
+    "",
+    "not-json",
+    json.dumps({"label": "channel"}),
+    json.dumps({"label": "channel", "sublabel": ""}),
+    json.dumps({"label": "channel", "sublabel": "   "}),
+    json.dumps(["Dana"]),
+    json.dumps({"sublabel": "Dana"}),
+    json.dumps({"label": "System", "sublabel": "Runtime State"}),
+    json.dumps({"label": "team", "sublabel": "Dana"}),
+    json.dumps({"label": "tool_output", "sublabel": "search · call_1"}),
+    json.dumps({"label": "schedule", "sublabel": "Daily report"}),
+)
+
+
+def _channel_hint_msg(
+    hint: str | list[TextBlock | DataBlock],
+    source: str | None,
+) -> AssistantMsg:
+    """Build the in-flight channel HintBlock message from issue #5006."""
+    return AssistantMsg(
+        name="assistant",
+        content=[HintBlock(hint=hint, source=source)],
+    )
 
 
 class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
@@ -182,3 +220,87 @@ class TestMultiAgentHintFormatting(IsolatedAsyncioTestCase):
                         for t in texts
                     ]
                 self.assertEqual(await formatter.format([mixed_msg]), expected)
+
+    async def test_channel_hint_preserves_sender_name(self) -> None:
+        """Issue #5006: channel HintBlock keeps the sender prefix."""
+        hints: tuple[str | list[TextBlock | DataBlock], ...] = (
+            _CHANNEL_HINT_TEXT,
+            [TextBlock(text=_CHANNEL_HINT_TEXT)],
+        )
+        for multi_agent_cls, chat_cls in SENDER_FORMATTER_PAIRS:
+            for hint in hints:
+                hint_kind = "str" if isinstance(hint, str) else "blocks"
+                with self.subTest(
+                    formatter=multi_agent_cls.__name__,
+                    hint=hint_kind,
+                ):
+                    msg = _channel_hint_msg(hint, _CHANNEL_SOURCE)
+                    expected = _channel_hint_msg(_CHANNEL_PREFIXED, None)
+                    for formatter in (multi_agent_cls(), chat_cls()):
+                        self.assertEqual(
+                            await formatter.format([msg]),
+                            await formatter.format([expected]),
+                        )
+
+    async def test_empty_channel_hints_do_not_split_content(self) -> None:
+        """A sender alone must not introduce a user turn."""
+        before = TextBlock(text="Before")
+        after = TextBlock(text="After")
+        expected = AssistantMsg("assistant", [before, after])
+        hints: tuple[str | list[TextBlock | DataBlock], ...] = (
+            "",
+            [],
+            [TextBlock(text="")],
+        )
+        for hint in hints:
+            block = HintBlock(hint=hint, source=_CHANNEL_SOURCE)
+            msg = AssistantMsg("assistant", [before, block, after])
+            for formatter in (AnthropicChatFormatter(), GeminiChatFormatter()):
+                with self.subTest(hint=hint, formatter=type(formatter)):
+                    self.assertEqual(
+                        await formatter.format([msg]),
+                        await formatter.format([expected]),
+                    )
+
+    async def test_channel_hint_with_media(self) -> None:
+        """Keep media order and prefix the first non-empty caption once."""
+        image = DataBlock(
+            source=Base64Source(media_type="image/png", data="YQ=="),
+        )
+        empty = TextBlock(text="")
+        caption = TextBlock(text="Look")
+        formatter = AnthropicChatFormatter()
+        for hint, expected in (
+            ([image], [TextBlock(text="Dana: "), image]),
+            ([image, empty, caption], [image, TextBlock(text="Dana: Look")]),
+        ):
+            with self.subTest(hint=hint):
+                msg = _channel_hint_msg(hint, _CHANNEL_SOURCE)
+                baseline = _channel_hint_msg(expected, None)
+                self.assertEqual(
+                    await formatter.format([msg]),
+                    await formatter.format([baseline]),
+                )
+
+    async def test_hint_source_without_sender_is_unchanged(self) -> None:
+        """Only a channel sender can change the formatted hint."""
+        hints: tuple[str | list[TextBlock | DataBlock], ...] = (
+            _CHANNEL_HINT_TEXT,
+            [TextBlock(text=_CHANNEL_HINT_TEXT)],
+        )
+        for multi_agent_cls, chat_cls in SENDER_FORMATTER_PAIRS:
+            for hint in hints:
+                for source in _SOURCE_WITHOUT_SENDER:
+                    hint_kind = "str" if isinstance(hint, str) else "blocks"
+                    with self.subTest(
+                        formatter=multi_agent_cls.__name__,
+                        hint=hint_kind,
+                        source=source,
+                    ):
+                        baseline_msg = _channel_hint_msg(hint, None)
+                        sourced_msg = _channel_hint_msg(hint, source)
+                        for formatter_cls in (multi_agent_cls, chat_cls):
+                            formatter = formatter_cls()
+                            baseline = await formatter.format([baseline_msg])
+                            actual = await formatter.format([sourced_msg])
+                            self.assertEqual(baseline, actual)

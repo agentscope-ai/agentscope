@@ -197,6 +197,10 @@ class SOPStep(SOPStepBase):
     One call is one attempt — work, then judgement. Parking in either
     half ends the call; the next one picks up where it stopped, told
     apart by whether anything was handed over yet.
+
+    An interrupted reply abandons the attempt without filing a refusal.
+    The step returns to PENDING and the engine waits for an explicit new
+    request instead of retrying automatically.
     """
 
     def __init__(
@@ -270,7 +274,7 @@ class SOPStep(SOPStepBase):
                     continue
                 yield event
 
-            if state.phase is SOPPhase.AWAITING:
+            if state.phase is not SOPPhase.RUNNING:
                 return
 
             if handover is None:
@@ -307,7 +311,7 @@ class SOPStep(SOPStepBase):
                 continue
             yield event
 
-        if state.phase is SOPPhase.AWAITING:
+        if state.phase is not SOPPhase.RUNNING:
             return
 
         if verdict is None:
@@ -335,7 +339,7 @@ class SOPStep(SOPStepBase):
         schema: Type[BaseModel],
         state: SOPStepRunState,
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
-        """Forward the entire batch of requests before parking the step."""
+        """Forward the full reply and settle parked or interrupted steps."""
         reply_id = None
         if isinstance(
             inputs,
@@ -372,7 +376,12 @@ class SOPStep(SOPStepBase):
                 pending.clear()
 
             if isinstance(event, Msg) and event.role == "assistant":
-                if event.finished_reason is not None:
+                if event.finished_reason == ReplyFinishedReason.INTERRUPTED:
+                    # The agent may re-raise CancelledError after this message.
+                    reply_id = None
+                    state.submission = None
+                    state.phase = SOPPhase.PENDING
+                elif event.finished_reason is not None:
                     reply_id = None
                     state.phase = SOPPhase.RUNNING
                 elif reply_id is not None:

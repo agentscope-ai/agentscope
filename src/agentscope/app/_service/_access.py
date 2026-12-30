@@ -13,7 +13,7 @@ from pydantic import (
     model_validator,
 )
 
-from ._oauth import OAUTH, OAuthService, failure
+from ._oauth import OAUTH_TYPES, OAuthService, failure
 from ..access import (
     ResourceAccessPolicyBase,
     ResourceKind,
@@ -424,7 +424,7 @@ class ResourceAccessService:
         record = await self._storage.get_credential(viewer_id, credential_id)
         if record is not None:
             # Only OAuthService can lease an interactive registration.
-            if record.data.get("type") == OAUTH:
+            if record.data.get("type") in OAUTH_TYPES:
                 raise failure("oauth_requires_interactive_chat", 422)
             return record
 
@@ -572,7 +572,7 @@ class ResourceAccessService:
         )
         if (
             isinstance(record, CredentialRecord)
-            and record.data.get("type") == OAUTH
+            and record.data.get("type") in OAUTH_TYPES
         ):
             return None
         if isinstance(record, AgentRecord) and record.source == "team":
@@ -606,7 +606,10 @@ class ResourceAccessService:
         """
         if isinstance(record, CredentialRecord):
             payload = record.model_dump()
-            if record.user_id != viewer_id or record.data.get("type") == OAUTH:
+            if (
+                record.user_id != viewer_id
+                or record.data.get("type") in OAUTH_TYPES
+            ):
                 payload["data"] = {
                     k: payload["data"][k]
                     for k in ("type", "name")

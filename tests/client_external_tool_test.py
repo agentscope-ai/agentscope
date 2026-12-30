@@ -783,12 +783,8 @@ class ClientExternalToolRuntimeTest(IsolatedAsyncioTestCase):
             toolkit=Toolkit(tools=[AskUser()]),
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
-        events = [
-            event
-            async for event in agent.reply_stream(
-                UserMsg(name="user", content="Ask me."),
-            )
-        ]
+        request = UserMsg(name="user", content="Ask me.")
+        events = [event async for event in agent.reply_stream(request)]
         pending = [
             event
             for event in events
@@ -816,6 +812,7 @@ class ClientExternalToolRuntimeTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+        self.assertEqual(agent.state.reply_context.request_ids, [request.id])
         snapshot = agent.state.model_dump()
         for changes, reason in (
             ({"name": "other"}, "Expected tool"),
@@ -843,6 +840,7 @@ class ClientExternalToolRuntimeTest(IsolatedAsyncioTestCase):
             )
         self.assertEqual(agent.state.model_dump(), snapshot)
         reply = await agent.reply(receipt)
+        self.assertEqual(agent.state.reply_context.request_ids, [])
         self.assertEqual(reply.get_text_content(), "Done")
         results = [
             result

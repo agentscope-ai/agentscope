@@ -570,6 +570,9 @@ const ChatPageInner = () => {
 			<div className="flex flex-1 min-w-0">
 				<ChatViewport
 					agentId={effectiveAgentId}
+					compressionToolEnabled={
+						selectedAgent?.data.chat_config.context_config.compression_tool_enabled
+					}
 					sessionId={effectiveSessionId}
 					onSessionsChanged={refetchSessions}
 					onBackToLatest={backToLatest}
