@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Tests for native AskUser console interaction."""
+import asyncio
 import json
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -242,6 +243,46 @@ class AskUserConsoleTest(IsolatedAsyncioTestCase):
                 },
             },
         )
+
+    async def test_digit_answer_rejected_by_int_is_kept_as_free_text(
+        self,
+    ) -> None:
+        """Digit-looking answers that int() rejects reach the Other answer."""
+        payload = {
+            "questions": [
+                {
+                    "question": "Which approach?",
+                    "header": "Approach",
+                    "options": [
+                        {"label": "A", "description": "First"},
+                        {"label": "B", "description": "Second"},
+                    ],
+                },
+            ],
+        }
+        for answer in ("²", "①", "1" * 5000):
+            with self.subTest(answer=answer[:8]), patch(
+                "builtins.input",
+                return_value=answer,
+            ):
+                self.assertEqual(
+                    await asyncio.wait_for(
+                        _ask_user(json.dumps(payload)),
+                        timeout=0.5,
+                    ),
+                    (
+                        f"Which approach?\n{answer}",
+                        {
+                            "answers": [
+                                {
+                                    "question": "Which approach?",
+                                    "selected": [],
+                                    "other": answer,
+                                },
+                            ],
+                        },
+                    ),
+                )
 
     async def test_native_invalid_payload_does_not_prompt(self) -> None:
         """Malformed native requests reach the console interruption path."""
