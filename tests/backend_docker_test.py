@@ -18,12 +18,16 @@ and reusing its already-wired :class:`DockerBackend` (``ws._backend``),
 which avoids duplicating the container bring-up logic here.
 """
 
+import importlib.util
+import io
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import uuid
+from unittest.mock import AsyncMock, MagicMock
 
 from sandbox_test_support import CheckoutWheelTestCase
 
@@ -215,3 +219,83 @@ class TestDockerBackend(CheckoutWheelTestCase):
 
         # Deleting a non-existent path must not raise.
         await self.backend.delete_path(f"{CONTAINER_WORKDIR}/missing")
+
+
+@unittest.skipIf(
+    importlib.util.find_spec("aiodocker") is None,
+    "aiodocker is not installed",
+)
+class TestDockerBackendReadFileTar(unittest.IsolatedAsyncioTestCase):
+    """Unit-test ``DockerBackend.read_file`` with mocked transport."""
+
+    @staticmethod
+    def _tar_bytes(entries: list[tuple[str, bytes | None]]) -> bytes:
+        """Build a tar from ``(name, content)`` pairs; ``None`` is a dir."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, content in entries:
+                if content is None:
+                    info = tarfile.TarInfo(name.rstrip("/"))
+                    info.type = tarfile.DIRTYPE
+                    tf.addfile(info)
+                else:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(content)
+                    tf.addfile(info, io.BytesIO(content))
+        return buf.getvalue()
+
+    def _backend(
+        self,
+        entries: list[tuple[str, bytes | None]],
+    ) -> DockerBackend:
+        """Build a backend whose ``get_archive`` serves the given tar."""
+        payload = self._tar_bytes(entries)
+        container = MagicMock()
+
+        async def get_archive(path: str) -> tarfile.TarFile:
+            """Open a fresh tar stream per call."""
+            del path
+            return tarfile.open(
+                fileobj=io.BytesIO(payload),
+                mode="r",
+            )
+
+        container.get_archive = AsyncMock(side_effect=get_archive)
+        return DockerBackend(container, "/work")
+
+    async def test_directory_with_files_raises_is_a_directory(self) -> None:
+        """A directory tar never returns its first child file's bytes."""
+        backend = self._backend(
+            [
+                ("mydir/", None),
+                ("mydir/a.txt", b"AAA_FIRST"),
+                ("mydir/b.txt", b"BBB_SECOND"),
+            ],
+        )
+        for path in ("/mydir", "/mydir/"):
+            with self.subTest(path=path):
+                with self.assertRaises(IsADirectoryError):
+                    await backend.read_file(path)
+
+    async def test_empty_directory_raises_is_a_directory(self) -> None:
+        """An existing empty directory is not reported as missing."""
+        backend = self._backend([("mydir/", None)])
+        with self.assertRaises(IsADirectoryError):
+            await backend.read_file("/mydir")
+
+    async def test_regular_and_hyphen_files_return_exact_bytes(self) -> None:
+        """Ordinary and hyphen-prefixed file members still read back."""
+        payload = b"\x00\xffhello\n"
+        for member_name in ("a.txt", "-notes.txt"):
+            with self.subTest(name=member_name):
+                backend = self._backend([(member_name, payload)])
+                self.assertEqual(
+                    await backend.read_file(f"/dir/{member_name}"),
+                    payload,
+                )
+
+    async def test_unrelated_file_member_is_not_returned(self) -> None:
+        """A tar for another path is not mistaken for the requested file."""
+        backend = self._backend([("other.txt", b"OTHER_CONTENT")])
+        with self.assertRaises(FileNotFoundError):
+            await backend.read_file("/dir/a.txt")
