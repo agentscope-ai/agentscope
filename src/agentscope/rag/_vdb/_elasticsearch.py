@@ -2,11 +2,13 @@
 """Elasticsearch implementation of the vector store backend."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..._logging import logger
 from .._document import Chunk
 from ._vector_store import (
     DocumentSummary,
@@ -32,6 +34,8 @@ class ElasticsearchStore(VectorStoreBase):
     .. note:: Requires the official async Elasticsearch client. Install it
         with ``pip install agentscope[vdb-elasticsearch]``.
     """
+
+    _PIT_CLOSE_TIMEOUT: float = 5.0
 
     def __init__(
         self,
@@ -417,6 +421,38 @@ class ElasticsearchStore(VectorStoreBase):
                         )
         return [by_index[index] for index in sorted(by_index)]
 
+    async def _close_point_in_time(
+        self,
+        client: "AsyncElasticsearch",
+        pit_id: str,
+    ) -> None:
+        """Close a PIT handle with cancellation shielding and a timeout."""
+
+        async def close() -> None:
+            try:
+                await asyncio.wait_for(
+                    client.close_point_in_time(id=pit_id),
+                    timeout=self._PIT_CLOSE_TIMEOUT,
+                )
+            except (Exception, asyncio.CancelledError) as exc:
+                logger.warning(
+                    "Failed to close Elasticsearch point-in-time %r: %r",
+                    pit_id,
+                    exc,
+                )
+
+        task = asyncio.create_task(close())
+        cancellation: asyncio.CancelledError | None = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        if not task.cancelled():
+            task.result()
+        if cancellation is not None:
+            raise cancellation
+
     async def _document_pages(
         self,
         collection: str,
@@ -448,7 +484,7 @@ class ElasticsearchStore(VectorStoreBase):
                 if search_after is not None:
                     body["search_after"] = search_after
                 response = await client.search(**body)
-                pit_id = response.get("pit_id", pit_id)
+                pit_id = response.get("pit_id") or pit_id
                 if response.get("timed_out") or response.get(
                     "_shards",
                     {},
@@ -462,7 +498,7 @@ class ElasticsearchStore(VectorStoreBase):
                 yield hits
                 search_after = hits[-1]["sort"]
         finally:
-            await client.close_point_in_time(id=pit_id)
+            await self._close_point_in_time(client, pit_id)
 
     @staticmethod
     def _record_id(record: VectorRecord) -> str:

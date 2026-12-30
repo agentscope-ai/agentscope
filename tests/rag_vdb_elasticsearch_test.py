@@ -3,7 +3,8 @@
 """Unit tests for the ElasticsearchStore class."""
 from __future__ import annotations
 
-from contextlib import AsyncExitStack
+import asyncio
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from copy import deepcopy
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -588,3 +589,290 @@ class ElasticsearchStoreTest(IsolatedAsyncioTestCase):
             [],
         )
         self.client.search.assert_not_awaited()
+
+    async def test_list_chunks_preserves_search_error_when_pit_close_fails(
+        self,
+    ) -> None:
+        for close_error in (
+            OSError("close boom"),
+            asyncio.CancelledError(),
+        ):
+            with self.subTest(close_error=type(close_error).__name__):
+                self.client.close_point_in_time.reset_mock()
+                self.client.open_point_in_time.return_value = {"id": "pit-1"}
+                self.client.search.side_effect = RuntimeError("search boom")
+                self.client.close_point_in_time.side_effect = close_error
+                with (
+                    self.assertLogs("as", level="WARNING") as logs,
+                    self.assertRaisesRegex(RuntimeError, "search boom"),
+                ):
+                    await self.store.list_chunks("kb-1", "doc-1")
+                task = asyncio.current_task()
+                self.assertEqual(
+                    task.cancelling() if task is not None else -1,
+                    0,
+                )
+                self.client.close_point_in_time.assert_awaited_once_with(
+                    id="pit-1",
+                )
+                self.assertTrue(any("pit-1" in line for line in logs.output))
+
+    async def test_list_chunks_preserves_incomplete_scan_error_on_close_error(
+        self,
+    ) -> None:
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.search.return_value = {
+            "pit_id": "pit-2",
+            "timed_out": True,
+            "hits": {"hits": []},
+        }
+        self.client.close_point_in_time.side_effect = OSError("close boom")
+        with (
+            self.assertLogs("as", level="WARNING") as logs,
+            self.assertRaisesRegex(RuntimeError, "incomplete"),
+        ):
+            await self.store.list_chunks("kb-1", "doc-1")
+        self.client.close_point_in_time.assert_awaited_once_with(id="pit-2")
+        self.assertTrue(any("pit-2" in line for line in logs.output))
+
+    async def test_list_chunks_preserves_caller_error_when_pit_close_fails(
+        self,
+    ) -> None:
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.search.return_value = {
+            "pit_id": "pit-2",
+            "hits": {"hits": [{"_source": {"chunk": {"chunk_index": 0}}}]},
+        }
+        self.client.close_point_in_time.side_effect = OSError("close boom")
+        with (
+            self.assertLogs("as", level="WARNING"),
+            self.assertRaises(ValueError),
+        ):
+            await self.store.list_chunks("kb-1", "doc-1")
+        self.client.close_point_in_time.assert_awaited_once_with(id="pit-2")
+
+    async def test_list_chunks_logs_and_returns_when_normal_pit_close_fails(
+        self,
+    ) -> None:
+        chunk = _record("doc-1", 0).chunk
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.search.side_effect = [
+            {
+                "pit_id": "pit-2",
+                "hits": {
+                    "hits": [
+                        {
+                            "_source": {
+                                "chunk": chunk.model_dump(mode="json"),
+                            },
+                            "sort": [0],
+                        },
+                    ],
+                },
+            },
+            {"pit_id": "pit-2", "hits": {"hits": []}},
+        ]
+        self.client.close_point_in_time.side_effect = OSError("close boom")
+        with self.assertLogs("as", level="WARNING") as logs:
+            result = await self.store.list_chunks("kb-1", "doc-1")
+        self.assertEqual(result, [chunk])
+        self.client.close_point_in_time.assert_awaited_once_with(id="pit-2")
+        self.assertTrue(any("pit-2" in line for line in logs.output))
+
+    async def test_count_document_chunks_logs_on_pit_close_failure(
+        self,
+    ) -> None:
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.search.side_effect = [
+            {
+                "pit_id": "pit-2",
+                "hits": {
+                    "hits": [
+                        {
+                            "_source": {
+                                "chunk": {
+                                    "chunk_index": 0,
+                                    "total_chunks": 2,
+                                },
+                            },
+                            "sort": [0],
+                        },
+                    ],
+                },
+            },
+            {"pit_id": "pit-2", "hits": {"hits": []}},
+        ]
+        self.client.close_point_in_time.side_effect = OSError("close boom")
+        with self.assertLogs("as", level="WARNING") as logs:
+            count = await self.store.count_document_chunks(
+                "kb-1",
+                "doc-1",
+                None,
+            )
+        self.assertEqual(count, 1)
+        self.client.close_point_in_time.assert_awaited_once_with(id="pit-2")
+        self.assertTrue(any("pit-2" in line for line in logs.output))
+
+    async def test_list_chunks_keeps_previous_pit_when_response_pit_empty(
+        self,
+    ) -> None:
+        for empty_pit in ("", None):
+            with self.subTest(pit_id=empty_pit):
+                self.client.close_point_in_time.reset_mock()
+                self.client.open_point_in_time.return_value = {"id": "pit-1"}
+                self.client.search.return_value = {
+                    "pit_id": empty_pit,
+                    "hits": {"hits": []},
+                }
+                self.assertEqual(
+                    await self.store.list_chunks("kb-1", "doc-1"),
+                    [],
+                )
+                self.client.close_point_in_time.assert_awaited_once_with(
+                    id="pit-1",
+                )
+
+    async def test_list_chunks_shields_pit_close_on_cancellation(
+        self,
+    ) -> None:
+        chunk = _record("doc-1", 0).chunk
+        searching = asyncio.Event()
+        closing = asyncio.Event()
+        release_close = asyncio.Event()
+        closed_ids: list[str] = []
+
+        async def search_pages(**kwargs: Any) -> dict[str, Any]:
+            if "search_after" not in kwargs:
+                return {
+                    "pit_id": "pit-2",
+                    "hits": {
+                        "hits": [
+                            {
+                                "_source": {
+                                    "chunk": chunk.model_dump(mode="json"),
+                                },
+                                "sort": [0],
+                            },
+                        ],
+                    },
+                }
+            searching.set()
+            await asyncio.Event().wait()
+            return {"hits": {"hits": []}}
+
+        async def slow_close(**kwargs: Any) -> None:
+            closing.set()
+            await release_close.wait()
+            closed_ids.append(kwargs["id"])
+
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.search.side_effect = search_pages
+        self.client.close_point_in_time.side_effect = slow_close
+
+        task = asyncio.create_task(self.store.list_chunks("kb-1", "doc-1"))
+        try:
+            await asyncio.wait_for(searching.wait(), timeout=2)
+            task.cancel()
+            await asyncio.wait_for(closing.wait(), timeout=2)
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+        finally:
+            release_close.set()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(closed_ids, ["pit-2"])
+        self.client.close_point_in_time.assert_awaited_once_with(id="pit-2")
+
+    async def test_document_pages_early_break_closes_latest_pit(
+        self,
+    ) -> None:
+        chunk = _record("doc-1", 0).chunk
+        for close_error in (
+            None,
+            OSError("close boom"),
+            asyncio.CancelledError(),
+        ):
+            with self.subTest(
+                close_error=(
+                    type(close_error).__name__
+                    if close_error is not None
+                    else None
+                ),
+            ):
+                self.client.close_point_in_time.reset_mock()
+                self.client.close_point_in_time.side_effect = close_error
+                self.client.open_point_in_time.return_value = {"id": "pit-1"}
+                self.client.search.return_value = {
+                    "pit_id": "pit-2",
+                    "hits": {
+                        "hits": [
+                            {
+                                "_source": {
+                                    "chunk": chunk.model_dump(mode="json"),
+                                },
+                                "sort": [0],
+                            },
+                        ],
+                    },
+                }
+                seen = 0
+                log_ctx = (
+                    self.assertLogs("as", level="WARNING")
+                    if close_error is not None
+                    else nullcontext()
+                )
+                with log_ctx:
+                    async with aclosing(
+                        self.store._document_pages("kb-1", "doc-1", None),
+                    ) as pages:
+                        async for hits in pages:
+                            seen += len(hits)
+                            break
+                task = asyncio.current_task()
+                self.assertEqual(
+                    task.cancelling() if task is not None else -1,
+                    0,
+                )
+                self.assertEqual(seen, 1)
+                self.client.close_point_in_time.assert_awaited_once_with(
+                    id="pit-2",
+                )
+
+    async def test_list_chunks_bounds_hanging_pit_close_timeout(
+        self,
+    ) -> None:
+        async def hang_close(**_kwargs: Any) -> None:
+            await asyncio.Event().wait()
+
+        self.client.open_point_in_time.return_value = {"id": "pit-1"}
+        self.client.close_point_in_time.side_effect = hang_close
+
+        with patch.object(self.store, "_PIT_CLOSE_TIMEOUT", 0.05):
+            self.client.search.side_effect = RuntimeError("scan failed")
+            with (
+                self.assertLogs("as", level="WARNING"),
+                self.assertRaisesRegex(RuntimeError, "scan failed"),
+            ):
+                await asyncio.wait_for(
+                    self.store.list_chunks("kb-1", "doc-1"),
+                    timeout=1.0,
+                )
+
+            searching = asyncio.Event()
+
+            async def hang_search(**_kwargs: Any) -> dict[str, Any]:
+                searching.set()
+                await asyncio.Event().wait()
+                return {"hits": {"hits": []}}
+
+            self.client.search.side_effect = hang_search
+            task = asyncio.create_task(self.store.list_chunks("kb-1", "doc-1"))
+            await asyncio.wait_for(searching.wait(), timeout=2)
+            task.cancel()
+            with (
+                self.assertLogs("as", level="WARNING"),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await asyncio.wait_for(task, timeout=1.0)
