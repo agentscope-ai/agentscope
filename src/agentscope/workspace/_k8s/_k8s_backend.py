@@ -25,6 +25,7 @@ import tarfile
 from typing import Any, AsyncIterator
 
 from .._overwrite import WriteUnconfirmedError, overwrite_command
+from .._utils import _extract_requested_file
 from ...tool import BackendBase, ExecResult
 
 
@@ -243,7 +244,12 @@ class K8sBackend(BackendBase):
         Raises:
             `FileNotFoundError`:
                 If the path does not exist inside the Pod.
+            `IsADirectoryError`:
+                If the path is a directory inside the Pod.
         """
+        if path.endswith("/") or posixpath.normpath(path) == "/":
+            raise IsADirectoryError(f"is a directory: {path}")
+
         dirname = posixpath.dirname(path) or "/"
         basename = posixpath.basename(path)
 
@@ -276,15 +282,13 @@ class K8sBackend(BackendBase):
             ) from exc
 
         try:
-            for member in tar.getmembers():
-                if member.isfile():
-                    f = tar.extractfile(member)
-                    if f:
-                        return f.read()
+            data = _extract_requested_file(tar, path)
         finally:
             tar.close()
 
-        raise FileNotFoundError(f"not found in Pod: {path}")
+        if data is None:
+            raise FileNotFoundError(f"not found in Pod: {path}")
+        return data
 
     async def write_file(self, path: str, data: bytes) -> None:
         """Write raw bytes to a file inside the Pod via tar stream.

@@ -20,6 +20,7 @@ import tarfile
 from typing import Any
 
 from .._overwrite import overwrite_command
+from .._utils import _extract_requested_file
 from ...tool import BackendBase, ExecResult
 
 
@@ -148,8 +149,13 @@ class DockerBackend(BackendBase):
         Raises:
             `FileNotFoundError`:
                 If the path does not exist inside the container.
+            `IsADirectoryError`:
+                If the path is a directory inside the container.
         """
         from aiodocker import exceptions as aiodocker_exceptions
+
+        if path.endswith("/") or posixpath.normpath(path) == "/":
+            raise IsADirectoryError(f"is a directory: {path}")
 
         try:
             tar = await self._container.get_archive(path)
@@ -161,14 +167,12 @@ class DockerBackend(BackendBase):
             raise
 
         try:
-            for member in tar.getmembers():
-                if member.isfile():
-                    f = tar.extractfile(member)
-                    if f:
-                        return f.read()
+            data = _extract_requested_file(tar, path)
         finally:
             tar.close()
-        raise FileNotFoundError(f"not found in container: {path}")
+        if data is None:
+            raise FileNotFoundError(f"not found in container: {path}")
+        return data
 
     async def write_file(self, path: str, data: bytes) -> None:
         """Write raw bytes to a file inside the container.

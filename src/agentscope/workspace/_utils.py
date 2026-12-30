@@ -11,6 +11,8 @@ API.
 """
 
 import importlib.resources as _res
+import posixpath
+import tarfile
 
 # ── shared constants ───────────────────────────────────────────────
 
@@ -166,3 +168,42 @@ def _read_glob_helper_bytes() -> bytes:
         .joinpath("_glob_helper.py")
         .read_bytes()
     )
+
+
+def _extract_requested_file(
+    tar: tarfile.TarFile,
+    path: str,
+) -> bytes | None:
+    """Return the bytes of ``path``'s own file entry in a tar archive.
+
+    Args:
+        tar (`tarfile.TarFile`):
+            Open tar archive downloaded for ``path``.
+        path (`str`):
+            Requested file path inside the container or Pod.
+
+    Returns:
+        `bytes | None`:
+            Contents of the requested regular file member, or ``None``
+            when no matching file entry is present.
+
+    Raises:
+        `IsADirectoryError`:
+            If ``path`` denotes a directory or the archive holds a
+            directory rather than a single file.
+    """
+    if path.endswith("/") or posixpath.normpath(path) == "/":
+        raise IsADirectoryError(f"is a directory: {path}")
+    expected = posixpath.normpath(posixpath.basename(path))
+    members = tar.getmembers()
+    for member in members:
+        if posixpath.normpath(member.name) != expected:
+            continue
+        if member.isdir():
+            raise IsADirectoryError(f"is a directory: {path}")
+        if member.isfile():
+            handle = tar.extractfile(member)
+            return handle.read() if handle is not None else None
+    if any(member.isdir() for member in members):
+        raise IsADirectoryError(f"is a directory: {path}")
+    return None

@@ -450,3 +450,96 @@ class TestK8sBackendReadFile(unittest.IsolatedAsyncioTestCase):
         """A missing option-like filename still reports not found."""
         with self.assertRaises(FileNotFoundError):
             await self.backend.read_file(str(self.root / "--missing"))
+
+
+class TestK8sBackendReadFileArchive(unittest.IsolatedAsyncioTestCase):
+    """Unit-test ``K8sBackend.read_file`` tar parsing with mocked exec."""
+
+    @staticmethod
+    def _tar_bytes(entries: list[tuple[str, bytes | None]]) -> bytes:
+        """Build a tar from ``(name, content)`` pairs; ``None`` is a dir."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, content in entries:
+                if content is None:
+                    info = tarfile.TarInfo(name.rstrip("/"))
+                    info.type = tarfile.DIRTYPE
+                    tf.addfile(info)
+                else:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(content)
+                    tf.addfile(info, io.BytesIO(content))
+        return buf.getvalue()
+
+    def _mock_exec(self, backend: K8sBackend, tar_bytes: bytes) -> AsyncMock:
+        """Patch ``exec_shell`` to return ``tar_bytes`` and track calls."""
+        exec_mock = AsyncMock(
+            return_value=ExecResult(
+                exit_code=0,
+                stdout=tar_bytes,
+                stderr=b"",
+            ),
+        )
+        patcher = patch.object(backend, "exec_shell", exec_mock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return exec_mock
+
+    async def test_directory_with_files_raises_is_a_directory(self) -> None:
+        """A directory tar never returns its first child file's bytes."""
+        backend = K8sBackend(None, "ns", "pod", "container", "/work")
+        self._mock_exec(
+            backend,
+            self._tar_bytes(
+                [
+                    ("mydir/", None),
+                    ("mydir/a.txt", b"AAA_FIRST"),
+                    ("mydir/b.txt", b"BBB_SECOND"),
+                ],
+            ),
+        )
+        with self.assertRaises(IsADirectoryError):
+            await backend.read_file("/mydir")
+
+    async def test_trailing_slash_directory_skips_tar_exec(self) -> None:
+        """A trailing-slash directory path raises without a broken tar run."""
+        backend = K8sBackend(None, "ns", "pod", "container", "/work")
+        exec_mock = self._mock_exec(backend, b"")
+        with self.assertRaises(IsADirectoryError):
+            await backend.read_file("/mydir/")
+        self.assertEqual(exec_mock.await_count, 0)
+
+    async def test_empty_directory_raises_is_a_directory(self) -> None:
+        """An existing empty directory is not reported as missing."""
+        backend = K8sBackend(None, "ns", "pod", "container", "/work")
+        self._mock_exec(backend, self._tar_bytes([("mydir/", None)]))
+        with self.assertRaises(IsADirectoryError):
+            await backend.read_file("/mydir")
+
+    async def test_hyphen_and_regular_files_return_exact_bytes(self) -> None:
+        """Leading-hyphen tar member ``./name`` and plain names read back."""
+        for member_name, path_name in (
+            ("./-notes.txt", "-notes.txt"),
+            ("regular.txt", "regular.txt"),
+        ):
+            with self.subTest(name=path_name):
+                payload = b"\x00\xffpayload"
+                backend = K8sBackend(None, "ns", "pod", "container", "/work")
+                self._mock_exec(
+                    backend,
+                    self._tar_bytes([(member_name, payload)]),
+                )
+                self.assertEqual(
+                    await backend.read_file(f"/dir/{path_name}"),
+                    payload,
+                )
+
+    async def test_unrelated_file_member_is_not_returned(self) -> None:
+        """A tar for another path is not mistaken for the requested file."""
+        backend = K8sBackend(None, "ns", "pod", "container", "/work")
+        self._mock_exec(
+            backend,
+            self._tar_bytes([("other.txt", b"OTHER_CONTENT")]),
+        )
+        with self.assertRaises(FileNotFoundError):
+            await backend.read_file("/dir/a.txt")
