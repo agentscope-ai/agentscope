@@ -9,6 +9,7 @@ import re
 import uuid
 from collections.abc import Iterator
 from datetime import datetime
+from fnmatch import fnmatchcase
 from typing import Any, Callable, Final
 from urllib.parse import unquote
 
@@ -99,6 +100,26 @@ def _normalize_media_type(media_type: str) -> str:
     """Lowercase the MIME type and subtype, preserving parameter values."""
     mime, separator, parameters = media_type.partition(";")
     return mime.lower() + separator + parameters
+
+
+def _media_type_matches(media_type: str, pattern: str) -> bool:
+    """Whether a media type matches a glob pattern by its base type.
+
+    Parameters and surrounding whitespace are ignored on both sides, so
+    ``audio/l16; rate=24000`` matches ``audio/l16`` and ``audio/*``.
+
+    Args:
+        media_type (`str`):
+            The media type of a data block, possibly with parameters.
+        pattern (`str`):
+            A glob-style media-type pattern, e.g. ``image/*``.
+
+    Returns:
+        `bool`:
+            Whether the base type of ``media_type`` matches ``pattern``.
+    """
+    base = media_type.partition(";")[0].strip().lower()
+    return fnmatchcase(base, pattern.partition(";")[0].strip().lower())
 
 
 def _has_dropped_keys(original: Any, repaired: Any) -> bool:

@@ -9,7 +9,6 @@ other formatter, the ``format()`` method returns a list of
 """
 
 import asyncio
-from fnmatch import fnmatchcase
 from typing import Any, List
 
 from pydantic import Field
@@ -20,7 +19,7 @@ from ._formatter_base import (
     file_url_to_path,
 )
 from .._logging import logger
-from .._utils._common import _normalize_media_type
+from .._utils._common import _media_type_matches, _normalize_media_type
 from ..message import (
     Msg,
     TextBlock,
@@ -67,8 +66,8 @@ async def _xai_user_args_from_blocks(
             args.append(sub.text)
         elif isinstance(sub, DataBlock):
             media_type = _normalize_media_type(sub.source.media_type)
-            if not media_type.startswith("image/") or not any(
-                fnmatchcase(media_type, pattern)
+            if not _media_type_matches(media_type, "image/*") or not any(
+                _media_type_matches(media_type, pattern)
                 for pattern in supported_media_types
             ):
                 logger.warning(
