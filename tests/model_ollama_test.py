@@ -224,6 +224,34 @@ class TestOllamaNonStream(IsolatedAsyncioTestCase):
             ),
         )
 
+    async def test_partial_usage_is_preserved(self) -> None:
+        """Preserve a single reported token count in non-stream replies."""
+        cases = [
+            (11, None, (11, 0)),
+            (None, 3, (0, 3)),
+            (0, 3, (0, 3)),
+            (11, 0, (11, 0)),
+            (None, None, None),
+        ]
+        for prompt_eval, eval_count, expected in cases:
+            response = _mock_completion(content="Hello!")
+            response.prompt_eval_count = prompt_eval
+            response.eval_count = eval_count
+            self.mock_client.chat = AsyncMock(return_value=response)
+            result = await self.model([])
+            actual = None
+            if result.usage is not None:
+                actual = (
+                    result.usage.input_tokens,
+                    result.usage.output_tokens,
+                )
+            with self.subTest(
+                prompt_eval=prompt_eval,
+                eval_count=eval_count,
+            ):
+                self.assertEqual(actual, expected)
+
+
 
 # ---------------------------------------------------------------------------
 # Streaming tests
