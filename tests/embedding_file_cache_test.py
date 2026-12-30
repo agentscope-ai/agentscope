@@ -504,6 +504,43 @@ class FileEmbeddingCacheClearTest(IsolatedAsyncioTestCase):
             with open(unrelated, encoding="utf-8") as file:
                 self.assertEqual(file.read(), "keep me")
 
+    async def test_clear_continues_after_concurrent_removal(self) -> None:
+        """A missing entry must not prevent clearing other cache files."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            await cache.store([[1.0]], "first")
+            await cache.store([[2.0]], "second")
+            remove = os.remove
+            removed_by_other_worker = False
+
+            def competing_remove(path: str) -> None:
+                """Delete one real entry just before clear removes it."""
+                nonlocal removed_by_other_worker
+                if not removed_by_other_worker:
+                    removed_by_other_worker = True
+                    remove(path)
+                remove(path)
+
+            with patch("os.remove", side_effect=competing_remove):
+                await cache.clear()
+
+            self.assertTrue(removed_by_other_worker)
+            self.assertEqual(os.listdir(cache_dir), [])
+            self.assertIsNone(await cache.retrieve("first"))
+            self.assertIsNone(await cache.retrieve("second"))
+
+    async def test_clear_propagates_other_removal_errors(self) -> None:
+        """Errors other than a missing entry remain visible to callers."""
+        with tempfile.TemporaryDirectory() as cache_dir:
+            cache = FileEmbeddingCache(cache_dir=cache_dir)
+            await cache.store([[1.0]], "entry")
+            for error in (PermissionError, OSError):
+                with self.subTest(error=error):
+                    with patch("os.remove", side_effect=error):
+                        with self.assertRaises(error):
+                            await cache.clear()
+                    self.assertEqual(await cache.retrieve("entry"), [[1.0]])
+
     async def test_clear_removes_dangling_symlink(self) -> None:
         """A dangling link must not prevent reusing the key after clear."""
         with tempfile.TemporaryDirectory() as cache_dir:
