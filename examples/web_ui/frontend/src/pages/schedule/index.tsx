@@ -23,7 +23,9 @@ function expandScheduleToEvents(
 	const { data } = schedule;
 	try {
 		const interval = CronExpressionParser.parse(data.cron_expression, {
-			currentDate: rangeStart,
+			tz: data.timezone,
+			// Include a task scheduled at midnight on the first day.
+			currentDate: new Date(rangeStart.getTime() - 1000),
 			endDate: rangeEnd,
 		});
 		const startTs = new Date(data.started_at).getTime();

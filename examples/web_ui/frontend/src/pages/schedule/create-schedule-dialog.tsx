@@ -158,16 +158,20 @@ export function CreateScheduleDialog({ open, onOpenChange, onCreate }: Props) {
 				cronExpression = buildCronExpr(form.freq, form.time, form.date);
 			}
 
+			const startedAt = getScheduleStartAt(form.date, form.time, form.timezone);
+			// Bound Once to the selected minute, even if the clock repeats it during DST.
+			const endedAt =
+				form.freq === 'once'
+					? new Date(Date.parse(startedAt) + 59_999).toISOString()
+					: getScheduleEndAt(form.endDate, form.timezone);
+
 			await onCreate({
 				name: form.name.trim(),
 				description: form.description.trim(),
 				cron_expression: cronExpression,
 				timezone: form.timezone,
-				started_at: getScheduleStartAt(form.date, form.time, form.timezone),
-				ended_at:
-					form.freq === 'once'
-						? undefined
-						: getScheduleEndAt(form.endDate, form.timezone),
+				started_at: startedAt,
+				ended_at: endedAt,
 				agent_id: form.agentId,
 				chat_model_config: form.chatModelConfig!,
 				enabled: true,

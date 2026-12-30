@@ -33,6 +33,7 @@ function scheduleHasOccurrencesInRange(
 		currentDate.setMilliseconds(0);
 
 		const interval = CronExpressionParser.parse(data.cron_expression, {
+			tz: data.timezone,
 			currentDate,
 			endDate: new Date(end),
 		});
