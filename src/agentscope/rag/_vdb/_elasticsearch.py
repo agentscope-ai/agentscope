@@ -13,6 +13,7 @@ from ._vector_store import (
     VectorRecord,
     VectorSearchResult,
     VectorStoreBase,
+    _reject_dotted_metadata_filter_keys,
     _reject_none_metadata_values,
 )
 
@@ -476,10 +477,16 @@ class ElasticsearchStore(VectorStoreBase):
     ) -> list[dict[str, Any]]:
         """Translate exact metadata matches into Elasticsearch filters.
 
-        ``None`` values are rejected: Elasticsearch does not index
+        Each key is a literal top-level metadata name; dotted keys are
+        rejected because Elasticsearch resolves dots as nested object
+        paths. ``None`` values are rejected: Elasticsearch does not index
         ``null``, so it cannot tell an explicit null from a missing key.
         """
         _reject_none_metadata_values("ElasticsearchStore", metadata_filter)
+        _reject_dotted_metadata_filter_keys(
+            "ElasticsearchStore",
+            metadata_filter,
+        )
         return [
             {"term": {f"metadata.{key}": value}}
             for key, value in (metadata_filter or {}).items()

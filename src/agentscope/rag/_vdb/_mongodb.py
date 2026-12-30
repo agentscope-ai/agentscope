@@ -24,6 +24,7 @@ from ._vector_store import (
     VectorRecord,
     VectorSearchResult,
     VectorStoreBase,
+    _reject_dotted_metadata_filter_keys,
     _reject_none_metadata_values,
     _rollback_collection,
 )
@@ -482,9 +483,9 @@ class MongoDBStore(VectorStoreBase):
             metadata_filter (`dict[str, Any] | None`, optional):
                 If provided, restrict the search to records whose
                 ``chunk.metadata`` matches every ``key == value`` pair
-                in this dict (translated into a MongoDB filter against
-                ``chunk.metadata.<key>``).  Each key must correspond to
-                a path declared in ``filter_fields``.
+                in this dict.  Each key is a literal top-level metadata
+                name and must correspond to a field declared in
+                ``filter_fields``; dotted keys are rejected.
 
         Returns:
             `list[VectorSearchResult]`:
@@ -538,10 +539,11 @@ class MongoDBStore(VectorStoreBase):
     ) -> dict[str, Any] | None:
         """Translate a flat ``{key: value}`` filter into a MongoDB filter.
 
-        Each ``key`` is matched against the corresponding nested path
-        ``chunk.metadata.<key>`` written by :meth:`insert`.  Returns
-        ``None`` when ``metadata_filter`` is empty so that callers
-        skip the filter argument entirely.
+        Each ``key`` is matched against its literal top-level
+        ``chunk.metadata`` field. Dotted keys are rejected because
+        MongoDB would interpret them as nested paths. Returns ``None``
+        when ``metadata_filter`` is empty so that callers skip the
+        filter argument entirely.
 
         Args:
             metadata_filter (`dict[str, Any] | None`):
@@ -554,6 +556,7 @@ class MongoDBStore(VectorStoreBase):
         if not metadata_filter:
             return None
         _reject_none_metadata_values("MongoDBStore", metadata_filter)
+        _reject_dotted_metadata_filter_keys("MongoDBStore", metadata_filter)
 
         return {
             "$and": [
@@ -590,6 +593,7 @@ class MongoDBStore(VectorStoreBase):
                 One summary per distinct ``document_id``.
         """
         _reject_none_metadata_values("MongoDBStore", metadata_filter)
+        _reject_dotted_metadata_filter_keys("MongoDBStore", metadata_filter)
         pipeline: list[dict[str, Any]] = []
         if metadata_filter:
             pipeline.append(
@@ -660,6 +664,7 @@ class MongoDBStore(VectorStoreBase):
                 At most ``limit`` chunks, ``chunk_index`` ascending.
         """
         _reject_none_metadata_values("MongoDBStore", metadata_filter)
+        _reject_dotted_metadata_filter_keys("MongoDBStore", metadata_filter)
         if limit <= 0:
             return []
         query: dict[str, Any] = {"document_id": document_id}

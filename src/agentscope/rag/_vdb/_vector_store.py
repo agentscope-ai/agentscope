@@ -545,3 +545,33 @@ def _reject_none_metadata_values(
             f"(keys: {', '.join(map(repr, null_keys))}): the backend cannot "
             "tell an explicitly null field from a missing key.",
         )
+
+
+def _reject_dotted_metadata_filter_keys(
+    store: str,
+    metadata_filter: dict[str, Any] | None,
+) -> None:
+    """Raise for metadata filter keys containing dots.
+
+    MongoDB and Elasticsearch resolve dots in query field names as
+    nested paths, while ``metadata_filter`` is a flat top-level mapping.
+    A dotted key would silently match nested metadata instead of the
+    literal key, so the stores reject it before issuing a query.
+
+    Args:
+        store (`str`):
+            The store class name, used in the error message.
+        metadata_filter (`dict[str, Any] | None`):
+            The flat ``{key: value}`` filter to check.
+
+    Raises:
+        `ValueError`:
+            If any filter key contains a dot.
+    """
+    dotted_keys = [key for key in (metadata_filter or {}) if "." in key]
+    if dotted_keys:
+        raise ValueError(
+            f"{store} does not support dotted keys in metadata_filter "
+            f"(keys: {', '.join(map(repr, dotted_keys))}): the backend "
+            "would interpret each dot as a nested field path.",
+        )
