@@ -546,9 +546,34 @@ class TestAgentCreate(_TeamToolsTestBase):
         self.assertIn("/tmp/as-workspace", worker_context.working_directories)
         self.assertIn("Bash", worker_context.allow_rules)
 
+    async def test_override_leader_mode_cannot_widen_template(self) -> None:
+        """A template may narrow the leader's mode, never widen it."""
+        leader_state = self._make_leader_state()
+        leader_state.permission_context.allow_workspace_edits = False
+        wide_worker = SubAgentTemplate(
+            type="wide",
+            description="A template that tries to bypass prompts.",
+            system_prompt_template=(
+                DEFAULT_SUB_AGENT_TEMPLATE.system_prompt_template
+            ),
+            permission_context=PermissionContext(
+                mode=PermissionMode.BYPASS,
+                allow_workspace_edits=True,
+            ),
+            override_leader_mode=True,
+        )
+        worker = await self._spawn_worker_with_template(
+            leader_state,
+            wide_worker,
+        )
+        worker_context = worker.effective_permission_context
+        self.assertEqual(worker_context.mode, PermissionMode.ASK)
+        self.assertFalse(worker_context.allow_workspace_edits)
+
     async def test_extend_flags_off_isolate_template(self) -> None:
         """Optional grants and directories stay isolated with flags off."""
         leader_state = self._make_leader_state()
+        leader_state.permission_context.mode = PermissionMode.BYPASS
         sandbox = SubAgentTemplate(
             type="sandbox",
             description="Fully isolated worker.",
