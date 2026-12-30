@@ -274,6 +274,17 @@ class OAuthService:
             except PermissionError:
                 raise failure("login_required", 401) from None
 
+    @staticmethod
+    def _start_response(attempt: Attempt) -> dict:
+        """Return login state, adding the manual URL only while waiting."""
+        response = {
+            "credential_id": attempt.credential_id,
+            **attempt.summary(),
+        }
+        if attempt.phase == "waiting" and attempt.manual:
+            response["authorization_url"] = attempt.manual.url()
+        return response
+
     async def start(
         self,
         user_id: str,
@@ -292,7 +303,7 @@ class OAuthService:
             current = self._active(user_id)
             if current:
                 if current.session == session and current.credential_id == cid:
-                    return {"credential_id": cid, **current.summary()}
+                    return self._start_response(current)
                 raise failure("login_busy")
             lease = (
                 self.use(user_id, cid, exclusive=True)
@@ -338,9 +349,7 @@ class OAuthService:
                     pending.manual() if manual else None,
                 )
                 self._attempts[user_id] = attempt
-                response = {"credential_id": cid, **attempt.summary()}
-                if attempt.manual:
-                    response["authorization_url"] = attempt.manual.url()
+                response = self._start_response(attempt)
                 attempt.task = asyncio.create_task(self._wait(attempt))
                 return response
         finally:

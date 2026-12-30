@@ -765,6 +765,80 @@ class AppOAuthTest(_OAuthTestCase):
             finally:
                 portal.call(release.set)
 
+    def test_manual_login_retry_returns_authorization_url(self) -> None:
+        """Retrying a waiting manual login returns its URL only while open."""
+        self.setup_app()
+        first = self.begin()
+
+        retry = self.client.post(
+            f"{_ROOT}/login",
+            json={"credential_id": self.cid},
+        )
+        self.assertEqual(retry.status_code, 202, retry.text)
+        self.assertEqual(retry.json(), first)
+
+        other = {"x-agentscope-session": "second"}
+        probe = self.client.get(f"{_ROOT}/capabilities", headers=other)
+        other["x-agentscope-csrf"] = probe.cookies["__Host-agentscope-csrf"]
+        conflict = self.client.post(
+            f"{_ROOT}/login",
+            json={"credential_id": self.cid},
+            headers=other,
+        )
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()["detail"]["code"], "login_busy")
+
+        release = asyncio.Event()
+        portal = self.client.portal
+
+        async def commit(*_: object, **__: object) -> None:
+            await release.wait()
+
+        with patch.object(
+            _session.PendingLogin,
+            "commit",
+            side_effect=commit,
+        ):
+            try:
+                complete = self.client.post(
+                    f"{self.url}/complete",
+                    json=self.payload,
+                )
+                self.assertEqual(complete.status_code, 202, complete.text)
+                committing = self.client.post(
+                    f"{_ROOT}/login",
+                    json={"credential_id": self.cid},
+                )
+                self.assertEqual(committing.status_code, 202, committing.text)
+                body = committing.json()
+                self.assertEqual(body["attempt_id"], first["attempt_id"])
+                self.assertEqual(body["phase"], "committing")
+                self.assertNotIn("authorization_url", body)
+            finally:
+                portal.call(release.set)
+
+    def test_local_login_retry_omits_authorization_url(self) -> None:
+        """Retrying a waiting local login never exposes a manual URL."""
+        self.setup_app(local=True)
+
+        async def wait(*_: object) -> None:
+            await asyncio.Event().wait()
+
+        with patch.object(_session, "authorize", side_effect=wait):
+            first = self.client.post(f"{_ROOT}/login", json={"name": "local"})
+            self.assertEqual(first.status_code, 202, first.text)
+            first_body = first.json()
+            self.assertNotIn("authorization_url", first_body)
+
+            retry = self.client.post(
+                f"{_ROOT}/login",
+                json={"credential_id": first_body["credential_id"]},
+            )
+            self.assertEqual(retry.status_code, 202, retry.text)
+            retry_body = retry.json()
+            self.assertEqual(retry_body, first_body)
+            self.assertNotIn("authorization_url", retry_body)
+
     async def test_chat_providers(self) -> None:
         """Route a private grant to the matching provider and chat model."""
         self.setup_app()
