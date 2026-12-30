@@ -569,11 +569,11 @@ class MilvusLiteStore(VectorStoreBase):
         client = self.get_client()
         await self._ensure_loaded(client, collection)
         rows = await asyncio.to_thread(
-            client.query,
-            collection_name=collection,
-            filter=" and ".join(clauses),
-            output_fields=["chunk"],
-            limit=16_384,
+            self._query_all_rows,
+            client,
+            collection,
+            " and ".join(clauses),
+            ["chunk"],
         )
         by_index: dict[int, Chunk] = {}
         for row in rows:
