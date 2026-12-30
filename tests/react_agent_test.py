@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The ReAct agent unittests."""
+import asyncio
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
@@ -10,7 +11,7 @@ from agentscope.formatter import DashScopeChatFormatter
 from agentscope.memory import InMemoryMemory
 from agentscope.message import TextBlock, ToolUseBlock, Msg
 from agentscope.model import ChatModelBase, ChatResponse
-from agentscope.tool import Toolkit
+from agentscope.tool import Toolkit, ToolResponse
 
 
 class MyModel(ChatModelBase):
@@ -84,7 +85,7 @@ async def pre_acting_hook(self: ReActAgent, _kwargs: Any) -> None:
 async def post_acting_hook(
     self: ReActAgent,
     _kwargs: Any,
-    _output: Msg | None,
+    _output: Msg | dict | None,
 ) -> None:
     """Mock post-acting hook."""
     if hasattr(self, "cnt_post_acting"):
@@ -95,6 +96,56 @@ async def post_acting_hook(
 
 class ReActAgentTest(IsolatedAsyncioTestCase):
     """Test class for ReActAgent."""
+
+    async def test_post_acting_tool_results(self) -> None:
+        """Ordinary results reach hooks without completing structured output."""
+
+        class Result(BaseModel):
+            result: str
+
+        async def lookup() -> ToolResponse:
+            """Return a lookup result."""
+            await asyncio.sleep(0)
+            return ToolResponse(content=[TextBlock(type="text", text="found")])
+
+        for parallel in (False, True):
+            model = MyModel()
+            model.fake_content_1 = [
+                ToolUseBlock(type="tool_use", name="lookup", id=key, input={})
+                for key in ("a", "b")
+            ]
+            toolkit = Toolkit()
+            toolkit.register_tool_function(lookup)
+            agent = ReActAgent(
+                name="Friday",
+                sys_prompt="Help the user.",
+                model=model,
+                formatter=DashScopeChatFormatter(),
+                memory=InMemoryMemory(),
+                toolkit=toolkit,
+                parallel_tool_calls=parallel,
+            )
+            outputs = []
+
+            async def capture(_agent, _kwargs, output):
+                outputs.append(output)
+
+            agent.register_instance_hook("post_acting", "capture", capture)
+            reply = await agent(structured_model=Result)
+            self.assertEqual(reply.metadata, {"result": "789"})
+            self.assertEqual(outputs[-1], reply.metadata)
+            self.assertEqual(len(outputs), 3)
+            blocks = [
+                msg.get_content_blocks("tool_result")[0]
+                for msg in outputs[:-1]
+            ]
+            self.assertCountEqual(
+                [block["id"] for block in blocks], ["a", "b"]
+            )
+            for block in blocks:
+                self.assertEqual(
+                    block["output"], [{"type": "text", "text": "found"}]
+                )
 
     async def test_react_agent(self) -> None:
         """Test the ReActAgent class"""

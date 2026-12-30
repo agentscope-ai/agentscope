@@ -445,16 +445,20 @@ class ReActAgent(ReActAgentBase):
             ]
             # Parallel tool calls or not
             if self.parallel_tool_calls:
-                structured_outputs = await asyncio.gather(*futures)
+                acting_results = await asyncio.gather(*futures)
             else:
                 # Sequential tool calls
-                structured_outputs = [await _ for _ in futures]
+                acting_results = [await _ for _ in futures]
 
             # -------------- Check for exit condition --------------
             # If structured output is still not satisfied
             if self._required_structured_model:
-                # Remove None results
-                structured_outputs = [_ for _ in structured_outputs if _]
+                # Ordinary tool messages are for hooks, not structured replies.
+                structured_outputs = [
+                    result
+                    for result in acting_results
+                    if isinstance(result, dict) and result
+                ]
 
                 msg_hint = None
                 # If the acting step generates structured outputs
@@ -654,18 +658,17 @@ class ReActAgent(ReActAgentBase):
                     await self.print(msg_res, True)
         return msg
 
-    async def _acting(self, tool_call: ToolUseBlock) -> dict | None:
-        """Perform the acting process, and return the structured output if
-        it's generated and verified in the finish function call.
+    async def _acting(self, tool_call: ToolUseBlock) -> Msg | dict | None:
+        """Execute a tool and expose its result to post-acting hooks.
 
         Args:
             tool_call (`ToolUseBlock`):
                 The tool use block to be executed.
 
         Returns:
-            `Union[dict, None]`:
-                Return the structured output if it's verified in the finish
-                function call, otherwise return None.
+            `Msg | dict | None`:
+                The tool result message, the verified structured output from
+                the finish function, or None if no result was produced.
         """
 
         tool_res_msg = Msg(
@@ -685,7 +688,9 @@ class ReActAgent(ReActAgentBase):
             tool_res = await self.toolkit.call_tool_function(tool_call)
 
             # Async generator handling
+            result = None
             async for chunk in tool_res:
+                result = tool_res_msg
                 # Turn into a tool result block
                 tool_res_msg.content[0][  # type: ignore[index]
                     "output"
@@ -707,7 +712,7 @@ class ReActAgent(ReActAgentBase):
                     # Only return the structured output
                     return chunk.metadata.get("structured_output")
 
-            return None
+            return result
 
         finally:
             # Record the tool result message in the memory

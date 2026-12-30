@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """The metaclass for agents in agentscope."""
+import asyncio
 import inspect
 from copy import deepcopy
 from functools import wraps
@@ -77,7 +78,13 @@ def _wrap_with_hooks(
         # Guard against re-entrant hook execution when multiple classes
         # in the MRO define the same method (each wrapped independently
         # by the metaclass).  Only the outermost wrapper runs hooks.
-        if getattr(self, hook_guard_attr, False):
+        # Parallel calls on the same agent run in different tasks.
+        task = asyncio.current_task()
+        running_tasks = getattr(self, hook_guard_attr, None)
+        if running_tasks is None:
+            running_tasks = set()
+            setattr(self, hook_guard_attr, running_tasks)
+        if task in running_tasks:
             return await original_func(self, *args, **kwargs)
 
         # Unify all positional and keyword arguments into a keyword arguments
@@ -125,7 +132,7 @@ def _wrap_with_hooks(
             for k, v in current_normalized_kwargs.items()
             if k not in ["args", "kwargs"]
         }
-        setattr(self, hook_guard_attr, True)
+        running_tasks.add(task)
         try:
             current_output = await original_func(
                 self,
@@ -134,7 +141,7 @@ def _wrap_with_hooks(
                 **kwargs,
             )
         finally:
-            setattr(self, hook_guard_attr, False)
+            running_tasks.remove(task)
 
         # post_hooks
         post_hooks = list(
