@@ -5,12 +5,52 @@ from unittest import IsolatedAsyncioTestCase
 
 from agentscope.agent import ReActAgent
 from agentscope.formatter import DashScopeChatFormatter
+from agentscope.message import ToolUseBlock
 from agentscope.model import DashScopeChatModel
 from agentscope.plan import SubTask, Plan, PlanNotebook
+from agentscope.tool import Toolkit
 
 
 class PlanTest(IsolatedAsyncioTestCase):
     """Test the plan module."""
+
+    async def test_create_plan_missing_subtask_names(self) -> None:
+        """Report missing names and accept the corrected tool call."""
+        notebook = PlanNotebook()
+        toolkit = Toolkit()
+        toolkit.register_tool_function(notebook.create_plan)
+        params = toolkit.get_json_schemas()[0]["function"]["parameters"]
+        subtasks = [
+            {"description": f"Step {i}", "expected_outcome": "Checked"}
+            for i in range(4)
+        ]
+        call = ToolUseBlock(
+            type="tool_use",
+            id="plan",
+            name="create_plan",
+            input={
+                "name": "Review",
+                "description": "Review four items",
+                "expected_outcome": "Report",
+                "subtasks": subtasks,
+            },
+        )
+        result = await toolkit.call_tool_function(call)
+        error = (await anext(result)).content[0]["text"]
+        await result.aclose()
+        self.assertIsNone(notebook.current_plan)
+        self.assertIn("Retry create_plan", error)
+        for i in range(4):
+            self.assertIn(f"subtasks[{i}].name", error)
+        self.assertNotIn("input_value", error)
+        self.assertIn("name", params["properties"]["subtasks"]["description"])
+        for i, subtask in enumerate(subtasks):
+            subtask["name"] = f"Check {i}"
+        result = await toolkit.call_tool_function(call)
+        async for chunk in result:
+            self.assertIn("created successfully", chunk.content[0]["text"])
+        assert notebook.current_plan is not None
+        self.assertEqual(len(notebook.current_plan.subtasks), 4)
 
     async def asyncSetUp(self) -> None:
         """Set up the test case."""

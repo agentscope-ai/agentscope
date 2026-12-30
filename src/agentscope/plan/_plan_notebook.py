@@ -4,6 +4,8 @@ tool functions to the agent."""
 from collections import OrderedDict
 from typing import Callable, Literal, Coroutine, Any, Awaitable
 
+from pydantic import ValidationError
+
 from ._in_memory_storage import InMemoryPlanStorage
 from ._plan_model import SubTask, Plan
 from ._storage_base import PlanStorageBase
@@ -251,18 +253,44 @@ class PlanNotebook(StateModule):
                 The expected outcome of the plan, which should be specific,
                 concrete and measurable.
             subtasks (`list[SubTask]`):
-                A list of sequential sub-tasks that make up the plan.
+                A list of sequential sub-tasks. Each sub-task must include
+                its own name, description and expected_outcome.
 
         Returns:
             `ToolResponse`:
                 The response of the tool call.
         """
-        plan = Plan(
-            name=name,
-            description=description,
-            expected_outcome=expected_outcome,
-            subtasks=subtasks,
-        )
+        try:
+            plan = Plan(
+                name=name,
+                description=description,
+                expected_outcome=expected_outcome,
+                subtasks=subtasks,
+            )
+        except ValidationError as exc:
+            missing = []
+            for error in exc.errors():
+                path = error["loc"]
+                if (
+                    error["type"] != "missing"
+                    or len(path) != 3
+                    or path[0] != "subtasks"
+                ):
+                    raise
+                missing.append(f"subtasks[{path[1]}].{path[2]}")
+            return ToolResponse(
+                content=[
+                    TextBlock(
+                        type="text",
+                        text=(
+                            "Error: Missing required fields: "
+                            f"{', '.join(missing)}. "
+                            "Retry create_plan with a name, description and "
+                            "expected_outcome for every sub-task."
+                        ),
+                    ),
+                ],
+            )
 
         if self.current_plan is None:
             res = ToolResponse(
