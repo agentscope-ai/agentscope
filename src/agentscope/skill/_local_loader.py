@@ -155,12 +155,20 @@ class LocalSkillLoader(SkillLoaderBase):
                 paths = [root_manifest] if root_manifest else []
 
                 if self.scan_subdir:
-                    for root, _, filenames in os.walk(self.directory):
-                        if root == self.directory:
-                            continue
-                        manifest = _find_skill_md(root, filenames)
-                        if manifest:
-                            paths.append(manifest)
+                    for root, dirnames, filenames in os.walk(self.directory):
+                        if root != self.directory:
+                            manifest = _find_skill_md(root, filenames)
+                            if manifest:
+                                paths.append(manifest)
+                        # os.walk does not descend into symlinked
+                        # directories, so check their manifests directly
+                        # without following them any further.
+                        for dirname in dirnames:
+                            path = os.path.join(root, dirname)
+                            if os.path.islink(path):
+                                manifest = _find_skill_md(path)
+                                if manifest:
+                                    paths.append(manifest)
 
                 return paths
 

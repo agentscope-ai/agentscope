@@ -159,6 +159,36 @@ This is the subdir2 skill content.
                 {"lowercase_skill"},
             )
 
+    async def test_scan_subdir_finds_symlinked_skill_dir(self) -> None:
+        """A symlinked skill directory is scanned like a real subdirectory."""
+        with tempfile.TemporaryDirectory() as root:
+            with tempfile.TemporaryDirectory() as external:
+                skill_dir = os.path.join(external, "linked_skill")
+                os.makedirs(skill_dir)
+                with open(
+                    os.path.join(skill_dir, "SKILL.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write(
+                        "---\n"
+                        "name: linked_skill\n"
+                        "description: A symlinked skill\n"
+                        "---\nbody",
+                    )
+                link = os.path.join(root, "linked_skill")
+                try:
+                    os.symlink(skill_dir, link)
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"Symlinks unavailable: {exc}")
+
+                skills = await LocalSkillLoader(
+                    root,
+                    scan_subdir=True,
+                ).list_skills()
+                self.assertEqual([s.name for s in skills], ["linked_skill"])
+                self.assertEqual(skills[0].dir, link)
+
     def test_manifest_precedence(self) -> None:
         """Prefer the canonical name, then sort remaining casing variants."""
         for entries, expected in (
