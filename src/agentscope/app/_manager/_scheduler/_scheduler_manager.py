@@ -2,6 +2,7 @@
 """The cron scheduler manager class."""
 import asyncio
 import json
+import re
 from collections.abc import Callable, Coroutine
 from datetime import datetime
 from zoneinfo import ZoneInfoNotFoundError
@@ -63,7 +64,8 @@ def _normalize_named_ranges(
         numeric = "-".join(
             numbers.get(bound, bound) for bound in bounds.split("-")
         )
-        if any(char.isalpha() for char in numeric):
+        # Reject incomplete ranges and embedded wildcards before expansion.
+        if not re.fullmatch(r"\*|\d+(?:-\d+)?", numeric):
             raise ValueError(
                 f"Invalid {field_name} in cron expression: {term!r}",
             )

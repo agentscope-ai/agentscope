@@ -832,6 +832,7 @@ class ScheduleWeekdayTest(TestCase):
             "7": [4, 11],
             "1-5": [1, 2, 5, 6, 7, 8, 9, 12, 13, 14],
             "0-7/3": [3, 4, 7, 10, 11, 14],
+            "*/3": [3, 4, 7, 10, 11, 14],
             "mon-fri": [1, 2, 5, 6, 7, 8, 9, 12, 13, 14],
             "MON": [5, 12],
             "1/2": [2, 4, 5, 7, 9, 11, 12, 14],
@@ -1228,8 +1229,8 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
         self.assertEqual(storage.upserted, [])
         self.assertEqual(scheduler.notified, [])
 
-    async def test_invalid_named_range_step_does_not_persist(self) -> None:
-        """Reject a malformed step before accepting the schedule."""
+    async def test_invalid_cron_range_does_not_persist(self) -> None:
+        """Reject incomplete ranges, misplaced wildcards and bad steps."""
         storage = _Storage()
         scheduler = _Scheduler()
         for expression in (
@@ -1242,6 +1243,11 @@ class ScheduleValidationTest(IsolatedAsyncioTestCase):
             "0 9 * * MON-FRI/0",
             "0 9 * * MON-FRI/",
             "0 9 * * MON-FRI/+2",
+            "0 9 * * MON-",
+            "0 9 * * 1-",
+            "0 9 * * MON-/2",
+            "0 9 * * 0*",
+            "0 9 * * MON,FRI-",
         ):
             with self.subTest(expression=expression):
                 with self.assertRaises(HTTPException) as ctx:
