@@ -92,7 +92,13 @@ def _merge_leader_permissions(
     """
     merged = template.permission_context.model_copy(deep=True)
 
-    if not template.override_leader_mode:
+    if template.override_leader_mode:
+        merged.mode = merged.mode.restricted_by(leader_context.mode)
+        merged.allow_workspace_edits = (
+            merged.allow_workspace_edits
+            and leader_context.allow_workspace_edits
+        )
+    else:
         merged.mode = leader_context.mode
         merged.allow_workspace_edits = leader_context.allow_workspace_edits
 
