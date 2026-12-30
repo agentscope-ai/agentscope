@@ -5,11 +5,13 @@ from unittest.async_case import IsolatedAsyncioTestCase
 
 from utils import MockModel
 
+from agentscope.formatter import OpenAIResponseFormatter
 from agentscope.message import (
     AssistantMsg,
     Base64Source,
     DataBlock,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     URLSource,
     UserMsg,
@@ -200,3 +202,234 @@ class ModelCountTokensTest(IsolatedAsyncioTestCase):
 
         self.assertEqual(base64_tokens, 2000)
         self.assertEqual(url_tokens, 2000)
+
+    async def test_encrypted_reasoning_payload_is_not_counted_as_text(
+        self,
+    ) -> None:
+        """Opaque encrypted_content length must not drive the token
+        estimate."""
+
+        async def estimate(payload: str) -> tuple[int, int]:
+            reasoning_item_raw = {
+                "id": "rs-order",
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": payload,
+            }
+            msgs = [
+                UserMsg("staff", "Prepare an order for two notebook boxes."),
+                AssistantMsg(
+                    name="order_assistant",
+                    content=[
+                        ThinkingBlock(
+                            thinking="",
+                            reasoning_item_id="rs-order",
+                            reasoning_item_raw=reasoning_item_raw,
+                        ),
+                        TextBlock(text="Ordered two notebook boxes."),
+                    ],
+                ),
+            ]
+            formatted = await OpenAIResponseFormatter().format(msgs)
+            formatted_bytes = len(
+                json.dumps(formatted, ensure_ascii=False).encode("utf-8"),
+            )
+            return (
+                await self.model.count_tokens(msgs, None),
+                formatted_bytes,
+            )
+
+        short_tokens, short_bytes = await estimate("A" * 60)
+        long_tokens, long_bytes = await estimate("A" * 6000)
+
+        self.assertEqual(short_tokens, long_tokens)
+        self.assertGreater(long_bytes - short_bytes, 5000)
+        self.assertLess(long_tokens, 6000 // 8)
+
+    async def test_reasoning_item_visible_fields_are_counted_once(
+        self,
+    ) -> None:
+        """Split thinking blocks count their readable raw item once."""
+        reasoning_item_raw = {
+            "type": "reasoning",
+            "id": "rs_encrypted",
+            "summary": [
+                {"type": "summary_text", "text": "summary text"},
+            ],
+            "content": [
+                {"type": "reasoning_text", "text": "reasoning text"},
+            ],
+            "encrypted_content": "encrypted" * 20,
+        }
+        summary_block = ThinkingBlock(
+            thinking="summary text",
+            reasoning_item_id="rs_encrypted",
+            reasoning_item_raw=reasoning_item_raw,
+        )
+        content_block = summary_block.model_copy(
+            update={"id": "reasoning-block", "thinking": "reasoning text"},
+        )
+        msgs = [
+            AssistantMsg(
+                name="assistant",
+                content=[summary_block, content_block],
+            ),
+        ]
+
+        tokens = await self.model.count_tokens(msgs, None)
+        duplicate_msgs = [
+            AssistantMsg(
+                name="assistant",
+                content=[
+                    summary_block,
+                    content_block,
+                    summary_block.model_copy(update={"id": "dup-block"}),
+                ],
+            ),
+        ]
+        duplicate_tokens = await self.model.count_tokens(
+            duplicate_msgs,
+            None,
+        )
+        visible_raw = {
+            key: value
+            for key, value in reasoning_item_raw.items()
+            if key != "encrypted_content"
+        }
+        visible_tokens = await self.model.count_tokens(
+            [UserMsg("user", json.dumps(visible_raw, ensure_ascii=False))],
+            None,
+        )
+
+        self.assertEqual(tokens, visible_tokens)
+        self.assertEqual(duplicate_tokens, tokens)
+
+    async def test_unreplayable_reasoning_item_raw_uses_thinking(
+        self,
+    ) -> None:
+        """Raw items the formatter does not replay are ignored."""
+        plain_tokens = await self.model.count_tokens(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ThinkingBlock(
+                            thinking="summary",
+                            reasoning_item_id="rs_expected",
+                        ),
+                    ],
+                ),
+            ],
+            None,
+        )
+        raw_tokens = await self.model.count_tokens(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ThinkingBlock(
+                            thinking="summary",
+                            reasoning_item_id="rs_expected",
+                            reasoning_item_raw={
+                                "type": "reasoning",
+                                "id": "rs_other",
+                                "encrypted_content": "A" * 6000,
+                            },
+                        ),
+                    ],
+                ),
+            ],
+            None,
+        )
+
+        self.assertEqual(raw_tokens, plain_tokens)
+
+    async def test_opaque_thinking_metadata_is_not_counted_as_text(
+        self,
+    ) -> None:
+        """Anthropic signatures and redacted payloads are opaque too."""
+        plain_tokens = await self.model.count_tokens(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[ThinkingBlock(thinking="thought")],
+                ),
+            ],
+            None,
+        )
+        signature_tokens = await self.model.count_tokens(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ThinkingBlock(
+                            thinking="thought",
+                            signature="sig" * 100,
+                        ),
+                    ],
+                ),
+            ],
+            None,
+        )
+        empty_tokens = await self.model.count_tokens(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[ThinkingBlock(thinking="")],
+                ),
+            ],
+            None,
+        )
+        redacted_tokens = await self.model.count_tokens(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ThinkingBlock(
+                            thinking="",
+                            redacted_thinking_data="data" * 500,
+                        ),
+                    ],
+                ),
+            ],
+            None,
+        )
+
+        self.assertEqual(signature_tokens, plain_tokens)
+        self.assertEqual(redacted_tokens, empty_tokens)
+
+    async def test_thinking_block_without_metadata_is_unchanged(self) -> None:
+        """Absent or empty metadata adds nothing to the estimate."""
+        text_tokens = await self.model.count_tokens(
+            [UserMsg("user", "hello")],
+            None,
+        )
+        plain_tokens = await self.model.count_tokens(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[ThinkingBlock(thinking="hello")],
+                ),
+            ],
+            None,
+        )
+        empty_metadata_tokens = await self.model.count_tokens(
+            [
+                AssistantMsg(
+                    name="assistant",
+                    content=[
+                        ThinkingBlock(
+                            thinking="hello",
+                            signature="",
+                            redacted_thinking_data="",
+                            reasoning_item_id="",
+                            reasoning_item_raw=None,
+                        ),
+                    ],
+                ),
+            ],
+            None,
+        )
+
+        self.assertEqual(plain_tokens, text_tokens)
+        self.assertEqual(empty_metadata_tokens, plain_tokens)
