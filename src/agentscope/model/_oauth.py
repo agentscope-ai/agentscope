@@ -4,10 +4,9 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 import os
 import re
-from typing import AsyncGenerator
+from typing import AsyncGenerator, TYPE_CHECKING
 
 import httpx
-import openai
 
 from ._model_response import ChatResponse
 from ..credential._openai_oauth._credential import (
@@ -15,6 +14,9 @@ from ..credential._openai_oauth._credential import (
     OAuthCredential,
 )
 from ..exception import ContentBlockedError, ModelGenerationError
+
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
 
 
 def blocked(
@@ -55,8 +57,10 @@ def chat_failure(provider: str, code: object) -> ModelGenerationError:
 def client_for(
     credential: OAuthCredential,
     options: dict,
-) -> openai.AsyncOpenAI:
+) -> "AsyncOpenAI":
     """Bind each local grant to its provider's public API."""
+    import openai
+
     if options.keys() - {"timeout"}:
         raise ValueError("Only timeout can be configured for OAuth.")
     if os.getenv("OPENAI_CUSTOM_HEADERS"):
@@ -79,10 +83,12 @@ def client_for(
 
 @asynccontextmanager
 async def oauth_request(
-    client: openai.AsyncOpenAI,
+    client: "AsyncOpenAI",
     credential: OAuthCredential,
-) -> AsyncIterator[openai.AsyncOpenAI]:
+) -> AsyncIterator["AsyncOpenAI"]:
     """Bind one token to the request without relying on exception headers."""
+    import openai
+
     # pylint: disable-next=protected-access
     token = await credential._access_token()
     # Share the HTTP transport, never mutable authentication across calls.

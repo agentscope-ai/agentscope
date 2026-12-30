@@ -12,6 +12,8 @@ import copy
 import io
 import json
 import struct
+import subprocess
+import sys
 import wave
 from functools import partial
 from typing import Any
@@ -190,6 +192,40 @@ class _MockAsyncStream:
 # ---------------------------------------------------------------------------
 # Non-streaming tests
 # ---------------------------------------------------------------------------
+
+
+class TestOpenAIImport(unittest.TestCase):
+    """Check SDK loading in a fresh interpreter."""
+
+    def test_openai_is_deferred_until_model_construction(self) -> None:
+        """Importing the public model classes should not load the SDK."""
+        script = """
+import asyncio
+import sys
+
+from agentscope.credential import OpenAICredential
+from agentscope.model import (
+    ChatModelBase,
+    OpenAIChatModel,
+    OpenAIResponseModel,
+)
+
+assert "openai" not in sys.modules
+model = OpenAIChatModel(
+    credential=OpenAICredential(api_key="test"),
+    model="gpt-4o",
+)
+asyncio.run(model.client.close())
+assert "openai" in sys.modules
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):

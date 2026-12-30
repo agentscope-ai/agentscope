@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
-from openai import APIError
 from pydantic import Field
 
 from ..._utils._audio import (
@@ -271,6 +270,8 @@ class OpenAIChatModel(ChatModelBase):
 
     def _oauth_error(self, error: Exception) -> Exception:
         """Sanitize at the OAuth boundary before the base model sees it."""
+        from openai import APIError
+
         normalized = self._normalize_exception(error)
         if isinstance(normalized, ContentBlockedError):
             return blocked(normalized, self._provider)
