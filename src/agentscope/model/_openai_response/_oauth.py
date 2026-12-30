@@ -3,10 +3,9 @@
 from collections.abc import Callable
 from contextlib import aclosing
 import json
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, TYPE_CHECKING
 
 import httpx
-import openai
 
 from .._model_response import ChatResponse
 from .._oauth import blocked, oauth_request
@@ -14,6 +13,9 @@ from ...credential import OpenAIOAuthCredential
 from ...exception import ContentBlockedError, ModelGenerationError
 from ...message import DataBlock, Msg
 from ...tool import ToolChoice
+
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
 
 _NAMESPACE = "agentscope"
 
@@ -45,12 +47,14 @@ def failure(
 
 
 async def create(
-    client: openai.AsyncOpenAI,
+    client: "AsyncOpenAI",
     credential: OpenAIOAuthCredential,
     body: dict,
     normalize: Callable[[Exception], Exception],
 ) -> Any:
     """Let the shared model retry only unambiguous transient errors."""
+    import openai
+
     try:
         async with oauth_request(client, credential) as request:
             return await request.responses.create(**body)
