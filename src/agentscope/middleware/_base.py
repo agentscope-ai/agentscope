@@ -166,6 +166,14 @@ class MiddlewareBase:  # pylint: disable=unused-argument
             `ToolChunk | ToolResponse`:
                 Intermediate ``ToolChunk`` objects followed by a final
                 ``ToolResponse`` produced by the tool.
+
+        Raises:
+            `DeveloperOrientedException`:
+                If the stream ends without yielding a final
+                ``ToolResponse``.  To short-circuit a tool call, yield a
+                synthetic ``ToolResponse`` (for example one carrying a
+                ``ToolResultState.DENIED`` chunk) instead of returning
+                early.
         """
         raise RuntimeError(
             f"{type(self).__name__} does not implement on_acting",
