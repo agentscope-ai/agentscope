@@ -402,10 +402,10 @@ class OllamaChatModel(ChatModelBase):
         usage = None
         prompt_eval = getattr(response, "prompt_eval_count", None)
         eval_count = getattr(response, "eval_count", None)
-        if prompt_eval is not None and eval_count is not None:
+        if prompt_eval is not None or eval_count is not None:
             usage = ChatUsage(
-                input_tokens=prompt_eval,
-                output_tokens=eval_count,
+                input_tokens=prompt_eval if prompt_eval is not None else 0,
+                output_tokens=eval_count if eval_count is not None else 0,
                 time=(datetime.now() - start_datetime).total_seconds(),
             )
 
