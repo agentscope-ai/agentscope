@@ -2594,6 +2594,40 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
                         tool,
                     )
 
+    async def test_max_image_num_counts_uppercase_media_type(self) -> None:
+        """Uppercase media types count toward the image limit, matching
+        the case-insensitive handling in the formatters."""
+        context = [
+            UserMsg(
+                "User",
+                [
+                    DataBlock(
+                        source=Base64Source(
+                            data=_PNG_BASE64,
+                            media_type="IMAGE/PNG",
+                        ),
+                        name="old",
+                    ),
+                    _image_block("new"),
+                ],
+            ),
+        ]
+        agent = Agent(
+            name="Friday",
+            system_prompt="You're a helpful assistant.",
+            model=MockModel(context_size=100000),
+            context_config=ContextConfig(max_image_num=1),
+            state=AgentState(session_id="123", context=context),
+            toolkit=Toolkit(),
+        )
+
+        await agent.compress_context()
+
+        blocks = agent.state.context[0].content
+        self.assertEqual(blocks[0].type, "text")
+        self.assertIn("old", blocks[0].text)
+        self.assertEqual(blocks[1].type, "data")
+
     async def test_max_image_num_without_offloader(self) -> None:
         """The oldest images exceeding the limit are dropped and replaced by
         hints without path information when no offloader is provided."""

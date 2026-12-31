@@ -80,6 +80,7 @@ from .._utils._common import (
     _generate_id,
     _json_loads_with_repair,
     _execute_async_or_sync_func,
+    _normalize_media_type,
 )
 from ..event import (
     AgentEvent,
@@ -901,7 +902,9 @@ class Agent:
             return isinstance(
                 block,
                 DataBlock,
-            ) and block.source.media_type.startswith("image/")
+            ) and _normalize_media_type(
+                block.source.media_type,
+            ).startswith("image/")
 
         # Collect all the image data blocks in chronological order, recorded
         # with their container, replacement position and authorization source.
@@ -4539,7 +4542,9 @@ class Agent:
             if not (
                 isinstance(b, DataBlock)
                 and isinstance(b.source, (Base64Source, URLSource))
-                and b.source.media_type.startswith("audio/")
+                and _normalize_media_type(b.source.media_type).startswith(
+                    "audio/",
+                )
             )
         ]
         if not persisted_blocks and msg_usage is None:
