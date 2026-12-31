@@ -744,6 +744,46 @@ class TestLocalWorkspaceOffload(IsolatedAsyncioTestCase):
         )
         self.assertTrue(os.path.exists(data_file_path))
 
+    async def test_offload_tool_result_escapes_data_attributes(self) -> None:
+        """Test that quotes in offloaded data placeholders are escaped.
+
+        Apostrophes in a DataBlock name or URL must not truncate the
+        attributes of the ``<data .../>`` placeholder.
+        """
+        from pydantic import AnyUrl
+        import xml.etree.ElementTree as ET
+
+        name = 'user\'s chart & "draft".png'
+        url = "workspace:///data/user's%20chart.png"
+        tool_result = ToolResultBlock(
+            id="tool_789",
+            name="file_tool",
+            output=[
+                DataBlock(
+                    source=URLSource(
+                        url=AnyUrl(url),
+                        media_type="image/png",
+                    ),
+                    name=name,
+                ),
+            ],
+        )
+
+        file_path = await self.workspace.offload_tool_result(
+            "test_session_tool_result_escapes",
+            tool_result,
+        )
+        content = (
+            await self.workspace.get_backend().read_file(file_path)
+        ).decode("utf-8")
+
+        self.assertNotIn("name='user's", content)
+        data = ET.fromstring(content)
+        self.assertEqual("data", data.tag)
+        self.assertEqual(url, data.get("url"))
+        self.assertEqual(name, data.get("name"))
+        self.assertEqual("image/png", data.get("media_type"))
+
 
 class TestLocalWorkspaceSkills(IsolatedAsyncioTestCase):
     """Test cases for LocalWorkspace skill management functionality."""
