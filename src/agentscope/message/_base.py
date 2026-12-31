@@ -434,18 +434,29 @@ class Msg(BaseModel):
                         media_type=event.media_type,
                     )
                 elif event.type == EventType.DATA_BLOCK_DELTA and event.data:
-                    # Each delta is an independently base64-encoded chunk
-                    # (with its own padding); naive string concat would
-                    # corrupt the byte stream. Decode, concat bytes, re-encode.
-                    existing = (
-                        base64.b64decode(block.source.data)
-                        if block.source.data
-                        else b""
-                    )
-                    incoming = base64.b64decode(event.data)
-                    block.source.data = base64.b64encode(
-                        existing + incoming,
-                    ).decode("ascii")
+                    if (
+                        isinstance(block.source, Base64Source)
+                        and block.source.media_type == event.media_type
+                    ):
+                        # Each delta is an independently base64-encoded chunk
+                        # (with its own padding); naive string concat would
+                        # corrupt the byte stream. Decode, join, re-encode.
+                        existing = (
+                            base64.b64decode(block.source.data)
+                            if block.source.data
+                            else b""
+                        )
+                        incoming = base64.b64decode(event.data)
+                        block.source.data = base64.b64encode(
+                            existing + incoming,
+                        ).decode("ascii")
+                    else:
+                        # A media-type or source-shape switch starts a new
+                        # payload instead of concatenating incompatible bytes.
+                        block.source = Base64Source(
+                            data=event.data,
+                            media_type=event.media_type,
+                        )
                 elif event.type == EventType.DATA_BLOCK_END:
                     if (
                         isinstance(block.source, Base64Source)
