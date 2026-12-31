@@ -4,11 +4,14 @@ import asyncio
 import inspect
 import json
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from contextvars import ContextVar
 from copy import copy, deepcopy
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from time import time as unix_time
 from typing import Type, Any, AsyncGenerator
 
 import jsonschema
@@ -108,6 +111,35 @@ class _TokenEstimate:
             max(weighted, baseline)
             + data_blocks * _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE
         )
+
+
+_MAX_RETRY_AFTER_DELAY = 120
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    """Prefer milliseconds, then seconds or an HTTP date, as in the SDKs."""
+    for key, divisor in (("retry-after-ms", 1000), ("retry-after", 1)):
+        value = headers.get(key)
+        if not value:
+            continue
+        # Ignore infinity literals but let overflowing numbers stop retries.
+        if value.strip().lower() in ("inf", "+inf", "infinity", "+infinity"):
+            continue
+        try:
+            delay = float(value) / divisor
+        except ValueError:
+            if key == "retry-after-ms":
+                continue
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                delay = date.timestamp() - unix_time()
+            except (ValueError, OverflowError, OSError):
+                return None
+        if delay > 0:
+            return delay
+    return None
 
 
 def _skip_model_retry(
@@ -308,10 +340,11 @@ class ChatModelBase:
             stream (`bool`, defaults to `True`):
                 Whether to enable streaming output for the LLM.
             max_retries (`int`, defaults to `3`):
-                The maximum number of retries for API calls. Only exceptions
-                listed in ``_get_retryable_exceptions()`` count against this
-                budget; other exceptions are raised immediately. Must be
-                non-negative; zero still permits the initial API call.
+                The maximum number of retries for API calls. Whether a
+                failed attempt may be retried is decided by
+                ``_get_retry_delay()``; other exceptions are raised
+                immediately. Must be non-negative; zero still permits the
+                initial API call.
             retry_delay (`float`, defaults to `1.0`):
                 Seconds to sleep between retry attempts.
             context_size (`int`, defaults to `32768`):
@@ -363,6 +396,51 @@ class ChatModelBase:
         optional dependency.
         """
         return ()
+
+    def _get_retry_delay(self, error: Exception) -> float | None:
+        """Return seconds to wait before retrying, or ``None`` to fail.
+
+        Applies the retry policy the vendor SDKs use: ``x-should-retry``
+        wins when present, status codes 408, 409, 429 and 5xx are
+        transient, and a ``Retry-After`` hint overrides :attr:`retry_delay`
+        up to ``_MAX_RETRY_AFTER_DELAY`` seconds. Errors without an HTTP
+        response fall back to :meth:`_get_retryable_exceptions`.
+
+        Args:
+            error (`Exception`):
+                The normalized exception raised by the model call.
+
+        Returns:
+            `float | None`:
+                Seconds to sleep before the next attempt, or ``None`` when
+                the error is not retryable.
+        """
+        retryable = self._get_retryable_exceptions()
+        response = getattr(error, "response", None)
+        headers = getattr(response, "headers", None)
+        if headers is None:
+            return self.retry_delay if isinstance(error, retryable) else None
+
+        should_retry = headers.get("x-should-retry")
+        if should_retry == "false":
+            return None
+        status = getattr(error, "status_code", None)
+        if status is None:
+            status = getattr(response, "status_code", None)
+        transient = (
+            should_retry == "true"
+            or status in (408, 409, 429)
+            or (isinstance(status, int) and status >= 500)
+            or isinstance(error, retryable)
+        )
+        if not transient:
+            return None
+        delay = _retry_after(headers)
+        if delay is None:
+            return self.retry_delay
+        if delay > _MAX_RETRY_AFTER_DELAY:
+            return None
+        return delay
 
     def _normalize_exception(self, error: Exception) -> Exception:
         """Normalize a provider exception before retry classification.
@@ -670,9 +748,9 @@ class ChatModelBase:
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
         """Call the model with retry logic.
 
-        Attempts to call the model up to ``max_retries + 1`` times. Only
-        exceptions listed in ``_get_retryable_exceptions()`` count against
-        this budget; other exceptions are raised immediately.
+        Attempts to call the model up to ``max_retries + 1`` times. Whether
+        a failed attempt is retried, and for how long to wait, is decided by
+        ``_get_retry_delay()``; other exceptions are raised immediately.
 
         Args:
             messages (`list[Msg]`):
@@ -692,10 +770,11 @@ class ChatModelBase:
         provider = self._provider
         retryable = self._get_retryable_exceptions()
         last_error: Exception | None = None
+        delay = 0.0
         for attempt in range(self.max_retries + 1):
             try:
                 if attempt:
-                    await asyncio.sleep(self.retry_delay)
+                    await asyncio.sleep(delay)
                 res = await self._call_api(
                     configured_model,
                     messages=messages,
@@ -717,7 +796,8 @@ class ChatModelBase:
                 if _skip_model_retry(e, retryable):
                     raise
                 normalized_error = self._normalize_exception(e)
-                if not isinstance(normalized_error, retryable):
+                delay = self._get_retry_delay(normalized_error)
+                if delay is None:
                     if normalized_error is not e:
                         raise normalized_error from e
                     raise
@@ -729,7 +809,7 @@ class ChatModelBase:
                         attempt + 1,
                         self.model,
                         str(normalized_error),
-                        self.retry_delay,
+                        delay,
                     )
                 else:
                     logger.warning(
@@ -1083,7 +1163,8 @@ class ChatModelBase:
                     if first_error is None:
                         first_error = normalized_error
                     last_error = normalized_error
-                    if isinstance(normalized_error, retryable):
+                    delay = self._get_retry_delay(normalized_error)
+                    if delay is not None:
                         # Transient error: retry the same strategy. A
                         # different strategy hits the same endpoint, so
                         # switching would not help a rate limit or timeout.
@@ -1094,9 +1175,9 @@ class ChatModelBase:
                                 attempt + 1,
                                 self.model,
                                 normalized_error,
-                                self.retry_delay,
+                                delay,
                             )
-                            await asyncio.sleep(self.retry_delay)
+                            await asyncio.sleep(delay)
                             continue
                         if normalized_error is not e:
                             raise normalized_error from e
