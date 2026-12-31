@@ -11,14 +11,21 @@ import json
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
 
+from pydantic import BaseModel
+
 from utils import MockModel
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.app.middleware import TeamMemberLoopMiddleware
-from agentscope.event import ReplyEndEvent
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
-from agentscope.message import UserMsg
-from agentscope.model import ChatResponse
+from agentscope.event import HintBlockEvent, ReplyEndEvent
+from agentscope.message import (
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultState,
+    UserMsg,
+)
+from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import (
     PermissionBehavior,
     PermissionContext,
@@ -108,6 +115,13 @@ def _call(tool: str, **kwargs: Any) -> ChatResponse:
     )
 
 
+class _TourNote(BaseModel):
+    """Structured output schema used by the structured-reply tests."""
+
+    title: str
+    day: str
+
+
 class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
     """The nudge / release / give-up decisions of the middleware."""
 
@@ -124,6 +138,7 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
         max_iters: int = 5,
         max_nudges: int = 3,
         extra_tools: list | None = None,
+        structured_schema: type[BaseModel] | None = None,
     ) -> list:
         """Drive one reply and return the streamed items."""
         toolkit = Toolkit(tools=[self.team_say, *(extra_tools or [])])
@@ -143,7 +158,11 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
         items = []
-        async for item in agent.reply_stream(UserMsg("user", "do it")):
+        async for item in agent.reply_stream(
+            UserMsg("user", "do it"),
+            structured_schema=structured_schema,
+            yield_final_msg=True,
+        ):
             items.append(item)
         return items
 
@@ -251,9 +270,13 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
             max_nudges=2,
         )
         ends = self._end_events(items)
+        final_msg = items[-1]
+        self.assertIsInstance(final_msg, Msg)
+        self.assertEqual(final_msg.error, ends[-1].error)
         self.assertDictEqual(
             {
                 "reasons": [_.finished_reason for _ in ends],
+                "final_reason": final_msg.finished_reason,
                 "error_type": ends[-1].error.type if ends[-1].error else None,
                 "team_say_calls": self.team_say.calls,
                 # 1 initial reply + 2 nudged retries, then give up
@@ -261,10 +284,25 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
             },
             {
                 "reasons": [ReplyFinishedReason.ERROR],
+                "final_reason": ReplyFinishedReason.ERROR,
                 "error_type": "internal",
                 "team_say_calls": [],
                 "model_calls": 3,
             },
+        )
+
+    async def test_unreported_length_reaches_chat_service(self) -> None:
+        """Let the service handle a truncated reply without a report."""
+        reply = _text("partial")
+        reply.finished_reason = FinishedReason.LENGTH
+        items = await self._run([reply])
+        self.assertEqual(
+            (
+                [e.finished_reason for e in self._end_events(items)],
+                self.team_say.calls,
+                self.model.cnt,
+            ),
+            ([ReplyFinishedReason.LENGTH], [], 1),
         )
 
     async def test_exceed_max_iters_is_nudged_then_failed(self) -> None:
@@ -310,6 +348,86 @@ class TeamMemberLoopMiddlewareTest(IsolatedAsyncioTestCase):
                 # The nudged round spends the freed iteration, so the
                 # released ending is the EXCEED one.
                 "reasons": [ReplyFinishedReason.EXCEED_MAX_ITERS],
+                "team_say_calls": [{"to": "Leader", "content": "done"}],
+            },
+        )
+
+    async def test_report_before_structured_output_passes(self) -> None:
+        """``GenerateStructuredOutput`` after ``TeamSay`` keeps the report.
+
+        The builtin structured-output tool only finalizes the reply, so
+        a successful report made just before it must still count: no
+        reminder, and the reply completes instead of erroring.
+        """
+        items = await self._run(
+            [
+                _call("TeamSay", to="Leader", content="done"),
+                _call(
+                    "GenerateStructuredOutput",
+                    title="Library tour",
+                    day="Friday",
+                ),
+            ],
+            max_nudges=1,
+            structured_schema=_TourNote,
+        )
+        self.assertDictEqual(
+            {
+                "reasons": [
+                    _.finished_reason for _ in self._end_events(items)
+                ],
+                "hints": len(
+                    [_ for _ in items if isinstance(_, HintBlockEvent)],
+                ),
+                "team_say_calls": self.team_say.calls,
+            },
+            {
+                "reasons": [ReplyFinishedReason.COMPLETED],
+                "hints": 0,
+                "team_say_calls": [{"to": "Leader", "content": "done"}],
+            },
+        )
+
+    async def test_structured_reply_without_report_can_act_on_nudge(
+        self,
+    ) -> None:
+        """A structured reply with no report gets a turn after the nudge.
+
+        With the structured output already satisfied the agent would
+        exit again immediately, so the reminder must clear it: the
+        worker can then report and regenerate the structured output
+        within the single allowed nudge.
+        """
+        items = await self._run(
+            [
+                _call(
+                    "GenerateStructuredOutput",
+                    title="Library tour",
+                    day="Friday",
+                ),
+                _call("TeamSay", to="Leader", content="done"),
+                _call(
+                    "GenerateStructuredOutput",
+                    title="Library tour",
+                    day="Friday",
+                ),
+            ],
+            max_nudges=1,
+            structured_schema=_TourNote,
+        )
+        self.assertDictEqual(
+            {
+                "reasons": [
+                    _.finished_reason for _ in self._end_events(items)
+                ],
+                "hints": len(
+                    [_ for _ in items if isinstance(_, HintBlockEvent)],
+                ),
+                "team_say_calls": self.team_say.calls,
+            },
+            {
+                "reasons": [ReplyFinishedReason.COMPLETED],
+                "hints": 1,
                 "team_say_calls": [{"to": "Leader", "content": "done"}],
             },
         )

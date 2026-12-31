@@ -140,6 +140,9 @@ class ChatQueueItem(BaseModel):
         default="queued",
         description="Current deferred-send or steering state.",
     )
+    steerable: bool = Field(
+        description="Whether this input can be injected into a running reply.",
+    )
     error: str | None = Field(
         default=None,
         description="Visible steering failure, when state is failed.",

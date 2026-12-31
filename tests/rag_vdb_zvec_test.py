@@ -1172,6 +1172,30 @@ class ZvecStoreDataTest(_ZvecStoreTestBase):
             ],
         )
 
+    async def test_recount_respects_scope_and_rejects_gaps(self) -> None:
+        """Count only a pageable prefix of the requested document."""
+        store = self.store
+        await store.create_collection("kb", dimensions=2)
+        records = [
+            _make_record("text", [1.0, 0.0], doc, i, 3, {"tenant": tenant})
+            for doc, tenant, i in (
+                ("doc", "a", 0),
+                ("doc", "b", 2),
+                ("other", "a", 1),
+            )
+        ]
+        await store.insert("kb", records)
+        self.assertEqual(
+            await store.count_document_chunks("kb", "doc", {"tenant": "a"}),
+            1,
+        )
+        with self.assertRaises(ValueError):
+            await store.count_document_chunks("kb", "doc", None)
+        self.assertEqual(
+            [c.chunk_index for c in await store.list_chunks("kb", "doc")],
+            [0, 2],
+        )
+
     async def test_list_chunks_pagination_and_isolation(self) -> None:
         """list_chunks pages by chunk_index and isolates documents."""
         await self.store.create_collection("kb-1", dimensions=3)

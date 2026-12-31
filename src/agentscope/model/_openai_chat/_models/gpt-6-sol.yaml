@@ -21,6 +21,11 @@ context_size: 1050000
 output_size: 128000
 
 parameter_overrides:
+  reasoning_effort:
+    anyOf:
+      - enum: [none, minimal, low, medium, high, xhigh]
+        type: string
+      - type: "null"
   temperature:
     hidden: true
   top_p:

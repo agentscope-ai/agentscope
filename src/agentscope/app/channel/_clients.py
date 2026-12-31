@@ -274,12 +274,36 @@ class ChannelClients:
             session_id (`str`): Session that owns the reply.
 
         Yields:
-            `dict`: The original event, with approval ids added to confirmation
-            event metadata.
+            `dict`: Channel events with approval ids and the full output
+            of each external result acknowledged by the agent.
         """
+        receipts: dict[tuple[str, str], dict] = {}
         async for raw in events:
             event_type = raw.get("type")
             reply_id = raw.get("reply_id", "")
+            if event_type == EventType.EXTERNAL_EXECUTION_RESULT:
+                # A fresh channel message lacks the saved prefix. The agent
+                # replays only the missing suffix, which may even be empty.
+                for result in raw["execution_results"]:
+                    receipts[reply_id, result["id"]] = {
+                        **raw,
+                        "execution_results": [result],
+                    }
+                continue
+            if receipts and event_type in (
+                EventType.TOOL_RESULT_TEXT_DELTA,
+                EventType.TOOL_RESULT_DATA_DELTA,
+                EventType.TOOL_RESULT_END,
+            ):
+                key = (reply_id, raw["tool_call_id"])
+                if key in receipts:
+                    if event_type != EventType.TOOL_RESULT_END:
+                        continue
+                    # A submission may be interrupted before acceptance.
+                    receipt = receipts.pop(key)
+                    if raw.get("external_request_id") != receipt["id"]:
+                        continue
+                    yield receipt
             if event_type in (
                 EventType.REQUIRE_USER_CONFIRM,
                 EventType.REQUIRE_EXTERNAL_EXECUTION,
@@ -306,9 +330,16 @@ class ChannelClients:
                     )
                     if event_type == EventType.REQUIRE_USER_CONFIRM:
                         pending = {
-                            call.id
+                            call.id: request_id
                             for call in awaiting
                             if call.state == ToolCallState.ASKING
+                            and (
+                                request_id := state.confirmation_request(
+                                    agent_name,
+                                    call.id,
+                                )
+                            )
+                            in (None, raw.get("id"))
                         }
                         tools = [
                             tool
@@ -316,7 +347,7 @@ class ChannelClients:
                             if tool["id"] in pending
                         ]
                         if not tools:
-                            return
+                            continue
                         approval_ids = {}
                         if current_requester:
                             for tool in tools:
@@ -331,6 +362,7 @@ class ChannelClients:
                                         session_id=session_id,
                                         reply_id=reply_id,
                                         tool_call_id=tool["id"],
+                                        confirmation_id=pending[tool["id"]],
                                         requester_id=current_requester,
                                     ),
                                 )

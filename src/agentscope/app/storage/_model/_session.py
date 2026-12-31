@@ -342,6 +342,12 @@ class SessionConfig(BaseModel):
     chat_model_config: ChatModelConfig | None = None
     """The chat model config. None means no model has been configured yet."""
 
+    auto_select_chat_model: bool = Field(
+        default=True,
+        exclude_if=lambda value: value is True,
+    )
+    """Allow the UI to pick a default when no chat model is configured."""
+
     fallback_chat_model_config: ChatModelConfig | None = None
     """The fallback chat model config. Used as a backup when the primary
     model fails. None means no fallback configured."""
@@ -366,6 +372,11 @@ class SessionConfig(BaseModel):
 
 class SessionRecord(_RecordBase):
     """The session record."""
+
+    generation: str = "legacy"
+    """A fresh UUID on creation, stable across reads and updates.
+    Records stored before generations existed must not mint one on read.
+    """
 
     user_id: str
     """The user id."""

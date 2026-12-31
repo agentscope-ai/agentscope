@@ -234,7 +234,9 @@ class _DashScopeFormatterBase(FormatterBase, ABC):
             `dict[str, Any]`:
                 A DashScope audio content item.
         """
-        fmt = source.media_type.split("/")[-1]
+        # Parameters are dropped first, so ``audio/l16;rate=24000`` yields
+        # ``l16`` and parameterized ``audio/mpeg`` still maps to ``mp3``.
+        fmt = source.media_type.partition(";")[0].strip().split("/")[-1]
         if fmt == "mpeg":
             fmt = "mp3"
 
@@ -337,18 +339,19 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                         tool_calls = []
                         thinking_parts = []
 
-                    if isinstance(block.hint, str):
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
                         formatted_msgs.append(
                             {
                                 "role": "user",
                                 "content": [
-                                    {"type": "text", "text": block.hint},
+                                    {"type": "text", "text": hint},
                                 ],
                             },
                         )
                     else:
                         hint_parts: list[dict] = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 hint_parts.append(
                                     {"type": "text", "text": sub.text},

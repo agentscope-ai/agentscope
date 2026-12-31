@@ -1,8 +1,21 @@
 import type { CredentialView } from '@/api';
 
-/** Display label for a credential: its user-facing name, or a short id prefix. */
-export function credentialLabel(credential: CredentialView): string {
-	return (credential.data.name as string) || credential.id.slice(0, 8);
+export function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+/** Distinguish same-name connections within the same provider. */
+export function credentialLabel(credential: CredentialView, peers?: CredentialView[]): string {
+	const { id, data } = credential;
+	const name = (data.name as string) || id.slice(0, 8);
+	const duplicates = peers?.filter(
+		(other) =>
+			other.id !== id && other.data.type === data.type && other.data.name === data.name,
+	);
+	if (!duplicates?.length) return name;
+	const short = id.slice(0, 8);
+	const suffix = duplicates.some((other) => other.id.startsWith(short)) ? id : short;
+	return [name, suffix].join(' · ');
 }
 
 /**

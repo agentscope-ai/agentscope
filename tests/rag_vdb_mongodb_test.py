@@ -183,15 +183,7 @@ class _FakeMongoCollection:
         matched = [
             doc
             for doc in self._docs.values()
-            if all(
-                _read_dotted(doc, key)
-                == (
-                    value["$eq"]
-                    if isinstance(value, dict) and "$eq" in value
-                    else value
-                )
-                for key, value in filter_doc.items()
-            )
+            if self._matches_match_stage(doc, filter_doc)
         ]
         return _FakeFindCursor(matched)
 
@@ -286,18 +278,20 @@ class _FakeMongoCollection:
                 return self._group_documents(docs, stage["$group"])
         return []
 
-    @staticmethod
+    @classmethod
     def _matches_match_stage(
+        cls,
         doc: dict[str, Any],
         match: dict[str, Any],
     ) -> bool:
         for key, expected in match.items():
+            if key == "$and":
+                if not cls._matches_metadata_filter(doc, match):
+                    return False
+                continue
             if isinstance(expected, dict) and "$eq" in expected:
                 expected = expected["$eq"]
-            value = doc
-            for part in key.split("."):
-                value = value[part]
-            if value != expected:
+            if _read_dotted(doc, key) != expected:
                 return False
         return True
 
@@ -312,10 +306,7 @@ class _FakeMongoCollection:
         for clause in metadata_filter.get("$and", []):
             for key, condition in clause.items():
                 expected = condition["$eq"]
-                value = doc
-                for part in key.split("."):
-                    value = value[part]
-                if value != expected:
+                if _read_dotted(doc, key) != expected:
                     return False
         return True
 
@@ -880,6 +871,7 @@ class MongoDBIndexLifecycleTest(_MongoDBStoreTestCase):
         await self.store.insert("kb-1", [record])
         response = SimpleNamespace(embeddings=[record.vector])
         model = AsyncMock(return_value=response)
+        model.dimensions = len(record.vector)
 
         def handle() -> KnowledgeBase:
             return KnowledgeBase("kb", "", model, self.store, "kb-1")
@@ -1339,6 +1331,30 @@ class MongoDBStoreTest(_MongoDBStoreTestCase):
                 "chunk.metadata.scope": {"$eq": {"$ne": "alpha"}},
                 "chunk.metadata.label": {"$eq": {"$regex": "^private"}},
             },
+        )
+
+    async def test_recount_preserves_scoped_rows(self) -> None:
+        """A failed upload can be counted without changing existing keys."""
+        await self.store.create_collection("kb", dimensions=3)
+        records = []
+        for index, tenant in [(0, "a"), (2, "b")]:
+            row = _make_record("note", [1.0, 0.0, 0.0], "doc", index, 3)
+            row.chunk.metadata["tenant"] = tenant
+            records.append(row)
+        await self.store.insert("kb", records)
+        self.assertEqual(
+            await self.store.count_document_chunks(
+                "kb",
+                "doc",
+                {"tenant": "a"},
+            ),
+            1,
+        )
+        with self.assertRaises(ValueError):
+            await self.store.count_document_chunks("kb", "doc", None)
+        self.assertEqual(
+            await self.store.list_chunks("kb", "doc"),
+            [record.chunk for record in records],
         )
 
     async def test_search_candidate_limits(self) -> None:

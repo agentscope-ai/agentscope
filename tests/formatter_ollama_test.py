@@ -751,6 +751,33 @@ class TestOllamaFormatter(  # pylint: disable=too-many-public-methods
         # Empty
         self.assertListEqual([], await fmt.format([]))
 
+    async def test_continued_text_in_conversation_history(self) -> None:
+        """Keep independent paragraphs and join text across thinking."""
+        msg = AssistantMsg(
+            "writer",
+            [
+                TextBlock(text="Use"),
+                TextBlock(text="HTTP"),
+                ThinkingBlock(thinking="R"),
+                TextBlock(text="Client", continues_text=True),
+            ],
+        )
+        self.assertEqual(
+            await OllamaChatFormatter().format([msg]),
+            [{"role": "assistant", "content": "Use\nHTTPClient"}],
+        )
+        multi = OllamaMultiAgentFormatter()
+        self.assertEqual(
+            await multi.format([msg]),
+            [
+                {
+                    "role": "user",
+                    "content": multi.conversation_history_prompt
+                    + "<history>\nwriter:\nUse\nHTTPClient\n</history>",
+                },
+            ],
+        )
+
     async def test_multiagent_formatter_image_only_message_kept(self) -> None:
         """An agent message carrying only an image (no text) is preserved.
 

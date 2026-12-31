@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """The basic test of the agent class."""
+import asyncio
 import base64
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock
 
 from utils import AnyString, MockModel
 
@@ -28,6 +30,7 @@ from agentscope.message import (
     AssistantMsg,
     Base64Source,
     DataBlock,
+    SystemMsg,
     URLSource,
     TextBlock,
     ThinkingBlock,
@@ -137,6 +140,93 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             "metadata": {},
             "reply_id": reply_id,
         }
+
+    async def test_rejected_batch_skips_attachment_offload(self) -> None:
+        """Validate every input before saving any of its attachments."""
+        offloader = AsyncMock()
+        self.agent.offloader = offloader
+        attachment = UserMsg(
+            "user",
+            [
+                DataBlock(
+                    source=Base64Source(
+                        data="YQ==",
+                        media_type="application/octet-stream",
+                    ),
+                ),
+            ],
+        )
+        seed = UserMsg("user", "existing observation")
+        await self.agent.observe(seed)
+        batch = [attachment, SystemMsg("system", "invalid input")]
+        for submit in (self.agent.observe, self.agent.reply):
+            with self.subTest(submit=submit.__name__):
+                with self.assertRaisesRegex(ValueError, "Invalid message"):
+                    await submit(batch)
+                self.assertEqual(self.agent.state.context, [seed])
+                offloader.offload_data_block.assert_not_awaited()
+
+    async def test_failed_offload_preserves_authorization(self) -> None:
+        """A failed batch must not invalidate existing review evidence."""
+        block = DataBlock(
+            source=Base64Source(
+                data="YQ==",
+                media_type="application/octet-stream",
+            ),
+        )
+        offloader = AsyncMock()
+        offloader.offload_data_block.side_effect = [block, OSError("failed")]
+        self.agent.offloader = offloader
+        msg = UserMsg("user", [block, block.model_copy(deep=True)])
+        before = self.agent.state.model_dump()
+        with self.assertRaisesRegex(OSError, "failed"):
+            await self.agent.observe(msg)
+        self.assertEqual(self.agent.state.model_dump(), before)
+
+        self.agent.offloader = None
+        await self.agent.observe(msg)
+        self.assertFalse(self.agent.state.authorization_evidence_complete)
+
+    async def test_cancelled_observation_keeps_concurrent_input(self) -> None:
+        """A retry after offloader cancellation inserts the batch once."""
+        entered = asyncio.Event()
+
+        async def blocked(_block: DataBlock) -> DataBlock:
+            entered.set()
+            return await asyncio.Future()
+
+        offloader = AsyncMock()
+        offloader.offload_data_block.side_effect = blocked
+        self.agent.offloader = offloader
+        attachment = UserMsg(
+            "user",
+            [
+                DataBlock(
+                    source=Base64Source(
+                        data="Yg==",
+                        media_type="application/octet-stream",
+                    ),
+                ),
+            ],
+        )
+        first = UserMsg("user", "first in batch")
+        other = UserMsg("user", "independently observed")
+        async with asyncio.timeout(10):
+            task = asyncio.create_task(self.agent.observe([first, attachment]))
+            try:
+                await entered.wait()
+                await self.agent.observe(other)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.agent.state.context, [other])
+        self.agent.offloader = None
+        await self.agent.observe([first, attachment])
+        self.assertEqual(
+            [msg.id for msg in self.agent.state.context],
+            [other.id, first.id, attachment.id],
+        )
+        self.assertIsInstance(attachment.content[0], DataBlock)
 
     async def test_failed_reply_stream(self) -> None:
         """Close the started reply with a safe error before propagating."""
@@ -300,16 +390,21 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             [
                 [
                     ChatResponse(
-                        content=[TextBlock(text="Hello")],
+                        content=[TextBlock(id="greeting", text="Hello")],
                         is_last=False,
                     ),
                     ChatResponse(
-                        content=[TextBlock(text=" world")],
+                        content=[TextBlock(id="greeting", text=" world")],
                         is_last=False,
                     ),
-                    ChatResponse(content=[TextBlock(text="!")], is_last=False),
                     ChatResponse(
-                        content=[TextBlock(text="Hello world!")],
+                        content=[TextBlock(id="greeting", text="!")],
+                        is_last=False,
+                    ),
+                    ChatResponse(
+                        content=[
+                            TextBlock(id="greeting", text="Hello world!"),
+                        ],
                         is_last=True,
                     ),
                 ],
@@ -364,6 +459,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             },
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -578,6 +674,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             },
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -789,6 +886,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {
                 **self._get_event_base(self.agent.state.reply_id),
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 100,
                 "output_tokens": 20,
                 "cache_input_tokens": 60,
@@ -859,6 +957,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {
                 **self._get_event_base(self.agent.state.reply_id),
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 10,
                 "output_tokens": 5,
                 # None must be normalized to 0.
@@ -1400,7 +1499,6 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 "tool_call_id": tool_call_id_1,
                 "delta": '{"input": ',
             },
-            {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "TOOL_CALL_DELTA",
                 "tool_call_id": tool_call_id_1,
@@ -1417,9 +1515,11 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 "delta": '{"input": "test2"}',
             },
             {"type": "TOOL_CALL_END", "tool_call_id": tool_call_id_1},
+            {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {"type": "TOOL_CALL_END", "tool_call_id": tool_call_id_2},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1466,6 +1566,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1720,6 +1821,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "MODEL_CALL_START", "model_name": "mock-model"},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1774,6 +1876,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -1996,6 +2099,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "MODEL_CALL_START", "model_name": "mock-model"},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,
@@ -2071,6 +2175,7 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
             {"type": "TEXT_BLOCK_END", "block_id": AnyString(), "text": None},
             {
                 "type": "MODEL_CALL_END",
+                "model_name": "mock-model",
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "cache_input_tokens": 0,

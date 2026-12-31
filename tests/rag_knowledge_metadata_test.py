@@ -12,7 +12,9 @@ from agentscope.message import TextBlock
 from agentscope.rag import (
     Chunk,
     KnowledgeBase,
+    MarkdownHeaderChunker,
     QdrantStore,
+    TextParser,
     VectorRecord,
     VectorStoreBase,
 )
@@ -103,6 +105,39 @@ class KnowledgeMetadataTest(IsolatedAsyncioTestCase):
         """Searching a ready collection only needs the model's embeddings."""
         del self.embedding.dimensions
         self.assertEqual(await self._knowledge().search(["query"]), [])
+
+    async def test_markdown_heading_context(self) -> None:
+        """Distinguish identical bodies and standalone headings by path."""
+
+        async def embed(inputs: list[TextBlock]) -> EmbeddingResponse:
+            """Make the ranking depend on words in the embedded text."""
+            return EmbeddingResponse(
+                embeddings=[
+                    [
+                        float(word in block.text)
+                        for word in ("Linux", "Windows", "FAQ")
+                    ]
+                    for block in inputs
+                ],
+            )
+
+        self.embedding.side_effect = embed
+        knowledge = self._knowledge()
+        sections = await TextParser().parse(
+            b"# Guide\n## Linux\nRun setup\n### FAQ\n"
+            b"## Windows\nRun setup\n### FAQ",
+            "guide.md",
+        )
+        chunks = await MarkdownHeaderChunker().chunk(sections)
+        await knowledge.insert_document(chunks, document_id="doc")
+        queries = ("Linux", "Linux FAQ", "Windows", "Windows FAQ")
+        self.assertEqual(len(chunks), len(queries))
+        for index, query in enumerate(queries):
+            hits = await knowledge.search([TextBlock(text=query)], top_k=1)
+            self.assertEqual(
+                [hit.chunk.model_dump() for hit in hits],
+                [chunks[index].model_dump()],
+            )
 
     async def test_reused_chunks_keep_document_metadata_independent(
         self,

@@ -75,13 +75,14 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
         self.assert_list_of_msgs(msgs)
 
         messages: list[dict] = []
+        # One tool response batch can span multiple messages.
+        pending_media: list[dict[str, Any]] = []
         for msg in msgs:
             content_blocks: list = []
             reasoning_content_blocks: list = []
             tool_calls = []
-            pending_media: list[dict[str, Any]] = []
 
-            for block in msg.get_content_blocks():
+            for block in self._merge_continued_text(msg).get_content_blocks():
                 if pending_media and not isinstance(block, ToolResultBlock):
                     messages.extend(pending_media)
                     pending_media = []
@@ -121,13 +122,14 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
                         reasoning_content_blocks = []
                         tool_calls = []
 
-                    if isinstance(block.hint, str):
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
                         messages.append(
-                            {"role": "user", "content": block.hint},
+                            {"role": "user", "content": hint},
                         )
                     else:
                         hint_parts: list[dict[str, Any]] = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 hint_parts.append(
                                     {"type": "text", "text": sub.text},
@@ -229,8 +231,6 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
                         type(block),
                     )
 
-            messages.extend(pending_media)
-
             content_msg = self._content_from_blocks(content_blocks)
 
             msg_zhipu: dict[str, Any] = {
@@ -251,6 +251,7 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
             ):
                 messages.append(msg_zhipu)
 
+        messages.extend(pending_media)
         return messages
 
 

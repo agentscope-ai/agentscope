@@ -2,6 +2,7 @@
 """The formatter module."""
 import base64
 import hashlib
+import json
 import mimetypes
 import os
 import tempfile
@@ -16,13 +17,14 @@ from urllib.request import url2pathname
 import requests
 from pydantic import BaseModel, Field
 
-from .._utils._common import _json_loads_with_repair
+from .._utils._common import _json_loads_with_repair, _normalize_media_type
 from ..exception import ToolJSONDecodeError
 from ..message import (
     Msg,
     DataBlock,
     HintBlock,
     TextBlock,
+    ThinkingBlock,
     URLSource,
 )
 
@@ -56,12 +58,6 @@ _MEDIA_TYPE_EXTENSIONS = {
 
 # Used when neither the table above nor the host can name an extension.
 _DEFAULT_MEDIA_EXTENSION = ".bin"
-
-
-def _normalize_media_type(media_type: str) -> str:
-    """Lowercase the MIME type and subtype, preserving parameter values."""
-    mime, separator, parameters = media_type.partition(";")
-    return mime.lower() + separator + parameters
 
 
 def _parse_tool_call_dict(raw_input: str | None) -> dict[str, Any]:
@@ -215,6 +211,33 @@ class FormatterBase(BaseModel):
                 raise TypeError(
                     f"Expected Msg object, got {type(msg)} instead.",
                 )
+
+    @staticmethod
+    def _merge_continued_text(msg: Msg) -> Msg:
+        """Join marked text for formats that serialize prose as a string.
+
+        Reasoning can separate two parts of one word. Tools, media and
+        hints delimit separate segments. Only the formatting copy is edited.
+        """
+        if not any(
+            isinstance(b, TextBlock) and b.continues_text for b in msg.content
+        ):
+            return msg
+
+        blocks = []
+        previous = None
+        for block in msg.content:
+            if isinstance(block, TextBlock):
+                if block.continues_text and previous is not None:
+                    previous.text += block.text
+                    continue
+                previous = block.model_copy()
+                blocks.append(previous)
+            else:
+                if not isinstance(block, ThinkingBlock):
+                    previous = None
+                blocks.append(block)
+        return msg.model_copy(update={"content": blocks})
 
     def _get_supported_tool_result_block(
         self,
@@ -408,6 +431,46 @@ class FormatterBase(BaseModel):
             yield group_type, group
 
     @staticmethod
+    def _hint_sender_prefix(source: str | None) -> str:
+        """Only channel hints use the source sublabel as a sender prefix."""
+        if not source:
+            return ""
+        try:
+            parsed = json.loads(source)
+        except json.JSONDecodeError:
+            return ""
+        if not isinstance(parsed, dict) or parsed.get("label") != "channel":
+            return ""
+        sublabel = parsed.get("sublabel")
+        if not isinstance(sublabel, str):
+            return ""
+        sublabel = sublabel.strip()
+        if not sublabel:
+            return ""
+        return f"{sublabel}: "
+
+    @staticmethod
+    def _hint_content_with_sender(
+        block: HintBlock,
+    ) -> str | list[TextBlock | DataBlock]:
+        """Prefix the first non-empty text or label a media-only hint."""
+        prefix = FormatterBase._hint_sender_prefix(block.source)
+        if not prefix or not block.hint:
+            return block.hint
+        if isinstance(block.hint, str):
+            return prefix + block.hint
+        for index, sub in enumerate(block.hint):
+            if isinstance(sub, TextBlock) and sub.text:
+                prefixed = block.hint.copy()
+                prefixed[index] = sub.model_copy(
+                    update={"text": prefix + sub.text},
+                )
+                return prefixed
+        if any(isinstance(sub, DataBlock) for sub in block.hint):
+            return [TextBlock(text=prefix), *block.hint]
+        return block.hint
+
+    @staticmethod
     def _split_agent_messages_at_hints(
         msgs: list[Msg],
     ) -> list[tuple[bool, list[Msg]]]:
@@ -505,7 +568,10 @@ class FormatterBase(BaseModel):
                 )
                 continue
 
-            formatted_history = await format_agent_message(segment, is_first)
+            formatted_history = await format_agent_message(
+                [self._merge_continued_text(msg) for msg in segment],
+                is_first,
+            )
             formatted_messages.extend(formatted_history)
             if formatted_history and (
                 not prompt_requires_text
