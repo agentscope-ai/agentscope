@@ -222,10 +222,9 @@ function ConfigCard({
 
 export const KnowledgePage = () => {
 	const navigate = useNavigate();
-	const { kbId: urlKbId } = useParams<{ kbId?: string }>();
+	const { kbId: selectedKbId } = useParams<{ kbId?: string }>();
 	const { t } = useTranslation();
 
-	const [selectedKbId, setSelectedKbId] = useState<string | undefined>(urlKbId);
 	const { knowledgeBases, loading, error, remove, refetch, update, refreshKnowledgeBase } =
 		useKnowledgeBases(selectedKbId);
 	const [createDialogOpen, setCreateDialogOpen] = useState(false);
@@ -238,19 +237,16 @@ export const KnowledgePage = () => {
 
 	const selectedKb = knowledgeBases.find((kb) => kb.id === selectedKbId);
 
-	// Default to the first knowledge base when none is selected (or the
-	// selected one no longer exists), mirroring the URL so refresh keeps it.
+	// Fall back to the first knowledge base if the URL has no valid selection.
 	useEffect(() => {
 		if (loading || error || knowledgeBases.length === 0) return;
 		if (knowledgeBases.some((kb) => kb.id === selectedKbId)) return;
 		const first = knowledgeBases[0].id;
-		setSelectedKbId(first);
 		navigate(`/knowledge/${first}`, { replace: true });
 	}, [knowledgeBases, selectedKbId, navigate, loading, error]);
 
 	const handleCreated = async (knowledgeBaseId: string) => {
 		await refetch();
-		setSelectedKbId(knowledgeBaseId);
 		navigate(`/knowledge/${knowledgeBaseId}`);
 	};
 
@@ -260,7 +256,6 @@ export const KnowledgePage = () => {
 		await remove(id);
 		await refetch();
 		if (selectedKbId === id) {
-			setSelectedKbId(undefined);
 			navigate('/knowledge');
 		}
 	};
@@ -319,11 +314,8 @@ export const KnowledgePage = () => {
 										return (
 											<SidebarMenuItem key={kb.id}>
 												<SidebarMenuButton
-													isActive={urlKbId === kb.id}
-													onClick={() => {
-														setSelectedKbId(kb.id);
-														navigate(`/knowledge/${kb.id}`);
-													}}
+													isActive={selectedKbId === kb.id}
+													onClick={() => navigate(`/knowledge/${kb.id}`)}
 												>
 													<span className="min-w-0 flex-1 truncate">
 														{kb.name}
