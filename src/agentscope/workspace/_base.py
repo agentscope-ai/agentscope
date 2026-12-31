@@ -75,6 +75,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import AsyncIterator, Literal, Self
 from weakref import WeakValueDictionary
+from xml.sax.saxutils import escape
 
 import anyio
 from pydantic import AnyUrl, TypeAdapter, ValidationError
@@ -117,6 +118,10 @@ DEFAULT_SKILL_PARTITION = "default"
 SKILL_SEED_DIR = ".seed"
 
 _DEFAULT_MAX_LIVE_STATEFUL_MCPS = 40
+
+#: ``<data .../>`` placeholders use single-quoted attributes, so ``'``
+#: must be escaped in addition to the XML characters ``escape`` handles.
+_XML_ATTR_ESCAPES = {"'": "&apos;"}
 
 #: Moves a pre-partition ``skills/`` into the seed template, so the
 #: content a shared workspace already had equips every agent that
@@ -1809,9 +1814,15 @@ class WorkspaceBase:
                         url = str(d.source.url)
                     else:
                         url = str(block.source.url)
+                    url_attr = escape(url, _XML_ATTR_ESCAPES)
+                    name_attr = escape(str(block.name), _XML_ATTR_ESCAPES)
+                    media_type_attr = escape(
+                        block.source.media_type,
+                        _XML_ATTR_ESCAPES,
+                    )
                     parts.append(
-                        f"<data url='{url}' name='{block.name}' "
-                        f"media_type='{block.source.media_type}'/>",
+                        f"<data url='{url_attr}' name='{name_attr}' "
+                        f"media_type='{media_type_attr}'/>",
                     )
 
         await backend.write_file(path, "".join(parts).encode("utf-8"))
