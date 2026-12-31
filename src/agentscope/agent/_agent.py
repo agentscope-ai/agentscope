@@ -903,7 +903,7 @@ class Agent:
                 block,
                 DataBlock,
             ) and _normalize_media_type(
-                block.source.media_type
+                block.source.media_type,
             ).startswith("image/")
 
         # Collect all the image data blocks in chronological order, recorded
@@ -4543,7 +4543,7 @@ class Agent:
                 isinstance(b, DataBlock)
                 and isinstance(b.source, (Base64Source, URLSource))
                 and _normalize_media_type(b.source.media_type).startswith(
-                    "audio/"
+                    "audio/",
                 )
             )
         ]
