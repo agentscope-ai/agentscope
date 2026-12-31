@@ -2818,9 +2818,18 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
 
         await agent.compress_context()
 
-        self.assertNotIn(
-            "IMAGE/PNG",
-            repr([_.model_dump() for _ in agent.state.context]),
+        context = [message.model_dump() for message in agent.state.context]
+        self.assertEqual(len(context), 1)
+        self.assertEqual(context[0]["role"], "user")
+        self.assertEqual(len(context[0]["content"]), 1)
+        self.assertEqual(
+            context[0]["content"][0]["type"],
+            "text",
+        )
+        self.assertEqual(
+            context[0]["content"][0]["text"],
+            "<system-reminder>The image named 'uppercase' is removed to "
+            "free up context space.</system-reminder>",
         )
 
     async def test_max_image_num_with_offloader(self) -> None:
