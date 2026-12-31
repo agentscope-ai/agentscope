@@ -479,7 +479,9 @@ class MilvusLiteStore(VectorStoreBase):
                 collection_name=collection,
                 filter=expr,
                 output_fields=output_fields,
-                batch_size=self._batch_size,
+                # Milvus caps query_iterator batch_size at 16384; a larger
+                # configured batch_size must not break reads.
+                batch_size=min(self._batch_size, 16_384),
             )
             try:
                 rows = []

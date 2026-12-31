@@ -829,3 +829,25 @@ class MilvusReadLoadsCollectionTest(IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+
+    async def test_query_iterator_batch_size_capped_at_16384(self) -> None:
+        """A configured batch_size above Milvus's iterator cap is clamped."""
+        store = MilvusLiteStore(
+            uri=str(self._tmpdir / "capped.db"),
+            batch_size=16_385,
+        )
+        iterator = Mock()
+        iterator.next.side_effect = [[{"id": 1}], []]
+        client = Mock()
+        client.query_iterator.return_value = iterator
+
+        rows = store._query_all_rows(client, "kb_1", "", ["id"])
+
+        self.assertEqual(rows, [{"id": 1}])
+        client.query_iterator.assert_called_once_with(
+            collection_name="kb_1",
+            filter="",
+            output_fields=["id"],
+            batch_size=16_384,
+        )
