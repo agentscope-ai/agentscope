@@ -18,7 +18,7 @@ service-level wiring using :class:`InMemoryMessageBus` so no Redis is
 required.
 """
 import asyncio
-from typing import Any
+from typing import Any, AsyncGenerator, Callable
 from unittest.async_case import IsolatedAsyncioTestCase
 
 from pydantic import BaseModel
@@ -32,7 +32,12 @@ from agentscope.app._manager import (
     BackgroundTaskManager,
 )
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
-from agentscope.event import ReplyEndEvent
+from agentscope.event import (
+    ModelCallEndEvent,
+    ModelCallStartEvent,
+    ReplyEndEvent,
+)
+from agentscope.middleware import MiddlewareBase
 from agentscope.message import (
     TextBlock,
     UserMsg,
@@ -48,6 +53,7 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
         self,
         structured_schema: type[BaseModel] | None = None,
         raise_cancelled_error: bool = False,
+        middlewares: list[MiddlewareBase] | None = None,
     ) -> None:
         """A cancelled model call must terminate the reply as interrupted."""
 
@@ -78,6 +84,7 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
             name="InterruptibleAgent",
             system_prompt="You are a test agent.",
             model=model,
+            middlewares=middlewares,
             toolkit=Toolkit(),
             react_config=ReActConfig(
                 interruption_raise_cancelled_error=raise_cancelled_error,
@@ -114,6 +121,33 @@ class ServiceAgentInterruptTest(IsolatedAsyncioTestCase):
     async def test_chat_model_base_interruption(self) -> None:
         """ChatModelBase cancellation is reported as interrupted."""
         await self._assert_chat_model_base_interruption()
+
+    async def test_interrupt_with_hidden_model_events(self) -> None:
+        """Filtering model telemetry must not restart a cancelled reply."""
+        seen = []
+
+        class HideModelEvents(MiddlewareBase):
+            """Consume model start and end events without forwarding them."""
+
+            async def on_reasoning(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                """Leave cancellation handling to the agent."""
+                async for event in next_handler(**input_kwargs):
+                    if isinstance(event, ModelCallStartEvent):
+                        continue
+                    if isinstance(event, ModelCallEndEvent):
+                        seen.append(event.finished_reason)
+                    else:
+                        yield event
+
+        await self._assert_chat_model_base_interruption(
+            middlewares=[HideModelEvents()],
+        )
+        self.assertEqual(seen, ["interrupted"])
 
     async def test_chat_model_base_interruption_propagates_when_configured(
         self,
