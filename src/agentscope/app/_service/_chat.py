@@ -180,13 +180,20 @@ class _ReplyAudioBuffer:
                         ),
                         None,
                     )
-                    if block and isinstance(block.source, Base64Source):
+                    if (
+                        block
+                        and isinstance(block.source, Base64Source)
+                        and block.source.media_type == event.media_type
+                    ):
                         entry = (
                             block.source,
                             bytearray(base64.b64decode(block.source.data)),
                         )
                         self.blocks[event.block_id] = entry
-                if entry is not None:
+                if (
+                    entry is not None
+                    and entry[0].media_type == event.media_type
+                ):
                     entry[1].extend(base64.b64decode(event.data))
                     return
             self.finish(event.block_id)

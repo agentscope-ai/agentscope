@@ -64,6 +64,7 @@ from agentscope.event import (
 )
 from agentscope.message import (
     AssistantMsg,
+    Base64Source,
     DataBlock,
     HintBlock,
     Msg,
@@ -1245,6 +1246,77 @@ class DataBlockReplayTest(TestCase):
             self.assertEqual(wav.getframerate(), 16000)
             self.assertEqual(wav.readframes(wav.getnframes()), pcm)
         self.assertEqual(int.from_bytes(audio[4:8], "little"), len(audio) - 8)
+
+    def test_media_type_change_replaces_source(self) -> None:
+        """A media-type switch starts a new payload like the live stream."""
+        for first_type, second_type in (
+            ("audio/pcm", "audio/wav"),
+            ("image/png", "image/jpeg"),
+        ):
+            with self.subTest(first_type=first_type, second_type=second_type):
+                msg = AssistantMsg("agent", [], id=_REPLY_ID)
+                msg.append_event(
+                    DataBlockStartEvent(
+                        reply_id=msg.id,
+                        block_id=_B_DATA,
+                        media_type=first_type,
+                    ),
+                )
+                for chunk, media_type in (
+                    (b"head", first_type),
+                    (b"body", second_type),
+                ):
+                    msg.append_event(
+                        DataBlockDeltaEvent(
+                            reply_id=msg.id,
+                            block_id=_B_DATA,
+                            media_type=media_type,
+                            data=base64.b64encode(chunk).decode("ascii"),
+                        ),
+                    )
+                msg.append_event(
+                    DataBlockEndEvent(reply_id=msg.id, block_id=_B_DATA),
+                )
+                block = msg.content[0]
+                self.assertIsInstance(block, DataBlock)
+                self.assertIsInstance(block.source, Base64Source)
+                self.assertEqual(block.source.media_type, second_type)
+                self.assertEqual(base64.b64decode(block.source.data), b"body")
+
+    def test_data_delta_after_url_source_replaces_source(self) -> None:
+        """A base64 delta replaces a URL source instead of crashing."""
+        msg = AssistantMsg("agent", [], id=_REPLY_ID)
+        msg.append_event(
+            DataBlockStartEvent(
+                reply_id=msg.id,
+                block_id=_B_DATA,
+                media_type="image/png",
+            ),
+        )
+        msg.append_event(
+            DataBlockDeltaEvent(
+                reply_id=msg.id,
+                block_id=_B_DATA,
+                media_type="image/png",
+                url="https://example.com/a.png",
+            ),
+        )
+        msg.append_event(
+            DataBlockDeltaEvent(
+                reply_id=msg.id,
+                block_id=_B_DATA,
+                media_type="image/png",
+                data=base64.b64encode(b"replacement").decode("ascii"),
+            ),
+        )
+        block = msg.content[0]
+        self.assertIsInstance(block, DataBlock)
+        self.assertIsInstance(block.source, Base64Source)
+        self.assertEqual(block.source.media_type, "image/png")
+        self.assertEqual(
+            base64.b64decode(block.source.data),
+            b"replacement",
+        )
 
 
 class HintBlockReplayTest(TestCase):
