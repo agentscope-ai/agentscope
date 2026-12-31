@@ -2,6 +2,7 @@
 """Unittests for the schema-guided repair of the tool call arguments."""
 
 import json
+import sys
 import unittest
 from typing import Any
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -308,6 +309,20 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
             with self.subTest(json_str=json_str, schema=None):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(json_str)
+
+    def test_integer_digit_limit(self) -> None:
+        """Report oversized integers without repairing them into strings."""
+        limit = sys.get_int_max_str_digits()
+        if not limit:
+            self.skipTest("Integer digit limit disabled")
+        raw = '{"value":' + "9" * (limit + 1) + "}"
+        for schema in (None, {"type": "object"}):
+            with self.subTest(schema=schema):
+                with self.assertRaises(ToolJSONDecodeError) as caught:
+                    _json_loads_with_repair(raw, schema)
+                self.assertIn("[TRUNCATE]", str(caught.exception))
+                self.assertNotIn(raw, str(caught.exception))
+        self.assertDictEqual(_parse_tool_call_dict(raw), {})
 
     def test_formatter_falls_back_for_excessively_nested_arguments(
         self,
