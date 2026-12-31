@@ -4,6 +4,7 @@ from typing import Any
 
 from pydantic import Field
 
+from ._formatter_base import _format_tool_call_arguments
 from ._openai_formatter import _OpenAIFormatterBase
 from .._logging import logger
 from ..message import (
@@ -161,7 +162,9 @@ class ZhipuChatFormatter(_OpenAIFormatterBase):
                             "type": "function",
                             "function": {
                                 "name": block.name,
-                                "arguments": block.input,
+                                "arguments": _format_tool_call_arguments(
+                                    block.input,
+                                ),
                             },
                         },
                     )

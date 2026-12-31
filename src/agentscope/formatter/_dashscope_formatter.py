@@ -9,6 +9,7 @@ from pydantic import Field
 
 from ._formatter_base import (
     FormatterBase,
+    _format_tool_call_arguments,
     _read_local_file_as_base64,
     file_url_to_path,
 )
@@ -376,7 +377,9 @@ class DashScopeChatFormatter(_DashScopeFormatterBase):
                             "type": "function",
                             "function": {
                                 "name": block.name,
-                                "arguments": block.input,
+                                "arguments": _format_tool_call_arguments(
+                                    block.input,
+                                ),
                             },
                         },
                     )

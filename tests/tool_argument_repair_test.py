@@ -547,7 +547,7 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
         )
 
     async def test_concatenated_arguments_are_resent(self) -> None:
-        """Report concatenated arguments and run the corrected tool call."""
+        """Replay valid JSON with the error and run the corrected calls."""
         tool = _RecordTool({"type": "string"})
         raw = '{"value": "order"}{"value": "seller"}'
         model = MockModel()
@@ -585,7 +585,34 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
             injection_config=InjectionConfig(inject_runtime_state=False),
         )
 
-        await agent.reply(UserMsg(name="user", content="Record both"))
+        executed_before_request: list[list[Any]] = []
+        requests: list[list[dict[str, Any]]] = []
+        call_api = model._call_api  # pylint: disable=protected-access
+
+        async def capture(*args: Any, **kwargs: Any) -> Any:
+            executed_before_request.append(list(tool.executed))
+            requests.append(await model.formatter.format(kwargs["messages"]))
+            return await call_api(*args, **kwargs)
+
+        with patch.object(model, "_call_api", capture):
+            await agent.reply(UserMsg(name="user", content="Record both"))
+
+        # Nothing runs until the model has seen the error
+        self.assertListEqual(executed_before_request[:2], [[], []])
+        call_message, result_message = requests[1][-2:]
+        self.assertListEqual(
+            call_message["tool_calls"],
+            [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "record", "arguments": "{}"},
+                },
+            ],
+        )
+        # The model still sees both objects in the error
+        self.assertEqual(result_message["tool_call_id"], "call_0")
+        self.assertIn(raw, result_message["content"])
 
         self.assertCountEqual(tool.executed, ["order", "seller"])
         self.assertCountEqual(

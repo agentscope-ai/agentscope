@@ -10,6 +10,7 @@ from .. import _events as me
 from .._base import RealtimeModelBase
 from .._model_card import RealtimeModelCard
 from ..._logging import logger
+from ...formatter._formatter_base import _format_tool_call_arguments
 from ...message import Msg, TextBlock, ToolCallBlock, ToolResultBlock
 
 
@@ -168,7 +169,9 @@ class DashScopeAudioRealtimeModel(DashScopeRealtimeModel):
                                 "type": "function_call",
                                 "call_id": block.id,
                                 "name": block.name,
-                                "arguments": block.input,
+                                "arguments": _format_tool_call_arguments(
+                                    block.input,
+                                ),
                             },
                         },
                     )

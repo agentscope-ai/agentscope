@@ -16,6 +16,7 @@ from pydantic import Field
 
 from ._formatter_base import (
     FormatterBase,
+    _format_tool_call_arguments,
     _read_local_file_as_base64,
     file_url_to_path,
 )
@@ -179,7 +180,9 @@ class XAIChatFormatter(FormatterBase):
                         "TOOL_CALL_TYPE_CLIENT_SIDE_TOOL",
                     )
                     proto_call.function.name = call.name
-                    proto_call.function.arguments = call.input
+                    proto_call.function.arguments = (
+                        _format_tool_call_arguments(call.input)
+                    )
                 xai_messages.append(msg_proto)
             elif text:
                 xai_messages.append(assistant(text))

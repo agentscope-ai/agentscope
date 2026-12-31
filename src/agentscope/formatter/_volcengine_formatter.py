@@ -6,7 +6,11 @@ from typing import Any
 
 from pydantic import Field
 
-from ._formatter_base import _read_local_file_as_base64, file_url_to_path
+from ._formatter_base import (
+    _format_tool_call_arguments,
+    _read_local_file_as_base64,
+    file_url_to_path,
+)
 from ._openai_formatter import _OpenAIFormatterBase
 from .._logging import logger
 from ..message import (
@@ -262,7 +266,9 @@ class VolcengineChatFormatter(_VolcengineFormatterBase):
                             "type": "function",
                             "function": {
                                 "name": block.name,
-                                "arguments": block.input,
+                                "arguments": _format_tool_call_arguments(
+                                    block.input,
+                                ),
                             },
                         },
                     )
