@@ -24,6 +24,7 @@ from agentscope.model import (
     FinishedReason,
     StructuredResponse,
 )
+from agentscope.model._base import _TokenEstimate
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
 from agentscope.event import (
     ModelCallEndEvent,
@@ -435,6 +436,93 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """The async setup method."""
+
+    async def test_split_long_history(self) -> None:
+        """Avoid recounting every suffix of messages or tool blocks."""
+        agent = Agent(
+            name="Friday",
+            system_prompt=_text("s", 10),
+            model=MockModel(),
+            toolkit=Toolkit(),
+        )
+        history = [UserMsg("User", _text("a", 1)) for _ in range(256)]
+        blocks = _tool_pairs(256, 1)
+        for context in (history, [AssistantMsg("Friday", blocks)]):
+            agent.state.context = context
+            with patch.object(
+                _TokenEstimate,
+                "add_text",
+                autospec=True,
+                side_effect=_TokenEstimate.add_text,
+            ) as add_text:
+                compressed, kept = await agent._split_context_for_compression(
+                    110,
+                    [],
+                )
+            # Each phase need only scan the prompt and candidate text once.
+            scanned = sum(
+                len(call.args[1]) for call in add_text.call_args_list
+            )
+            self.assertLessEqual(scanned, 2 * (10 + 256) * 4)
+            if len(context) == 1:
+                self.assertEqual(kept[0].content, blocks[-200:])
+                self.assertEqual(compressed[0].content, blocks[:-200])
+            else:
+                self.assertEqual(kept, history[-100:])
+                self.assertEqual(compressed, history[:-100])
+
+    async def test_suffix_counts_match_joined_input(self) -> None:
+        """Include schemas and preserve digit runs across non-text blocks."""
+        from agentscope.model._base import _count_context_suffixes
+
+        model = MockModel()
+        prompt = [UserMsg("user", "summary 1")]
+        tools = [{"type": "function", "function": {"name": "tool2"}}]
+        tail = [UserMsg("user", "89")]
+        blocks = [
+            TextBlock(text="2"),
+            _image_block("data"),
+            ThinkingBlock(thinking="34"),
+            HintBlock(hint=[TextBlock(text="5"), _image_block("hint")]),
+            TextBlock(text=""),
+            TextBlock(text="6\u67087"),
+        ]
+        counts = _count_context_suffixes(
+            prompt,
+            ([b] for b in reversed(blocks)),
+            tail,
+            tools,
+        )
+        for i in reversed(range(len(blocks))):
+            msg = AssistantMsg("Friday", blocks[i:])
+            self.assertEqual(
+                next(counts),
+                await model.count_tokens([*prompt, msg, *tail], tools),
+            )
+
+    async def test_split_custom_counter_order(self) -> None:
+        """Custom counts can fall again after first crossing the budget."""
+        agent = Agent(
+            name="Friday",
+            system_prompt="system",
+            model=MockModel(),
+            toolkit=Toolkit(),
+        )
+        history = [UserMsg("User", "hello") for _ in range(8)]
+        agent.state.context = history
+        sizes = []
+
+        async def count(messages: list[Msg], tools: list[dict]) -> int:
+            del tools
+            size = len(messages) - 1
+            sizes.append(size)
+            return 11 if size == 3 else size
+
+        agent.model.count_tokens = count
+        compressed, kept = await agent._split_context_for_compression(10, [])
+        self.assertEqual(sizes, [1, 2, 3, 3])
+        self.assertEqual(compressed, history[:-2])
+        self.assertEqual(kept, history[-2:])
 
     async def test_split_function(self) -> None:
         """The template test."""

@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import json
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import aclosing
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -39,6 +39,7 @@ from ..exception import (
 from ..exception._model import _IncompleteStructuredOutputError
 from ..message import (
     Msg,
+    ContentBlock,
     TextBlock,
     UserMsg,
     AssistantMsg,
@@ -67,7 +68,53 @@ class _TokenEstimate:
         self._punctuation = 0
         self._digits = 0
         self._runs = 0
+        self._starts_in_digit = False
         self._ends_in_digit = False
+        self.data_blocks = 0
+
+    @classmethod
+    def from_blocks(
+        cls,
+        groups: Iterable[Sequence[ContentBlock]],
+        tools: list[dict] | None = None,
+    ) -> "_TokenEstimate":
+        """Collect unrounded statistics in the model input order."""
+        counter = cls()
+        texts = []
+        for blocks in groups:
+            for block in blocks:
+                if isinstance(block, TextBlock):
+                    texts.append(block.text)
+                elif isinstance(block, ThinkingBlock):
+                    texts.append(block.thinking)
+                elif isinstance(block, ToolCallBlock):
+                    texts.append(block.input)
+                elif isinstance(block, DataBlock):
+                    counter.data_blocks += 1
+                elif isinstance(block, (HintBlock, ToolResultBlock)):
+                    content = (
+                        block.hint
+                        if isinstance(block, HintBlock)
+                        else block.output
+                    )
+                    if isinstance(content, str):
+                        texts.append(content)
+                    elif isinstance(content, list):
+                        for item in content:
+                            if isinstance(item, TextBlock):
+                                texts.append(item.text)
+                            elif isinstance(item, DataBlock):
+                                counter.data_blocks += 1
+                else:
+                    logger.warning(
+                        "Unknown block type %s in token counting, skipping.",
+                        type(block),
+                    )
+
+        if tools:
+            texts.append(json.dumps(tools, ensure_ascii=False))
+        counter.add_text("".join(texts))
+        return counter
 
     def add_text(self, text: str) -> None:
         """Extend the estimate without rounding at block boundaries."""
@@ -79,6 +126,8 @@ class _TokenEstimate:
         digits = len(ascii_text) - len(non_digits)
         ordinary = len(non_digits.translate(None, _STRUCTURAL_ASCII))
 
+        if not self._text_bytes:
+            self._starts_in_digit = "0" <= text[0] <= "9"
         self._text_bytes += len(text.encode("utf-8"))
         self._non_ascii += non_ascii
         self._ordinary += ordinary
@@ -94,7 +143,28 @@ class _TokenEstimate:
             self._runs += mask.count(b"\x00\x01")
         self._ends_in_digit = "0" <= text[-1] <= "9"
 
-    def count(self, data_blocks: int) -> int:
+    def __add__(self, other: "_TokenEstimate") -> "_TokenEstimate":
+        """Combine adjacent inputs before rounding or applying byte bounds."""
+        result = _TokenEstimate()
+        result._text_bytes = self._text_bytes + other._text_bytes
+        result._non_ascii = self._non_ascii + other._non_ascii
+        result._ordinary = self._ordinary + other._ordinary
+        result._punctuation = self._punctuation + other._punctuation
+        result._digits = self._digits + other._digits
+        result._runs = self._runs + other._runs
+        if self._ends_in_digit and other._starts_in_digit:
+            result._runs -= 1
+        # Data-only inputs contribute no separator to the joined text.
+        result._starts_in_digit = (
+            self if self._text_bytes else other
+        )._starts_in_digit
+        result._ends_in_digit = (
+            other if other._text_bytes else self
+        )._ends_in_digit
+        result.data_blocks = self.data_blocks + other.data_blocks
+        return result
+
+    def count(self) -> int:
         """Apply the text weights and UTF-8 lower bound to the full prefix."""
         prose = self._ordinary / 4
         structured = 0.65 * self._punctuation
@@ -106,7 +176,8 @@ class _TokenEstimate:
         baseline = (self._text_bytes + 2) // 4
         return (
             max(weighted, baseline)
-            + data_blocks * _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE
+            # Binary data and URLs use a flat cost, independent of length.
+            + self.data_blocks * _MULTIMODAL_DATA_BLOCK_TOKEN_ESTIMATE
         )
 
 
@@ -180,6 +251,27 @@ _structured_input_preparer: ContextVar[
 ] = ContextVar("structured_input_preparer", default=None)
 
 
+def _count_context_suffixes(
+    system: list[Msg],
+    groups: Iterable[Sequence[ContentBlock]],
+    reserved: list[Msg],
+    tools: list[dict],
+) -> Iterator[int]:
+    """Count growing suffixes between a fixed prompt and reserved messages.
+
+    Each group is a message or a single block, supplied newest first.
+    The tool schemas follow the reserved messages in the default estimate.
+    """
+    prefix = _TokenEstimate.from_blocks(m.get_content_blocks() for m in system)
+    suffix = _TokenEstimate.from_blocks(
+        (m.get_content_blocks() for m in reserved),
+        tools,
+    )
+    for blocks in groups:
+        suffix = _TokenEstimate.from_blocks([blocks]) + suffix
+        yield (prefix + suffix).count()
+
+
 def _fit_tool_result_prefix(
     blocks: list[TextBlock | DataBlock],
     limit: int,
@@ -192,7 +284,6 @@ def _fit_tool_result_prefix(
             the entire token budget.
     """
     counter = _TokenEstimate()
-    data_blocks = 0
     boundary_index = 0
     budget_exhausted = False
 
@@ -202,8 +293,8 @@ def _fit_tool_result_prefix(
         if isinstance(block, TextBlock):
             counter.add_text(block.text)
         else:
-            data_blocks += 1
-        estimate = counter.count(data_blocks)
+            counter.data_blocks += 1
+        estimate = counter.count()
         if estimate > limit:
             break
         boundary_index = index + 1
@@ -921,62 +1012,10 @@ class ChatModelBase:
             `int`:
                 The number of tokens in the model.
         """
-        acc_texts = []
-        data_blocks = []
-        for msg in messages:
-            for block in msg.get_content_blocks():
-                if isinstance(block, TextBlock):
-                    acc_texts.append(block.text)
-
-                elif isinstance(block, ThinkingBlock):
-                    acc_texts.append(block.thinking)
-
-                elif isinstance(block, HintBlock):
-                    # ``hint`` may be a plain string or a list of
-                    # ``TextBlock`` / ``DataBlock`` for multimodal
-                    # content; mirror the ``ToolResultBlock.output``
-                    # branching above.
-                    if isinstance(block.hint, str):
-                        acc_texts.append(block.hint)
-                    else:
-                        for item in block.hint:
-                            if isinstance(item, TextBlock):
-                                acc_texts.append(item.text)
-                            elif isinstance(item, DataBlock):
-                                data_blocks.append(item)
-
-                elif isinstance(block, ToolCallBlock):
-                    acc_texts.append(block.input)
-
-                elif isinstance(block, ToolResultBlock):
-                    if isinstance(block.output, str):
-                        acc_texts.append(block.output)
-                    elif isinstance(block.output, list):
-                        for item in block.output:
-                            if isinstance(item, TextBlock):
-                                acc_texts.append(item.text)
-                            elif isinstance(item, DataBlock):
-                                data_blocks.append(item)
-
-                elif isinstance(block, DataBlock):
-                    data_blocks.append(block)
-
-                else:
-                    logger.warning(
-                        "Unknown block type %s in token counting, skipping.",
-                        type(block),
-                    )
-
-        # Count the tokens of the tool JSON schemas
-        if tools:
-            acc_texts.append(json.dumps(tools, ensure_ascii=False))
-
-        # Add the multimodal tokens. Binary payloads are not consumed by
-        # multimodal models as base64 text, and file URLs should not count as
-        # only a path string. Use a stable flat estimate for all DataBlocks.
-        counter = _TokenEstimate()
-        counter.add_text("".join(acc_texts))
-        return counter.count(len(data_blocks))
+        return _TokenEstimate.from_blocks(
+            (msg.get_content_blocks() for msg in messages),
+            tools,
+        ).count()
 
     async def generate_structured_output(
         self,
