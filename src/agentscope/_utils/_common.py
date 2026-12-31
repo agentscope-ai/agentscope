@@ -96,9 +96,14 @@ def _normalize_local_path(path: str) -> str:
 
 
 def _normalize_media_type(media_type: str) -> str:
-    """Lowercase the MIME type and subtype, preserving parameter values."""
+    """Lowercase the MIME type and subtype, preserving parameter values.
+
+    Whitespace around the type itself (as copied from an HTTP header,
+    e.g. ``" image/png"`` or ``"application/pdf ; name=x.pdf"``) is
+    stripped so pattern and equality matching see the clean type.
+    """
     mime, separator, parameters = media_type.partition(";")
-    return mime.lower() + separator + parameters
+    return mime.strip().lower() + separator + parameters
 
 
 def _has_dropped_keys(original: Any, repaired: Any) -> bool:

@@ -245,8 +245,9 @@ class FormatterBase(BaseModel):
     ) -> DataBlock | None:
         """Return a supported block with a normalized MIME type for output."""
         media_type = _normalize_media_type(block.source.media_type)
+        mime_type = media_type.partition(";")[0]
         if not any(
-            fnmatchcase(media_type, pattern)
+            fnmatchcase(mime_type, pattern.partition(";")[0])
             for pattern in self.supported_input_media_types
         ):
             return None
