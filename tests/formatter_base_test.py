@@ -169,3 +169,26 @@ class HintContentWithSenderTest(unittest.TestCase):
                     ),
                     text,
                 )
+
+
+class NormalizeMediaTypeWhitespaceTest(unittest.TestCase):
+    """Media types copied from HTTP headers may carry whitespace."""
+
+    def test_whitespace_around_type_is_stripped(self) -> None:
+        """Leading/trailing spaces do not break supported-type matching."""
+        formatter = OpenAIChatFormatter(
+            input_types=["text/plain", "image/*", "application/pdf"],
+        )
+        for media_type, expected in (
+            (" image/png", "image/png"),
+            ("application/pdf ; name=x.pdf", "application/pdf; name=x.pdf"),
+            ("IMAGE/PNG", "image/png"),
+        ):
+            with self.subTest(media_type=media_type):
+                block = DataBlock(
+                    source=Base64Source(data="YWJj", media_type=media_type),
+                )
+                # pylint: disable-next=protected-access
+                supported = formatter._get_supported_tool_result_block(block)
+                self.assertIsNotNone(supported)
+                self.assertEqual(supported.source.media_type, expected)
