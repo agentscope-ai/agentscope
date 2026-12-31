@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
 """The write tool in agentscope."""
 import difflib
-import fnmatch
-import glob
 from typing import Any, List
 
-from .._base import ToolBase, ToolMiddlewareBase
+from .._base import ToolMiddlewareBase
 from .._constants import (
     DEFAULT_DANGEROUS_FILES,
     DEFAULT_DANGEROUS_DIRECTORIES,
@@ -14,16 +12,16 @@ from ...permission import (
     PermissionContext,
     PermissionDecision,
     PermissionBehavior,
-    PermissionMode,
     PermissionRule,
 )
 from .._response import ToolChunk
 from ...message import TextBlock, ToolResultState
 from ...state import AgentState
 from ._backend import BackendBase, _normalize_newlines
+from ._file_permission import _FileTool, suggest_file_pattern
 
 
-class Write(ToolBase):
+class Write(_FileTool):
     """The write tool."""
 
     name: str = "Write"
@@ -74,7 +72,7 @@ Usage:
         Args:
             dangerous_files (`list[str]`, optional):
                 Sensitive files that require explicit user confirmation,
-                even in BYPASS mode. Matched by basename
+                unless approvals are bypassed. Matched by basename
                 (case-insensitive). Defaults to `DEFAULT_DANGEROUS_FILES`.
                 Pass a custom list to fully replace the defaults, or `[]`
                 to disable the filename check.
@@ -108,7 +106,8 @@ Usage:
 
         This method implements Write-specific permission checks:
         1. Dangerous path check (safety check, bypass-immune)
-        2. ACCEPT_EDITS mode check for files in working directories
+        2. Workspace edit grants for the backend working directory and
+           additional working directories
 
         Args:
             tool_input (`dict[str, Any]`):
@@ -118,80 +117,17 @@ Usage:
 
         Returns:
             `PermissionDecision`:
-                ASK for dangerous paths, ALLOW for safe operations in
-                ACCEPT_EDITS mode, PASSTHROUGH otherwise
+                ASK for dangerous or unverifiable paths, ALLOW for safe
+                operations covered by a current workspace edit grant,
+                PASSTHROUGH otherwise
         """
 
-        file_path = tool_input.get("file_path")
-        if not file_path:
-            return PermissionDecision(
-                behavior=PermissionBehavior.PASSTHROUGH,
-                message="No file path provided",
-            )
-
-        # 1. Check for dangerous paths (safety check, bypass-immune)
-        if self._is_dangerous_path(file_path):
-            return PermissionDecision(
-                behavior=PermissionBehavior.ASK,
-                message=f"Permission required: Write operation on "
-                f"sensitive file {file_path}",
-                decision_reason="Safety check: dangerous file or directory",
-                bypass_immune=True,
-            )
-
-        # 2. Auto-allow edits within a working directory. This applies to
-        # ACCEPT_EDITS (interactive) and DONT_ASK (its unattended
-        # counterpart), which trusts in-working-directory edits without a
-        # prompt because no user is available to grant one.
-        if context.mode in (
-            PermissionMode.ACCEPT_EDITS,
-            PermissionMode.DONT_ASK,
-        ):
-            if self._path_in_allowed_working_path(file_path, context):
-                return PermissionDecision(
-                    behavior=PermissionBehavior.ALLOW,
-                    message=f"Permission granted for writing {file_path} "
-                    f"(in working directory)",
-                    decision_reason="File is in working directory and not "
-                    "a dangerous path",
-                )
-
-        # 3. Return PASSTHROUGH to let PermissionEngine check allow rules
-        # This ensures allow rules can grant Write permissions
-        return PermissionDecision(
-            behavior=PermissionBehavior.PASSTHROUGH,
-            message="",
+        return await self._check_file_permissions(
+            tool_input.get("file_path"),
+            context,
+            self._backend,
+            action="writing",
         )
-
-    async def match_rule(
-        self,
-        rule_content: str | None,
-        tool_input: dict[str, Any],
-    ) -> bool:
-        """Check if a permission rule matches the file path.
-
-        Matches rule_content as a glob pattern against the "file_path"
-        parameter using fnmatch. If rule_content is None, matches all
-        invocations (tool-name-level rule).
-
-        Args:
-            rule_content (`str | None`):
-                Glob pattern to match against the file path (e.g., "src/**"),
-                or None to match all invocations
-            tool_input (`dict[str, Any]`):
-                The tool input data containing "file_path" key
-
-        Returns:
-            `bool`:
-                True if the glob pattern matches the file path, False otherwise
-        """
-        if rule_content is None:
-            return True
-
-        file_path = tool_input.get("file_path", "")
-        if not file_path:
-            return False
-        return fnmatch.fnmatch(file_path, rule_content)
 
     async def generate_suggestions(
         self,
@@ -215,21 +151,10 @@ Usage:
         if not file_path:
             return []
 
-        parent = self._backend.dirname(file_path)
-        # Glob patterns are POSIX-style strings (matched by fnmatch),
-        # not real filesystem paths — do NOT use backend.join_path here.
-        # ``parent`` is a literal path, so its fnmatch metacharacters must be
-        # escaped, otherwise the suggested rule matches sibling directories.
-        stem = glob.escape(parent).rstrip("/\\")
-        # A file at the filesystem root (or given by a bare relative name)
-        # has no directory component left. ``**`` would match every path in
-        # the repository, so suggest the file itself instead.
-        pattern = f"{stem}/**" if stem else glob.escape(file_path)
-
         return [
             PermissionRule(
                 tool_name=self.name,
-                rule_content=pattern,
+                rule_content=suggest_file_pattern(self._backend, file_path),
                 behavior=PermissionBehavior.ALLOW,
                 source="suggested",
             ),

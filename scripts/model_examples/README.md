@@ -119,7 +119,8 @@ For Ollama, no API key is required. Just make sure the server is running:
 
 ```bash
 ollama serve
-ollama pull qwen3:14b   # pull the default model used in the scripts
+ollama pull qwen3:14b   # text model used by the call / multiagent scripts
+ollama pull llava:7b    # vision model used by the multimodal scripts
 ```
 
 ### 2. Check Provider Availability
@@ -238,7 +239,8 @@ Each script typically defines two or more async functions:
 Ollama runs locally and requires no API key, but you must:
 
 1. Start the service: `ollama serve`
-2. Pull the model used by the scripts: `ollama pull qwen3:14b`
+2. Pull the models used by the scripts: `ollama pull qwen3:14b` (call /
+   multiagent) and `ollama pull llava:7b` (multimodal / multiagent_multimodal)
 3. If the service runs on a non-default address, set: `export OLLAMA_HOST=http://your-host:11434`
 
 `run_tests.py` pings the Ollama host before running any test. If the server is unreachable, all Ollama tests are automatically skipped.

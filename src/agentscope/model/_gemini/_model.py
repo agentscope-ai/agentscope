@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Literal, Any, AsyncGenerator, TYPE_CHECKING, List, Type
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ..._logging import logger
 from ..._utils._common import _generate_id, _flatten_json_schema
@@ -16,8 +16,13 @@ from .._base import ChatModelBase, _TOOL_CHOICE_LITERAL_MODES
 from .._content_block import _enum_name
 from .._model_response import ChatResponse, FinishedReason
 from .._model_usage import ChatUsage
+from .._utils import _response_model
 from ...credential import GeminiCredential
-from ...exception import ContentBlockedError, ContentBlockedPhase
+from ...exception import (
+    ContentBlockedError,
+    ContentBlockedPhase,
+    ModelGenerationError,
+)
 from ...formatter import FormatterBase, GeminiChatFormatter
 from ...message import Msg, ThinkingBlock, ToolCallBlock, TextBlock
 from ...tool import ToolChoice
@@ -88,7 +93,12 @@ def _gemini_finish_reason(
         "IMAGE_PROHIBITED_CONTENT",
     ):
         return FinishedReason.CONTENT_FILTER
-    raise RuntimeError(f"Gemini generation failed: {reason}.")
+    raise ModelGenerationError(
+        f"Gemini generation failed: {reason}.",
+        provider="gemini",
+        reason=reason,
+        request_id=getattr(response, "response_id", None),
+    )
 
 
 def _gemini_content_block_error(
@@ -415,7 +425,9 @@ def _normalize_gemini_schema_node(schema: dict) -> dict:
 class GeminiChatModel(ChatModelBase):
     """The Google Gemini chat model."""
 
-    class Parameters(BaseModel):
+    _provider = "gemini"
+
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the Gemini chat model."""
 
         max_tokens: int | None = Field(
@@ -447,7 +459,7 @@ class GeminiChatModel(ChatModelBase):
             default=None,
             title="Thinking Level",
             description="The reasoning effort for supported Gemini 4 models."
-            " Hydrogen defaults to high and also supports xhigh;"
+            " Hydrogen and Neon default to high and also support xhigh;"
             " Argon and Carbon default to medium and cap at high.",
         )
 
@@ -610,6 +622,7 @@ class GeminiChatModel(ChatModelBase):
             "gemini-4-argon",
             "gemini-4-carbon",
             "gemini-4-hydrogen",
+            "gemini-4-neon",
         )
 
     @staticmethod
@@ -635,7 +648,10 @@ class GeminiChatModel(ChatModelBase):
             if level is not None:
                 level = level.upper()
                 levels = ("low", "medium", "high")
-                if model_name.rsplit("/", 1)[-1] == "gemini-4-hydrogen":
+                if model_name.rsplit("/", 1)[-1] in (
+                    "gemini-4-hydrogen",
+                    "gemini-4-neon",
+                ):
                     levels += ("xhigh",)
                 if level not in tuple(item.upper() for item in levels):
                     raise ValueError(
@@ -715,7 +731,7 @@ class GeminiChatModel(ChatModelBase):
         elif self.parameters.thinking_level is not None:
             raise ValueError(
                 "The thinking_level parameter is currently supported only "
-                "for Gemini 4 Argon, Carbon, and Hydrogen in this adapter.",
+                "for supported Gemini 4 models in this adapter.",
             )
         elif self.parameters.thinking_enable is not None:
             if self.parameters.thinking_enable:
@@ -841,6 +857,7 @@ class GeminiChatModel(ChatModelBase):
             async for chunk in response:
                 # Capture response_id from the first chunk that carries it
                 delta_res = ChatResponse(
+                    response_model=_response_model(chunk, "model_version"),
                     content=[],
                     is_last=False,
                     id=response_id,
@@ -919,6 +936,7 @@ class GeminiChatModel(ChatModelBase):
                     )
                 if (
                     delta_res.content
+                    or delta_res.response_model
                     or usage
                     or delta_res.finished_reason != FinishedReason.COMPLETED
                 ):
@@ -965,7 +983,7 @@ class GeminiChatModel(ChatModelBase):
 
         candidate = _first_candidate(response)
         reason = _gemini_finish_reason(response, candidate)
-        if candidate is not None and reason is None:
+        if reason is None:
             raise EOFError("Gemini response is missing its finish reason.")
         if candidate and candidate.content and candidate.content.parts:
             for part in candidate.content.parts:
@@ -997,8 +1015,9 @@ class GeminiChatModel(ChatModelBase):
         usage = self._extract_usage(response.usage_metadata, start_datetime)
 
         return ChatResponse(
+            response_model=_response_model(response, "model_version"),
             id=getattr(response, "response_id", None) or _generate_id(),
-            finished_reason=reason or FinishedReason.COMPLETED,
+            finished_reason=reason,
             content=content_blocks,
             is_last=True,
             usage=usage,

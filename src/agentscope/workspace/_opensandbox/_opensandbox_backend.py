@@ -11,17 +11,23 @@ from :class:`BackendBase`, which implements them via ``exec_shell``.
 
 from __future__ import annotations
 
+import asyncio
 import posixpath
 import shlex
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from ..._logging import logger
 from ...tool import BackendBase, ExecResult
 from .._lease import SandboxLeaseLost
 
 if TYPE_CHECKING:
     from opensandbox.sandbox import Sandbox
+
+# Leave time to record task status within the 5s shutdown budget.
+_INTERRUPT_TIMEOUT_SECONDS = 2.0
 
 
 class _WriteEntry:
@@ -70,6 +76,7 @@ class OpenSandboxBackend(BackendBase):
         self._sandbox = sandbox
         self._workdir = workdir
         self._prepare_for_reuse = prepare_for_reuse
+        self._pending_interrupts: set[asyncio.Task[None]] = set()
 
     async def _ensure_lease(self) -> None:
         """Raise SandboxLeaseLost if the lease check confirms expiry."""
@@ -118,12 +125,31 @@ class OpenSandboxBackend(BackendBase):
         Raises:
             `SandboxLeaseLost`:
                 If the attached lease hook reports the sandbox is gone.
+            `asyncio.CancelledError`:
+                If the calling task is cancelled. The remote command is
+                interrupted first when its execution id is known.
         """
         await self._ensure_lease()
         command_line = " ".join(shlex.quote(arg) for arg in command)
         opts = self._make_run_opts(cwd=cwd or self._workdir, timeout=timeout)
+        execution_ids: list[str] = []
+
+        async def _on_init(event: Any) -> None:
+            """Record the execution id announced by the SDK.
+
+            Args:
+                event (`Any`):
+                    The SDK ``ExecutionInit`` event.
+            """
+            if event.id:
+                execution_ids.append(event.id)
+
         try:
-            res = await self._sandbox.commands.run(command_line, opts=opts)
+            res = await self._sandbox.commands.run(
+                command_line,
+                opts=opts,
+                handlers=self._make_run_handlers(on_init=_on_init),
+            )
             # The SDK leaves ``exit_code`` unset when the run's outcome is
             # unknown (e.g. killed); report it as -1 rather than success.
             return ExecResult(
@@ -131,12 +157,61 @@ class OpenSandboxBackend(BackendBase):
                 stdout=self._execution_stream_bytes(res, "stdout"),
                 stderr=self._execution_stream_bytes(res, "stderr"),
             )
+        except asyncio.CancelledError:
+            # Closing the SSE stream leaves the remote command running.
+            if execution_ids:
+                await self._interrupt_on_cancel(execution_ids[0])
+            raise
         except Exception as e:  # noqa: BLE001
             return ExecResult(
                 exit_code=-1,
                 stdout=b"",
                 stderr=str(e).encode("utf-8"),
             )
+
+    async def _interrupt_on_cancel(self, execution_id: str) -> None:
+        """Interrupt a remote command whose caller was cancelled.
+
+        The interrupt request runs to completion even if cancellation is
+        repeated meanwhile, mirroring how the local backends reap their
+        process on cancel. Failures are logged rather than raised so the
+        caller's ``CancelledError`` is the exception that propagates.
+
+        Args:
+            execution_id (`str`):
+                The id of the remote execution to interrupt.
+        """
+
+        async def _send() -> None:
+            """Send the bounded interrupt request and log any failure."""
+            try:
+                await self._sandbox.commands.interrupt(execution_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to interrupt OpenSandbox execution %s after "
+                    "cancellation: %r",
+                    execution_id,
+                    exc,
+                )
+
+        cleanup = asyncio.create_task(_send())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _INTERRUPT_TIMEOUT_SECONDS
+        while not cleanup.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                self._pending_interrupts.add(cleanup)
+                cleanup.add_done_callback(self._pending_interrupts.discard)
+                cleanup.cancel()
+                logger.warning(
+                    "Timed out interrupting OpenSandbox execution %s",
+                    execution_id,
+                )
+                return
+            try:
+                await asyncio.wait({cleanup}, timeout=remaining)
+            except asyncio.CancelledError:
+                pass
 
     # ---- file I/O -----------------------------------------------------
 
@@ -233,6 +308,28 @@ class OpenSandboxBackend(BackendBase):
         except ImportError:
             return _WriteEntry(path=path, data=data, mode=mode)
         return WriteEntry(path=path, data=data, mode=mode)
+
+    @staticmethod
+    def _make_run_handlers(
+        on_init: Callable[[Any], Awaitable[None]],
+    ) -> Any:
+        """Build SDK execution handlers, falling back to a test adapter.
+
+        Args:
+            on_init (`Callable[[Any], Awaitable[None]]`):
+                Callback awaited with the SDK ``ExecutionInit`` event once
+                the remote execution id is known.
+
+        Returns:
+            `Any`:
+                An object suitable for the ``handlers`` argument of
+                ``commands.run``.
+        """
+        try:
+            from opensandbox.models.execd import ExecutionHandlers
+        except ImportError:
+            return SimpleNamespace(on_init=on_init)
+        return ExecutionHandlers(on_init=on_init)
 
     @staticmethod
     def _make_run_opts(cwd: str, timeout: float | None) -> Any:

@@ -32,6 +32,9 @@ from agentscope.event import (
     TextBlockDeltaEvent,
     TextBlockEndEvent,
     TextBlockStartEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+    ToolResultTextDeltaEvent,
 )
 from agentscope.message import (
     Base64Source,
@@ -373,6 +376,7 @@ def _channel(
     approval_card_template_id: str = "approval.schema",
     streaming_card_template_id: str = "",
     streaming_card_key: str = "content",
+    show_tool_process: bool = False,
 ) -> DingTalkChannel:
     return DingTalkChannel(
         "ding-1",
@@ -385,6 +389,7 @@ def _channel(
             approval_card_template_id=approval_card_template_id,
             streaming_card_template_id=streaming_card_template_id,
             streaming_card_key=streaming_card_key,
+            show_tool_process=show_tool_process,
         ),
     )
 
@@ -883,6 +888,62 @@ class DingTalkChannelTest(  # pylint: disable=too-many-public-methods
         )
         self.assertTrue(media_api.streaming_updates[-1][3])
         self.assertTrue(media_api.streaming_updates[-1][4])
+
+    async def test_streaming_card_opens_on_a_resumed_tool_result(
+        self,
+    ) -> None:
+        """An approved run resumes with the result, without its call."""
+        channel, media_api = _channel_with_openapi(
+            streaming_card_template_id="ai-card.schema",
+            show_tool_process=True,
+        )
+
+        async def resumed_run() -> AsyncIterator[dict]:
+            for event in (
+                ToolResultStartEvent(
+                    reply_id=_REPLY_ID,
+                    tool_call_id="tool-1",
+                    tool_call_name="Bash",
+                ),
+                ToolResultTextDeltaEvent(
+                    reply_id=_REPLY_ID,
+                    tool_call_id="tool-1",
+                    delta="up 12 days",
+                ),
+                ToolResultEndEvent(
+                    reply_id=_REPLY_ID,
+                    tool_call_id="tool-1",
+                    state=ToolResultState.SUCCESS,
+                ),
+                TextBlockStartEvent(reply_id=_REPLY_ID, block_id="text-1"),
+                TextBlockDeltaEvent(
+                    reply_id=_REPLY_ID,
+                    block_id="text-1",
+                    delta="All good.",
+                ),
+                TextBlockEndEvent(reply_id=_REPLY_ID, block_id="text-1"),
+                ReplyEndEvent(session_id="session-1", reply_id=_REPLY_ID),
+            ):
+                yield event.model_dump(mode="json")
+
+        await channel.send_response(_message_event(), resumed_run())
+
+        # Updates in between depend on the clock, so only the ends are fixed.
+        updates = media_api.streaming_updates
+        self.assertListEqual(
+            [updates[0], updates[-1]],
+            [
+                ("stream-track-1", "content", "> up 12 days", False, False),
+                (
+                    "stream-track-1",
+                    "content",
+                    "> up 12 days\n\nAll good.",
+                    True,
+                    False,
+                ),
+            ],
+        )
+        self.assertListEqual(media_api.text_calls, [])
 
     async def test_long_streaming_reply_is_not_capped(self) -> None:
         """Only DingTalk decides a reply is too long, not a local guess."""

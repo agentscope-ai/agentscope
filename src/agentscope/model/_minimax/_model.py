@@ -3,9 +3,10 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from .._anthropic import AnthropicChatModel
+from .._base import ChatModelBase
 from ...credential import MiniMaxCredential
 from ...formatter import FormatterBase, MiniMaxChatFormatter
 
@@ -13,12 +14,12 @@ from ...formatter import FormatterBase, MiniMaxChatFormatter
 class MiniMaxChatModel(AnthropicChatModel):
     """Chat model for MiniMax's Anthropic-compatible API."""
 
-    _content_block_provider = "minimax"
+    _provider = "minimax"
 
     type: Literal["minimax_chat"] = "minimax_chat"
     """The type of the chat model."""
 
-    class Parameters(BaseModel):
+    class Parameters(ChatModelBase.Parameters):
         """The parameters for the MiniMax chat model."""
 
         max_tokens: int | None = Field(
@@ -37,8 +38,8 @@ class MiniMaxChatModel(AnthropicChatModel):
             description=(
                 "None omits the thinking configuration and uses the "
                 "provider default. True sends thinking.type='adaptive'. "
-                "False sends thinking.type='disabled'; whether disabling "
-                "thinking is supported depends on the model."
+                "False sends thinking.type='disabled' to MiniMax. "
+                "MiniMax-M4 rejects this setting because it always thinks."
             ),
         )
 
@@ -105,7 +106,7 @@ class MiniMaxChatModel(AnthropicChatModel):
     ) -> tuple[dict[str, Any] | None, int]:
         """Send adaptive or disabled thinking, without a token budget.
 
-        MiniMax-M3 accepts disabled; M3.1-Flash rejects it. See:
+        MiniMax-M3 accepts disabled. M3.1-Flash and M4 reject it.
         https://platform.minimax.io/docs/api-reference/text-anthropic-api
         """
         if self.parameters.thinking_enable is False:

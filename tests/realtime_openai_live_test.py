@@ -385,23 +385,25 @@ class OpenAILivePayloadTest(unittest.TestCase):
                     card.supports_tools,
                     classes[card.model_type].__name__,
                 )
-                for card in cards
+                for card in sorted(cards, key=lambda card: card.name)
             ],
             [
                 (
-                    "gpt-live-1",
+                    name,
                     "openai_live",
                     "full_duplex",
                     "session_chat",
                     False,
                     "OpenAILiveModel",
-                ),
+                )
+                for name in ("gpt-live-1", "gpt-live-1.1")
             ],
         )
         self.assertDictEqual(
             cards[0].parameter_schema,
             {
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "voice": {
                         "default": "marin",
@@ -2296,7 +2298,9 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_compression_prunes_only_delegated_history(self) -> None:
         """Sync real compression while retaining concurrent Live messages."""
-        recent = UserMsg("user", "3" * 40, id="recent")
+        # Plain ASCII keeps the prompt, summary, tail and recent turn
+        # within the 40-token reserve.
+        recent = UserMsg("user", "c" * 40, id="recent")
         parent = RealtimeAgent(
             "Friday",
             "Be brief.",
@@ -2304,12 +2308,13 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
             state=AgentState(
                 summary="old summary",
                 context=[
-                    UserMsg("user", "1" * 120, id="old1"),
-                    AssistantMsg("Friday", "2" * 40, id="old2"),
+                    UserMsg("user", "a" * 120, id="old1"),
+                    AssistantMsg("Friday", "b" * 40, id="old2"),
                     recent,
                 ],
             ),
         )
+        parent.pending_pruning = {}
         model = MockModel(context_size=100)
         model.set_structured_response(
             StructuredResponse(
@@ -2324,7 +2329,7 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
         )
         backend = Agent(
             "Friday",
-            "0" * 80,
+            "s" * 80,
             model,
             toolkit=Toolkit(),
             state=parent._copy_delegation_state(),
@@ -2349,9 +2354,12 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
                         output="contents " * 100,
                         state=ToolResultState.SUCCESS,
                     ),
+                    TextBlock(text="tail"),
                 ],
             ),
         )
+        tool_reply = backend.state.context[2].model_copy(deep=True)
+        tool_reply.content = tool_reply.content[-1:]
         parent._sync_delegation_state(delegation)
         self.assertIn("tool_reply", [msg.id for msg in parent.state.context])
         await parent._on_model_event(
@@ -2362,8 +2370,11 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 end_ms=10,
             ),
         )
-        await backend.compress_context()
-        self.assertEqual([msg.id for msg in backend.state.context], ["recent"])
+        async with delegation.compression.observe(backend):
+            await backend.compress_context()
+        # Only the text tail survives, so the parent loses the entire
+        # tool-only projection of this message.
+        self.assertEqual(backend.state.context, [tool_reply, recent])
         self.assertNotEqual(backend.state.summary, "old summary")
         await parent._on_model_event(
             TimelineTranscriptDeltaEvent(
@@ -2377,6 +2388,14 @@ class RealtimeDelegationLifecycleTest(unittest.IsolatedAsyncioTestCase):
         parent._sync_delegation_state(delegation)
         # Repeated checkpoints must not reintroduce compacted tool messages.
         parent._sync_delegation_state(delegation)
+        assert parent.pending_pruning is not None
+        self.assertEqual(
+            {
+                key: marker.boundary
+                for key, marker in parent.pending_pruning.items()
+            },
+            {"old1": None, "old2": None, "tool_reply": None},
+        )
         self.assertEqual(
             {
                 "summary": parent.state.summary,

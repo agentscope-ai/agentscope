@@ -140,7 +140,7 @@ class TestImageRefNormalization(unittest.TestCase):
 
 #: Patch target for the CLI spawn inside the workspace module.
 _WS_EXEC_PATCH = (
-    "agentscope.workspace._applecontainer._applecontainer_workspace."
+    "agentscope.workspace._applecontainer._cli."
     "asyncio.create_subprocess_exec"
 )
 
@@ -261,6 +261,41 @@ class TestAppleContainerBackendCancellation(IsolatedAsyncioTestCase):
 
 class TestAppleContainerWorkspaceInternals(IsolatedAsyncioTestCase):
     """Mocked tests for CLI check and reattach parsing — no container."""
+
+    async def test_cancelled_workspace_commands_reap_cli(self) -> None:
+        """Every workspace command reaps the child before cancelling."""
+        ws = AppleContainerWorkspace()
+        ws._backend = AppleContainerBackend("cancel-test", "/workspace")
+        cases = [
+            ("version", ws._check_cli, []),
+            ("image list", ws._pull_image_if_needed, []),
+            ("image pull", ws._pull_image_if_needed, [_ws_proc(stdout=b"[]")]),
+            ("list", ws._find_existing_container, []),
+            ("inspect", ws._start_container_if_stopped, []),
+            (
+                "start",
+                ws._start_container_if_stopped,
+                [_ws_proc(stdout=b'{"status": "stopped"}')],
+            ),
+            ("run", ws._create_and_start_container, []),
+            ("stop", ws._teardown_backend, []),
+            ("rm", ws._teardown_backend, [_ws_proc()]),
+        ]
+        for command, operation, completed in cases:
+            with self.subTest(command=command):
+                process = MagicMock(returncode=None)
+                process.communicate = AsyncMock(
+                    side_effect=[asyncio.CancelledError, (b"", b"")],
+                )
+                with patch(
+                    _WS_EXEC_PATCH,
+                    side_effect=[*completed, process],
+                ) as spawn:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await operation()
+                process.kill.assert_called_once_with()
+                self.assertEqual(process.communicate.await_count, 2)
+                self.assertEqual(spawn.await_count, len(completed) + 1)
 
     @patch(_WS_EXEC_PATCH, new_callable=AsyncMock)
     async def test_check_cli_missing_binary_raises_runtimeerror(

@@ -158,14 +158,15 @@ class OllamaChatFormatter(_OllamaFormatterBase):
                         content_parts = []
                         images = []
 
-                    if isinstance(block.hint, str):
+                    hint = self._hint_content_with_sender(block)
+                    if isinstance(hint, str):
                         messages.append(
-                            {"role": "user", "content": block.hint},
+                            {"role": "user", "content": hint},
                         )
                     else:
                         hint_text_parts: list[str] = []
                         hint_images: list[str] = []
-                        for sub in block.hint:
+                        for sub in hint:
                             if isinstance(sub, TextBlock):
                                 hint_text_parts.append(sub.text)
                             elif isinstance(sub, DataBlock):

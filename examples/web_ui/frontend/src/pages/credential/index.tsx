@@ -9,9 +9,17 @@ import type {
 	ModelCard,
 	TTSModelCard,
 } from '@/api';
+import {
+	connectionState,
+	isOAuth,
+	oauthProviders,
+	useOAuthProviders,
+	useOAuthStatus,
+} from '@/api/oauth';
 import { CreateCredentialDialog } from '@/components/dialog/CreateCredentialDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
 import { EditCredentialDialog } from '@/components/dialog/EditCredentialDialog';
+import { OAuthConnection } from '@/components/dialog/OAuthConnection';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
@@ -40,7 +48,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useCredentials } from '@/hooks/useCredentials';
 import { useTranslation } from '@/i18n/useI18n';
 import { cn } from '@/lib/utils';
-import { formatNumber } from '@/utils/common.ts';
+import { credentialLabel, formatNumber } from '@/utils/common.ts';
 
 /** Which model list the detail panel is showing. */
 type ModelTab = 'llm' | 'tts' | 'embedding';
@@ -457,9 +465,21 @@ function DetailPanel({ credential, schema, onEdit, onDelete }: DetailPanelProps)
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
+function OAuthStatusBadge({ id }: { id: string }) {
+	const { t } = useTranslation();
+	const status = useOAuthStatus(id, true);
+	if (status.isPending) return null;
+	return (
+		<Badge variant="secondary" className="shrink-0 text-[10px]">
+			{t(status.isError ? 'oauth.unavailable' : 'oauth.' + connectionState(status.data))}
+		</Badge>
+	);
+}
+
 export const CredentialPage = () => {
 	const { t } = useTranslation();
 	const { credentials, loading, remove, refetch } = useCredentials();
+	const providers = useOAuthProviders();
 	const [schemas, setSchemas] = useState<CredentialSchema[]>([]);
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const [createOpen, setCreateOpen] = useState(false);
@@ -498,6 +518,12 @@ export const CredentialPage = () => {
 			};
 		});
 
+	for (const type of Object.keys(oauthProviders).filter(isOAuth).reverse()) {
+		const records = credentials.filter((c) => c.data.type === type);
+		if (providers.includes(type) || records.length)
+			groupedByType.unshift({ type, title: oauthProviders[type].label + ' OAuth', records });
+	}
+
 	// Split providers so the user's actual configuration leads, and the
 	// (mostly empty) "add a provider" entries don't drown it out.
 	const configuredGroups = groupedByType.filter((g) => g.records.length > 0);
@@ -515,9 +541,12 @@ export const CredentialPage = () => {
 	}, [selectedCredential, remove]);
 
 	return (
-		<div className="flex h-full w-full p-2 gap-2">
+		<div className="flex h-full w-full flex-col p-2 gap-2 md:flex-row">
 			{/* Left sidebar */}
-			<Sidebar collapsible="none" className="rounded-[22px]">
+			<Sidebar
+				collapsible="none"
+				className="rounded-[22px] max-md:w-full max-md:max-h-[34dvh]"
+			>
 				<SidebarHeader className={'flex flex-col p-[20px_18px_14px] gap-y-1'}>
 					<div className="text-xl font-medium tracking-[-0.02em] text-foreground">
 						{t('common.credential')}
@@ -556,10 +585,11 @@ export const CredentialPage = () => {
 												<SidebarGroupContent>
 													<SidebarMenu>
 														{records.map((rec) => {
-															const name =
-																(rec.data.name as
-																	| string
-																	| undefined) ?? rec.id;
+															const name = isOAuth(type)
+																? credentialLabel(rec, records)
+																: ((rec.data.name as
+																		| string
+																		| undefined) ?? rec.id);
 															return (
 																<SidebarMenuItem key={rec.id}>
 																	<SidebarMenuButton
@@ -570,9 +600,17 @@ export const CredentialPage = () => {
 																			setSelectedId(rec.id)
 																		}
 																	>
-																		<span className="min-w-0 flex-1 truncate">
+																		<span
+																			className="min-w-0 flex-1 truncate"
+																			title={name}
+																		>
 																			{name}
 																		</span>
+																		{isOAuth(type) && (
+																			<OAuthStatusBadge
+																				id={rec.id}
+																			/>
+																		)}
 																		{!rec.editable && (
 																			<Badge
 																				variant="secondary"
@@ -604,18 +642,23 @@ export const CredentialPage = () => {
 								<SidebarGroupLabel>{t('credential.addProvider')}</SidebarGroupLabel>
 								<SidebarGroupContent>
 									<SidebarMenu>
-										{groupedByType.map(({ type, title }) => (
-											<SidebarMenuItem key={type}>
-												<SidebarMenuButton
-													onClick={() => handleOpenCreate(type)}
-												>
-													<Plus />
-													<span className="min-w-0 flex-1 truncate">
-														{title}
-													</span>
-												</SidebarMenuButton>
-											</SidebarMenuItem>
-										))}
+										{groupedByType
+											.filter(
+												(g) =>
+													!isOAuth(g.type) || providers.includes(g.type),
+											)
+											.map(({ type, title }) => (
+												<SidebarMenuItem key={type}>
+													<SidebarMenuButton
+														onClick={() => handleOpenCreate(type)}
+													>
+														<Plus />
+														<span className="min-w-0 flex-1 truncate">
+															{title}
+														</span>
+													</SidebarMenuButton>
+												</SidebarMenuItem>
+											))}
 									</SidebarMenu>
 								</SidebarGroupContent>
 							</SidebarGroup>
@@ -626,7 +669,27 @@ export const CredentialPage = () => {
 
 			{/* Right detail */}
 			<main className="flex-1 min-h-0 overflow-hidden rounded-[22px] bg-card shadow-panel">
-				{selectedCredential ? (
+				{selectedCredential && isOAuth(selectedCredential.data.type) ? (
+					<div className="h-full overflow-y-auto px-4 py-6 sm:px-7">
+						<div className="max-w-xl space-y-4">
+							<h2 className="text-xl font-medium break-words">
+								{credentialLabel(selectedCredential, credentials)}
+							</h2>
+							<OAuthConnection
+								provider={selectedCredential.data.type}
+								key={selectedCredential.id}
+								credentialId={selectedCredential.id}
+								onCreate={() =>
+									handleOpenCreate(String(selectedCredential.data.type))
+								}
+								onChange={(id) => {
+									setSelectedId(id ?? null);
+									void refetch();
+								}}
+							/>
+						</div>
+					</div>
+				) : selectedCredential ? (
 					<DetailPanel
 						credential={selectedCredential}
 						schema={selectedSchema}

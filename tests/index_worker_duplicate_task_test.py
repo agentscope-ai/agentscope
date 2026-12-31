@@ -2,12 +2,13 @@
 """Regression tests for duplicate index tasks, retries, and error views."""
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import AsyncMock, create_autospec, patch
+from unittest.mock import ANY, AsyncMock, create_autospec, patch
 
 from agentscope.app._router._schema._knowledge_base import (
     KnowledgeDocumentView,
 )
 from agentscope.app._service._index_worker import IndexWorker
+from agentscope.app.message_bus import InMemoryMessageBus
 from agentscope.app.storage import (
     KnowledgeDocumentData,
     KnowledgeDocumentRecord,
@@ -47,9 +48,11 @@ class _StubStorage:
         status: KnowledgeDocumentStatus,
         error: str | None = None,
         chunk_count: int | None = None,
+        *,
+        expected_lease_token: str | None = None,
     ) -> None:
         """Apply status updates with the storage backends' semantics."""
-        del user_id, knowledge_base_id, document_id
+        del user_id, knowledge_base_id, document_id, expected_lease_token
         self.status_writes.append(status)
         self.record.status = status
         if error is not None:
@@ -71,6 +74,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
         )
         self.vectors = create_autospec(VectorStoreBase, instance=True)
         self.vectors.has_collection.return_value = True
+        self.vectors.finalize_document_upload.return_value = 1
         knowledge = KnowledgeBase(
             name="kb-1",
             description="Test knowledge base",
@@ -82,12 +86,16 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
             get_knowledge_base=AsyncMock(
                 return_value=SimpleNamespace(
                     id="kb-1",
-                    data=SimpleNamespace(chunker_config=None),
+                    data=SimpleNamespace(
+                        chunker_config=None,
+                        deletion_pending=False,
+                    ),
                 ),
             ),
             get_knowledge=AsyncMock(return_value=knowledge),
         )
         self.worker = IndexWorker(
+            message_bus=InMemoryMessageBus(),
             storage=self.storage,
             blob_store=object(),
             knowledge_base_manager=self.manager,
@@ -136,7 +144,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
             user_id="owner",
             knowledge_base_id="kb-1",
             document_id="doc-1",
-            processing_node="test-node",
+            processing_node=ANY,
         )
 
     async def test_duplicate_after_ready_survives_a_failing_rerun(
@@ -262,7 +270,7 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
                 self.vectors.delete.await_count,
                 self.vectors.insert.await_count,
             ),
-            ("ready", "", 1, 2, 2, 1),
+            ("ready", "", 1, 2, 1, 1),
         )
 
     async def test_ready_document_is_reindexed_after_status_reset(

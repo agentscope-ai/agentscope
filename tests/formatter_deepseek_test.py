@@ -2,6 +2,7 @@
 """Comprehensive formatter unit tests for DeepSeekChatFormatter and
 DeepSeekMultiAgentFormatter, with exact ground-truth comparisons.
 """
+import json
 from unittest import IsolatedAsyncioTestCase
 
 from agentscope.formatter import (
@@ -718,3 +719,64 @@ class TestDeepSeekFormatter(IsolatedAsyncioTestCase):
             ],
             res,
         )
+
+    async def test_channel_hint_block_preserves_sender_name(self) -> None:
+        """Issue #5006: in-flight channel HintBlock keeps the sender prefix."""
+        source = json.dumps({"label": "channel", "sublabel": "Dana"})
+        hint_text = "Use the east hall for the meeting."
+        expected = [
+            {
+                "role": "user",
+                "content": f"Dana: {hint_text}",
+            },
+        ]
+        hints = (
+            hint_text,
+            [TextBlock(text=hint_text)],
+        )
+        for formatter in (
+            DeepSeekChatFormatter(),
+            DeepSeekMultiAgentFormatter(),
+        ):
+            for hint in hints:
+                with self.subTest(
+                    formatter=type(formatter).__name__,
+                    hint="str" if isinstance(hint, str) else "blocks",
+                ):
+                    res = await formatter.format(
+                        [
+                            AssistantMsg(
+                                name="assistant",
+                                content=[
+                                    HintBlock(hint=hint, source=source),
+                                ],
+                            ),
+                        ],
+                    )
+                    self.assertListEqual(expected, res)
+
+    async def test_hint_source_without_sender_keeps_bare_text(self) -> None:
+        """Invalid or empty source metadata must not invent a sender prefix."""
+        hint_text = "Use the east hall for the meeting."
+        expected = [{"role": "user", "content": hint_text}]
+        sources = (
+            None,
+            "",
+            "not-json",
+            json.dumps({"label": "channel"}),
+            json.dumps({"label": "channel", "sublabel": ""}),
+            json.dumps({"label": "channel", "sublabel": "   "}),
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                res = await DeepSeekMultiAgentFormatter().format(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                HintBlock(hint=hint_text, source=source),
+                            ],
+                        ),
+                    ],
+                )
+                self.assertListEqual(expected, res)

@@ -479,6 +479,7 @@ class TestGemini4Argon(IsolatedAsyncioTestCase):
                     "gemini-4-argon",
                     "gemini-4-carbon",
                     "gemini-4-hydrogen",
+                    "gemini-4-neon",
                 )
             },
         )
@@ -542,7 +543,10 @@ class TestGeminiApiVersion(IsolatedAsyncioTestCase):
                                     '[{"finishReason":"STOP"}]}\n\n'
                                 ),
                             )
-                        return httpx2.Response(200, json={"candidates": []})
+                        return httpx2.Response(
+                            200,
+                            json={"candidates": [{"finishReason": "STOP"}]},
+                        )
 
                     client_options = {
                         "api_version": client_version,
@@ -959,7 +963,10 @@ class TestGemini4Hydrogen(TestGemini4Argon):
 
         def handle(request: httpx.Request) -> httpx.Response:
             captured.append(json.loads(request.content))
-            return httpx.Response(200, json={"candidates": []})
+            return httpx.Response(
+                200,
+                json={"candidates": [{"finishReason": "STOP"}]},
+            )
 
         model = GeminiChatModel(
             credential=GeminiCredential(api_key="test"),
@@ -998,7 +1005,7 @@ class TestGemini4Hydrogen(TestGemini4Argon):
 
     async def test_qualified_model_with_sdk_thinking_config(self) -> None:
         """Accept xhigh for qualified IDs and normalize SDK aliases."""
-        self.model.model = "models/gemini-4-hydrogen"
+        self.model.model = f"models/{self.model_name}"
         api = AsyncMock(return_value=_mock_completion([]))
         self.model.client.aio.models.generate_content = api
         await self.model(
@@ -1009,12 +1016,19 @@ class TestGemini4Hydrogen(TestGemini4Argon):
             api.await_args_list,
             [
                 call(
-                    model="models/gemini-4-hydrogen",
+                    model=f"models/{self.model_name}",
                     contents=[],
                     config={"thinking_config": {"thinking_level": "XHIGH"}},
                 ),
             ],
         )
+
+
+class TestGemini4Neon(TestGemini4Hydrogen):
+    """Verify Neon's model card and request parameters."""
+
+    model_name = "gemini-4-neon"
+    model_label = "Gemini 4 Neon"
 
 
 # ---------------------------------------------------------------------------
@@ -1490,12 +1504,18 @@ class TestGeminiStream(IsolatedAsyncioTestCase):
                 finish_reason="STOP",
             ),
         ]
+        chunks[0].model_version = "gemini-2.5-flash-001"
         self.mock_client.aio.models.generate_content_stream = AsyncMock(
             return_value=_MockAsyncStream(chunks),
         )
 
         gen = await self.model([])
         responses = [r async for r in gen]
+
+        self.assertEqual(
+            [(r.provider, r.response_model) for r in responses],
+            [("gemini", "gemini-2.5-flash-001")] * 3,
+        )
 
         self.assertListEqual(
             [(r.is_last, r.content) for r in responses],

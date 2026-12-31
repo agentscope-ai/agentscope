@@ -81,6 +81,7 @@ def _mock_completion(
         msg.tool_calls = tc_mocks
 
     choice = MagicMock()
+    choice.index = 0
     choice.message = msg
     choice.finish_reason = finish_reason
 

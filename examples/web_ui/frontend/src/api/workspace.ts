@@ -1,4 +1,4 @@
-import { ApiError, client, getBaseUrl, getUserId } from './client';
+import { ApiError, client, csrfToken, getBaseUrl, getUserId } from './client';
 import type { UploadProgress } from './knowledgeBase';
 import type {
 	AddFromLibraryResponse,
@@ -55,6 +55,8 @@ function uploadSkillXhr(
 		url.searchParams.set('session_id', sessionId);
 		xhr.open('POST', url.toString(), true);
 		xhr.setRequestHeader('X-User-ID', getUserId());
+		const csrf = csrfToken();
+		if (csrf) xhr.setRequestHeader('X-AgentScope-CSRF', csrf);
 
 		const onAbort = () => xhr.abort();
 		signal?.addEventListener('abort', onAbort, { once: true });
@@ -211,6 +213,38 @@ export const workspaceApi = {
 				agent_id: agentId,
 				session_id: sessionId,
 			}),
+
+		listForManagement: (agentId: string, sessionId: string, declarationsOnly = false) =>
+			client.get<MCPClientStatus[]>(
+				'/workspace/mcp',
+				{
+					agent_id: agentId,
+					session_id: sessionId,
+					include_disabled: 'true',
+					declarations_only: String(declarationsOnly),
+				},
+				{ silent: true },
+			),
+
+		setEnabled: (agentId: string, sessionId: string, mcpName: string, enabled: boolean) =>
+			client.patch<void>(
+				`/workspace/mcp/${mcpName}`,
+				{ enabled },
+				{ agent_id: agentId, session_id: sessionId },
+			),
+
+		setToolEnabled: (
+			agentId: string,
+			sessionId: string,
+			mcpName: string,
+			toolName: string,
+			enabled: boolean,
+		) =>
+			client.patch<void>(
+				`/workspace/mcp/${mcpName}/tools`,
+				{ tool_name: toolName, enabled },
+				{ agent_id: agentId, session_id: sessionId },
+			),
 
 		add: (agentId: string, sessionId: string, mcp: MCPClient) =>
 			client.post<void>('/workspace/mcp', mcp, { agent_id: agentId, session_id: sessionId }),

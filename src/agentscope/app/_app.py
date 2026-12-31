@@ -9,12 +9,15 @@ from typing import Type, TYPE_CHECKING, Any
 from pydantic import TypeAdapter
 
 from ._lifespan import lifespan
+from ._oauth import OAuthBoundary, OpenAIOAuthConfig
+from ._service._oauth import OAuthService
 from .access import DenyAllResourceAccessPolicy, ResourceAccessPolicyBase
 from .hub import HubBase, HubError, MCPHubBase, SkillHubBase
 from ._service._session import SessionBusyError
 from .rag.blob_store import BlobStoreBase, LocalBlobStore
 from .rag.knowledge_base_manager import KnowledgeBaseManagerBase
 from .workspace_manager import WorkspaceManagerBase
+from ..workspace import AgentPurgedError
 from ._router import (
     asr_router,
     agent_router,
@@ -48,7 +51,8 @@ from .message_bus import MessageBus
 from .storage import StorageBase
 from ..agent import Agent
 from ..credential import CredentialFactory, CredentialBase
-from ..rag import ApproxTokenChunker, ChunkerBase, ParserBase, TextParser
+from ..rag import ChunkerBase, ParserBase, TextParser
+from ..rag._chunker import BUILTIN_CHUNKERS
 
 from .._logging import logger
 from .._version import __version__
@@ -97,8 +101,8 @@ def _load_realtime_ice_servers(
     """Load and validate browser-compatible ICE server dictionaries."""
     servers: Any = configured
     if servers is None:
-        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS")
-        if not raw:
+        raw = os.getenv("AGENTSCOPE_REALTIME_ICE_SERVERS", "")
+        if not raw.strip():
             return []
         try:
             servers = json.loads(raw)
@@ -126,13 +130,16 @@ def create_app(
     mcp_hubs: list[MCPHubBase] | None = None,
     skill_hubs: list[SkillHubBase] | None = None,
     *,
+    enable_chunker_updates: bool = False,
     enable_channel_worker: bool = True,
     enable_scheduler: bool = True,
+    openai_oauth: OpenAIOAuthConfig | None = None,
     extra_credentials: list[Type[CredentialBase]] | None = None,
     extra_middlewares: list[FastAPIMiddleware] | None = None,
     extra_agent_middlewares: AgentMiddlewareFactory | None = None,
     extra_agent_tools: AgentToolFactory | None = None,
     tool_offload_timeout_secs: float | None = 10.0,
+    tool_offload_timeouts: dict[str, float | None] | None = None,
     custom_subagent_templates: list[SubAgentTemplate] | None = None,
     custom_agent_cls: Type[Agent] | None = None,
     resource_access_policy: ResourceAccessPolicyBase | None = None,
@@ -204,13 +211,27 @@ def create_app(
             ones for overlapping types, with a warning); pass a
             **dict** ``media_type → parser`` for explicit routing
             (one parser bound to multiple types, type aliases, ...).
+            Use lowercase keys. The worker lowercases the upload's
+            Content-Type before lookup but keeps dict keys unchanged.
             Defaults to ``[TextParser()]`` when
             ``knowledge_base_manager`` is set.
+
+            To accept only XLSM workbooks, including uploads labeled
+            ``application/vnd.ms-excel.sheet.macroEnabled.12``, use:
+
+            .. code-block:: python
+
+                from agentscope.rag import ExcelParser
+
+                xlsm = "application/vnd.ms-excel.sheet.macroenabled.12"
+                knowledge_parsers = {xlsm: ExcelParser()}
+
         knowledge_chunkers (`list[Type[ChunkerBase]] | None`, optional):
             The chunker classes users can choose from when creating a
-            knowledge base.  The chunker type and parameters are pinned
-            on the knowledge base record and reconstructed by the index
-            worker.  Defaults to ``[ApproxTokenChunker]`` when
+            knowledge base. The selected type and parameters are stored
+            on the knowledge base record, may be updated with a full
+            reindex, and are reconstructed by the index worker. Defaults
+            to the built-in chunkers when
             ``knowledge_base_manager`` is set.
         blob_store (`BlobStoreBase | None`, optional):
             Backend storing uploaded document bytes between the
@@ -219,6 +240,12 @@ def create_app(
             :class:`~agentscope.app.rag.blob_store.LocalBlobStore`
             rooted at ``./blobs``.  Its lifecycle (``__aenter__`` /
             ``__aexit__``) is managed by the app lifespan.
+        enable_chunker_updates (`bool`, defaults to ``False``):
+            Allow changing an existing knowledge base's chunker. Enable
+            after its indexing workers, read and write traffic, and chat
+            retrieval have moved to upgraded instances. Once a chunker has
+            changed, all instances must continue to support reindexing,
+            even if further edits are disabled.
         enable_index_worker (`bool`, defaults to ``True``):
             When ``True`` (embedded deployment) the API process starts
             an :class:`~agentscope.app._service.IndexWorker` and an
@@ -249,6 +276,9 @@ def create_app(
             ``False`` on all but one. The schedule API and the agent's
             schedule tools stay available either way; those processes
             persist the record and notify the owner over the bus.
+        openai_oauth (OpenAIOAuthConfig | None):
+            Opt-in model sign-in. Local profiles may share one trusted
+            desktop. Gateway mode requires a fixed authenticated owner.
         extra_credentials (`list[Type[CredentialBase]] | None`, optional):
             Additional :class:`~agentscope.credential.CredentialBase`
             subclasses to register before the app starts.  Equivalent to
@@ -258,8 +288,12 @@ def create_app(
             Executables that callers may add to a workspace as stdio
             MCPs. A stdio server runs a local process, so unrestricted
             registration can execute code as the service's OS user.
-            Commands match exactly, including any path. Direct
-            registration rejects a disallowed command with HTTP 403.
+            Commands match exactly, including any path. When an
+            allowlist is configured, dangerous loader/path environment
+            overrides (such as ``PATH``, ``LD_PRELOAD``, ``NODE_OPTIONS``,
+            and ``PYTHONPATH``) are also rejected. Direct registration
+            rejects a disallowed command or environment variable with
+            HTTP 403.
             Adding from the library, including from an installed hub
             card, reports each rejected entry in ``failed``.
             ``None`` (the default) allows any command. An empty list
@@ -292,6 +326,19 @@ def create_app(
             availability depends on the caller (per-tenant integrations,
             user-specific credentials).  The returned tools are added to
             the workspace-derived tools in the toolkit's ``"basic"`` group.
+            For a bound method whose instance cannot be weakly referenced,
+            return the same :class:`~agentscope.tool.FunctionTool` instance
+            when resuming a pending approval. Rewrapping the method will
+            prompt the user again.
+        tool_offload_timeout_secs (`float | None`, defaults to ``10.0``):
+            Seconds to wait before moving a tool call to the background.
+            Set to ``None`` to disable offloading for all tools, including
+            those with individual timeouts.
+        tool_offload_timeouts (`dict[str, float | None] | None`, optional):
+            Override the wait in seconds by tool name. For example,
+            ``{"Bash": 60.0, "Submit": None}`` waits up to a minute for
+            Bash and always waits for Submit. Tools that forbid background
+            execution always stay in the foreground.
         custom_subagent_templates (`list[SubAgentTemplate] | None`, optional):
             Reusable blueprints for sub-agent creation within teams.
             Each template defines a sub-agent *type* (e.g. ``"researcher"``,
@@ -356,9 +403,13 @@ def create_app(
     workspace_manager.bind_storage(storage)
     app.state.workspace_manager = workspace_manager
     app.state.knowledge_base_manager = knowledge_base_manager
+    app.state.oauth = (
+        OAuthService(openai_oauth, storage) if openai_oauth else None
+    )
     app.state.extra_agent_middlewares = extra_agent_middlewares
     app.state.extra_agent_tools = extra_agent_tools
     app.state.tool_offload_timeout_secs = tool_offload_timeout_secs
+    app.state.tool_offload_timeouts = tool_offload_timeouts
     app.state.custom_agent_cls = custom_agent_cls
     app.state.resource_access_policy = (
         resource_access_policy or DenyAllResourceAccessPolicy()
@@ -403,7 +454,7 @@ def create_app(
         chunker_classes = list(
             knowledge_chunkers
             if knowledge_chunkers is not None
-            else [ApproxTokenChunker],
+            else BUILTIN_CHUNKERS,
         )
         # Backward compatibility: the deprecated ``knowledge_chunker``
         # instance is only used for its class.
@@ -434,6 +485,7 @@ def create_app(
         app.state.knowledge_parsers = knowledge_parsers
         app.state.knowledge_chunkers = knowledge_chunkers
         app.state.blob_store = blob_store
+    app.state.enable_chunker_updates = enable_chunker_updates
     app.state.enable_index_worker = (
         enable_index_worker and knowledge_base_manager is not None
     )
@@ -491,6 +543,17 @@ def create_app(
             content={"detail": str(exc)},
         )
 
+    @app.exception_handler(AgentPurgedError)
+    async def _on_agent_purged(
+        _: Request,
+        exc: AgentPurgedError,
+    ) -> JSONResponse:
+        """A skill write that lost the race with agent deletion."""
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"detail": str(exc)},
+        )
+
     @app.exception_handler(HubError)
     async def _on_hub_error(_: Request, exc: HubError) -> JSONResponse:
         """Report an upstream registry failure as a gateway error.
@@ -512,5 +575,7 @@ def create_app(
     # Optional extra middlewares
     for middleware in extra_middlewares or []:
         app.add_middleware(middleware.cls, **middleware.kwargs)
+    if openai_oauth:
+        app.add_middleware(OAuthBoundary, config=openai_oauth)
 
     return app

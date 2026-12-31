@@ -19,11 +19,20 @@ from service_chat_locking_test import (
     _get_toolkit,
 )
 
+from utils import MockModel
+
+from agentscope.agent import Agent
 from agentscope.app._bus_ops import (
+    ChatSteeringUnavailableError,
+    register_active_chat_reply,
+    steer_chat_input,
+    update_chat_input,
+    abandon_inbox_consumer,
     cancel_chat_submission,
     delete_chat_input,
     enqueue_chat_input,
     list_chat_inputs,
+    publish_session_event,
 )
 from agentscope.app._chat_input_store import INPUT_EXECUTION, REPLY_SUBMISSION
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
@@ -41,6 +50,7 @@ from agentscope.app._service._tts_model import (
     validate_tts_model_config,
 )
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
+from agentscope.app.middleware import SteeringMiddleware, ToolOffloadMiddleware
 from agentscope.app.middleware._chat_tts_middleware import (
     ChatTTSMiddleware,
     REPLY_TTS_CONFIG,
@@ -71,11 +81,32 @@ from agentscope.event import (
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
-from agentscope.message import AssistantMsg, Msg, ToolCallBlock, UserMsg
+from agentscope.message import (
+    AssistantMsg,
+    Base64Source,
+    DataBlock,
+    HintBlock,
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+    UserMsg,
+)
 from agentscope.state import AgentState
-from agentscope.tts import TTSModelBase
-from agentscope.model import ChatModelBase
+from agentscope.tts import TTSModelBase, TTSResponse
+from agentscope.model import ChatModelBase, ChatResponse
 from agentscope.credential import OpenAICredential
+
+
+def _oauth_model() -> ChatModelConfig:
+    """Build a subscription configuration for model switches."""
+    return ChatModelConfig(
+        type="openai_oauth_credential",
+        credential_id="plan",
+        model="selected",
+        model_class="openai_response",
+        parameters={},
+    )
 
 
 def _tts(model: str) -> TTSModelConfig:
@@ -105,6 +136,13 @@ class _ReplyAgent:
         self.model = model
         self.model_config = model_config
         self.models_used = []
+        self.has_steering = any(
+            isinstance(mw, SteeringMiddleware) for mw in middlewares
+        )
+        self.has_offload = any(
+            isinstance(mw, ToolOffloadMiddleware) for mw in middlewares
+        )
+        self.prepare_external_results = AsyncMock()
         self.speech = next(
             mw for mw in middlewares if isinstance(mw, ChatTTSMiddleware)
         )
@@ -192,6 +230,7 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             custom_agent_cls=_ReplyAgent,
         )
         self.service._access.resolve_credential = AsyncMock()
+        self.service.check_oauth_connection = AsyncMock()
         self.agents = []
 
         def create_agent(**kwargs: Any) -> _ReplyAgent:
@@ -225,7 +264,7 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
             ),
         )
-        model = MagicMock(spec=TTSModelBase)
+        model = self.tts = MagicMock(spec=TTSModelBase)
         model.realtime = False
         model.__aenter__ = AsyncMock(return_value=model)
         model.__aexit__ = AsyncMock(return_value=None)
@@ -249,6 +288,240 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             "agent-1",
             inputs,
             **kwargs,
+        )
+
+    async def test_saved_event_follows_reply_write(self) -> None:
+        """Notify live searches after saving, without replaying the hint."""
+        writing = asyncio.Event()
+        release = asyncio.Event()
+        save = self.storage.upsert_message
+        key = MessageBusKeys.session_events(self.session.id)
+        publish = self.bus.publish
+        notifications = []
+
+        async def record(channel: str, event: dict) -> None:
+            if event.get("name") == "messages_saved":
+                notifications.append((channel, event["type"], event["value"]))
+            await publish(channel, event)
+
+        async def delay_reply(user: str, sid: str, msg: Msg) -> None:
+            if msg.role == "assistant":
+                writing.set()
+                await release.wait()
+            await save(user, sid, msg)
+
+        with (
+            patch.object(self.storage, "upsert_message", delay_reply),
+            patch.object(self.bus, "publish", record),
+        ):
+            task = asyncio.create_task(self._run(UserMsg("u", "hello")))
+            try:
+                await asyncio.wait_for(writing.wait(), 3)
+                events = [event for _, event in await self.bus.log_read(key)]
+                self.assertEqual(events[-1]["type"], "REPLY_END")
+                self.assertEqual(notifications, [])
+            finally:
+                release.set()
+                await task
+        self.assertEqual(notifications, [(key, "CUSTOM", {})])
+        cursor = await self.bus.registry_get(
+            MessageBusKeys.session_event_checkpoint(self.session.id),
+            MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+        )
+        self.assertEqual(await self.bus.log_read(key, since=cursor), [])
+
+    async def test_stop_during_reply_end(self) -> None:
+        """Deliver a completed reply once even if Stop races publication."""
+        for resume in (False, True):
+            for stage in ("append", "publish"):
+                with self.subTest(resume=resume, stage=stage):
+                    await self._check_stop_during_reply_end(resume, stage)
+
+    async def _check_stop_during_reply_end(
+        self,
+        resume: bool,
+        stage: str,
+    ) -> None:
+        """Stop a new or resumed reply before log append or live delivery."""
+        sid = self.session.id
+        registry = ChatRunRegistry()
+        self.service._run_registry = registry
+        dispatcher = CancelDispatcher(self.bus, registry, object())
+        reply_id = f"{stage}-reply"
+        inputs: Msg | UserConfirmResultEvent
+        if resume:
+            self.session.state.reply_id = reply_id
+            await self.storage.upsert_message(
+                "user-1",
+                sid,
+                AssistantMsg(id=reply_id, name="agent", content=[]),
+            )
+            inputs = UserConfirmResultEvent(
+                reply_id=reply_id,
+                confirm_results=[],
+            )
+        else:
+            inputs = UserMsg("user", "hello", id=stage)
+
+        append = self.bus.log_append
+        publish = self.bus.publish
+        logged = []
+        live = []
+
+        async def log(key: str, event: dict, **kwargs: Any) -> str:
+            if event.get("type") == "REPLY_END" and stage == "append":
+                dispatcher._interrupt_session(sid)
+                await asyncio.sleep(0)
+            cursor = await append(key, event, **kwargs)
+            if event.get("type") == "REPLY_END":
+                logged.append((cursor, event))
+            return cursor
+
+        async def send(key: str, event: dict) -> None:
+            if event.get("type") == "REPLY_END" and stage == "publish":
+                dispatcher._interrupt_session(sid)
+                await asyncio.sleep(0)
+            await publish(key, event)
+            if event.get("type") == "REPLY_END":
+                live.append((event["_entry_id"], event["id"]))
+
+        with (
+            patch.object(self.bus, "log_append", log),
+            patch.object(self.bus, "publish", send),
+            patch(
+                "agentscope.app._service._chat.has_pending_inbox_or_release",
+                side_effect=[True, False],
+            ),
+        ):
+            task = registry.spawn(self._run(inputs), session_id=sid)
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        reply = await self.storage.get_message("user-1", sid, reply_id)
+        cursor = await self.bus.registry_get(
+            MessageBusKeys.session_event_checkpoint(sid),
+            MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+        )
+        self.assertEqual(
+            [
+                (c, e["reply_id"], e["finished_reason"], e["created_at"])
+                for c, e in logged
+            ],
+            [(cursor, reply_id, "completed", reply.finished_at)],
+        )
+        self.assertEqual(live, [(cursor, logged[0][1]["id"])])
+        self.assertEqual(reply.finished_reason, "completed")
+
+    async def test_interrupt_during_tts(self) -> None:
+        """End the visible reply when cancelled while draining speech."""
+        await self._check_interrupt_during_tts(repeated=False)
+
+    async def test_repeated_interrupt_during_tts(self) -> None:
+        """Keep the terminal event and checkpoint through repeated stops."""
+        await self._check_interrupt_during_tts(repeated=True)
+
+    async def _check_interrupt_during_tts(self, repeated: bool) -> None:
+        """Interrupt speech after the first audio chunk reaches the bus."""
+        streaming = asyncio.Event()
+        ends = []
+        lock = MessageBusKeys.session_lock(self.session.id)
+
+        async def stop_again() -> None:
+            task.cancel()
+            await asyncio.sleep(0)
+            self.assertTrue(await self.bus.is_locked(lock))
+
+        async def publish(
+            bus: InMemoryMessageBus,
+            sid: str,
+            event: dict,
+            **kwargs: Any,
+        ) -> str:
+            if repeated and event["type"] == "REPLY_END":
+                await stop_again()
+            cursor = await publish_session_event(bus, sid, event, **kwargs)
+            if event["type"] == "REPLY_END":
+                ends.append((cursor, event))
+            return cursor
+
+        async def abandon(
+            bus: InMemoryMessageBus,
+            *,
+            user_id: str,
+            session_id: str,
+            agent_id: str,
+            **kwargs: Any,
+        ) -> None:
+            if repeated:
+                await stop_again()
+            await abandon_inbox_consumer(
+                bus,
+                user_id=user_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                **kwargs,
+            )
+
+        async def speech() -> AsyncGenerator:
+            yield TTSResponse(
+                content=DataBlock(
+                    source=Base64Source(data="YWJj", media_type="audio/wav"),
+                ),
+            )
+            streaming.set()
+            await asyncio.Event().wait()
+
+        self.service._agent_cls = Agent
+        self.session.config.tts_model_config = _tts("ordinary")
+        model = MockModel()
+        model.set_responses(
+            [ChatResponse(content=[TextBlock(text="Hi")], is_last=True)],
+        )
+        self.create_model.side_effect = None
+        self.create_model.return_value = model
+        self.tts.synthesize = AsyncMock(return_value=speech())
+        with (
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "agentscope.app._service._chat.publish_session_event",
+                publish,
+            ),
+            patch(
+                "agentscope.app._service._chat.abandon_inbox_consumer",
+                abandon,
+            ),
+        ):
+            task = asyncio.create_task(self._run(UserMsg("user", "hello")))
+            try:
+                await asyncio.wait_for(streaming.wait(), 3)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        self.assertFalse(await self.bus.is_locked(lock))
+        key = MessageBusKeys.session_events(self.session.id)
+        cursor = await self.bus.registry_get(
+            MessageBusKeys.session_event_checkpoint(self.session.id),
+            MessageBusKeys.SESSION_EVENT_CURSOR_FIELD,
+        )
+        reply = self.storage.messages[-1]
+        self.assertEqual(
+            [(c, e["reply_id"], e["finished_reason"]) for c, e in ends],
+            [(cursor, reply.id, "interrupted")],
+        )
+        self.assertEqual(await self.bus.log_read(key), ends)
+        self.assertEqual(
+            (
+                reply.finished_at,
+                reply.finished_reason,
+                reply.get_text_content(),
+                reply.get_content_blocks("data")[0].source.data,
+            ),
+            (ends[0][1]["created_at"], "interrupted", "Hi", "YWJj"),
         )
 
     async def test_persist_partial_and_completed_audio(self) -> None:
@@ -730,6 +1003,291 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
         )
         self.assertIsNone(self.session.config.tts_model_config)
 
+    async def _enqueue_text_turn(self, message: UserMsg) -> str:
+        """Admit a message before the worker reads the latest settings."""
+        result = await chat(
+            ChatRequest(
+                agent_id=self.agent.id,
+                session_id=self.session.id,
+                input=message,
+            ),
+            user_id=self.session.user_id,
+            storage=self.storage,
+            chat_service=self.service,
+            chat_run_registry=None,
+            message_bus=self.bus,
+        )
+        return result.queue_item_id
+
+    async def _resume_approval(self, reply_id: str) -> None:
+        """Put the saved reply on an approval card and answer it."""
+        reply = await self.storage.get_message("user-1", "session-1", reply_id)
+        tool = ToolCallBlock(id="t", name="ask", input="{}", state="asking")
+        reply.content = [tool]
+        reply.finished_reason = None
+        reply.set_confirmation_request(tool.id, "card")
+        self.session.state.context = [reply.model_copy(deep=True)]
+        await self.storage.upsert_message("user-1", "session-1", reply)
+        await self._run(
+            UserConfirmResultEvent(
+                reply_id=reply.id,
+                confirm_results=[
+                    ConfirmResult(
+                        confirmed=True,
+                        request_id="card",
+                        tool_call=tool,
+                    ),
+                ],
+            ),
+        )
+
+    async def test_queued_model_switch(self) -> None:
+        """Use live API-key settings until a switch crosses into OAuth."""
+        scope = ("user-1", "session-1", "agent-1")
+        queue = ChatInputQueue(self.bus, self.storage, self.service)
+        self.addAsyncCleanup(queue.close)
+        config = self.session.config
+        first = config.chat_model_config
+        second = first.model_copy(update={"model": "second"})
+        backup = first.model_copy(update={"model": "backup"})
+        await self._enqueue_text_turn(UserMsg("user", "a", id="a"))
+        config.chat_model_config = second
+        config.fallback_chat_model_config = backup
+        self.assertTrue(await queue.drain_chat_inputs(*scope))
+        self.assertEqual(self.agents[-1].models_used, [(second, backup)])
+
+        await self._enqueue_text_turn(UserMsg("user", "b", id="b"))
+        config.chat_model_config = _oauth_model()
+        config.fallback_chat_model_config = None
+        with patch("agentscope.app._service._chat.get_oauth_model") as plan:
+            self.assertTrue(await queue.drain_chat_inputs(*scope))
+            plan.assert_not_called()
+        self.assertEqual(
+            [agent.models_used for agent in self.agents],
+            [[(second, backup)], [(second, backup)]],
+        )
+        reply = await self.storage.get_message(*scope[:2], "b-reply")
+        self.assertEqual(reply.finished_reason, "completed")
+        self.assertTrue(self.agents[-1].has_offload)
+        self.assertNotIn("steerable", reply.metadata)
+        self.assertEqual(await list_chat_inputs(self.bus, "session-1"), [])
+
+    async def test_parked_ordinary_reply_after_oauth_switch(self) -> None:
+        """Resume a parked API-key tool call with its prior model pair."""
+        config = self.session.config
+        primary = config.chat_model_config
+        backup = primary.model_copy(update={"model": "backup"})
+        config.fallback_chat_model_config = backup
+
+        async def park(agent: _ReplyAgent, inputs: Msg) -> AsyncGenerator:
+            agent.state.reply_id = inputs.id
+            yield ReplyStartEvent(
+                session_id="session-1",
+                reply_id=inputs.id,
+                name="agent",
+            )
+
+        with patch.object(_ReplyAgent, "reply_stream", park):
+            await self._run(UserMsg("user", "pause", id="parked"))
+        config.chat_model_config = _oauth_model()
+        config.fallback_chat_model_config = None
+        await self._resume_approval("parked")
+        self.assertEqual(self.agents[-1].models_used, [(primary, backup)])
+
+    async def test_legacy_queue_cannot_borrow_oauth(self) -> None:
+        """A legacy item with no snapshot cannot spend a subscription."""
+        scope = ("user-1", "session-1", "agent-1")
+        await enqueue_chat_input(self.bus, *scope, UserMsg("user", "old"))
+        self.session.config.chat_model_config = _oauth_model()
+        queue = ChatInputQueue(self.bus, self.storage, self.service)
+        self.addAsyncCleanup(queue.close)
+        with patch("agentscope.app._service._chat.get_oauth_model") as plan:
+            self.assertTrue(await queue.drain_chat_inputs(*scope))
+            plan.assert_not_called()
+        self.create_model.assert_not_awaited()
+        self.assertEqual(
+            [
+                msg.finished_reason
+                for msg in self.storage.messages
+                if msg.role == "assistant"
+            ],
+            ["error"],
+        )
+
+    async def test_media_arriving_before_oauth_dispatch(self) -> None:
+        """Catch incompatible context added after the message was queued."""
+        plan = _oauth_model()
+        self.session.config.chat_model_config = plan
+        audio = Base64Source(data="YWJj", media_type="audio/wav")
+        self.session.state.context = [
+            UserMsg("user", [DataBlock(source=audio)]),
+        ]
+        with patch("agentscope.app._service._chat.get_oauth_model") as model:
+            await self._run(
+                UserMsg("user", "continue"),
+                queued_chat_config=ChatModelSnapshot(primary=plan),
+            )
+            model.assert_not_awaited()
+        self.assertEqual(
+            self.storage.messages[-1].error.type,
+            "unsupported_media",
+        )
+
+    async def test_background_result_after_oauth_switch(self) -> None:
+        """Defer a late tool result until the next interactive turn."""
+        await self._run(UserMsg("user", "start"))
+        self.assertTrue(self.agents[-1].has_offload)
+        history = list(self.storage.messages)
+        self.create_model.reset_mock()
+        plan = _oauth_model()
+        self.session.config.chat_model_config = plan
+        inbox = MessageBusKeys.inbox(self.session.id)
+        result = HintBlock(source="tool_output", hint="finished")
+        payload = result.model_dump(mode="json")
+        entry = await self.bus.queue_push(inbox, payload)
+        model = MockModel(
+            mock_chat_responses=[
+                ChatResponse(content=[TextBlock(text="ok")], is_last=True),
+            ],
+        )
+        with patch(
+            "agentscope.app._service._chat.get_oauth_model",
+            return_value=model,
+        ) as oauth:
+            await self._run(None, wakeup=True)
+            self.assertEqual(self.storage.messages, history)
+            self.assertEqual(
+                await self.bus.queue_read(inbox),
+                [(entry, payload)],
+            )
+            self.create_model.assert_not_awaited()
+            oauth.assert_not_awaited()
+
+            self.service._agent_cls = Agent
+            self.service._access.oauth = SimpleNamespace(
+                config=SimpleNamespace(mode="manual_callback"),
+            )
+            await self._run(
+                UserMsg("user", "continue"),
+                queued_chat_config=ChatModelSnapshot(primary=plan),
+            )
+        self.assertEqual(model.cnt, 1)
+        self.assertEqual(await self.bus.queue_read(inbox), [])
+        reply = self.storage.messages[-1]
+        self.assertEqual(reply.finished_reason, "completed")
+        self.assertEqual(
+            [
+                block.hint
+                for block in reply.content
+                if block.type == "hint" and block.source == result.source
+            ],
+            [result.hint],
+        )
+
+    async def test_oauth_queue_edit_uses_original_model(self) -> None:
+        """Reject an invalid edit before replacing the original input."""
+        scope = ("user-1", "session-1", "agent-1")
+        config = self.session.config
+        ordinary = config.chat_model_config
+        config.chat_model_config = _oauth_model()
+        item = await self._enqueue_text_turn(UserMsg("user", "original"))
+        config.chat_model_config = ordinary
+        before = await list_chat_inputs(self.bus, scope[1])
+        picture = DataBlock(
+            source=Base64Source(data="YWJj", media_type="image/png"),
+        )
+        text = UserMsg("user", "edited")
+        with self.assertRaises(HTTPException) as error:
+            await update_chat_input(
+                self.bus,
+                *scope,
+                item,
+                [text, UserMsg("user", [picture])],
+            )
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertEqual(error.exception.detail["code"], "oauth_text_only")
+        self.assertEqual(await list_chat_inputs(self.bus, scope[1]), before)
+        self.assertEqual(
+            await update_chat_input(self.bus, *scope, item, text),
+            [{**before[0], "input": text.model_dump(mode="json")}],
+        )
+
+    async def test_oauth_steering_both_directions(self) -> None:
+        """Never inject a plan message or steer a new or resumed plan reply."""
+        scope = ("user-1", "session-1", "agent-1")
+        queue = ChatInputQueue(self.bus, self.storage, self.service)
+        self.addAsyncCleanup(queue.close)
+        ordinary = self.session.config.chat_model_config
+        plan = _oauth_model()
+        self.session.config.chat_model_config = plan
+        self.service._access.oauth = SimpleNamespace(
+            config=SimpleNamespace(mode="local_browser"),
+        )
+        first = await self._enqueue_text_turn(UserMsg("user", "a", id="a"))
+        lock = MessageBusKeys.session_lock(scope[1])
+        async with self.bus.acquire_lock(lock):
+            await register_active_chat_reply(self.bus, scope[1], "old")
+            with self.assertRaises(ChatSteeringUnavailableError):
+                await steer_chat_input(self.bus, *scope, first, "old")
+
+        self.session.config.chat_model_config = ordinary
+        picture = DataBlock(
+            source=Base64Source(data="YWJj", media_type="image/png"),
+        )
+        second = await self._enqueue_text_turn(UserMsg("user", [picture]))
+        before = await list_chat_inputs(self.bus, scope[1])
+        attempts = []
+        starts = []
+
+        async def observe(bus: Any, sid: str, event: dict, **kw: Any) -> str:
+            if event["type"] == "REPLY_START":
+                starts.append(event["metadata"].get("steerable"))
+                try:
+                    await steer_chat_input(
+                        bus,
+                        *scope,
+                        second,
+                        event["reply_id"],
+                    )
+                except ChatSteeringUnavailableError:
+                    attempts.append("blocked")
+                else:
+                    attempts.append("accepted")
+            return await publish_session_event(bus, sid, event, **kw)
+
+        with (
+            patch(
+                "agentscope.app._service._chat.get_oauth_model",
+                return_value=SimpleNamespace(config=plan),
+            ),
+            patch(
+                "agentscope.app._service._chat.publish_session_event",
+                observe,
+            ),
+        ):
+            self.assertTrue(await queue.drain_chat_inputs(*scope))
+            await self._resume_approval("a-reply")
+        self.assertEqual(attempts, ["blocked", "blocked"])
+        self.assertEqual(
+            [
+                (a.models_used, a.has_steering, a.has_offload)
+                for a in self.agents
+            ],
+            [([(plan, None)], False, False)] * 2,
+        )
+        self.assertEqual([item["steerable"] for item in before], [False, True])
+        self.assertEqual(starts, [False, False])
+        reply = await self.storage.get_message(*scope[:2], "a-reply")
+        self.assertFalse(reply.metadata["steerable"])
+        remaining = await list_chat_inputs(self.bus, scope[1])
+        self.assertEqual(remaining, before[1:])
+        self.assertEqual(
+            await self.bus.registry_getall(
+                MessageBusKeys.chat_active_reply_registry(),
+            ),
+            {},
+        )
+
     async def test_ordinary_resume_uses_live_models_and_tts(self) -> None:
         """Ordinary replies use live settings on each tool continuation."""
         primary = self.session.config.chat_model_config
@@ -755,11 +1313,31 @@ class PipelineVoiceConfigTest(IsolatedAsyncioTestCase):
             UserConfirmResultEvent(reply_id=reply_id, confirm_results=[]),
         )
         self.session.config.tts_model_config = None
-        await self._run(
-            ExternalExecutionResultEvent(
-                reply_id=reply_id,
-                execution_results=[],
-            ),
+        # Park the reply on a submitted call before returning its result.
+        tool = ToolCallBlock(
+            id="tool",
+            name="lookup",
+            input="{}",
+            state="submitted",
+        )
+        reply.content = [tool]
+        reply.finished_reason = None
+        self.session.state.context = [reply.model_copy(deep=True)]
+        await self.storage.upsert_message("user-1", "session-1", reply)
+        result = ExternalExecutionResultEvent(
+            reply_id=reply_id,
+            execution_results=[
+                ToolResultBlock(
+                    id=tool.id,
+                    name=tool.name,
+                    output="done",
+                    state="success",
+                ),
+            ],
+        )
+        await self._run(result)
+        self.agents[-1].prepare_external_results.assert_awaited_once_with(
+            result,
         )
         await self._run(UserMsg("user", "next", id="next"))
         self.assertEqual(
