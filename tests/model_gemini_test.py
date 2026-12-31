@@ -2806,6 +2806,34 @@ class TestGeminiSchemaUtils(unittest.TestCase):
             {"type": "object", "description": "(circular: Node/Child)"},
         )
 
+    def test_flatten_circular_ref_keeps_siblings(self) -> None:
+        """Stop recursion without losing constraints on the child field."""
+        child = {
+            "$ref": "#/$defs/Node",
+            "description": "Nonempty child",
+            "minProperties": 1,
+            "properties": {"name": {"$ref": "#/$defs/Name"}},
+        }
+        schema = {
+            "$defs": {
+                "Node": {"type": "object", "properties": {"child": child}},
+                "Name": {"type": "string"},
+            },
+            "$ref": "#/$defs/Node",
+        }
+        original = copy.deepcopy(schema)
+        result = _flatten_json_schema(schema)
+        self.assertEqual(
+            result["properties"]["child"],
+            {
+                "type": "object",
+                "description": "Nonempty child",
+                "minProperties": 1,
+                "properties": {"name": {"type": "string"}},
+            },
+        )
+        self.assertEqual(schema, original)
+
     def test_flatten_circular_ref_returns_placeholder(self) -> None:
         """Circular $ref produces a placeholder without infinite recursion."""
         self.assertEqual(
