@@ -1859,15 +1859,25 @@ class Agent:
             async for item in self._reasoning_impl(tool_choice=tool_choice):
                 yield item
         else:
+            # A middleware may filter the model end event. Keep cancellation
+            # independent of which events reach the reply loop.
+            interrupted = False
 
             async def execute_chain(
                 index: int = 0,
                 tool_choice: ToolChoice = tool_choice,
             ) -> AsyncGenerator:
+                nonlocal interrupted
                 if index >= len(self._reasoning_middlewares):
                     async for item in self._reasoning_impl(
                         tool_choice=tool_choice,
                     ):
+                        if (
+                            isinstance(item, ModelCallEndEvent)
+                            and item.finished_reason
+                            == FinishedReason.INTERRUPTED
+                        ):
+                            interrupted = True
                         yield item
                 else:
                     mw = self._reasoning_middlewares[index]
@@ -1889,6 +1899,8 @@ class Agent:
 
             async for item in execute_chain():
                 yield item
+            if interrupted:
+                raise asyncio.CancelledError()
 
     async def _reasoning_impl(
         self,
