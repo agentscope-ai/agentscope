@@ -543,7 +543,9 @@ class ChatUI(Widget):
 
     def watch_input_enabled(self, enabled: bool) -> None:
         if self.is_mounted:
-            self.query_one(ComposerUI).set_enabled(enabled)
+            self.query_one(ComposerUI).set_enabled(
+                enabled and not self.disabled,
+            )
 
     def _pending_tools(
         self,
