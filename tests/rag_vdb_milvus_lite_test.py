@@ -801,8 +801,15 @@ class MilvusReadLoadsCollectionTest(IsolatedAsyncioTestCase):
 
     async def test_list_chunks_loads_collection_first(self) -> None:
         """list_chunks() loads the collection before querying its page."""
-        self.client.query.return_value = []
-        with patch.object(self.store, "get_client", return_value=self.client):
+        self.client.query_rows.return_value = []
+        with (
+            patch.object(self.store, "get_client", return_value=self.client),
+            patch.object(
+                self.store,
+                "_query_all_rows",
+                self.client.query_rows,
+            ),
+        ):
             self.assertEqual(
                 await self.store.list_chunks("kb_1", "doc-1"),
                 [],
@@ -812,15 +819,35 @@ class MilvusReadLoadsCollectionTest(IsolatedAsyncioTestCase):
             self.client.method_calls,
             [
                 call.load_collection(collection_name="kb_1"),
-                call.query(
-                    collection_name="kb_1",
-                    filter=(
-                        'document_id == "doc-1" and '
-                        'chunk["chunk_index"] >= 0 and '
-                        'chunk["chunk_index"] < 30'
-                    ),
-                    output_fields=["chunk"],
-                    limit=16_384,
+                call.query_rows(
+                    self.client,
+                    "kb_1",
+                    'document_id == "doc-1" and '
+                    'chunk["chunk_index"] >= 0 and '
+                    'chunk["chunk_index"] < 30',
+                    ["chunk"],
                 ),
             ],
+        )
+
+
+    async def test_query_iterator_batch_size_capped_at_16384(self) -> None:
+        """A configured batch_size above Milvus's iterator cap is clamped."""
+        store = MilvusLiteStore(
+            uri=str(self._tmpdir / "capped.db"),
+            batch_size=16_385,
+        )
+        iterator = Mock()
+        iterator.next.side_effect = [[{"id": 1}], []]
+        client = Mock()
+        client.query_iterator.return_value = iterator
+
+        rows = store._query_all_rows(client, "kb_1", "", ["id"])
+
+        self.assertEqual(rows, [{"id": 1}])
+        client.query_iterator.assert_called_once_with(
+            collection_name="kb_1",
+            filter="",
+            output_fields=["id"],
+            batch_size=16_384,
         )

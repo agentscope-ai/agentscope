@@ -479,7 +479,9 @@ class MilvusLiteStore(VectorStoreBase):
                 collection_name=collection,
                 filter=expr,
                 output_fields=output_fields,
-                batch_size=self._batch_size,
+                # Milvus caps query_iterator batch_size at 16384; a larger
+                # configured batch_size must not break reads.
+                batch_size=min(self._batch_size, 16_384),
             )
             try:
                 rows = []
@@ -569,11 +571,11 @@ class MilvusLiteStore(VectorStoreBase):
         client = self.get_client()
         await self._ensure_loaded(client, collection)
         rows = await asyncio.to_thread(
-            client.query,
-            collection_name=collection,
-            filter=" and ".join(clauses),
-            output_fields=["chunk"],
-            limit=16_384,
+            self._query_all_rows,
+            client,
+            collection,
+            " and ".join(clauses),
+            ["chunk"],
         )
         by_index: dict[int, Chunk] = {}
         for row in rows:
