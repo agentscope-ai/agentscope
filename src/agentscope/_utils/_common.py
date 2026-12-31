@@ -145,6 +145,15 @@ def _has_conflicting_objects(text: str) -> bool:
 
     ``json_repair`` treats consecutive objects of the same structure as
     updates and keeps only the last one, which drops the other ones.
+
+    Args:
+        text (`str`):
+            The tool argument string that is not valid JSON.
+
+    Returns:
+        `bool`:
+            Whether the string holds at least two different non-empty
+            objects. ``False`` if its first object is malformed.
     """
     from json_repair import repair_json
 
