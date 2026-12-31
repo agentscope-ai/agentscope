@@ -623,6 +623,7 @@ class Agent:
         ) = await self._split_context_for_compression(
             cfg.reserve_ratio * self.model.context_size,
             tools,
+            full_context_tokens=int(estimated_tokens),
         )
 
         if len(msgs_to_compress) == 0:
@@ -640,6 +641,7 @@ class Agent:
             ) = await self._split_context_for_compression(
                 0 * self.model.context_size,
                 tools,
+                full_context_tokens=int(estimated_tokens),
             )
 
             # An unfinished call and its thinking can pin the whole reply.
@@ -3670,6 +3672,7 @@ class Agent:
         self,
         to_reserved_tokens: float,
         tools: list[dict],
+        full_context_tokens: int | None = None,
     ) -> tuple[list[Msg], list[Msg]]:
         """Split context into parts to compress and parts to keep recent.
 
@@ -3696,17 +3699,65 @@ class Agent:
                 UserMsg("user", self.state.summary),
             )
 
-        msg_index = len(self.state.context) - 1
-        while msg_index >= 0:
-            # Count the tokens when msgs after msg_index are reserved
-            reserved_tokens = await self.model.count_tokens(
-                system_msg + self.state.context[msg_index:],
+        # Work out how many of the trailing messages must be reserved to
+        # reach ``to_reserved_tokens``. Scanning message-by-message and
+        # recounting the whole tail each time is O(n^2) in the number of
+        # messages, so instead gallop to an upper bound on the number of
+        # reserved messages and then binary-search within it. This keeps the
+        # number of token-counting passes (and the characters they scan)
+        # logarithmic instead of linear.
+        n_context = len(self.state.context)
+        if n_context == 0:
+            return [], deepcopy(self.state.context)
+
+        # Full context still under the budget -> reserve everything.
+        if full_context_tokens is None:
+            full_reserved_tokens = await self.model.count_tokens(
+                system_msg + self.state.context,
                 tools,
             )
-            # If reserved tokens exceed the limit
-            if reserved_tokens >= to_reserved_tokens:
-                break
-            msg_index -= 1
+        else:
+            full_reserved_tokens = full_context_tokens
+        if full_reserved_tokens < to_reserved_tokens:
+            msg_index = -1
+        else:
+            # Gallop: double the reserved slice until it reaches the budget.
+            reserved_count = 1
+            prev_reserved_count = 0
+            while reserved_count < n_context:
+                reserved_tokens = await self.model.count_tokens(
+                    system_msg + self.state.context[n_context - reserved_count:],
+                    tools,
+                )
+                if reserved_tokens >= to_reserved_tokens:
+                    break
+                prev_reserved_count = reserved_count
+                reserved_count = min(reserved_count * 2, n_context)
+            else:
+                # Reached the whole context without crossing the budget.
+                reserved_tokens = full_reserved_tokens
+
+            if reserved_tokens < to_reserved_tokens:
+                msg_index = -1
+            else:
+                # Binary search the smallest reserved count that reaches
+                # (or exceeds) the budget.
+                lo = prev_reserved_count + 1
+                hi = min(reserved_count, n_context)
+                answer = hi
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    candidate_tokens = await self.model.count_tokens(
+                        system_msg
+                        + self.state.context[n_context - mid:],
+                        tools,
+                    )
+                    if candidate_tokens >= to_reserved_tokens:
+                        answer = mid
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
+                msg_index = n_context - answer
 
         if msg_index < 0:
             return [], deepcopy(self.state.context)
