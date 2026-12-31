@@ -68,6 +68,31 @@ def _parse_tool_call_dict(raw_input: str | None) -> dict[str, Any]:
         return {}
 
 
+def _format_tool_call_arguments(raw_input: str) -> str:
+    """Return a valid JSON object unchanged, and repair or replace the rest.
+
+    Strict backends reject the whole request for invalid JSON in its history.
+
+    Args:
+        raw_input (`str`):
+            The tool call arguments as stored in the history.
+
+    Returns:
+        `str`:
+            The unchanged input if it is a valid JSON object, otherwise the
+            repaired arguments, or ``"{}"`` if they cannot be repaired.
+    """
+    with suppress(ValueError, RecursionError):
+        # ``str`` avoids the integer digit limit, and ``int`` raises for NaN
+        # and Infinity, which are not valid JSON.
+        arguments = json.loads(raw_input, parse_int=str, parse_constant=int)
+        if isinstance(arguments, dict):
+            return raw_input
+    with suppress(ValueError):
+        return json.dumps(_parse_tool_call_dict(raw_input))
+    return "{}"
+
+
 def _media_type_extension(media_type: str) -> str:
     """Return a file extension for a media type, deterministically.
 

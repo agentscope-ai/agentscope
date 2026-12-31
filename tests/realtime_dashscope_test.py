@@ -2734,6 +2734,50 @@ class DashScopeAudioTextInputTest(IsolatedAsyncioTestCase):
                     ],
                 )
 
+    async def test_history_replay_sends_valid_tool_arguments(self) -> None:
+        """Only arguments that are not a JSON object are replaced."""
+        model = DashScopeAudioRealtimeModel(
+            "qwen-audio-3.0-realtime-plus",
+            CRED,
+        )
+        model._send = AsyncMock()
+        for raw, expected in (
+            ('{"city" :"Shanghai"}', '{"city" :"Shanghai"}'),
+            ('{"city":"Shanghai"}{"city":"Beijing"}', "{}"),
+            ("", "{}"),
+        ):
+            with self.subTest(raw=raw):
+                model._send.reset_mock()
+                await model.replay_history(
+                    [
+                        AssistantMsg(
+                            name="assistant",
+                            content=[
+                                ToolCallBlock(
+                                    id="call-1",
+                                    name="weather",
+                                    input=raw,
+                                ),
+                                ToolResultBlock(
+                                    id="call-1",
+                                    name="weather",
+                                    output="Result",
+                                    state="error",
+                                ),
+                            ],
+                        ),
+                    ],
+                )
+                self.assertDictEqual(
+                    model._send.await_args_list[0].args[0]["item"],
+                    {
+                        "type": "function_call",
+                        "call_id": "call-1",
+                        "name": "weather",
+                        "arguments": expected,
+                    },
+                )
+
     async def test_history_replay_preserves_roles_and_tool_order(self) -> None:
         """History items are inserted silently and incomplete tools drop."""
         model = DashScopeAudioRealtimeModel(

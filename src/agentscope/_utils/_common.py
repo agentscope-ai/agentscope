@@ -27,6 +27,7 @@ _INSTANCE_VALUE_KEYWORDS = frozenset(
 )
 
 _BARE_VALUE = re.compile(r"[A-Za-z_][\w.-]*(?=[ \t\r\n]*[,}\]])")
+_NEXT_OBJECT = re.compile(r"[\s;]*(?=\{)")
 
 _id_factory: Callable[[], str] = lambda: uuid.uuid4().hex
 _timestamp_factory: Callable[[], str] = lambda: datetime.now().isoformat()
@@ -139,6 +140,45 @@ def _bare_value_reference(error: json.JSONDecodeError) -> dict | None:
     return reference if isinstance(reference, dict) else None
 
 
+def _has_conflicting_objects(text: str) -> bool:
+    """Whether a valid object is directly followed by a different one.
+
+    ``json_repair`` treats consecutive objects of the same structure as
+    updates and keeps only the last one, which drops the other ones.
+
+    Args:
+        text (`str`):
+            The tool argument string that is not valid JSON.
+
+    Returns:
+        `bool`:
+            Whether the string holds at least two different non-empty
+            objects. ``False`` if its first object is malformed.
+    """
+    from json_repair import repair_json
+
+    decoder = json.JSONDecoder()
+    seen: set[str] = set()
+    end = 0
+    while start := _NEXT_OBJECT.match(text, end):
+        try:
+            value, end = decoder.raw_decode(text, start.end())
+        except ValueError:
+            if end == 0:
+                return False
+            # The last object may be truncated or malformed
+            value = repair_json(
+                text[start.end() :],
+                stream_stable=True,
+                return_objects=True,
+            )
+            end = len(text)
+        if value:
+            # Compare the JSON text because 1 == True in Python
+            seen.add(json.dumps(value, sort_keys=True))
+    return len(seen) > 1
+
+
 def _json_loads_with_repair(
     json_str: str,
     schema: dict | None = None,
@@ -210,6 +250,13 @@ def _json_loads_with_repair(
     try:
         # Try to repair with json_repair
         from json_repair import repair_json
+
+        if parsed is None and _has_conflicting_objects(json_str):
+            error_message += (
+                " Each tool call accepts exactly one JSON object. Use a "
+                "separate tool call for each object."
+            )
+            raise ValueError("Repair would drop an argument object.")
 
         try:
             res = repair_json(

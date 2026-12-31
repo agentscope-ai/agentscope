@@ -309,6 +309,56 @@ class JsonLoadsWithRepairTest(unittest.TestCase):
                 with self.assertRaises(ToolJSONDecodeError):
                     _json_loads_with_repair(json_str)
 
+    def test_reject_concatenated_objects(self) -> None:
+        """Reject several objects instead of silently keeping the last one."""
+        first, second = '{"sql": "SELECT 1"}', '{"sql": "SELECT 2"}'
+        schema = {
+            "type": "object",
+            "properties": {"sql": {"type": "string"}},
+            "required": ["sql"],
+        }
+        for raw in (
+            first + second,
+            f"{first}\n{second}",
+            f"{first} {second}",
+            f"{first};{second}",
+            first + second + '{"sql": "SELECT 3"}',
+            # The dropped object is neither the first nor the last one
+            first + second + first,
+            # The second object is truncated or malformed
+            first + '{"sql": "SELE',
+            first + "{'sql': 'SELECT 2'}",
+        ):
+            for tool_schema in (None, schema):
+                with self.subTest(raw=raw, schema=tool_schema):
+                    with self.assertRaises(ToolJSONDecodeError) as caught:
+                        _json_loads_with_repair(raw, tool_schema)
+                    self.assertIn(
+                        "Each tool call accepts exactly one JSON object.",
+                        str(caught.exception),
+                    )
+
+    def test_keep_repairs_with_extra_data(self) -> None:
+        """Extra data that is not another object must not block the repair."""
+        cases: list[tuple[str, dict[str, Any]]] = [
+            ('{"sql": "SELECT 1"}}', {"sql": "SELECT 1"}),
+            ('{"sql": "SELECT 1"} That is all.', {"sql": "SELECT 1"}),
+            ('{"sql": "SELECT 1"}{"sql": "SELECT 1"}', {"sql": "SELECT 1"}),
+            ('{"sql": "SELECT 1"}{}', {"sql": "SELECT 1"}),
+            ('{}{"sql": "SELECT 1"}', {"sql": "SELECT 1"}),
+            ('{"sql": "a}{b"}', {"sql": "a}{b"}),
+            ('{"sql": "a}{b"}}', {"sql": "a}{b"}),
+            ('{"sql": "say "hi" }{ x"}', {"sql": 'say "hi" }{ x'}),
+            # A premature closing brace splits one object, not two
+            (
+                '{"a": {"b": 1}}, "c": {"d": 2}}',
+                {"a": {"b": 1}, "c": {"d": 2}},
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertDictEqual(_json_loads_with_repair(raw), expected)
+
     def test_formatter_falls_back_for_excessively_nested_arguments(
         self,
     ) -> None:
@@ -494,6 +544,135 @@ class ToolCallArgumentRepairTest(IsolatedAsyncioTestCase):
                     "finished_at": None,
                 },
             ],
+        )
+
+    async def test_concatenated_arguments_are_resent(self) -> None:
+        """Replay valid JSON with the error and run the corrected calls."""
+        tool = _RecordTool({"type": "string"})
+        raw = '{"value": "order"}{"value": "seller"}'
+        model = MockModel()
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(id="call_0", name="record", input=raw),
+                    ],
+                    is_last=True,
+                ),
+                ChatResponse(
+                    content=[
+                        ToolCallBlock(
+                            id="call_1",
+                            name="record",
+                            input='{"value": "order"}',
+                        ),
+                        ToolCallBlock(
+                            id="call_2",
+                            name="record",
+                            input='{"value": "seller"}',
+                        ),
+                    ],
+                    is_last=True,
+                ),
+                ChatResponse(content=[TextBlock(text="Done")], is_last=True),
+            ],
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="You're a helpful assistant.",
+            model=model,
+            toolkit=Toolkit(tools=[tool]),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+        executed_before_request: list[list[Any]] = []
+        requests: list[list[dict[str, Any]]] = []
+        call_api = model._call_api  # pylint: disable=protected-access
+
+        async def capture(*args: Any, **kwargs: Any) -> Any:
+            executed_before_request.append(list(tool.executed))
+            requests.append(await model.formatter.format(kwargs["messages"]))
+            return await call_api(*args, **kwargs)
+
+        with patch.object(model, "_call_api", capture):
+            await agent.reply(UserMsg(name="user", content="Record both"))
+
+        # Nothing runs until the model has seen the error
+        self.assertListEqual(executed_before_request[:2], [[], []])
+        call_message, result_message = requests[1][-2:]
+        self.assertListEqual(
+            call_message["tool_calls"],
+            [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "record", "arguments": "{}"},
+                },
+            ],
+        )
+        # The model still sees both objects in the error
+        self.assertEqual(result_message["tool_call_id"], "call_0")
+        self.assertIn(raw, result_message["content"])
+
+        self.assertCountEqual(tool.executed, ["order", "seller"])
+        self.assertCountEqual(
+            tool.permission_inputs,
+            [{"value": "order"}, {"value": "seller"}] * 2,
+        )
+        message = agent.state.context[-1]
+        self.assertListEqual(
+            [
+                (block.id, block.input)
+                for block in message.get_content_blocks("tool_call")
+            ],
+            [
+                ("call_0", raw),
+                ("call_1", '{"value": "order"}'),
+                ("call_2", '{"value": "seller"}'),
+            ],
+        )
+        self.assertListEqual(
+            [
+                block.model_dump()
+                for block in message.get_content_blocks("tool_result")
+            ],
+            [
+                {
+                    "type": "tool_result",
+                    "id": "call_0",
+                    "name": "record",
+                    "output": AnyString(),
+                    "state": "error",
+                    "metadata": {},
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ]
+            + [
+                {
+                    "type": "tool_result",
+                    "id": call_id,
+                    "name": "record",
+                    "output": [
+                        {
+                            "type": "text",
+                            "text": "Recorded",
+                            "id": AnyString(),
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                        },
+                    ],
+                    "state": "success",
+                    "metadata": {},
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                }
+                for call_id in ("call_1", "call_2")
+            ],
+        )
+        self.assertIn(
+            "Each tool call accepts exactly one JSON object.",
+            message.get_content_blocks("tool_result")[0].output,
         )
 
     async def test_unrepairable_arguments_are_rejected(self) -> None:
