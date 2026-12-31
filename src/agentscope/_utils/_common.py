@@ -206,6 +206,13 @@ def _json_loads_with_repair(
             f"to a Python dictionary, a {type(e).__name__} was raised with "
             f"message: {str(e)}."
         )
+    except ValueError as exc:
+        # The decoder can reject an oversized integer. Repair would turn
+        # it into a string instead of reporting the conversion failure.
+        raise _tool_json_decode_error(
+            json_str,
+            "Error: The JSON decoder could not convert a numeric value.",
+        ) from exc
 
     try:
         # Try to repair with json_repair
@@ -258,8 +265,14 @@ def _json_loads_with_repair(
         # agent, which is more helpful for debugging.
         pass
 
-    # If still failed, we throw the original error message to the agent, rather
-    # than the error from json_repair, which is less helpful for debugging.
+    raise _tool_json_decode_error(json_str, error_message)
+
+
+def _tool_json_decode_error(
+    json_str: str,
+    error_message: str,
+) -> ToolJSONDecodeError:
+    """Build a tool argument error with a bounded input preview."""
     if len(json_str) > 200:
         error_json_str = json_str[:100] + "[TRUNCATE]" + json_str[-100:]
         ellipsis_hint = (
@@ -270,7 +283,7 @@ def _json_loads_with_repair(
         error_json_str = json_str
         ellipsis_hint = ""
 
-    raise ToolJSONDecodeError(
+    return ToolJSONDecodeError(
         f"""<system-reminder>{error_message}
 
 Your argument string is decoded by the following code snippet{ellipsis_hint}:
