@@ -2798,6 +2798,40 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
             expected,
         )
 
+    async def test_uppercase_images_count_towards_context_limit(self) -> None:
+        """Image limits recognize MIME types with uppercase components."""
+        image = DataBlock(
+            source=Base64Source(data=_PNG_BASE64, media_type="IMAGE/PNG"),
+            name="uppercase",
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="You're a helpful assistant.",
+            model=MockModel(context_size=100000),
+            context_config=ContextConfig(max_image_num=0),
+            state=AgentState(
+                session_id="123",
+                context=[UserMsg("User", [image], id="1")],
+            ),
+            toolkit=Toolkit(),
+        )
+
+        await agent.compress_context()
+
+        context = [message.model_dump() for message in agent.state.context]
+        self.assertEqual(len(context), 1)
+        self.assertEqual(context[0]["role"], "user")
+        self.assertEqual(len(context[0]["content"]), 1)
+        self.assertEqual(
+            context[0]["content"][0]["type"],
+            "text",
+        )
+        self.assertEqual(
+            context[0]["content"][0]["text"],
+            "<system-reminder>The image named 'uppercase' is removed to "
+            "free up context space.</system-reminder>",
+        )
+
     async def test_max_image_num_with_offloader(self) -> None:
         """The oldest images exceeding the limit are offloaded and replaced
         by hints recording the offloaded path when an offloader is

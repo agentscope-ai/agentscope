@@ -166,6 +166,17 @@ class AgentBasicTest(  # pylint: disable=too-many-public-methods
                 self.assertEqual(self.agent.state.context, [seed])
                 offloader.offload_data_block.assert_not_awaited()
 
+    async def test_uppercase_audio_is_not_saved_to_context(self) -> None:
+        """Assistant audio is filtered independently of MIME case."""
+        block = DataBlock(
+            source=Base64Source(data="YQ==", media_type="AUDIO/WAV"),
+        )
+
+        # pylint: disable=protected-access
+        self.agent._save_to_context([block])
+
+        self.assertEqual(self.agent.state.context, [])
+
     async def test_failed_offload_preserves_authorization(self) -> None:
         """A failed batch must not invalidate existing review evidence."""
         block = DataBlock(
