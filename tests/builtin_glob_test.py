@@ -14,6 +14,8 @@ from agentscope.permission import (
     PermissionContext,
     PermissionBehavior,
     PermissionRule,
+    PermissionEngine,
+    PermissionMode,
 )
 
 
@@ -756,6 +758,55 @@ class GlobToolTest(IsolatedAsyncioTestCase):
             await self.glob_tool.match_rule(
                 "/some/other/path/**",
                 {"path": self.temp_dir, "pattern": "*.py"},
+            ),
+        )
+
+    async def test_relative_search_path_matches_absolute_deny_rule(
+        self,
+    ) -> None:
+        """Equivalent absolute and relative paths obey the same deny rule."""
+        tool = Glob(backend=LocalBackend(workdir=self.temp_dir))
+        nested = os.path.join(self.temp_dir, "subdir", "nested")
+        os.makedirs(nested)
+        rule = PermissionRule(
+            tool_name="Glob",
+            rule_content=os.path.join(self.temp_dir, "subdir", "**"),
+            behavior=PermissionBehavior.DENY,
+            source="user",
+        )
+        engine = PermissionEngine(
+            PermissionContext(
+                mode=PermissionMode.ASK,
+                deny_rules={"Glob": [rule]},
+            ),
+        )
+        for path in (
+            nested,
+            os.path.join("subdir", "nested"),
+            os.path.join(".", "subdir", "nested"),
+        ):
+            with self.subTest(path=path):
+                decision = await engine.check_permission(
+                    tool,
+                    {"pattern": "*.py", "path": path},
+                )
+                self.assertEqual(decision.behavior, PermissionBehavior.DENY)
+        decision = await engine.check_permission(
+            tool,
+            {"pattern": "*.py", "path": self.temp_dir},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.ALLOW)
+
+    async def test_default_search_path_matches_absolute_rule(self) -> None:
+        """Omitted and dot paths use the configured backend directory."""
+        tool = Glob(backend=LocalBackend(workdir=self.temp_dir))
+        for inputs in ({"pattern": "*.py"}, {"pattern": "*.py", "path": "."}):
+            with self.subTest(inputs=inputs):
+                self.assertTrue(await tool.match_rule(self.temp_dir, inputs))
+        self.assertTrue(
+            await tool.match_rule(
+                "subdir",
+                {"path": "subdir", "pattern": "*"},
             ),
         )
 

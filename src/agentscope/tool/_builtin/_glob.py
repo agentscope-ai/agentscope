@@ -17,6 +17,7 @@ from ...permission import (
 )
 from .._base import ToolBase, ToolMiddlewareBase
 from .._response import ToolChunk
+from ._file_permission import _first_file_match
 
 if TYPE_CHECKING:
     from ._backend import BackendBase
@@ -174,6 +175,21 @@ Use head_limit to cap the number of results returned."""  # ignore: E501
         path = tool_input.get("path", "")
         if path and fnmatch.fnmatch(path, rule_content):
             return True
+
+        # Resolve relative search paths (including the implicit cwd) in the
+        # actual backend for absolute rules. Preserve existing relative
+        # path/pattern rules and use the shared filesystem matcher so that
+        # resolving a directory does not collapse symlinks lexically.
+        if self._backend.isabs(rule_content) and (
+            not path or not self._backend.isabs(path)
+        ):
+            index = await _first_file_match(
+                self._backend,
+                path or ".",
+                [rule_content],
+            )
+            if index is not None:
+                return True
 
         # Fall back to matching against the pattern itself
         pattern = tool_input.get("pattern", "")
