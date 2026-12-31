@@ -525,11 +525,12 @@ def _flatten_json_schema(schema: dict) -> dict:
                     "Circular reference detected for '%s' in tool schema",
                     ref_name,
                 )
-                return {
+                resolved = {
                     "type": "object",
                     "description": f"(circular: {ref_name})",
                 }
-            resolved = _resolve_ref(target, visited | {tokens})
+            else:
+                resolved = _resolve_ref(target, visited | {tokens})
             if resolved is True:
                 # True adds no constraints; preserve the reference's siblings.
                 resolved = {}
