@@ -285,12 +285,24 @@ easier to review tool calls and give permission.
                 message="Empty command",
             )
 
+        parser = self._bash_parser.for_permission_check()
+        if parser.has_unresolved_env_split(command):
+            return PermissionDecision(
+                behavior=PermissionBehavior.DENY,
+                message=(
+                    "Permission denied: cannot determine the command "
+                    "invoked by env -S"
+                ),
+                decision_reason=(
+                    "Safety check: env split-string could not be analyzed"
+                ),
+            )
+
         # 0. Injection check: detect dynamic shell structures that cannot be
         # statically analyzed (command substitution, process substitution,
         # control flow, etc.). Must run before read-only check so that
         # `$(rm -rf /)` inside an otherwise-safe command is caught.
         # Check dynamic expansion only in file operands and redirects.
-        parser = self._bash_parser.for_permission_check()
         injection_reason = parser.check_injection_risk(
             command,
         ) or parser.check_path_expansion_risk(

@@ -113,8 +113,40 @@ class PermissionBashNormalizationTest(IsolatedAsyncioTestCase):
                 "/usr/bin/env cp a b",
                 "env -i A=1 cp a b",
                 "env -u HOME cp a b",
+                "env -u $HOME cp a b",
+                'env -u "$HOME" cp a b',
                 "env A=$HOME cp a b",
                 "env --unknown-option cp a b",
+                "env -S 'cp a b'",
+                "env -S'cp a b'",
+                'env -S"cp a b"',
+                "env --split-string 'cp a b'",
+                "env --split-string='cp a b'",
+                'env --split-string="cp a b"',
+                "env --split 'cp a b'",
+                "env -iS 'cp a b'",
+                "env -iS'cp a b'",
+                "env -S 'cp a' b",
+                "env -S 'env cp a b'",
+                "env -S 'command cp a b'",
+                "env -S '-u HOME cp a b'",
+                "env -S 'FOO=1 cp a b'",
+                "env -S '-S \"cp a b\"'",
+                "command env -S 'cp a b'",
+                "X=1 env -S 'cp a b'",
+                "/usr/bin/env -S 'cp a b'",
+                "env -S 'cp a b' > out.txt",
+                "env -u -S cp a b",
+                "env --unset=-S cp a b",
+                "env --unset -S cp a b",
+                'env -u "$HOME" -S "cp a b"',
+                'env --unset="$HOME" -S "cp a b"',
+                'env -u"$HOME" -S "cp a b"',
+                'env -C "$PWD" -S "cp a b"',
+                'env --chdir="$PWD" -S "cp a b"',
+                'env -u "$HOME" --split-string="cp a b"',
+                'command env -u "$HOME" -S "cp a b"',
+                "env cp -S a b",
                 "X=1 env Y=2 command /bin/cp a b",
                 "X=1 cp a b > out.txt",
                 "> out.txt cp a b",
@@ -141,6 +173,8 @@ class PermissionBashNormalizationTest(IsolatedAsyncioTestCase):
                 "git --namespace x commit",
                 "git --namespace=x commit",
                 "X=1 env /usr/bin/git -C /tmp commit",
+                "env -S 'git -C /tmp commit'",
+                "env --split-string='git commit -m x'",
             ],
         )
 
@@ -156,6 +190,8 @@ class PermissionBashNormalizationTest(IsolatedAsyncioTestCase):
                 "ls || /bin/cp a b",
                 "ls\ncommand cp a b",
                 "ls && X=1 cp a b > out.txt",
+                "ls && env -S 'cp a b'",
+                "env -S 'ls' && env -S 'cp a b'",
             ],
         )
 
@@ -176,6 +212,19 @@ class PermissionBashNormalizationTest(IsolatedAsyncioTestCase):
                 "/opt/cp/tool a b",
                 "scp a b",
                 "'cp a' b",
+                "env -S 'ls a b'",
+                "env -u -S ls",
+                "env --unset=-S ls",
+                "env --unset -S ls",
+                "env -- -S cp",
+                "env FOO=1 -S 'cp a b'",
+                "env -S 'echo cp a b'",
+                "env -CS /tmp cp",
+                'env -u "$HOME" ls',
+                'env --unset="$HOME" ls',
+                'env -u"$HOME" ls',
+                "env -u $HOME ls",
+                'env -C "$PWD" ls',
             ],
         )
         await self._assert_behavior(
@@ -226,7 +275,14 @@ class PermissionBashNormalizationTest(IsolatedAsyncioTestCase):
                     source="test",
                 ),
             )
-            for command in ("X=1 cp a b", "/bin/cp a b", "ls && env cp a b"):
+            for command in (
+                "X=1 cp a b",
+                "/bin/cp a b",
+                "ls && env cp a b",
+                "env -S 'cp a b'",
+                "env -S'cp a b'",
+                "env --split-string='cp a b'",
+            ):
                 with self.subTest(mode=mode, command=command):
                     decision = await engine.check_permission(
                         Bash(),
@@ -291,6 +347,20 @@ class PermissionBashNormalizationTest(IsolatedAsyncioTestCase):
             ("git  commit  -m  'a  b'", "git commit -m 'a  b'"),
             ("X=1 cp a  b > out.txt", "cp a b > out.txt"),
             ("env > out.txt cp a b", "cp a b > out.txt"),
+            ("env -S 'cp a  b'", "cp a b"),
+            ("env -S'cp a b'", "cp a b"),
+            ("env --split-string='cp a b'", "cp a b"),
+            ("env -S 'cp a' b", "cp a b"),
+            (
+                "env -S 'git -C /tmp commit -m \"a  b\"'",
+                "git commit -m 'a  b'",
+            ),
+            ("env -S 'cp \"a  b\" c'", "cp 'a  b' c"),
+            ('env -u "$HOME" -S "cp a b"', "cp a b"),
+            ('env --unset="$HOME" -S "cp a b"', "cp a b"),
+            ('env -u"$HOME" -S "cp a b"', "cp a b"),
+            ('env -u "$HOME" ls', "ls"),
+            ("env -u $HOME ls", "ls"),
             ("X=1 cp '中 文' b", "cp '中 文' b"),
             ("command -v cp", "command -v cp"),
             ("git --version", "git --version"),
@@ -305,3 +375,42 @@ class PermissionBashNormalizationTest(IsolatedAsyncioTestCase):
                     parser.normalize_subcommand(command),
                     expected,
                 )
+
+    async def test_malformed_env_split_is_denied_in_bypass(self) -> None:
+        """Unusable env -S input cannot slip past deny rules in bypass."""
+        await self._assert_behavior(
+            PermissionBehavior.DENY,
+            "cp:*",
+            [
+                "env -S",
+                "env --split-string",
+                "env -S '$CMD'",
+                "env -S '${CMD}'",
+                'env -S "cp \'a"',
+                "env -S 'cp \\x'",
+                "ls && env -S '$CMD'",
+                'env -u "$HOME" -S "$CMD"',
+                'env -S"$CMD"',
+                'env --split-string="$CMD"',
+                'env -u $HOME -S "cp a b"',
+                'env -u ${HOME} -S "cp a b"',
+                'env -u$FOO -S "cp a b"',
+                'env --unset=$HOME -S "cp a b"',
+            ],
+        )
+        engine = PermissionEngine(
+            PermissionContext(mode=PermissionMode.BYPASS)
+        )
+        engine.add_rule(
+            PermissionRule(
+                tool_name="Bash",
+                rule_content="cp:*",
+                behavior=PermissionBehavior.ASK,
+                source="test",
+            ),
+        )
+        decision = await engine.check_permission(
+            Bash(),
+            {"command": "env -S '$CMD'"},
+        )
+        self.assertEqual(decision.behavior, PermissionBehavior.DENY)
