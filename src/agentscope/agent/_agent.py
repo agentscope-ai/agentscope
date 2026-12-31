@@ -126,7 +126,7 @@ from ..model import (
     ChatModelBase,
     FinishedReason,
 )
-from ..model._base import _fit_tool_result_prefix
+from ..model._base import _count_context_suffixes, _fit_tool_result_prefix
 from ..state._state import ActingRewrite
 from ..message import (
     Msg,
@@ -3697,12 +3697,25 @@ class Agent:
             )
 
         msg_index = len(self.state.context) - 1
-        while msg_index >= 0:
-            # Count the tokens when msgs after msg_index are reserved
-            reserved_tokens = await self.model.count_tokens(
-                system_msg + self.state.context[msg_index:],
+        # Only the built-in counter can combine unrounded estimates.
+        counter = getattr(self.model.count_tokens, "__func__", None)
+        counts = None
+        if counter is _DEFAULT_COUNT_TOKENS:
+            counts = _count_context_suffixes(
+                system_msg,
+                (m.get_content_blocks() for m in reversed(self.state.context)),
+                [],
                 tools,
             )
+
+        while msg_index >= 0:
+            if counts is None:
+                reserved_tokens = await self.model.count_tokens(
+                    system_msg + self.state.context[msg_index:],
+                    tools,
+                )
+            else:
+                reserved_tokens = next(counts)
             # If reserved tokens exceed the limit
             if reserved_tokens >= to_reserved_tokens:
                 break
@@ -3737,18 +3750,29 @@ class Agent:
         boundary_msg_to_compress = deepcopy(boundary_msg)
         boundary_msg_to_reserve = deepcopy(boundary_msg)
 
-        attempt_msg = deepcopy(boundary_msg)
-
         boundary_msg_content = boundary_msg.get_content_blocks()
-        block_index = len(boundary_msg_content) - 1
-        while block_index >= 0:
-            attempt_msg.content = boundary_msg_content[block_index:]
-
-            try_reserved = system_msg + [attempt_msg] + msgs_to_reserve
-            reserved_tokens = await self.model.count_tokens(
-                try_reserved,
+        if counts is None:
+            attempt_msg = deepcopy(boundary_msg)
+        else:
+            # A pending tool call can move the boundary. Use the actual
+            # retained messages as the fixed tail for the block scan.
+            counts = _count_context_suffixes(
+                system_msg,
+                ([block] for block in reversed(boundary_msg_content)),
+                msgs_to_reserve,
                 tools,
             )
+        block_index = len(boundary_msg_content) - 1
+        while block_index >= 0:
+            if counts is None:
+                attempt_msg.content = boundary_msg_content[block_index:]
+                try_reserved = system_msg + [attempt_msg] + msgs_to_reserve
+                reserved_tokens = await self.model.count_tokens(
+                    try_reserved,
+                    tools,
+                )
+            else:
+                reserved_tokens = next(counts)
             if reserved_tokens > to_reserved_tokens:
                 break
             block_index -= 1
