@@ -2,7 +2,7 @@ import { CircleAlert, Loader2 } from 'lucide-react';
 import { useState } from 'react';
 
 import { healthApi } from '@/api';
-import { ApiError, TIMEOUT_STATUS } from '@/api/client.ts';
+import { ApiError, getBaseUrl, TIMEOUT_STATUS } from '@/api/client.ts';
 import type { HealthResponse } from '@/api/types.ts';
 import { Alert, AlertDescription } from '@/components/ui/alert.tsx';
 import { Button } from '@/components/ui/button.tsx';
@@ -20,7 +20,6 @@ import { formatApiErrorForAlert } from '@/lib/api-error.ts';
 import { cn } from '@/lib/utils.ts';
 
 interface Props {
-	onComplete: () => void;
 	className?: string;
 }
 
@@ -37,7 +36,7 @@ function notReadyComponents(detail: string): string {
 	}
 }
 
-export const SetupPage = ({ onComplete, className }: Props) => {
+export const SetupPage = ({ className }: Props) => {
 	const { t } = useTranslation();
 	const [url, setUrl] = useState(() => localStorage.getItem('server_url') ?? '');
 	const [username, setUsername] = useState(() => localStorage.getItem('username') ?? '');
@@ -68,6 +67,17 @@ export const SetupPage = ({ onComplete, className }: Props) => {
 		e.preventDefault();
 		const trimmedUrl = url.trim().replace(/\/+$/, '');
 		const trimmedName = username.trim();
+		if (!trimmedName) {
+			setErrorMsg(t('setup.errorUnauthorized'));
+			return;
+		}
+		try {
+			// Check the browser's header encoding before probing the server.
+			new Headers({ 'X-User-ID': trimmedName });
+		} catch {
+			setErrorMsg(t('setup.errorUsernameEncoding'));
+			return;
+		}
 
 		setChecking(true);
 		setErrorMsg('');
@@ -87,7 +97,9 @@ export const SetupPage = ({ onComplete, className }: Props) => {
 			}
 			localStorage.setItem('server_url', trimmedUrl);
 			localStorage.setItem('username', trimmedName);
-			onComplete();
+			// Keep an initial deep link, but never carry it into another profile.
+			if (!getBaseUrl() && location.pathname !== '/setup') window.location.reload();
+			else window.location.replace('/');
 		} catch (err) {
 			setErrorMsg(describeFailure(err));
 		} finally {

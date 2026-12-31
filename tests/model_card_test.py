@@ -10,6 +10,7 @@ from unittest import TestCase
 from unittest.mock import mock_open, patch
 
 import yaml
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field, ValidationError
 
 from agentscope import asr, model, realtime, tts
@@ -642,6 +643,70 @@ class EmbeddingModelCardTest(TestCase):
 
 class RealtimeModelCardTest(TestCase):
     """Verify realtime parameter filtering."""
+
+    def test_nested_schema_and_visible_required_parameters(self) -> None:
+        """Keep referenced definitions and filter removed required fields."""
+
+        class AudioOptions(BaseModel):
+            """Nested realtime audio configuration."""
+
+            sample_rate: int
+
+        class Parameters(realtime.RealtimeModelBase.Parameters):
+            """Parameters with both visible and hidden required fields."""
+
+            audio: AudioOptions
+            language: str
+            internal: int
+            legacy: str
+            optional: int = 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "realtime-card.yaml")
+            path.write_text(
+                "name: custom\n"
+                "label: Custom\n"
+                "parameter_overrides:\n"
+                "  internal: {hidden: true}\n"
+                "  legacy: null\n",
+                encoding="utf-8",
+            )
+            card = RealtimeModelCard.from_yaml(path, Parameters)
+            self.assertEqual(
+                card.parameter_schema,
+                {
+                    "type": "object",
+                    "properties": {
+                        "audio": {"$ref": "#/$defs/AudioOptions"},
+                        "language": {"title": "Language", "type": "string"},
+                        "optional": {
+                            "title": "Optional",
+                            "type": "integer",
+                            "default": 1,
+                        },
+                    },
+                    "required": ["audio", "language"],
+                    "additionalProperties": False,
+                    "$defs": {
+                        "AudioOptions": AudioOptions.model_json_schema(),
+                    },
+                },
+            )
+            self.assertEqual(
+                card.parameter_overrides,
+                {"internal": {"hidden": True}},
+            )
+
+            validator = Draft202012Validator(card.parameter_schema)
+            valid = {"audio": {"sample_rate": 16000}, "language": "en"}
+            self.assertTrue(validator.is_valid(valid))
+            self.assertFalse(validator.is_valid({}))
+            self.assertFalse(validator.is_valid({**valid, "audio": {}}))
+            self.assertFalse(validator.is_valid({**valid, "typo": 1}))
+            self.assertEqual(
+                RealtimeModelCard.list_from_directory(tmp, Parameters),
+                [card],
+            )
 
     def test_null_override_removes_parameter_without_validation_error(
         self,

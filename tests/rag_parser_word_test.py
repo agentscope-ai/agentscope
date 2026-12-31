@@ -89,6 +89,18 @@ def _mark_row_deleted(row: Any, index: int) -> None:
     )
 
 
+def _mark_cell_deleted(cell: Any, index: int) -> None:
+    """Mark a cell as deleted without clearing its original contents."""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    cell._tc.get_or_add_tcPr().append(  # pylint: disable=protected-access
+        parse_xml(
+            f'<w:cellDel {nsdecls("w")} w:id="{index}" w:author="Test"/>',
+        ),
+    )
+
+
 def _make_docx_with_table() -> bytes:
     """Build a DOCX with a paragraph, a 2x2 table, and a trailing
     paragraph."""
@@ -1234,6 +1246,119 @@ class WordParserTest(IsolatedAsyncioTestCase):
                     [section.model_dump() for section in sections],
                     _expected_word_sections(text),
                 )
+
+    async def test_tracked_deleted_column_is_dropped(self) -> None:
+        """Skip deleted cells and their pictures, keeping the next column."""
+        from docx import Document
+
+        doc = Document()
+        table = doc.add_table(rows=2, cols=3)
+        for index, row in enumerate(table.rows):
+            first, deleted, last = row.cells
+            first.text = ("Name", "Alice")[index]
+            deleted.text = ("Old price", "999")[index]
+            last.text = ("Price", "12")[index]
+            _mark_cell_deleted(deleted, index)
+        old = table.cell(1, 1).paragraphs[0]
+        current = table.cell(1, 2).paragraphs[0]
+        old.add_run().add_picture(io.BytesIO(_GIF_PIXEL))
+        current.add_run().add_picture(io.BytesIO(_PNG_PIXEL))
+        doc.add_paragraph("After")
+        content = _document_bytes(doc)
+        expected = {
+            "markdown": "| Name | Price |\n| --- | --- |\n| Alice | 12 |\n",
+            "json": "<system-info>A table loaded as a JSON array:"
+            '</system-info>\n[["Name", "Price"], ["Alice", "12"]]',
+        }
+        for fmt, text in expected.items():
+            with self.subTest(table_format=fmt):
+                sections = await WordParser(table_format=fmt).parse(
+                    content,
+                    "demo.docx",
+                )
+                self.assertEqual(
+                    [section.model_dump() for section in sections],
+                    _expected_word_picture_sections(
+                        text,
+                        [(_PNG_PIXEL_B64, "image/png")],
+                    ),
+                )
+
+    async def test_deleted_cell_keeps_shared_grid_position(self) -> None:
+        """Keep a slot used by another row, even for an empty live cell."""
+        from docx import Document
+
+        doc = Document()
+        table = doc.add_table(rows=3, cols=3)
+        for row, values in zip(
+            table.rows,
+            [
+                ("Name", "Old", "Price"),
+                ("Alice", "999", "12"),
+                ("Bob", "", "20"),
+            ],
+        ):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        _mark_cell_deleted(table.cell(0, 1), 1)
+        _mark_cell_deleted(table.cell(1, 1), 2)
+        content = _document_bytes(doc)
+
+        await self._check_table_formats(
+            content,
+            "| Name |  | Price |\n| --- | --- | --- |\n"
+            "| Alice |  | 12 |\n| Bob |  | 20 |\n",
+            [["Name", "", "Price"], ["Alice", "", "12"], ["Bob", "", "20"]],
+        )
+
+    async def test_deleted_cell_collapses_comparison_grid(self) -> None:
+        """Word Compare widens the other row across a deleted grid slot."""
+        # pylint: disable=protected-access
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        doc = Document()
+        table = doc.add_table(rows=2, cols=4)
+        header, body = table.rows
+        header.cells[0].text = "Name"
+        header.cells[1].text = "Old"
+        header.cells[2].text = "Price"
+        _mark_cell_deleted(header.cells[1], 1)
+        body.cells[0].merge(body.cells[1]).text = "Alice"
+        body.cells[2].text = "999"
+        body.cells[3].text = "12"
+        header._tr.remove(header._tr.tc_lst[-1])
+        after = OxmlElement("w:gridAfter")
+        after.set(qn("w:val"), "1")
+        header._tr.get_or_add_trPr().append(after)
+        content = _document_bytes(doc)
+
+        await self._check_table_formats(
+            content,
+            "| Name | Price |  |\n| --- | --- | --- |\n| Alice | 999 | 12 |\n",
+            [["Name", "Price", ""], ["Alice", "999", "12"]],
+        )
+
+    async def _check_table_formats(
+        self,
+        content: bytes,
+        markdown: str,
+        rows: list[list[str]],
+    ) -> None:
+        """Check the entire table in both formats, including empty slots."""
+        expected = {
+            "markdown": markdown,
+            "json": "<system-info>A table loaded as a JSON array:"
+            "</system-info>\n" + json.dumps(rows),
+        }
+        for fmt, text in expected.items():
+            with self.subTest(table_format=fmt):
+                sections = await WordParser(table_format=fmt).parse(
+                    content,
+                    "demo.docx",
+                )
+                self.assertEqual([s.content.text for s in sections], [text])
 
     async def test_all_rows_deleted_keeps_text_together(self) -> None:
         """A fully deleted table emits no section or separator."""

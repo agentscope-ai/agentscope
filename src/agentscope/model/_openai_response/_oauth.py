@@ -3,40 +3,19 @@
 from collections.abc import Callable
 from contextlib import aclosing
 import json
-import os
 from typing import Any, AsyncGenerator
 
 import httpx
 import openai
 
 from .._model_response import ChatResponse
+from .._oauth import blocked, oauth_request
 from ...credential import OpenAIOAuthCredential
 from ...exception import ContentBlockedError, ModelGenerationError
 from ...message import DataBlock, Msg
 from ...tool import ToolChoice
 
 _NAMESPACE = "agentscope"
-
-
-def client_for(
-    credential: OpenAIOAuthCredential,
-    options: dict,
-) -> openai.AsyncOpenAI:
-    """Keep subscription credentials on the public OpenAI origin."""
-    if options.keys() - {"timeout"}:
-        raise ValueError("Only timeout can be configured for ChatGPT OAuth.")
-    if os.getenv("OPENAI_CUSTOM_HEADERS"):
-        raise ValueError("Unset OPENAI_CUSTOM_HEADERS for ChatGPT OAuth.")
-    client = openai.AsyncOpenAI(
-        api_key=credential._access_token,  # pylint: disable=protected-access
-        base_url="https://api.openai.com/v1",
-        http_client=httpx.AsyncClient(follow_redirects=False),
-        max_retries=0,
-        **options,
-    )
-    client.organization = None
-    client.project = None
-    return client
 
 
 class TemporaryFailure(ModelGenerationError):
@@ -65,33 +44,20 @@ def failure(
     )
 
 
-def _blocked(error: ContentBlockedError) -> ContentBlockedError:
-    """Keep policy metadata while discarding the upstream message."""
-    blocked = ContentBlockedError(
-        "ChatGPT blocked the response.",
-        phase=error.phase,
-        provider=error.provider,
-        original_code=error.original_code,
-        request_id=error.request_id,
-        partial_output=error.partial_output,
-        requires_review=error.requires_review,
-    )
-    blocked.allow_agent_recovery = False
-    return blocked
-
-
 async def create(
     client: openai.AsyncOpenAI,
+    credential: OpenAIOAuthCredential,
     body: dict,
     normalize: Callable[[Exception], Exception],
 ) -> Any:
     """Let the shared model retry only unambiguous transient errors."""
     try:
-        return await client.responses.create(**body)
+        async with oauth_request(client, credential) as request:
+            return await request.responses.create(**body)
     except openai.APIStatusError as exc:
         normalized = normalize(exc)
         if isinstance(normalized, ContentBlockedError):
-            raise _blocked(normalized) from None
+            raise blocked(normalized, "openai", name="ChatGPT") from None
         reason = exc.code or f"http_{exc.status_code}"
         raise failure(
             reason,
@@ -106,9 +72,6 @@ async def create(
         raise failure("connection_failed", temporary=temporary) from None
     except Exception as exc:
         raise failure(f"oauth_session_{type(exc).__name__}") from None
-    finally:
-        # The SDK retains the provider result after building the request.
-        client.api_key = ""
 
 
 async def guarded(
@@ -122,7 +85,7 @@ async def guarded(
                 emitted |= bool(chunk.content)
                 yield chunk
     except ContentBlockedError as exc:
-        raise _blocked(exc) from None
+        raise blocked(exc, "openai", name="ChatGPT") from None
     except ModelGenerationError as exc:
         error = failure(exc.reason or "failed", exc.request_id)
         error.partial_output = emitted or exc.partial_output

@@ -1,15 +1,21 @@
 # -*- coding: utf-8 -*-
 """Model service: builds a ChatModelBase from stored credential + config."""
 import asyncio
+from contextlib import AsyncExitStack
 from typing import Type, TypedDict
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel
 
 from ._access import ResourceAccessService
+from ._oauth import OAUTH_TYPES, failure
 from ..storage import ChatModelConfig, RealtimeModelConfig
 from ...credential import CredentialBase, CredentialFactory
+from ...exception import ModelGenerationError
+from ...exception._classification import _classify_error
+from ...message import Msg
 from ...model import ChatModelBase, ModelCard
+from ...model._openai_response._oauth import check_inputs
 from ...model._continuation import _CONTINUATION_LIMIT
 from ...realtime import RealtimeModelBase
 from ..._logging import logger
@@ -118,6 +124,8 @@ async def validate_chat_model_config(
     """
     if config is None:
         return
+    if config.type in OAUTH_TYPES:
+        raise failure("oauth_requires_interactive_chat", 422)
     credential_record = await access.resolve_credential(
         user_id,
         config.credential_id,
@@ -144,6 +152,74 @@ async def validate_chat_model_config(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid chat model parameters for {config.model!r}.",
         ) from exc
+
+
+def check_oauth_history(context: list[Msg]) -> None:
+    """Apply the model's media restrictions to the active context."""
+    try:
+        check_inputs(context)
+    except ModelGenerationError as exc:
+        info = _classify_error(exc)
+        raise HTTPException(
+            status_code=422,
+            detail={"code": info.type, "message": info.message},
+        ) from exc
+
+
+def check_oauth(
+    config: ChatModelConfig,
+    fallback: ChatModelConfig | None,
+) -> None:
+    """Validate the effective pair, including retained PATCH fields."""
+    if (
+        config.type not in OAUTH_TYPES
+        or config.model_class != OAUTH_TYPES[config.type].model_class
+        or config.parameters
+        or fallback is not None
+    ):
+        raise failure("invalid_oauth_configuration", 422)
+
+
+async def get_oauth_model(
+    user_id: str,
+    config: ChatModelConfig,
+    fallback: ChatModelConfig | None,
+    access: ResourceAccessService,
+    lease: AsyncExitStack,
+    *,
+    require_tools: bool = False,
+) -> ChatModelBase:
+    """Keep the same private connection until the reply is finished."""
+    check_oauth(config, fallback)
+    service = access.oauth
+    if not service:
+        raise failure("oauth_disabled", 403)
+    credential = await lease.enter_async_context(
+        service.use(user_id, config.credential_id),
+    )
+    if credential.type != config.type:
+        raise failure("invalid_oauth_configuration", 422)
+    catalog = await service.catalog(
+        user_id,
+        credential,
+        login_status=401,
+        require_tools=require_tools,
+    )
+    item = next((m for m in catalog if m.name == config.model), None)
+    if item is None:
+        raise failure("model_unavailable", 400)
+    model_cls = credential.get_chat_model_class()
+    model = model_cls(
+        credential=credential,
+        model=item.name,
+        parameters=model_cls.Parameters(),
+    )
+    lease.push_async_callback(model.client.close)
+    if item.context_size:
+        model.context_size = item.context_size
+    elif item.card:
+        model.context_size = item.card.context_size
+    return model
 
 
 async def get_model(
@@ -188,6 +264,11 @@ async def get_model(
         config.credential_id,
     )
 
+    if (
+        config.type in OAUTH_TYPES
+        or credential_record.data.get("type") in OAUTH_TYPES
+    ):
+        raise failure("oauth_requires_interactive_chat", 422)
     credential = CredentialFactory.from_dict(credential_record.data)
     model_cls = _resolve_chat_model_class(credential, config)
 
@@ -239,6 +320,11 @@ async def get_realtime_model(
         user_id,
         config.credential_id,
     )
+    if (
+        config.type in OAUTH_TYPES
+        or credential_record.data.get("type") in OAUTH_TYPES
+    ):
+        raise failure("oauth_requires_interactive_chat", 422)
     credential = CredentialFactory.from_dict(credential_record.data)
 
     for model_cls in credential.get_realtime_model_classes():

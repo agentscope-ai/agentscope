@@ -142,6 +142,8 @@ class FunctionTool(ToolBase):
         is_state_injected: bool = False,
         middlewares: list[ToolMiddlewareBase] | None = None,
         permission: PermissionDecision | None = None,
+        *,
+        is_offloadable: bool = True,
     ) -> None:
         """Initialize the FunctionTool.
 
@@ -172,6 +174,8 @@ class FunctionTool(ToolBase):
             permission (`PermissionDecision | None`, optional):
                 The permission decision of this tool. If not provided, the
                 user will be asked to confirm the tool call.
+            is_offloadable (`bool`, defaults to ``True``):
+                Whether the tool may continue running in the background.
         """
         super().__init__(middlewares=middlewares)
         self.name = name or _get_callable_name(func)
@@ -197,6 +201,7 @@ class FunctionTool(ToolBase):
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
+        self.is_offloadable = is_offloadable
         self.is_external_tool = False
         self.is_mcp = False
         self._func = func

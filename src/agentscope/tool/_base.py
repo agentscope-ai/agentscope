@@ -222,6 +222,9 @@ class ToolBase(ABC):
     the state will be injected by an argument named `_agent_state`. Note your
     tool should be able to accept such argument.
     """
+    is_offloadable: bool = True
+    """Whether this tool may continue running in the background. Set to
+    ``False`` when the caller must wait for the result before continuing."""
     metadata_schema: dict[str, Any] | None = None
     """What an external executor must put in
     :attr:`~..message.ToolResultBlock.metadata`, as a JSON schema.

@@ -7,7 +7,7 @@ from functools import cache, partial
 from typing import Any, Awaitable, Callable, List, TYPE_CHECKING
 
 from ._context import PermissionContext
-from ._rule import PermissionRule
+from ._rule import PermissionRule, _RuleResolutionError
 from ._decision import (
     PermissionDecision,
     PermissionBehavior,
@@ -1013,13 +1013,18 @@ class PermissionEngine:
                 DENY decision if a rule matches, None otherwise
         """
         rules = self._restriction_rules(tool, self.context.deny_rules)
-        for rule in rules:
-            if await self._rule_matches(tool, rule, input_data, operations):
-                return PermissionDecision(
-                    behavior=PermissionBehavior.DENY,
-                    message=f"Permission to use {tool.name} has been denied",
-                    decision_reason=f"Rule: {rule.rule_content}",
-                )
+        rule = await self._first_matching_rule(
+            tool,
+            rules,
+            input_data,
+            operations,
+        )
+        if rule is not None:
+            return PermissionDecision(
+                behavior=PermissionBehavior.DENY,
+                message=f"Permission to use {tool.name} has been denied",
+                decision_reason=f"Rule: {rule.rule_content}",
+            )
         return None
 
     async def _check_ask_rules(
@@ -1041,14 +1046,19 @@ class PermissionEngine:
                 ASK decision if a rule matches, None otherwise
         """
         rules = self._restriction_rules(tool, self.context.ask_rules)
-        for rule in rules:
-            if await self._rule_matches(tool, rule, input_data, operations):
-                return PermissionDecision(
-                    behavior=PermissionBehavior.ASK,
-                    message=f"Permission required for {tool.name}",
-                    decision_reason=f"Rule: {rule.rule_content}",
-                    from_ask_rule=True,
-                )
+        rule = await self._first_matching_rule(
+            tool,
+            rules,
+            input_data,
+            operations,
+        )
+        if rule is not None:
+            return PermissionDecision(
+                behavior=PermissionBehavior.ASK,
+                message=f"Permission required for {tool.name}",
+                decision_reason=f"Rule: {rule.rule_content}",
+                from_ask_rule=True,
+            )
         return None
 
     async def _check_allow_rules(
@@ -1076,10 +1086,7 @@ class PermissionEngine:
         if not inputs:
             return None
         for operation in inputs:
-            for rule in rules:
-                if await self._rule_matches(tool, rule, operation):
-                    break
-            else:
+            if await self._first_matching_rule(tool, rules, operation) is None:
                 return None
         return PermissionDecision(
             behavior=PermissionBehavior.ALLOW,
@@ -1087,80 +1094,69 @@ class PermissionEngine:
             updated_input=input_data,
         )
 
-    async def _rule_matches(
+    @staticmethod
+    def _rule_applies(tool: "ToolBase", rule: PermissionRule) -> bool:
+        """Check the target before submitting a grant to a matcher."""
+        if rule.behavior != PermissionBehavior.ALLOW:
+            return True
+        if rule.confirmation_target is not None:
+            return rule.confirmation_target == tool.confirmation_identity()
+        # Old confirmation cards have no evidence of the original target.
+        return rule.source != "suggested"
+
+    async def _first_matching_rule(
         self,
         tool: "ToolBase",
-        rule: PermissionRule,
+        rules: list[PermissionRule],
         input_data: dict[str, Any],
         operations: _RuleInputs | None = None,
-    ) -> bool:
-        """Check if a rule matches the input data.
+    ) -> PermissionRule | None:
+        """Match one ordered pass, preserving per-operation allow coverage."""
+        if not rules:
+            return None
+        batch = getattr(type(tool), "_match_rule_batch", None)
+        if batch is not None and len(rules) > 1:
+            eligible = [r for r in rules if self._rule_applies(tool, r)]
+            if not eligible:
+                return None
+            if not eligible[0].rule_content:
+                return eligible[0]
+            inputs = operations() if operations else [input_data]
+            if len(inputs) == 1:
+                try:
+                    result = await batch(tool, eligible, inputs[0])
+                except _RuleResolutionError:
+                    if eligible[0].behavior == PermissionBehavior.ALLOW:
+                        return None
+                    return eligible[0]
+                if result is not NotImplemented:
+                    return result
 
-        The matching strategy depends on the tool type:
-        - Bash: Substring matching against the command
-        - Write/Read: Glob pattern matching against file paths
-        - Other: Generic pattern matching
-
-        Args:
-            rule (`PermissionRule`):
-                The permission rule to check
-            input_data (`dict[str, Any]`):
-                The tool input data
-
-        Returns:
-            `bool`:
-                True if the rule matches, False otherwise
-
-        Raises:
-            `TypeError`:
-                If ``match_rule`` does not return a bool.
-        """
-        if rule.behavior == PermissionBehavior.ALLOW:
-            if rule.confirmation_target is not None:
-                if rule.confirmation_target != tool.confirmation_identity():
-                    return False
-            elif rule.source == "suggested":
-                # Old confirmation cards saved their suggestion verbatim.
-                # They contain no evidence of the original target.
-                return False
-        # Empty rule_content matches everything
-        if not rule.rule_content:
-            return True
-
-        # Try to use tool's match_rule method if available.
-        # ``_execute_async_or_sync_func`` keeps backward compatibility
-        # with third-party tools that still override match_rule with a
-        # sync ``def`` (the framework's signature is now ``async def``),
-        # and awaits a coroutine returned through a sync wrapper.
-        # Restrictions apply to any operation, while allow coverage is
-        # aggregated across all operations by _check_allow_rules.
-        inputs = [input_data]
-        if rule.behavior != PermissionBehavior.ALLOW:
-            inputs = (
-                operations()
-                if operations is not None
-                else self._restriction_inputs(
-                    tool,
-                    input_data,
-                    tool.get_permission_inputs(input_data),
-                )
-            )
-        for operation in inputs:
-            matched = await _execute_async_or_sync_func(
-                tool.match_rule,
-                rule.rule_content,
-                operation,
-            )
-            # A truthy non-bool (for example a coroutine that was not
-            # awaited) would match every input and fail open.
-            if not isinstance(matched, bool):
-                raise TypeError(
-                    f"{type(tool).__name__}.match_rule() must return bool, "
-                    f"got {type(matched).__name__}",
-                )
-            if matched:
-                return True
-        return False
+        for rule in rules:
+            if not self._rule_applies(tool, rule):
+                continue
+            if not rule.rule_content:
+                return rule
+            inputs = operations() if operations else [input_data]
+            for operation in inputs:
+                # Support sync hooks and sync wrappers of async hooks.
+                try:
+                    matched = await _execute_async_or_sync_func(
+                        tool.match_rule,
+                        rule.rule_content,
+                        operation,
+                    )
+                except _RuleResolutionError:
+                    # Keep restrictions and withhold uncertain grants.
+                    matched = rule.behavior != PermissionBehavior.ALLOW
+                if not isinstance(matched, bool):
+                    raise TypeError(
+                        f"{type(tool).__name__}.match_rule() must return "
+                        f"bool, got {type(matched).__name__}",
+                    )
+                if matched:
+                    return rule
+        return None
 
     async def _generate_suggestions(
         self,
