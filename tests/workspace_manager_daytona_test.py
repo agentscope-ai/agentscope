@@ -263,6 +263,35 @@ class TestDaytonaWorkspaceManager(IsolatedAsyncioTestCase):
         self.assertTrue(second.closed)
         self.assertEqual(manager._cache, {})
 
+    async def test_reattachment_waits_for_pending_close(self) -> None:
+        """An explicit close cannot finish after a new run reattached."""
+        manager = DaytonaWorkspaceManager()
+        stopping, stopped = asyncio.Event(), asyncio.Event()
+        old, fresh = AsyncMock(), AsyncMock()
+        manager._cache["wid"] = (old, float("-inf"))
+
+        async def stop() -> None:
+            stopping.set()
+            await stopped.wait()
+
+        old.close.side_effect = stop
+        with patch.object(
+            manager,
+            "_build_and_start",
+            return_value=fresh,
+        ) as build:
+            async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+                tasks.create_task(manager.close("wid"))
+                await stopping.wait()
+                tasks.create_task(
+                    manager.get_workspace("u", "a", "s", "wid"),
+                )
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                build.assert_not_awaited()
+                stopped.set()
+        self.assertIs(manager._cache["wid"][0], fresh)
+
     async def test_sweep_once_evicts_idle_workspaces(self) -> None:
         """The TTL sweeper closes expired cache entries."""
         manager = DaytonaWorkspaceManager(ttl=10)

@@ -308,12 +308,14 @@ class DaytonaWorkspaceManager(WorkspaceManagerBase):
             workspace_id (`str`):
                 The workspace to close.
         """
-        async with self._lock:
-            entry = self._cache.pop(workspace_id, None)
-        if entry is None:
-            return
-        ws, _ = entry
-        await self._safe_close(ws)
+        workspace_lock = self._workspace_lock(workspace_id)
+        async with workspace_lock:
+            async with self._lock:
+                entry = self._cache.pop(workspace_id, None)
+            if entry is None:
+                return
+            ws, _ = entry
+            await self._safe_close(ws)
 
     async def close_all(self) -> None:
         """Close every cached workspace in parallel.
