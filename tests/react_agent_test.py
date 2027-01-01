@@ -98,9 +98,11 @@ class ReActAgentTest(IsolatedAsyncioTestCase):
     """Test class for ReActAgent."""
 
     async def test_post_acting_tool_results(self) -> None:
-        """Ordinary results reach hooks without completing structured output."""
+        """Ordinary results must not complete a structured reply."""
 
         class Result(BaseModel):
+            """Expected structured reply."""
+
             result: str
 
         async def lookup() -> ToolResponse:
@@ -108,7 +110,17 @@ class ReActAgentTest(IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             return ToolResponse(content=[TextBlock(type="text", text="found")])
 
+        outputs: list[Any] = []
+
+        async def capture(
+            _agent: ReActAgent,
+            _kwargs: dict,
+            output: Any,
+        ) -> None:
+            outputs.append(output)
+
         for parallel in (False, True):
+            outputs.clear()
             model = MyModel()
             model.fake_content_1 = [
                 ToolUseBlock(type="tool_use", name="lookup", id=key, input={})
@@ -125,11 +137,6 @@ class ReActAgentTest(IsolatedAsyncioTestCase):
                 toolkit=toolkit,
                 parallel_tool_calls=parallel,
             )
-            outputs = []
-
-            async def capture(_agent, _kwargs, output):
-                outputs.append(output)
-
             agent.register_instance_hook("post_acting", "capture", capture)
             reply = await agent(structured_model=Result)
             self.assertEqual(reply.metadata, {"result": "789"})
@@ -140,11 +147,13 @@ class ReActAgentTest(IsolatedAsyncioTestCase):
                 for msg in outputs[:-1]
             ]
             self.assertCountEqual(
-                [block["id"] for block in blocks], ["a", "b"]
+                [block["id"] for block in blocks],
+                ["a", "b"],
             )
             for block in blocks:
                 self.assertEqual(
-                    block["output"], [{"type": "text", "text": "found"}]
+                    block["output"],
+                    [{"type": "text", "text": "found"}],
                 )
 
     async def test_react_agent(self) -> None:
