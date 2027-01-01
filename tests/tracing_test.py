@@ -46,6 +46,8 @@ class TracingTest(IsolatedAsyncioTestCase):
         """Export the latest usage even if the last chunk has no usage."""
 
         class Model(ChatModelBase):
+            """Stream cumulative usage followed by a final text chunk."""
+
             @trace_llm
             async def __call__(
                 self,
