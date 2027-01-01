@@ -152,8 +152,11 @@ async def _trace_async_generator_wrapper(
 
     try:
         last_chunk = None
+        last_usage = None
         async for chunk in aioitertools.iter(res):
             last_chunk = chunk
+            if isinstance(chunk, ChatResponse) and chunk.usage is not None:
+                last_usage = chunk.usage
             yield chunk
 
     except (asyncio.CancelledError, Exception) as e:
@@ -171,7 +174,10 @@ async def _trace_async_generator_wrapper(
                 )
                 == OperationNameValues.CHAT
             ):
-                response_attributes = _get_llm_response_attributes(last_chunk)
+                response_attributes = _get_llm_response_attributes(
+                    last_chunk,
+                    fallback_usage=last_usage,
+                )
             elif (
                 getattr(span, "attributes", {}).get(
                     SpanAttributes.GEN_AI_OPERATION_NAME,
