@@ -38,8 +38,8 @@ DEFAULT_CHUNK_SIZE = 64 * 1024
 
 # ClawHub's bulk skill generator stamps versions as ``0.<date>.<time>``
 # rather than semver, e.g. ``0.20260729.110214``. Shown raw that is 17
-# characters of noise next to a skill name, so it is rendered as the
-# date it encodes.
+# characters of noise next to a skill name, so a display label renders
+# it as the date it encodes while ``version`` stays the raw id.
 _TIMESTAMP_VERSION = re.compile(r"^0\.(\d{8})\.(\d{6})$")
 
 
@@ -525,7 +525,9 @@ class ClawSkillHub(SkillHubBase):
             # ``topics`` holds the categorical labels. Upstream ``tags``
             # is a version-tag -> version map, not something to show.
             tags=list(item.get("topics") or []),
-            version=_humanize_version(version),
+            # ``version`` is the key ``download`` pins an archive with,
+            # so keep the raw upstream id and humanize only for display.
+            version=version,
             # ``updatedAt`` is reported in Unix milliseconds.
             updated_at=float(updated_at) / 1000.0 if updated_at else None,
             author=owner.get("displayName") or owner.get("handle"),
@@ -535,9 +537,12 @@ class ClawSkillHub(SkillHubBase):
             downloads=stats.get("downloads", item.get("downloads")),
             url=url,
             metadata={
-                key: item[key]
-                for key in ("stats", "downloads", "tags")
-                if item.get(key)
+                "version_label": _humanize_version(version),
+                **{
+                    key: item[key]
+                    for key in ("stats", "downloads", "tags")
+                    if item.get(key)
+                },
             },
         )
 

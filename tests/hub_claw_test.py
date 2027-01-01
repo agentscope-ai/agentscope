@@ -52,8 +52,48 @@ class ClawSkillContentTest(IsolatedAsyncioTestCase):
                 "downloads": None,
                 "url": "https://clawhub.ai/skills/demo",
                 "markdown": "# Demo\nRun the demo.",
-                "metadata": {},
+                "metadata": {"version_label": "1.2.3"},
             },
+        )
+
+
+class ClawSkillDownloadTest(IsolatedAsyncioTestCase):
+    """Installing a card re-uses the version ClawHub reported."""
+
+    async def test_card_version_is_sent_as_the_download_param(self) -> None:
+        """A timestamp version survives the card round-trip."""
+        download_requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/download":
+                download_requests.append(request)
+                return httpx.Response(200, content=b"zip")
+            if request.url.path.endswith("/file"):
+                return httpx.Response(
+                    200,
+                    text="---\nname: demo\n---\n\n# Demo\n",
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "skill": {"slug": "demo"},
+                    "owner": {"handle": "alice"},
+                    "latestVersion": {"version": "0.20260729.110214"},
+                },
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with patch("httpx.AsyncClient", return_value=client):
+            async with ClawSkillHub() as hub:
+                card = await hub.get_skill("user", "alice/demo")
+                archive = await hub.download("user", card.id, card.version)
+                async for _ in archive.stream:
+                    pass
+
+        self.assertEqual(len(download_requests), 1)
+        self.assertEqual(
+            download_requests[0].url.params["version"],
+            "0.20260729.110214",
         )
 
 
@@ -73,7 +113,8 @@ class ClawCardTest(TestCase):
         """ClawHub's generator stamps ``0.<date>.<time>`` versions."""
         card = self._card(latestVersion={"version": "0.20260729.110214"})
 
-        self.assertEqual(card.version, "2026-07-29")
+        self.assertEqual(card.version, "0.20260729.110214")
+        self.assertEqual(card.metadata["version_label"], "2026-07-29")
 
     def test_semver_is_left_alone(self) -> None:
         """A hub that versions properly is never rewritten."""
