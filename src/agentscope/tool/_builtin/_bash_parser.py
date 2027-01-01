@@ -10,7 +10,16 @@ information for permission rule generation, including:
 - Checking if commands are read-only
 """
 
-from typing import Collection, Iterator, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    Collection,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from collections.abc import Mapping
 from copy import copy
@@ -86,6 +95,89 @@ _WRAPPER_OPTIONS: dict[str, tuple[set[str], set[str]]] = {
     ),
     "command": ({"-p"}, set()),
     "exec": ({"-c", "-l"}, {"-a"}),
+}
+
+# Wrappers removed before matching deny and ask rules.
+_NORMALIZED_WRAPPERS = {"command", "env", "exec", "builtin"}
+
+# GNU env long options and whether they take a value. Optional values
+# are accepted only in the --option=value form.
+_ENV_LONG_OPTIONS = {
+    "--argv0": "required",
+    "--ignore-environment": "none",
+    "--env0-from": "required",
+    "--null": "none",
+    "--unset": "required",
+    "--chdir": "required",
+    "--default-signal": "optional",
+    "--ignore-signal": "optional",
+    "--block-signal": "optional",
+    "--list-signal-handling": "none",
+    "--debug": "none",
+    "--quoting-style": "required",
+    "--split-string": "required",
+    "--help": "none",
+    "--version": "none",
+}
+_ENV_SHORT_FLAGS = set("iv0")
+_ENV_SHORT_VALUE_OPTIONS = set("aCuS")
+_ENV_SPLIT_SPACE = " \t\n\v\f\r"
+_ENV_SPLIT_ESCAPES = {
+    '"': '"',
+    "#": "#",
+    "$": "$",
+    "'": "'",
+    "\\": "\\",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+}
+_ENV_SPLIT_LIMIT = 32
+_ENV_DYNAMIC_NODE_TYPES = {
+    "simple_expansion",
+    "expansion",
+    "command_substitution",
+    "process_substitution",
+    "arithmetic_expansion",
+}
+
+
+class _NormWord(NamedTuple):
+    """One argv word used while unwrapping normalized commands."""
+
+    text: str
+    value: Optional[str]
+    node: Optional[Node]
+
+
+class _UnresolvedEnvSplit:
+    """Marker for env -S input that cannot be expanded safely."""
+
+
+# Sentinel for env -S input that cannot be expanded safely.
+_UNRESOLVED_ENV_SPLIT = _UnresolvedEnvSplit()
+
+_EnvSplitScan = Optional[
+    Union[
+        _UnresolvedEnvSplit,
+        Tuple[List[_NormWord], List[_NormWord]],
+    ]
+]
+_EnvScanStep = Union[int, _EnvSplitScan]
+_EnvOptionAdvance = Optional[Union[int, _UnresolvedEnvSplit]]
+
+# Git global options whose value is the following argument.
+_GIT_VALUE_OPTIONS = {
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+    "--attr-source",
 }
 
 # Safe environment variables that can be skipped when extracting command prefix
@@ -469,6 +561,173 @@ def _resolve_long_option(
         return name
     matches = [opt for opt in options if opt.startswith(name)]
     return matches[0] if len(matches) == 1 else None
+
+
+def _split_env_string(value: str) -> Optional[List[str]]:
+    """Split a GNU ``env -S`` string into argv words.
+
+    Returns ``None`` when the string is malformed or still depends on a
+    runtime ``${VARNAME}`` expansion.
+    """
+    words: List[str] = []
+    current: List[str] = []
+    started = False
+    sq = False
+    dq = False
+    sep = True
+    index = 0
+    length = len(value)
+
+    def start_word() -> None:
+        nonlocal started, sep
+        if sep:
+            started = True
+            sep = False
+
+    while index < length:
+        char = value[index]
+        if char == "'" and not dq:
+            sq = not sq
+            start_word()
+            index += 1
+            continue
+        if char == '"' and not sq:
+            dq = not dq
+            start_word()
+            index += 1
+            continue
+        if char in _ENV_SPLIT_SPACE and not sq and not dq:
+            if started:
+                words.append("".join(current))
+                current = []
+                started = False
+            sep = True
+            index += 1
+            while index < length and value[index] in _ENV_SPLIT_SPACE:
+                index += 1
+            continue
+        if char == "#" and sep:
+            break
+        if char == "\\" and not (
+            sq
+            and value[index + 1 : index + 2]
+            not in (
+                "\\",
+                "'",
+            )
+        ):
+            index += 1
+            if index >= length:
+                return None
+            escaped = value[index]
+            if escaped == "_" and not dq:
+                if started:
+                    words.append("".join(current))
+                    current = []
+                    started = False
+                sep = True
+                index += 1
+                continue
+            if escaped == "c":
+                if dq:
+                    return None
+                break
+            if escaped == "_" and dq:
+                decoded = " "
+            elif escaped in _ENV_SPLIT_ESCAPES:
+                decoded = _ENV_SPLIT_ESCAPES[escaped]
+            else:
+                return None
+            start_word()
+            current.append(decoded)
+            index += 1
+            continue
+        if char == "$" and not sq:
+            # ``${VARNAME}`` is expanded at runtime; any other ``$`` is
+            # rejected by GNU env. Either way the program is unknown.
+            return None
+        start_word()
+        current.append(char)
+        index += 1
+
+    if sq or dq:
+        return None
+    if started:
+        words.append("".join(current))
+    return words
+
+
+def _emit_split_word(word: str) -> str:
+    """Quote a split-string word when it would otherwise change argv."""
+    if word and re.fullmatch(r"[^\s'\"\\]+", word):
+        return word
+    return shlex.quote(word)
+
+
+def _env_long_option(name: str) -> Optional[str]:
+    """Return the GNU env long option matching ``name``, if unique."""
+    return _resolve_long_option(name, _ENV_LONG_OPTIONS)
+
+
+def _word_source_node(node: Optional[Node]) -> Optional[Node]:
+    """Return the inner word node used for option and expansion checks."""
+    if (
+        node is not None
+        and node.type == "command_name"
+        and node.named_children
+    ):
+        return node.named_children[0]
+    return node
+
+
+def _literal_env_prefix(node: Optional[Node]) -> str:
+    """Return the literal spelling before the first dynamic fragment."""
+    node = _word_source_node(node)
+    if node is None:
+        return ""
+    if node.type in {"word", "number"}:
+        return node.text.decode("utf8")
+    if node.type == "raw_string":
+        text = node.text.decode("utf8")
+        return text[1:-1] if len(text) >= 2 else text
+    if node.type == "string":
+        parts: List[str] = []
+        for child in node.named_children:
+            if child.type != "string_content":
+                break
+            parts.append(child.text.decode("utf8"))
+        return "".join(parts)
+    if node.type == "concatenation":
+        parts = []
+        for child in node.named_children:
+            if child.type in _ENV_DYNAMIC_NODE_TYPES:
+                break
+            piece = _literal_env_prefix(child)
+            parts.append(piece)
+            if child.type == "string" and any(
+                grandchild.type != "string_content"
+                for grandchild in child.named_children
+            ):
+                break
+        return "".join(parts)
+    return ""
+
+
+def _word_may_change_boundaries(node: Optional[Node]) -> bool:
+    """Return whether unquoted expansion can change this word's argv span."""
+    node = _word_source_node(node)
+    if node is None:
+        return True
+    if node.type in {"string", "raw_string", "ansi_c_string"}:
+        return False
+    if node.type in _ENV_DYNAMIC_NODE_TYPES:
+        return True
+    if node.type in {"word", "number"}:
+        unescaped = re.sub(r"\\.", "  ", node.text.decode("utf8"), flags=re.S)
+        return bool(re.search(r"[{*?[]", unescaped))
+    return any(
+        _word_may_change_boundaries(child) for child in node.named_children
+    )
 
 
 class _TransferAnalysis(NamedTuple):
@@ -1356,6 +1615,598 @@ class BashCommandParser:
             # Keep the original input for the tool's safety check.
             return [command]
 
+    def normalize_subcommand(self, subcommand: str) -> str:
+        """Rewrite a simple command to the program it effectively invokes.
+
+        Drops leading assignments, ``command``/``env``/``exec``/``builtin``
+        wrappers, GNU ``env -S``/``--split-string`` expansion, the
+        program's directory and git global options, and collapses
+        whitespace between words. Quoted text is preserved.
+
+        Args:
+            subcommand (`str`):
+                A single subcommand from :meth:`split_into_subcommands`
+
+        Returns:
+            `str`:
+                The normalized command, e.g., ``"git commit"`` for
+                ``"X=1 /usr/bin/git -C /tmp commit"``, or ``subcommand``
+                unchanged when it is not a simple command or cannot be parsed
+        """
+        try:
+            root = self.parser.parse(subcommand.encode("utf8")).root_node
+            if root.has_error or len(root.named_children) != 1:
+                return subcommand
+            node: Optional[Node] = root.named_children[0]
+            redirects = []
+            if node is not None and node.type == "redirected_statement":
+                redirects = node.children_by_field_name("redirect")
+                node = node.child_by_field_name("body")
+            if node is None or node.type != "command":
+                return subcommand
+            redirects = node.children_by_field_name("redirect") + redirects
+            normalized = self._normalize_command_words(node)
+            if normalized is None:
+                return subcommand
+            return " ".join(
+                [
+                    normalized,
+                    *(self._redirect_text(item) for item in redirects),
+                ],
+            )
+        except Exception:
+            # The raw text is still matched, so keep it as the fallback.
+            return subcommand
+
+    def has_unresolved_env_split(self, command: str) -> bool:
+        """Return whether GNU ``env -S`` cannot be expanded safely."""
+        try:
+            root = self.parser.parse(command.encode("utf8")).root_node
+            if root.has_error:
+                return False
+            for node in self._nodes_of_type(root, "command"):
+                if self._command_env_split_words(node) is None:
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def _command_norm_words(self, node: Node) -> List[_NormWord]:
+        """Collect a command's name and arguments as normalization words."""
+        name = node.child_by_field_name("name")
+        if name is None or not name.named_children:
+            return []
+        words = [name, *self._command_arg_words(node)]
+        result = []
+        for index, word in enumerate(words):
+            source = word.named_children[0] if index == 0 else word
+            text = word.text.decode("utf8")
+            result.append(
+                _NormWord(text, self._dangerous_command_word(source), word),
+            )
+        return result
+
+    def _command_env_split_words(
+        self,
+        node: Node,
+    ) -> Optional[List[_NormWord]]:
+        """Expand ``env -S`` in one command, or keep the original words.
+
+        Returns ``None`` when a split string cannot be analyzed.
+        """
+        words = self._command_norm_words(node)
+        if not words:
+            return []
+        return self._expand_env_split_words(words)
+
+    def _expand_env_split_words(
+        self,
+        words: List[_NormWord],
+    ) -> Optional[List[_NormWord]]:
+        """Rewrite wrapper argv by expanding GNU ``env`` split strings."""
+        current = list(words)
+        for _ in range(_ENV_SPLIT_LIMIT):
+            index = 0
+            changed = False
+            while index < len(current):
+                program = (current[index].value or "").rsplit("/", 1)[-1]
+                if program not in _NORMALIZED_WRAPPERS:
+                    break
+                if program == "env":
+                    scanned = self._scan_env_split(current, index + 1)
+                    if isinstance(scanned, _UnresolvedEnvSplit):
+                        return None
+                    if scanned is not None:
+                        split_words, rest = scanned
+                        current = [
+                            *current[: index + 1],
+                            *split_words,
+                            *rest,
+                        ]
+                        changed = True
+                        break
+                child = self._unwrapped_command_index(
+                    program,
+                    [word.value for word in current],
+                    index + 1,
+                )
+                if child >= len(current):
+                    break
+                index = child
+            if not changed:
+                return current
+        return None
+
+    def _scan_env_split(
+        self,
+        words: List[_NormWord],
+        index: int,
+    ) -> _EnvSplitScan:
+        """Find the next ``env -S`` value in option position.
+
+        Returns ``None`` when this ``env`` invocation has no split string,
+        ``_UNRESOLVED_ENV_SPLIT`` when ``-S`` is present but unusable, or
+        ``(split_words, remaining_words)``.
+        """
+        while index < len(words):
+            word = words[index]
+            spelling = self._env_option_spelling(word)
+            if spelling is None:
+                return self._dynamic_attached_env_value(words, index + 1)
+            arg, dynamic, attached_dynamic = spelling
+            if arg in {"--", "-"} or not arg.startswith("-"):
+                return None
+            index += 1
+            if arg.startswith("--"):
+                stepped = self._scan_long_env_option(
+                    word,
+                    words,
+                    index,
+                    arg,
+                    dynamic,
+                    attached_dynamic,
+                )
+            elif self._short_env_has_split(arg):
+                stepped = self._scan_short_env_split(
+                    words,
+                    index,
+                    arg,
+                    dynamic,
+                )
+            else:
+                stepped = self._scan_other_env_option(
+                    word,
+                    words,
+                    index,
+                    arg,
+                    dynamic,
+                    attached_dynamic,
+                )
+            if isinstance(stepped, int):
+                index = stepped
+                continue
+            return stepped
+        return None
+
+    @staticmethod
+    def _env_option_spelling(
+        word: _NormWord,
+    ) -> Optional[Tuple[str, bool, bool]]:
+        """Return the env option spelling and whether it is dynamic."""
+        if word.value is not None:
+            return word.value, False, False
+        arg = _literal_env_prefix(word.node)
+        if not arg:
+            return None
+        return arg, True, word.text != arg
+
+    @staticmethod
+    def _short_env_has_split(arg: str) -> bool:
+        """Return whether a short env cluster can introduce ``-S``."""
+        if arg == "-S":
+            return True
+        return (
+            len(arg) > 2
+            and arg[1] != "-"
+            and "S" in arg[1:]
+            and not any(
+                char in _ENV_SHORT_VALUE_OPTIONS - {"S"}
+                for char in arg[1 : arg.index("S")]
+            )
+        )
+
+    def _scan_long_env_option(
+        self,
+        word: _NormWord,
+        words: List[_NormWord],
+        index: int,
+        arg: str,
+        dynamic: bool,
+        attached_dynamic: bool,
+    ) -> _EnvScanStep:
+        """Handle one GNU env long option while scanning for ``-S``."""
+        name, equals, attached = arg.partition("=")
+        option = _env_long_option(name)
+        if option != "--split-string":
+            return self._skip_long_env_option(
+                word,
+                words,
+                index,
+                option,
+                equals,
+                dynamic,
+                attached_dynamic,
+            )
+        if dynamic:
+            return _UNRESOLVED_ENV_SPLIT
+        if equals:
+            value = attached
+        elif index < len(words):
+            next_value = words[index].value
+            if next_value is None:
+                return _UNRESOLVED_ENV_SPLIT
+            value = next_value
+            index += 1
+        else:
+            return _UNRESOLVED_ENV_SPLIT
+        return self._split_env_scan_result(value, words, index)
+
+    def _skip_long_env_option(
+        self,
+        word: _NormWord,
+        words: List[_NormWord],
+        index: int,
+        option: Optional[str],
+        equals: str,
+        dynamic: bool,
+        attached_dynamic: bool,
+    ) -> _EnvOptionAdvance:
+        """Advance past a long env option that is not ``--split-string``."""
+        arity = _ENV_LONG_OPTIONS[option] if option is not None else "none"
+        if arity == "required" and not equals:
+            if attached_dynamic:
+                taken = self._skip_attached_dynamic_value(
+                    word,
+                    words,
+                    index,
+                )
+                if taken is not None:
+                    return taken
+                return index
+            return self._consumed_env_option_index(words, index)
+        if dynamic and _word_may_change_boundaries(word.node):
+            taken = self._dynamic_attached_env_value(words, index)
+            if taken is not None:
+                return taken
+        return index
+
+    def _scan_short_env_split(
+        self,
+        words: List[_NormWord],
+        index: int,
+        arg: str,
+        dynamic: bool,
+    ) -> _EnvScanStep:
+        """Handle a short env option cluster that may contain ``-S``."""
+        if dynamic:
+            return _UNRESOLVED_ENV_SPLIT
+        parsed = self._short_env_split_value(arg, words, index)
+        if isinstance(parsed, _UnresolvedEnvSplit):
+            return parsed
+        if parsed is None:
+            if self._short_env_option_needs_value(arg):
+                return self._consumed_env_option_index(words, index)
+            return index
+        value, next_index = parsed
+        return self._split_env_scan_result(value, words, next_index)
+
+    def _scan_other_env_option(
+        self,
+        word: _NormWord,
+        words: List[_NormWord],
+        index: int,
+        arg: str,
+        dynamic: bool,
+        attached_dynamic: bool,
+    ) -> _EnvOptionAdvance:
+        """Advance past a non-split env option."""
+        if attached_dynamic and (
+            self._short_env_option_needs_value(arg)
+            or self._short_env_attached_value(arg)
+        ):
+            taken = self._skip_attached_dynamic_value(
+                word,
+                words,
+                index,
+            )
+            if taken is not None:
+                return taken
+            return index
+        if self._short_env_option_needs_value(arg):
+            return self._consumed_env_option_index(words, index)
+        if dynamic and _word_may_change_boundaries(word.node):
+            taken = self._dynamic_attached_env_value(words, index)
+            if taken is not None:
+                return taken
+        return index
+
+    def _consumed_env_option_index(
+        self,
+        words: List[_NormWord],
+        index: int,
+    ) -> _EnvOptionAdvance:
+        """Return the index after a required env option value."""
+        taken = self._take_env_option_value(words, index)
+        if isinstance(taken, int):
+            return taken
+        return taken
+
+    @staticmethod
+    def _split_env_scan_result(
+        value: str,
+        words: List[_NormWord],
+        index: int,
+    ) -> _EnvSplitScan:
+        """Split an env -S value into the scan result pair."""
+        split = _split_env_string(value)
+        if split is None:
+            return _UNRESOLVED_ENV_SPLIT
+        split_words = [
+            _NormWord(_emit_split_word(item), item, None) for item in split
+        ]
+        return split_words, words[index:]
+
+    def _take_env_option_value(
+        self,
+        words: List[_NormWord],
+        index: int,
+    ) -> _EnvOptionAdvance:
+        """Consume the next env option value, skipping quoted expansions."""
+        if index >= len(words):
+            return None
+        value_word = words[index]
+        if value_word.value is not None:
+            return index + 1
+        if not _word_may_change_boundaries(value_word.node):
+            return index + 1
+        return self._dynamic_attached_env_value(words, index + 1)
+
+    def _skip_attached_dynamic_value(
+        self,
+        word: _NormWord,
+        words: List[_NormWord],
+        index: int,
+    ) -> Optional[_UnresolvedEnvSplit]:
+        """Skip a quoted attached value, or fail closed if it can split."""
+        if _word_may_change_boundaries(word.node):
+            return self._dynamic_attached_env_value(words, index)
+        return None
+
+    def _dynamic_attached_env_value(
+        self,
+        words: List[_NormWord],
+        index: int,
+    ) -> Optional[_UnresolvedEnvSplit]:
+        """Fail closed when an unquoted value can hide a later ``-S``."""
+        if self._remaining_env_split_option(words, index):
+            return _UNRESOLVED_ENV_SPLIT
+        return None
+
+    @staticmethod
+    def _remaining_env_split_option(
+        words: List[_NormWord],
+        index: int,
+    ) -> bool:
+        """Return whether a later word can still be an env split option."""
+        for word in words[index:]:
+            spelling = (
+                word.value or _literal_env_prefix(word.node) or word.text
+            )
+            if spelling in {"--", "-"}:
+                return False
+            if not spelling.startswith("-"):
+                if word.value is None and _word_may_change_boundaries(
+                    word.node,
+                ):
+                    continue
+                return False
+            if spelling.startswith("--"):
+                name = spelling.partition("=")[0]
+                if _env_long_option(name) == "--split-string":
+                    return True
+                continue
+            if "S" in spelling[1:]:
+                return True
+        return False
+
+    @staticmethod
+    def _short_env_attached_value(arg: str) -> bool:
+        """Return whether a short cluster already includes an option value."""
+        if (
+            arg.startswith("--")
+            or arg in {"-", "--"}
+            or not arg.startswith("-")
+        ):
+            return False
+        for pos, char in enumerate(arg[1:], start=2):
+            if char in _ENV_SHORT_VALUE_OPTIONS:
+                return pos < len(arg)
+            if char not in _ENV_SHORT_FLAGS:
+                return False
+        return False
+
+    @staticmethod
+    def _short_env_option_needs_value(arg: str) -> bool:
+        """Return whether a short env option cluster consumes the next word."""
+        if (
+            arg.startswith("--")
+            or arg in {"-", "--"}
+            or not arg.startswith(
+                "-",
+            )
+        ):
+            return False
+        for pos, char in enumerate(arg[1:], start=2):
+            if char in _ENV_SHORT_VALUE_OPTIONS:
+                return pos == len(arg)
+            if char not in _ENV_SHORT_FLAGS:
+                return False
+        return False
+
+    @staticmethod
+    def _short_env_split_value(
+        arg: str,
+        words: List[_NormWord],
+        index: int,
+    ) -> Optional[Union[Tuple[str, int], _UnresolvedEnvSplit]]:
+        """Return the ``-S`` value from a short option cluster, if present."""
+        if arg == "-S":
+            if index >= len(words) or words[index].value is None:
+                return _UNRESOLVED_ENV_SPLIT
+            return words[index].value or "", index + 1
+        if not arg.startswith("-") or arg.startswith("--"):
+            return None
+        for pos, char in enumerate(arg[1:], start=2):
+            if char == "S":
+                attached = arg[pos:]
+                if attached:
+                    return attached, index
+                if index >= len(words) or words[index].value is None:
+                    return _UNRESOLVED_ENV_SPLIT
+                return words[index].value or "", index + 1
+            if char in _ENV_SHORT_VALUE_OPTIONS:
+                return None
+            if char not in _ENV_SHORT_FLAGS:
+                return None
+        return None
+
+    def _normalize_command_words(self, node: Node) -> Optional[str]:
+        """Join a command's words from its effective program onwards."""
+        original = self._command_norm_words(node)
+        if not original:
+            return None
+        expanded_words = self._expand_env_split_words(original)
+        if expanded_words is None:
+            return None
+        if expanded_words != original:
+            return self._normalize_expanded_words(expanded_words)
+
+        name = node.child_by_field_name("name")
+        words = [name, *self._command_arg_words(node)]
+        texts = [word.text.decode("utf8") for word in words]
+        # Dynamic words keep their spelling, so they cannot hide the program.
+        args: list[Optional[str]] = []
+        for word, text in zip([name.named_children[0], *words[1:]], texts):
+            value = self._dangerous_command_word(word)
+            args.append(text if value is None else value)
+
+        index = 0
+        while True:
+            program = (args[index] or "").rsplit("/", 1)[-1]
+            if program not in _NORMALIZED_WRAPPERS:
+                break
+            child = self._unwrapped_command_index(program, args, index + 1)
+            if child >= len(args):
+                # The wrapper runs nothing, e.g. "command -v cp".
+                break
+            index = child
+
+        start = index + 1
+        if program == "git":
+            start = self._git_subcommand_index(args, start)
+            if start < len(args) and not re.search(r"\s", args[start] or " "):
+                texts[start] = args[start] or ""
+        # A quoted name containing spaces is still one word.
+        if program and not re.search(r"\s", program):
+            texts[index] = program
+
+        result = texts[index]
+        previous = words[index]
+        for word, text in zip(words[start:], texts[start:]):
+            # The grammar can split one shell word into adjacent nodes.
+            gap = "" if previous.end_byte == word.start_byte else " "
+            result += gap + text
+            previous = word
+        return result
+
+    def _normalize_expanded_words(self, words: List[_NormWord]) -> str:
+        """Normalize argv after ``env -S`` has introduced new words."""
+        args = [word.value for word in words]
+        texts = [word.text for word in words]
+        index = 0
+        while True:
+            program = (args[index] or "").rsplit("/", 1)[-1]
+            if program not in _NORMALIZED_WRAPPERS:
+                break
+            child = self._unwrapped_command_index(program, args, index + 1)
+            if child >= len(args):
+                break
+            index = child
+
+        start = index + 1
+        if program == "git":
+            start = self._git_subcommand_index(args, start)
+            if start < len(args) and not re.search(r"\s", args[start] or " "):
+                texts[start] = args[start] or ""
+        if program and not re.search(r"\s", program):
+            texts[index] = program
+
+        result = texts[index]
+        previous = words[index]
+        for word, text in zip(words[start:], texts[start:]):
+            if (
+                previous.node is not None
+                and word.node is not None
+                and previous.node.end_byte == word.node.start_byte
+            ):
+                gap = ""
+            else:
+                gap = " "
+            result += gap + text
+            previous = word
+        return result
+
+    @classmethod
+    def _unwrapped_command_index(
+        cls,
+        wrapper: str,
+        args: list[Optional[str]],
+        index: int,
+    ) -> int:
+        """Return the wrapped program's index, skipping unknown options."""
+        child = (
+            cls._wrapper_command_index(wrapper, args, index)
+            if wrapper in _WRAPPER_OPTIONS
+            else None
+        )
+        if child is not None:
+            return child
+        while index < len(args):
+            arg = args[index] or ""
+            if not arg.startswith("-") and not (
+                wrapper == "env" and "=" in arg
+            ):
+                break
+            index += 1
+        return index
+
+    @staticmethod
+    def _git_subcommand_index(args: list[Optional[str]], start: int) -> int:
+        """Skip git global options unless no subcommand follows them."""
+        index = start
+        while index < len(args) and (args[index] or "").startswith("-"):
+            index += 2 if args[index] in _GIT_VALUE_OPTIONS else 1
+        return index if index < len(args) else start
+
+    def _redirect_text(self, node: Node) -> str:
+        """Return a redirection without the command arguments after it."""
+        text = node.text
+        if node.type == "file_redirect":
+            target, _ = self._redirect_words(node)
+            if target is not None:
+                text = text[: target.end_byte - node.start_byte]
+        return text.decode("utf8")
+
     def split_compound_command(self, root: Node, command: str) -> List[str]:
         """Split compound commands using tree-sitter for precise parsing.
 
@@ -1523,6 +2374,15 @@ class BashCommandParser:
             return None
         nodes = [name.named_children[0], *self._command_arg_words(node)]
         args = [self._dangerous_command_word(word) for word in nodes]
+        expanded = self._expand_env_split_words(
+            [
+                _NormWord(word.text.decode("utf8"), value, word)
+                for word, value in zip(nodes, args)
+            ],
+        )
+        if expanded is None:
+            return "Cannot determine the command invoked by env"
+        args = [word.value for word in expanded]
         index = 0
         chain = []
         while True:
@@ -1559,7 +2419,7 @@ class BashCommandParser:
         # Opaque commands may run their arguments as shell code.
         if executable not in _FILE_COMMANDS | SAFE_COMMANDS:
             spelling = (
-                " ".join(word.text.decode("utf8") for word in nodes[index:])
+                " ".join(word.text for word in expanded[index:])
                 if index
                 else node.text.decode("utf8")
             )
