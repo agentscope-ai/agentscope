@@ -5,6 +5,7 @@ import base64
 import json
 import time
 import uuid
+import contextlib
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import nullcontext
@@ -60,6 +61,7 @@ from ...event import (
     UserConfirmResultEvent,
     UserInterruptEvent,
 )
+from ...middleware import MiddlewareBase
 from ...message import (
     Msg,
     SystemMsg,
@@ -78,7 +80,7 @@ from ...permission import (
     PermissionDecision,
     PermissionReviewer,
 )
-from ...state import AgentState
+from ...state import AgentState, ToolContext
 from ...permission._engine import ApprovalRecheck
 from ...permission._evidence import retain_authorization_evidence
 from ...tool import (
@@ -133,12 +135,71 @@ class _UserTurn:
     partial_transcription: bool = False
 
 
+@dataclass(frozen=True)
+class _PruningMarker:
+    """One compression boundary, shared by snapshots until persisted."""
+
+    generation: str
+    boundary: tuple[str, str] | None
+
+
+class _DelegationCompression(MiddlewareBase):
+    """Observe the committed prefix cut before the delegated reply resumes."""
+
+    def __init__(self) -> None:
+        self.markers: dict[str, _PruningMarker] = {}
+
+    @contextlib.asynccontextmanager
+    async def observe(self, agent: "Agent | None") -> AsyncIterator[None]:
+        """Observe the innermost hook on an already constructed backend."""
+        hooks = getattr(agent, "_compress_context_middlewares", None)
+        if hooks is None:
+            yield
+            return
+        hooks.append(self)
+        try:
+            yield
+        finally:
+            hooks.remove(self)
+
+    async def on_compress_context(
+        self,
+        agent: "Agent",
+        input_kwargs: dict,
+        next_handler: Callable[..., Awaitable[None]],
+    ) -> None:
+        before = agent.state.context
+        try:
+            await next_handler()
+        finally:
+            # Compression swaps the context even if cancellation is raised
+            # after the shielded commit. A skipped compression leaves it alone.
+            if agent.state.context is not before:
+                self._record_cut(before, agent.state.context)
+
+    def _record_cut(self, before: list[Msg], after: list[Msg]) -> None:
+        """Only the first retained message can have lost some blocks."""
+        first = after[0] if after else None
+        generation = uuid.uuid4().hex
+        for msg in before:
+            if first is not None and msg.id == first.id:
+                if len(first.content) < len(msg.content):
+                    block = first.content[0] if first.content else None
+                    self.markers[msg.id] = _PruningMarker(
+                        generation,
+                        (block.type, block.id) if block else None,
+                    )
+                break
+            self.markers[msg.id] = _PruningMarker(generation, None)
+
+
 @dataclass
 class _QueuedEvent:
     """One outward event and its state at a persistence boundary."""
 
     event: AgentEvent
     checkpoint: AgentState | None = None
+    pruning: dict[str, _PruningMarker] | None = None
 
 
 @dataclass
@@ -159,8 +220,12 @@ class _ClientDelegation:
     generation: int
     agent: "Agent | None" = None
     prompt_id: str = ""
+    last_tools: ToolContext | None = None
     baseline_ids: set[str] = field(default_factory=set)
     synced_ids: set[str] = field(default_factory=set)
+    compression: _DelegationCompression = field(
+        default_factory=_DelegationCompression,
+    )
     buffered_events: list[AgentEvent] = field(default_factory=list)
     visible: bool = False
     timeout_task: asyncio.Task[None] | None = None
@@ -253,9 +318,10 @@ class RealtimeAgent:
             delegation_agent_factory (`Callable[[AgentState], Agent] | None`,
             optional):
                 Builds a chat agent for each client-delegated Live task from
-                the supplied isolated session state. Its model, toolkit, and
-                permission state normally come from the current persisted
-                chat session. The returned agent must have the same name
+                a session snapshot. While active, the backend shares the
+                Live task list so both sides use the same task IDs.
+                Its model, toolkit, and permissions normally come from the
+                persisted chat session. The agent must have the same name
                 as this realtime agent so tool routing and checkpoint
                 recovery use the same assistant identity. A mismatched
                 name fails the delegation before backend execution.
@@ -295,7 +361,8 @@ class RealtimeAgent:
         )
         self._transport: TransportBase | None = None
         self._out: asyncio.Queue[_QueuedEvent] = asyncio.Queue()
-        self._yielded_checkpoint: tuple[str, AgentState] | None = None
+        self._yielded_checkpoint: _QueuedEvent | None = None
+        self.pending_pruning: dict[str, _PruningMarker] | None = None
         self._reply: _Reply | None = None
         self._audio_pending = False
         self._finished_item = ""
@@ -526,6 +593,7 @@ class RealtimeAgent:
                         ),
                     )
                 self._sync_delegation_state(delegation)
+                self._finish_client_delegation(delegation.delegation_id)
         self._delegations.clear()
         self._delegation_queue.clear()
         self._delegated_tool_calls.clear()
@@ -646,11 +714,7 @@ class RealtimeAgent:
                 )
                 if getter in done:
                     queued = getter.result()
-                    self._yielded_checkpoint = (
-                        (queued.event.id, queued.checkpoint)
-                        if queued.checkpoint is not None
-                        else None
-                    )
+                    self._yielded_checkpoint = queued
                     try:
                         yield queued.event
                     finally:
@@ -694,11 +758,7 @@ class RealtimeAgent:
         """
         while not self._out.empty():
             queued = self._out.get_nowait()
-            self._yielded_checkpoint = (
-                (queued.event.id, queued.checkpoint)
-                if queued.checkpoint is not None
-                else None
-            )
+            self._yielded_checkpoint = queued
             try:
                 yield queued.event
             finally:
@@ -1660,6 +1720,9 @@ class RealtimeAgent:
             self._activate_next_client_delegation()
             return
         try:
+            delegation.last_tools = self.state.tool_context.model_copy(
+                deep=True,
+            )
             agent = self._delegation_agent_factory(
                 self._copy_delegation_state(),
             )
@@ -1719,6 +1782,9 @@ class RealtimeAgent:
             if agent.state is not self.state:
                 # pylint: disable-next=protected-access
                 agent.state._delegation_parent = lambda: self.state
+        # TaskCreate allocates and appends without yielding. Use one list
+        # before any tool result or state notification can publish an ID.
+        agent.state.tasks_context = self.state.tasks_context
         delegation.agent = agent
         delegation.prompt_id = delegation.prompt.id
         delegation.baseline_ids = {
@@ -1871,7 +1937,12 @@ class RealtimeAgent:
         """Run a chat agent and report its outcome to the Live session."""
         if delegation.generation != self._connection_generation:
             return
-        async with self._delegation_lock:
+        async with (
+            self._delegation_lock,
+            delegation.compression.observe(delegation.agent)
+            if self.pending_pruning is not None
+            else nullcontext(),
+        ):
             # Routing happened before this task waited for the lock.
             if (
                 delegation.generation != self._connection_generation
@@ -2261,6 +2332,29 @@ class RealtimeAgent:
         )
         return state
 
+    def _sync_delegation_tools(
+        self,
+        backend: ToolContext,
+        checkpoint: ToolContext,
+    ) -> None:
+        """Sync independent fields and keep Live changes on conflicts."""
+        live = self.state.tool_context
+        synced = []
+        for name in ToolContext.model_fields:
+            current = getattr(live, name)
+            incoming = getattr(backend, name)
+            if current != incoming:
+                if current != getattr(checkpoint, name):
+                    continue
+                setattr(live, name, deepcopy(incoming))
+            synced.append(name)
+
+        # The cache and its limits can come from different sides. Remember
+        # only accepted values, including any eviction caused by the merge.
+        live.trim_cache()
+        for name in synced:
+            setattr(checkpoint, name, deepcopy(getattr(live, name)))
+
     def _sync_delegation_state(
         self,
         delegation: _ClientDelegation,
@@ -2272,12 +2366,11 @@ class RealtimeAgent:
         self.state.reply_context = backend_state.reply_context.model_copy(
             deep=True,
         )
-        self.state.tool_context = backend_state.tool_context.model_copy(
-            deep=True,
-        )
-        self.state.tasks_context = backend_state.tasks_context.model_copy(
-            deep=True,
-        )
+        if delegation.last_tools is not None:
+            self._sync_delegation_tools(
+                backend_state.tool_context,
+                delegation.last_tools,
+            )
         self.state.middle_context = deepcopy(backend_state.middle_context)
         self.state.summary = deepcopy(backend_state.summary)
         self.state.authorization_evidence = retain_authorization_evidence(
@@ -2319,22 +2412,38 @@ class RealtimeAgent:
         # messages added or extended while it runs belong to the parent.
         owned_ids = delegation.baseline_ids | delegation.synced_ids
         delegation.synced_ids = projected.keys() - delegation.baseline_ids
+        parent = self.pending_pruning
+        pruning = delegation.compression.markers if parent is not None else {}
         context = []
         for message in self.state.context:
             if message.id in owned_ids:
                 replacement = projected.pop(message.id, None)
                 if replacement is not None:
                     context.append(replacement)
+                if parent is not None and message.id in pruning:
+                    marker = pruning[message.id]
+                    # New replies expose only tool blocks to the parent.
+                    if message.id not in delegation.baseline_ids:
+                        first = replacement.content[0] if replacement else None
+                        key = (first.type, first.id) if first else None
+                        marker = _PruningMarker(marker.generation, key)
+                    parent[message.id] = marker
             else:
                 context.append(message)
         context.extend(projected.values())
         self.state.context = context
+        pruning.clear()
 
     def _finish_client_delegation(self, delegation_id: str) -> None:
         """Drop routing state after a delegated task reaches a result."""
         delegation = self._delegations.pop(delegation_id, None)
         if delegation is not None:
             self._cancel_delegation_timeout(delegation)
+            if delegation.agent is not None:
+                # Retained backend references must not edit later tasks.
+                self.state.tasks_context = self.state.tasks_context.model_copy(
+                    deep=True,
+                )
         stale = [
             tool_call_id
             for tool_call_id, owner in self._delegated_tool_calls.items()
@@ -2891,14 +3000,27 @@ class RealtimeAgent:
                     for msg in snapshot.context
                     if msg.role != "user" or msg.id not in partial_ids
                 ]
-        self._out.put_nowait(_QueuedEvent(event, snapshot))
+        pruning = None
+        if snapshot is not None and self.pending_pruning:
+            pruning = self.pending_pruning.copy()
+        self._out.put_nowait(_QueuedEvent(event, snapshot, pruning))
 
     def checkpoint_snapshot(self, event: AgentEvent) -> AgentState | None:
         """Return the immutable state paired with the yielded event."""
         checkpoint = self._yielded_checkpoint
-        if checkpoint is None or checkpoint[0] != event.id:
+        if checkpoint is None or checkpoint.event.id != event.id:
             return None
-        return checkpoint[1]
+        return checkpoint.checkpoint
+
+    def checkpoint_pruning(
+        self,
+        state: AgentState,
+    ) -> dict[str, _PruningMarker]:
+        """Return the compression boundaries paired with the yielded state."""
+        queued = self._yielded_checkpoint
+        if queued is not None and queued.checkpoint is state:
+            return queued.pruning or {}
+        return {}
 
     # ------------------------------------------------------------------
     # Tools

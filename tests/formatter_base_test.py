@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for replaying unsupported Base64 tool results."""
 import base64
+import json
 import multiprocessing
 import os
 import shutil
@@ -12,8 +13,8 @@ from threading import Barrier
 from unittest.mock import patch
 
 from agentscope.formatter import OpenAIChatFormatter
-from agentscope.formatter._formatter_base import _MEDIA_LOCK
-from agentscope.message import Base64Source, DataBlock
+from agentscope.formatter._formatter_base import FormatterBase, _MEDIA_LOCK
+from agentscope.message import Base64Source, DataBlock, HintBlock, TextBlock
 
 
 class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
@@ -117,3 +118,54 @@ class FormatterBaseUnsupportedMediaTest(unittest.TestCase):
                     worker.terminate()
                     worker.join()
                 worker.close()
+
+
+class HintContentWithSenderTest(unittest.TestCase):
+    """HintBlock.source JSON may carry a sender sublabel for the model."""
+
+    # pylint: disable=protected-access
+
+    def test_channel_sublabel_prefixes_string_and_text_blocks(self) -> None:
+        """Gateway channel source ``sublabel`` becomes ``Dana: ``."""
+        source = json.dumps({"label": "channel", "sublabel": "Dana"})
+        text = "Use the east hall for the meeting."
+        self.assertEqual(
+            FormatterBase._hint_content_with_sender(
+                HintBlock(hint=text, source=source),
+            ),
+            f"Dana: {text}",
+        )
+        content = FormatterBase._hint_content_with_sender(
+            HintBlock(
+                hint=[
+                    TextBlock(text=text),
+                    TextBlock(text="Second line."),
+                ],
+                source=source,
+            ),
+        )
+        self.assertIsInstance(content, list)
+        self.assertEqual(content[0].text, f"Dana: {text}")
+        self.assertEqual(content[1].text, "Second line.")
+
+    def test_invalid_source_leaves_hint_unchanged(self) -> None:
+        """None, empty, non-JSON, or empty sublabel add no prefix."""
+        text = "Use the east hall for the meeting."
+        sources = (
+            None,
+            "",
+            "not-json",
+            json.dumps({"label": "channel"}),
+            json.dumps({"label": "channel", "sublabel": ""}),
+            json.dumps({"label": "channel", "sublabel": "   "}),
+            json.dumps(["Dana"]),
+            json.dumps({"label": "channel", "sublabel": 1}),
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(
+                    FormatterBase._hint_content_with_sender(
+                        HintBlock(hint=text, source=source),
+                    ),
+                    text,
+                )

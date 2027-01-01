@@ -8,11 +8,13 @@ and bypass-immune safety checks.
 """
 import asyncio
 import functools
+import ntpath
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from typing import Any, Callable, List
 from dataclasses import replace
 from unittest.async_case import IsolatedAsyncioTestCase
@@ -31,6 +33,7 @@ from agentscope.tool import (
     Bash,
     Write,
     Edit,
+    Read,
     FunctionTool,
     LocalBackend,
     ToolBase,
@@ -489,6 +492,265 @@ class PermissionEngineFileRuleTest(IsolatedAsyncioTestCase):
         self.context = PermissionContext(mode=PermissionMode.ASK)
         self.engine = PermissionEngine(self.context)
 
+    async def test_file_rules_batch_each_pass(self) -> None:
+        """Resolve distinct prefixes once per pass, including rechecks."""
+        backend = LocalBackend()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "notes.txt"
+            path.touch()
+            prefixes = [root / str(i) for i in range(10)]
+            batch = [str(path), tmp, *map(os.path.normcase, prefixes)]
+            for behavior, passes in (
+                (PermissionBehavior.DENY, 3),
+                (PermissionBehavior.ASK, 2),
+                (PermissionBehavior.ALLOW, 2),
+            ):
+                engine = PermissionEngine(PermissionContext())
+                for prefix in prefixes:
+                    for pattern in ("*.txt", "*.md"):
+                        engine.add_rule(
+                            PermissionRule(
+                                tool_name="Read",
+                                rule_content=str(prefix / pattern),
+                                behavior=behavior,
+                                source="test",
+                            ),
+                        )
+                with (
+                    self.subTest(behavior=behavior),
+                    patch.object(
+                        backend,
+                        "realpaths",
+                        wraps=backend.realpaths,
+                    ) as resolve,
+                ):
+                    decision = await engine.check_permission(
+                        Read(backend=backend),
+                        {"file_path": str(path)},
+                    )
+                    self.assertEqual(
+                        decision.behavior,
+                        PermissionBehavior.ALLOW,
+                    )
+                    self.assertEqual(
+                        [c.args[0] for c in resolve.await_args_list],
+                        [batch] * passes,
+                    )
+
+    async def test_file_rule_order_and_direct_match(self) -> None:
+        """A later direct match must not hide an earlier resolved match."""
+        backend = LocalBackend()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "docs"
+            docs.mkdir()
+            alias = root / "current"
+            try:
+                alias.symlink_to(docs, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+            for folder in (docs, alias, root / "unused"):
+                self.engine.add_rule(
+                    PermissionRule(
+                        tool_name="Read",
+                        rule_content=str(folder / "**"),
+                        behavior=PermissionBehavior.DENY,
+                        source="test",
+                    ),
+                )
+            for folder, calls in ((docs, 0), (alias, 1)):
+                with (
+                    self.subTest(folder=folder),
+                    patch.object(
+                        backend,
+                        "realpaths",
+                        wraps=backend.realpaths,
+                    ) as resolve,
+                ):
+                    decision = await self.engine.check_permission(
+                        Read(backend=backend),
+                        {"file_path": str(folder / "notes.txt")},
+                    )
+                    self.assertEqual(
+                        (decision.decision_reason, resolve.await_count),
+                        (f"Rule: {docs / '**'}", calls),
+                    )
+
+    async def test_batch_respects_custom_file_matcher(self) -> None:
+        """A subclass can still define its own rule semantics."""
+
+        class CustomRead(Read):
+            """Match a custom label instead of a filesystem path."""
+
+            async def match_rule(
+                self,
+                rule_content: str | None,
+                tool_input: dict[str, Any],
+            ) -> bool:
+                return rule_content == tool_input["label"]
+
+        for pattern in ("first", "second"):
+            self.engine.add_rule(
+                PermissionRule(
+                    tool_name="Read",
+                    rule_content=pattern,
+                    behavior=PermissionBehavior.DENY,
+                    source="test",
+                ),
+            )
+        decision = await self.engine.check_permission(
+            CustomRead(),
+            {"file_path": "notes.txt", "label": "second"},
+        )
+        self.assertEqual(
+            (decision.behavior, decision.decision_reason),
+            (PermissionBehavior.DENY, "Rule: second"),
+        )
+
+    async def test_file_rules_through_symlinks(self) -> None:
+        """Match a directory and its alias, including linked leaf files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "docs"
+            docs.mkdir()
+            other = root / "other"
+            other.mkdir()
+            alias = root / "current"
+            sibling = root / "sibling"
+            leaf = root / "latest.txt"
+            (docs / "latest.txt").touch()
+            target = other / "notes.txt"
+            target.touch()
+            try:
+                alias.symlink_to(docs, target_is_directory=True)
+                sibling.symlink_to(other, target_is_directory=True)
+                leaf.symlink_to(docs / "latest.txt")
+                (docs / "notes.txt").symlink_to(target)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+
+            paths = (
+                docs / "new.txt",
+                alias / "new.txt",
+                alias / "notes.txt",
+                leaf,
+                sibling / "new.txt",
+            )
+            for tool in (Read(), Write(), Edit()):
+                with self.subTest(tool=tool.name):
+                    self.engine.add_rule(
+                        PermissionRule(
+                            tool_name=tool.name,
+                            rule_content=str(docs / "**"),
+                            behavior=PermissionBehavior.DENY,
+                            source="test",
+                        ),
+                    )
+                    decisions = [
+                        await self.engine.check_permission(
+                            tool,
+                            {"file_path": str(path)},
+                        )
+                        for path in paths
+                    ]
+                    default = (
+                        PermissionBehavior.ALLOW
+                        if tool.is_read_only
+                        else PermissionBehavior.ASK
+                    )
+                    self.assertEqual(
+                        [d.behavior for d in decisions],
+                        [PermissionBehavior.DENY] * 4 + [default],
+                    )
+
+    async def test_symlink_rule_keeps_literal_directory(self) -> None:
+        """A resolved directory name is literal even inside a glob."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "docs[1]"
+            docs.mkdir()
+            alias = root / "current"
+            try:
+                alias.symlink_to(docs, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+
+            tool = Read(backend=LocalBackend(workdir=tmp))
+            for pattern in (alias / "*.txt", Path("current") / "*.txt"):
+                with self.subTest(pattern=pattern):
+                    self.assertEqual(
+                        [
+                            await tool.match_rule(
+                                str(pattern),
+                                {"file_path": str(path)},
+                            )
+                            for path in (
+                                docs / "a.txt",
+                                docs / "a.csv",
+                                root / "docs1" / "a.txt",
+                            )
+                        ],
+                        [True, False, False],
+                    )
+
+    async def test_rule_resolution_unavailable(self) -> None:
+        """Keep restrictions and withhold grants on resolver failure."""
+        backend = LocalBackend()
+
+        async def resolve(paths: list[str]) -> list[str]:
+            # Let Write's independent workspace check complete normally.
+            if len(paths) == 1:
+                return paths
+            raise OSError
+
+        for behavior, tool, expected in (
+            (PermissionBehavior.DENY, Read, PermissionBehavior.DENY),
+            (PermissionBehavior.ASK, Read, PermissionBehavior.ASK),
+            (PermissionBehavior.ALLOW, Write, PermissionBehavior.ASK),
+        ):
+            with self.subTest(behavior=behavior):
+                engine = PermissionEngine(
+                    PermissionContext(mode=PermissionMode.ASK),
+                )
+                engine.add_rule(
+                    PermissionRule(
+                        tool_name=tool.name,
+                        rule_content="/docs/**",
+                        behavior=behavior,
+                        source="test",
+                    ),
+                )
+                with patch.object(backend, "realpaths", side_effect=resolve):
+                    data = {"file_path": "/current/notes.txt"}
+                    instance = tool(backend=backend)
+                    first = await engine.check_permission(instance, data)
+                    engine.add_rule(
+                        PermissionRule(
+                            tool_name=tool.name,
+                            rule_content="/current/**",
+                            behavior=behavior,
+                            source="test",
+                            confirmation_target="another tool"
+                            if behavior == PermissionBehavior.ALLOW
+                            else None,
+                        ),
+                    )
+                    second = await engine.check_permission(instance, data)
+                    engine.add_rule(
+                        PermissionRule(
+                            tool_name=tool.name,
+                            rule_content="*.txt",
+                            behavior=behavior,
+                            source="test",
+                        ),
+                    )
+                    third = await engine.check_permission(instance, data)
+                self.assertEqual(
+                    [d.behavior for d in (first, second, third)],
+                    [expected, expected, behavior],
+                )
+
     async def test_file_glob_pattern_matching(self) -> None:
         """Test file path glob pattern matching.
 
@@ -518,6 +780,24 @@ class PermissionEngineFileRuleTest(IsolatedAsyncioTestCase):
             {"file_path": "test.txt"},
         )
         self.assertEqual(decision.behavior, PermissionBehavior.ASK)
+
+    async def test_directory_rule_matches_normalized_paths(self) -> None:
+        """Match only paths that remain inside the approved directory."""
+        pattern = "/project/src/**"
+        paths = (
+            "/project/src/main.py",
+            "/project/src/sub/../main.py",
+            "/project/src/../outside/app.conf",
+        )
+        for tool in (Write(), Edit(), Read()):
+            with self.subTest(tool=tool.name):
+                self.assertEqual(
+                    [
+                        await tool.match_rule(pattern, {"file_path": path})
+                        for path in paths
+                    ],
+                    [True, True, False],
+                )
 
     async def test_file_directory_pattern_matching(self) -> None:
         """Test file path directory pattern matching."""
@@ -751,8 +1031,54 @@ class PermissionEngineDangerousPathTest(IsolatedAsyncioTestCase):
         self.context = None
 
 
+class _WindowsBackend(LocalBackend):
+    """Use Windows path operations without doing any file I/O."""
+
+    os_name = "nt"
+    _path_module = ntpath
+
+
 class WindowsNameMatchingTest(IsolatedAsyncioTestCase):
     """Exercise Windows comparisons independently of the host filesystem."""
+
+    async def test_windows_rule_uses_backend_paths(self) -> None:
+        """Resolve all aliases in one backend call and compare case-folded."""
+        backend = _WindowsBackend()
+        with patch.object(
+            backend,
+            "realpaths",
+            return_value=[r"D:\Docs\A.TXT", r"D:\Docs", r"d:\docs"],
+        ) as resolve:
+            self.assertTrue(
+                await Read(backend=backend).match_rule(
+                    "c:/current/*.txt",
+                    {"file_path": r"C:\Link\A.TXT"},
+                ),
+            )
+        resolve.assert_awaited_once_with(
+            [r"C:\Link\A.TXT", r"C:\Link", r"c:\current"],
+        )
+
+    async def test_windows_backend_paths(self) -> None:
+        """Use the backend's separator and case conventions on any host."""
+        backend = _WindowsBackend()
+        data = {"file_path": r"C:\Project\src\sub\..\main.py"}
+        for cls in (Write, Edit, Read):
+            with self.subTest(tool=cls.name):
+                tool = cls(backend=backend)
+                (rule,) = await tool.generate_suggestions(data)
+                self.assertEqual(rule.rule_content, "C:/Project/src/**")
+                self.assertTrue(
+                    await tool.match_rule("c:/project/src/**", data),
+                )
+
+    async def test_normalized_drive_root_suggests_only_the_file(self) -> None:
+        """A file at the drive root should not suggest the whole drive."""
+        tool = Write(backend=_WindowsBackend())
+        data = {"file_path": r"C:\Project\..\main.py"}
+        (rule,) = await tool.generate_suggestions(data)
+        self.assertEqual(rule.rule_content, "C:/main.py")
+        self.assertTrue(await tool.match_rule(rule.rule_content, data))
 
     async def test_unresolved_names(self) -> None:
         """Preserve literal names and skip Windows aliases for POSIX."""
@@ -921,6 +1247,40 @@ class PermissionEngineSuggestionTest(IsolatedAsyncioTestCase):
         ]
         # git commit should generate "git commit:*"
         self.assertIn("git commit:*", suggestion_contents)
+
+    async def test_confirmed_suggestion_is_reused(self) -> None:
+        """An approved suggestion covers the same call and its short form."""
+        with tempfile.TemporaryDirectory() as project:
+            src = os.path.join(project, "src")
+            os.makedirs(os.path.join(src, "sub"))
+            os.mkdir(os.path.join(project, "outside"))
+            nested = os.path.join(src, "sub", "..", "main.py")
+            paths = (
+                nested,
+                os.path.join(src, "main.py"),
+                os.path.join(src, "..", "outside", "app.conf"),
+            )
+            check = self.engine.check_permission
+            for tool in (Write(), Edit()):
+                with self.subTest(tool=tool.name):
+                    first = await check(tool, {"file_path": nested})
+                    self.engine.add_confirmed_rules(
+                        tool,
+                        first.suggested_rules or [],
+                    )
+                    results = [
+                        await check(tool, {"file_path": path})
+                        for path in paths
+                    ]
+                    self.assertEqual(
+                        [r.behavior for r in [first, *results]],
+                        [
+                            PermissionBehavior.ASK,
+                            PermissionBehavior.ALLOW,
+                            PermissionBehavior.ALLOW,
+                            PermissionBehavior.ASK,
+                        ],
+                    )
 
     async def test_file_suggestions(self) -> None:
         """Test suggestion generation for file operations.

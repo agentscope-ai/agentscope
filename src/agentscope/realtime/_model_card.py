@@ -138,8 +138,17 @@ class RealtimeModelCard(BaseModel):
         }
 
         final_schema = {"type": "object", "properties": properties}
+        required = [
+            name
+            for name in base_schema.get("required", [])
+            if name in properties
+        ]
+        if required:
+            final_schema["required"] = required
         if base_schema.get("additionalProperties") is False:
             final_schema["additionalProperties"] = False
+        if "$defs" in base_schema:
+            final_schema["$defs"] = copy.deepcopy(base_schema["$defs"])
 
         return cls(
             **config,

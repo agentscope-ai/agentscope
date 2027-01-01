@@ -40,7 +40,7 @@ from ._utils import (
 from ..mcp._mcp_client import _StatelessToolConnection
 from ..mcp._stateful_http import StatefulToolHTTPClient
 from .._logging import logger
-from ..mcp._utils import build_mcp_tool_name
+from ..mcp._utils import build_mcp_tool_name, legacy_mcp_tool_name
 from ..message import (
     Base64Source,
     TextBlock,
@@ -142,6 +142,8 @@ class FunctionTool(ToolBase):
         is_state_injected: bool = False,
         middlewares: list[ToolMiddlewareBase] | None = None,
         permission: PermissionDecision | None = None,
+        *,
+        is_offloadable: bool = True,
     ) -> None:
         """Initialize the FunctionTool.
 
@@ -172,6 +174,8 @@ class FunctionTool(ToolBase):
             permission (`PermissionDecision | None`, optional):
                 The permission decision of this tool. If not provided, the
                 user will be asked to confirm the tool call.
+            is_offloadable (`bool`, defaults to ``True``):
+                Whether the tool may continue running in the background.
         """
         super().__init__(middlewares=middlewares)
         self.name = name or _get_callable_name(func)
@@ -197,6 +201,7 @@ class FunctionTool(ToolBase):
         self.is_concurrency_safe = is_concurrency_safe
         self.is_read_only = is_read_only
         self.is_state_injected = is_state_injected
+        self.is_offloadable = is_offloadable
         self.is_external_tool = False
         self.is_mcp = False
         self._func = func
@@ -575,16 +580,15 @@ class MCPTool(ToolBase):
         self.stream_progress = stream_progress
         self._check_enabled = check_enabled
 
-        # LLM providers enforce ^[a-zA-Z0-9_-]+$ on tool names.
-        # mcp_name is validated in MCPClient.model_post_init;
-        # tool.name comes from the MCP server and may contain dots,
-        # colons, etc. — replace illegal chars with "x" (not "_")
-        # to avoid collisions with the "__" separator.
-        # self._tool.name retains the original for server-side calls.
+        # Use the alias for the model and the original name for MCP calls.
         self.name = build_mcp_tool_name(mcp_name, tool.name)
-        if not self.name.endswith(f"__{tool.name}"):
+        legacy_name = legacy_mcp_tool_name(mcp_name, tool.name)
+        if legacy_name != self.name:
+            # Restrictions saved under the previously advertised name
+            # must keep applying after the rename.
+            self._legacy_restriction_name = legacy_name
             logger.debug(
-                "MCP tool name sanitized: '%s' -> '%s'.",
+                "MCP tool name aliased: '%s' -> '%s'.",
                 tool.name,
                 self.name,
             )

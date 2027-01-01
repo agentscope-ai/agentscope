@@ -17,6 +17,7 @@ from ...event import (
     ReplyEndEvent,
     ReplyStartEvent,
 )
+from ...message import Msg
 from ...state import AgentState
 from .._bus_ops import (
     nudge_chat_inputs,
@@ -30,6 +31,7 @@ from ._webrtc_audio_transport import WebRTCAudioTransport
 _CHECKPOINT_LOCK_TTL_SECS = (
     MessageBusKeys.SESSION_EVENT_CHECKPOINT_LOCK_TTL_SECS
 )
+_LIVE_PREFIXES = ("live:user:", "live:assistant:")
 
 
 def _stream_id_key(entry_id: str) -> tuple[int, int]:
@@ -88,7 +90,7 @@ class WebRTCSession:
         self.transport = transport
         self._workspace_lease = workspace_lease or AsyncExitStack()
         self._agent_factory = agent_factory
-        self.agent: RealtimeAgent | None = None
+        self._agent: RealtimeAgent | None = None
         self.storage = storage
         self.message_bus = message_bus
         self.user_id = user_id
@@ -104,10 +106,29 @@ class WebRTCSession:
         self._finalizing = False
         self._lock_acquired = asyncio.Event()
         self._persisted_messages: dict[str, str] = {}
+        self._prefix_generations: dict[str, str | None] = {}
         self._open_user_replies: set[str] = set()
         self._pcm_block_ids: set[str] = set()
         self._last_entry_id: str | None = None
         self._checkpoint_entry_id: str | None = None
+
+    @property
+    def agent(self) -> RealtimeAgent | None:
+        """The realtime agent owned by this session."""
+        return self._agent
+
+    @agent.setter
+    def agent(self, agent: RealtimeAgent | None) -> None:
+        if agent is not None:
+            agent.pending_pruning = {}
+            # A restored checkpoint has no in-memory compression markers.
+            if agent.state.summary:
+                self._prefix_generations = {
+                    msg.id: None
+                    for msg in agent.state.context
+                    if not msg.id.startswith(_LIVE_PREFIXES)
+                }
+        self._agent = agent
 
     def start(self) -> None:
         """Start the agent pump after WebRTC negotiation succeeds."""
@@ -377,24 +398,91 @@ class WebRTCSession:
             before_id=entry_id,
         )
 
+    async def _history_message(
+        self,
+        message: Msg,
+        previous: str,
+        boundary: tuple[str, str] | None,
+    ) -> Msg:
+        """Keep the saved prefix outside the active model window."""
+        saved = await self.storage.get_message(
+            self.user_id,
+            self.session_id,
+            message.id,
+        )
+        if saved is None:
+            return message
+
+        # After a skipped checkpoint the original tail may be gone.
+        # Ordinary edits replace the last successfully written window.
+        start = len(saved.content)
+        if boundary is None:
+            visible = Msg.model_validate_json(previous)
+            if visible.content:
+                first = visible.content[0]
+                boundary = (first.type, first.id)
+                start = 0
+        for index, block in enumerate(saved.content):
+            if (block.type, block.id) == boundary:
+                start = index
+                break
+        if not start:
+            return message
+        return message.model_copy(
+            update={"content": saved.content[:start] + message.content},
+        )
+
     async def _persist_state(self, state: AgentState | None = None) -> None:
         """Persist the latest complete messages and agent state."""
         if self.agent is None:
             return
         state = state or self.agent.state
+        # Checkpoints are written in cursor order. Queued snapshots can
+        # share a compression ID even when their visible tails differ.
+        pending = self.agent.pending_pruning
+        pruning = (
+            (pending or {}).copy()
+            if state is self.agent.state
+            else self.agent.checkpoint_pruning(state)
+        )
+        fresh = {
+            key: marker
+            for key, marker in pruning.items()
+            if marker.generation != self._prefix_generations.get(key)
+        }
         current_messages = {
             message.id: message.model_dump_json() for message in state.context
         }
         for message in state.context:
             serialized = current_messages[message.id]
-            if self._persisted_messages.get(message.id) == serialized:
+            previous = self._persisted_messages.get(message.id)
+            marker = fresh.get(message.id)
+            if previous == serialized and marker is None:
                 continue
+            history = message
+            if previous is not None and (
+                marker is not None or message.id in self._prefix_generations
+            ):
+                history = await self._history_message(
+                    message,
+                    previous,
+                    marker.boundary if marker is not None else None,
+                )
             await self.storage.upsert_message(
                 self.user_id,
                 self.session_id,
-                message,
+                history,
             )
             self._persisted_messages[message.id] = serialized
+            # A later session write can fail after the message was saved.
+            # Retry the checkpoint without applying this boundary twice.
+            if marker is not None:
+                self._prefix_generations[message.id] = marker.generation
+            elif (
+                history is message
+                and self._prefix_generations.get(message.id) is None
+            ):
+                self._prefix_generations.pop(message.id, None)
         await self.storage.update_session_state(
             user_id=self.user_id,
             agent_id=self.agent_id,
@@ -403,12 +491,19 @@ class WebRTCSession:
         )
         removed_ids = self._persisted_messages.keys() - current_messages.keys()
         for message_id in sorted(removed_ids):
-            # Completed Live segments leave the bounded runtime window but
-            # remain readable in history. Drop their cache entries as well.
-            if not message_id.startswith(("live:user:", "live:assistant:")):
+            # Both Live segments and compacted Chat messages can leave the
+            # model window without being deleted from history.
+            if message_id not in fresh and not message_id.startswith(
+                _LIVE_PREFIXES,
+            ):
                 await self.storage.delete_message(
                     self.user_id,
                     self.session_id,
                     message_id,
                 )
             self._persisted_messages.pop(message_id, None)
+            self._prefix_generations.pop(message_id, None)
+        if pending:
+            for key, marker in pruning.items():
+                if pending.get(key) == marker:
+                    del pending[key]
