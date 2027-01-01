@@ -18,7 +18,7 @@ import { toast } from 'sonner';
 
 import { ChatViewport } from './ChatViewport';
 import { SessionSearch } from './SessionSearch';
-import type { SessionRecord, SessionSourceKind } from '@/api';
+import type { ChatModelConfig, SessionRecord, SessionSourceKind } from '@/api';
 import { getBaseUrl, getUserId } from '@/api/client';
 import { AgentDialog } from '@/components/dialog/AgentDialog';
 import { DeleteDialog } from '@/components/dialog/DeleteDialog';
@@ -129,7 +129,12 @@ const ChatPageInner = () => {
 		memberId?: string;
 	}>();
 	const { t } = useTranslation();
-	const { agents, refetch: refetchAgents, remove: removeAgent } = useAgents();
+	const {
+		agents,
+		refetch: refetchAgents,
+		create: createAgent,
+		remove: removeAgent,
+	} = useAgents();
 	const {
 		sessions,
 		refetch: refetchSessions,
@@ -250,6 +255,25 @@ const ChatPageInner = () => {
 		navigate(`/chat/${urlAgentId}/${res.session_id}`);
 	};
 
+	const handleCreateDefaultSession = useCallback(
+		async (chatModelConfig: ChatModelConfig | null) => {
+			let targetAgentId = urlAgentId;
+			if (!targetAgentId) {
+				const created = await createAgent({
+					name: t('chat.defaultAgentName'),
+				});
+				targetAgentId = created.agent_id;
+			}
+			const res = await createSession({
+				agent_id: targetAgentId,
+				inherit_chat_model: !!chatModelConfig,
+				...(chatModelConfig ? { chat_model_config: chatModelConfig } : {}),
+			});
+			navigate(`/chat/${targetAgentId}/${res.session_id}`);
+		},
+		[urlAgentId, createAgent, createSession, navigate, t],
+	);
+
 	const handleAgentDeleted = async () => {
 		navigate('/chat', { replace: true });
 		await refetchAgents();
@@ -353,7 +377,14 @@ const ChatPageInner = () => {
 						<SidebarGroupContent className="flex min-h-0 flex-1 flex-col">
 							<SidebarGroup>
 								<SidebarMenu className="mb-2">
-									<Button id="tour-create-session" onClick={handleCreateSession}>
+									<Button
+										id="tour-create-session"
+										onClick={() =>
+											void (urlAgentId
+												? handleCreateSession()
+												: handleCreateDefaultSession(null))
+										}
+									>
 										<Plus />
 										{t('chat.newSession')}
 									</Button>
@@ -575,6 +606,7 @@ const ChatPageInner = () => {
 					}
 					sessionId={effectiveSessionId}
 					onSessionsChanged={refetchSessions}
+					onCreateDefaultSession={handleCreateDefaultSession}
 					onBackToLatest={backToLatest}
 				/>
 			</div>

@@ -13,6 +13,12 @@ export const asrModelApi = {
 
 export const modelApi = {
 	list: (provider: string) => client.get<ListModelResponse>('/model/', { provider }),
+	remote: (credentialId: string) =>
+		client.get<ListModelResponse>(
+			'/model/remote',
+			{ credential_id: credentialId },
+			{ silent: true },
+		),
 };
 
 export const ttsModelApi = {

@@ -1,7 +1,7 @@
 import { ChevronDown, PlusCircle, Ban } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
-import type { ChatModelConfig } from '@/api';
+import { credentialApi, type ChatModelConfig, type CredentialView } from '@/api';
 import {
 	catalogErrorKey,
 	connectionState,
@@ -12,6 +12,14 @@ import {
 	useOAuthStatus,
 } from '@/api/oauth';
 import { Button } from '@/components/ui/button';
+import {
+	Dialog,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+} from '@/components/ui/dialog';
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -25,6 +33,15 @@ import {
 	DropdownMenuSubTrigger,
 	DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from '@/components/ui/select';
 import { useAvailableModels } from '@/hooks/useAvailableModels';
 import { useTranslation } from '@/i18n/useI18n.ts';
 import { cn } from '@/lib/utils';
@@ -114,7 +131,42 @@ export function LlmSelect({
 }: Props) {
 	const { groups, loading } = useAvailableModels();
 	const [open, setOpen] = useState(false);
+	const [customOpen, setCustomOpen] = useState(false);
+	const [customCredentials, setCustomCredentials] = useState<CredentialView[]>([]);
+	const [customCredentialId, setCustomCredentialId] = useState('');
+	const [customModelName, setCustomModelName] = useState('');
 	const mode = useOAuthMode();
+
+	useEffect(() => {
+		if (!customOpen) return;
+		setCustomModelName('');
+		credentialApi
+			.list()
+			.then((res) => {
+				const usable = res.credentials.filter(
+					(c) => typeof c.data.type === 'string' && !isOAuth(c.data.type as string),
+				);
+				setCustomCredentials(usable);
+				setCustomCredentialId((prev) =>
+					usable.some((c) => c.id === prev) ? prev : (usable[0]?.id ?? ''),
+				);
+			})
+			.catch(() => setCustomCredentials([]));
+	}, [customOpen]);
+
+	const submitCustomModel = () => {
+		const credential = customCredentials.find((c) => c.id === customCredentialId);
+		const model = customModelName.trim();
+		if (!credential || !model) return;
+		onChange?.({
+			type: credential.data.type as string,
+			credential_id: credential.id,
+			model,
+			model_class: '',
+			parameters: {},
+		});
+		setCustomOpen(false);
+	};
 	const accounts =
 		allowOAuth && mode !== 'disabled'
 			? Object.keys(groups)
@@ -273,11 +325,72 @@ export function LlmSelect({
 						<span>{clearLabel ?? t('llm-select.clear')}</span>
 					</DropdownMenuItem>
 				)}
+				<DropdownMenuItem onSelect={() => setCustomOpen(true)}>
+					<PlusCircle className="size-4" />
+					<span>{t('llm-select.customModel')}</span>
+				</DropdownMenuItem>
 				<DropdownMenuItem onSelect={onAddCredential}>
 					<PlusCircle className="size-4" />
 					<span>{t('llm-select.addCredential')}</span>
 				</DropdownMenuItem>
 			</DropdownMenuContent>
+			<Dialog open={customOpen} onOpenChange={setCustomOpen}>
+				<DialogContent className="!w-[min(460px,94vw)] !max-w-[460px]">
+					<DialogHeader>
+						<DialogTitle>{t('llm-select.customModel')}</DialogTitle>
+						<DialogDescription>
+							{t('llm-select.customModelDescription')}
+						</DialogDescription>
+					</DialogHeader>
+					<FieldGroup>
+						<Field>
+							<FieldLabel>{t('llm-select.customModelCredential')}</FieldLabel>
+							<Select
+								value={customCredentialId}
+								onValueChange={setCustomCredentialId}
+							>
+								<SelectTrigger>
+									<SelectValue
+										placeholder={t(
+											'llm-select.customModelCredentialPlaceholder',
+										)}
+									/>
+								</SelectTrigger>
+								<SelectContent>
+									{customCredentials.map((credential) => (
+										<SelectItem key={credential.id} value={credential.id}>
+											{(credential.data.name as string | undefined) ??
+												credential.id}
+										</SelectItem>
+									))}
+								</SelectContent>
+							</Select>
+						</Field>
+						<Field>
+							<FieldLabel>{t('llm-select.customModelName')}</FieldLabel>
+							<Input
+								value={customModelName}
+								onChange={(e) => setCustomModelName(e.target.value)}
+								placeholder={t('llm-select.customModelPlaceholder')}
+								onKeyDown={(e) => {
+									if (e.key === 'Enter') submitCustomModel();
+								}}
+							/>
+						</Field>
+					</FieldGroup>
+					<DialogFooter>
+						<Button variant="ghost" onClick={() => setCustomOpen(false)}>
+							{t('common.cancel')}
+						</Button>
+						<Button
+							onClick={submitCustomModel}
+							disabled={!customCredentialId || !customModelName.trim()}
+						>
+							{t('common.save')}
+						</Button>
+					</DialogFooter>
+				</DialogContent>
+			</Dialog>
 		</DropdownMenu>
 	);
 }
