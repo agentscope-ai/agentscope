@@ -4,6 +4,7 @@
 # mypy: disable-error-code="list-item"
 """ReAct agent class in agentscope."""
 import asyncio
+from dataclasses import asdict
 from enum import Enum
 from typing import Type, Any, AsyncGenerator, Literal
 
@@ -21,13 +22,21 @@ from ..message import (
     TextBlock,
     AudioBlock,
 )
-from ..model import ChatModelBase
+from ..model import ChatModelBase, ChatResponse
 from ..rag import KnowledgeBase, Document
 from ..plan import PlanNotebook
 from ..token import TokenCounterBase
 from ..tool import Toolkit, ToolResponse
 from ..tracing import trace_reply
 from ..tts import TTSModelBase
+
+
+def _update_model_message(msg: Msg, response: ChatResponse) -> None:
+    """Copy the response while retaining usage from earlier stream chunks."""
+    msg.invocation_id = response.id
+    msg.content = list(response.content)
+    if response.usage is not None:
+        msg.usage = asdict(response.usage)
 
 
 class _QueryRewriteModel(BaseModel):
@@ -471,6 +480,7 @@ class ReActAgent(ReActAgentBase):
                             msg_reasoning.get_content_blocks("text"),
                             "assistant",
                             metadata=structured_output,
+                            usage=msg_reasoning.usage,
                         )
                         break
 
@@ -582,10 +592,9 @@ class ReActAgent(ReActAgentBase):
         try:
             async with tts_context:
                 msg = Msg(name=self.name, content=[], role="assistant")
-                if self.model.stream:
+                if isinstance(res, AsyncGenerator):
                     async for content_chunk in res:
-                        msg.invocation_id = content_chunk.id
-                        msg.content = content_chunk.content
+                        _update_model_message(msg, content_chunk)
 
                         # The speech generated from multimodal (audio) models
                         # e.g. Qwen-Omni and GPT-AUDIO
@@ -602,8 +611,7 @@ class ReActAgent(ReActAgentBase):
                         await self.print(msg, False, speech=speech)
 
                 else:
-                    msg.invocation_id = res.id
-                    msg.content = list(res.content)
+                    _update_model_message(msg, res)
 
                 if self.tts_model:
                     # Push to TTS model and block to receive the full speech
@@ -759,8 +767,7 @@ class ReActAgent(ReActAgentBase):
             res_msg = Msg(self.name, [], "assistant")
             if isinstance(res, AsyncGenerator):
                 async for chunk in res:
-                    res_msg.invocation_id = chunk.id
-                    res_msg.content = chunk.content
+                    _update_model_message(res_msg, chunk)
 
                     # The speech generated from multimodal (audio) models
                     # e.g. Qwen-Omni and GPT-AUDIO
@@ -777,8 +784,7 @@ class ReActAgent(ReActAgentBase):
                     await self.print(res_msg, False, speech=speech)
 
             else:
-                res_msg.invocation_id = res.id
-                res_msg.content = res.content
+                _update_model_message(res_msg, res)
 
             if self.tts_model:
                 # Push to TTS model and block to receive the full speech
