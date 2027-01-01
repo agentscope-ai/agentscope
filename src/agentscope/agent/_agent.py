@@ -4141,6 +4141,7 @@ class Agent:
 
     def _recover_interrupted_tool_calls(self) -> None:
         """Pair historical calls before a new reply reaches the model."""
+        interrupt_running_results(self.state, self.name, resuming=True)
         result_ids: set[str] = set()
         for msg in reversed(self.state.context):
             insert_at = len(msg.content)
