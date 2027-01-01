@@ -936,6 +936,23 @@ class SOPEngineTest(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_terminal_run_ignores_new_inputs(self) -> None:
+        """A call that dispatches no work must not rewrite the run."""
+        for step, phase in (
+            (_Noting("A", "a"), SOPPhase.COMPLETED),
+            (_Abandoning("A", "a"), SOPPhase.FAILED),
+        ):
+            with self.subTest(phase=phase):
+                engine = SOPEngine(SOP(name="demo", steps=[step]))
+                await self._drive(engine, UserMsg("user", "original"))
+                self.assertEqual(engine.phase, phase)
+                before = engine.state.model_dump()
+
+                events = await self._drive(engine, UserMsg("user", "later"))
+
+                self.assertEqual(events, [])
+                self.assertEqual(engine.state.model_dump(), before)
+
     async def test_pre_exhausted_step_fails_without_dispatching(self) -> None:
         """An exhausted step fails at entry without dispatching."""
         for phase in (SOPPhase.PENDING, SOPPhase.RUNNING, SOPPhase.AWAITING):

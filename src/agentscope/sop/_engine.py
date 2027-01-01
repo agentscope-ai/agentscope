@@ -99,6 +99,9 @@ class SOPEngine:
             `AgentEvent | Msg`:
                 Everything its steps produced on the way.
         """
+        if self.phase in (SOPPhase.COMPLETED, SOPPhase.FAILED):
+            return
+
         interrupting = isinstance(inputs, UserInterruptEvent)
         resuming = interrupting or isinstance(
             inputs,
