@@ -1,4 +1,5 @@
 import type { AgentEvent } from '@agentscope-ai/agentscope/event';
+import type { ContentBlock } from '@agentscope-ai/agentscope/message';
 import type { PermissionContext } from '@agentscope-ai/agentscope/permission';
 import type { TaskContext } from '@agentscope-ai/agentscope/state';
 import {
@@ -119,6 +120,8 @@ interface ChatViewportProps {
 	 * refetch too; passing this callback wires that signal up.
 	 */
 	onSessionsChanged?: () => void;
+	/** Create a default agent/session when sending with no session open. */
+	onCreateDefaultSession?: (model: ChatModelConfig | null) => Promise<void>;
 }
 
 /** Maximum number of panels stacked in a single dock column. */
@@ -220,6 +223,7 @@ export function ChatViewport({
 	agentId,
 	sessionId,
 	onSessionsChanged,
+	onCreateDefaultSession,
 	onBackToLatest,
 }: ChatViewportProps) {
 	const { t } = useTranslation();
@@ -230,6 +234,8 @@ export function ChatViewport({
 	const { groups: asrGroups, loading: asrModelsLoading } = useAvailableASRModels();
 
 	const [selectedModel, setSelectedModel] = useState<ChatModelConfig | null>(null);
+	const pendingModelRef = useRef<ChatModelConfig | null>(null);
+	const pendingSendRef = useRef<ContentBlock[] | null>(null);
 	const provider = isOAuth(selectedModel?.type) ? oauthProviders[selectedModel.type] : null;
 	const usingOAuth = !!provider;
 	const oauthCredentialId = usingOAuth ? selectedModel?.credential_id : undefined;
@@ -936,13 +942,17 @@ export function ChatViewport({
 		const sessionModel = view.session.config.chat_model_config;
 
 		if (sessionModel) {
+			pendingModelRef.current = null;
 			setSelectedModel(sessionModel);
 		} else {
 			// A missing inherited OAuth connection requires an explicit choice.
+			const pendingModel = pendingModelRef.current;
+			pendingModelRef.current = null;
 			const firstModel =
-				view.session.config.auto_select_chat_model === false
+				pendingModel ??
+				(view.session.config.auto_select_chat_model === false
 					? null
-					: getFirstAvailableModel();
+					: getFirstAvailableModel());
 			if (firstModel) {
 				setSelectedModel(firstModel);
 				if (sessionId && agentId) {
@@ -971,6 +981,33 @@ export function ChatViewport({
 		setSelectedKnowledgeConfig(view.session.config.knowledge_config ?? null);
 	}, [view, getFirstAvailableModel, sessionId, agentId, refetchSessions]);
 
+	// Flush a message typed before the bootstrap session finished opening.
+	useEffect(() => {
+		if (!agentId || !sessionId || !pendingSendRef.current) return;
+		const content = pendingSendRef.current;
+		pendingSendRef.current = null;
+		void send(content).catch(() => {});
+	}, [agentId, sessionId, send]);
+
+	/** Send immediately when a session exists, else bootstrap one first. */
+	const handleSend = useCallback(
+		async (content: ContentBlock[]) => {
+			if (!agentId || !sessionId) {
+				if (!onCreateDefaultSession) return;
+				pendingSendRef.current = content;
+				try {
+					await onCreateDefaultSession(selectedModel);
+				} catch (error) {
+					pendingSendRef.current = null;
+					throw error;
+				}
+				return;
+			}
+			await send(content);
+		},
+		[agentId, sessionId, send, onCreateDefaultSession, selectedModel],
+	);
+
 	/**
 	 * Persist a model change to the session and refetch so the local
 	 * view picks up the new value.
@@ -980,6 +1017,11 @@ export function ChatViewport({
 	 */
 	const handleLlmChange = async (config: ChatModelConfig | null) => {
 		if (!config) return;
+		if (!sessionId || !agentId) {
+			pendingModelRef.current = config;
+			setSelectedModel(config);
+			return;
+		}
 		if (isOAuth(config.type)) {
 			if (
 				(selectedFallbackModel ||
@@ -1410,7 +1452,7 @@ export function ChatViewport({
 										oauthBlocked
 									}
 									textOnly={usingOAuth}
-									onSend={send}
+									onSend={handleSend}
 									onBackToLatest={onBackToLatest}
 									onUserConfirm={onUserConfirm}
 									onClientExternalToolResult={onClientExternalToolResult}

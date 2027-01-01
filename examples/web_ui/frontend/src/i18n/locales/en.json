@@ -400,6 +400,7 @@
 			"description": "This tool must be completed by an integration provided by the host application."
 		},
 		"newSession": "New Session",
+		"defaultAgentName": "Default Assistant",
 		"greeting": "Where should we start?",
 		"maxItersExceeded": {
 			"title": "Reached the iteration limit",
@@ -532,7 +533,8 @@
 		"title": "Add credential",
 		"description": "Add credentials for a model provider.",
 		"selectType": "Provider",
-		"selectTypePlaceholder": "Select a provider"
+		"selectTypePlaceholder": "Select a provider",
+		"openaiCompatible": "OpenAI-Compatible API (OpenAI API)"
 	},
 	"dialog-credential-edit": {
 		"title": "Edit Credential",
@@ -722,6 +724,12 @@
 			"description": "Add a credential to get started."
 		},
 		"addCredential": "Add Credential",
+		"customModel": "Custom model",
+		"customModelDescription": "Enter a model name for a private or OpenAI-compatible endpoint.",
+		"customModelCredential": "Credential",
+		"customModelCredentialPlaceholder": "Select a credential",
+		"customModelName": "Model name",
+		"customModelPlaceholder": "Enter a model name, e.g. DeepSeek-V4.1-Flash",
 		"clear": "Clear selection",
 		"noFallback": "No fallback"
 	},

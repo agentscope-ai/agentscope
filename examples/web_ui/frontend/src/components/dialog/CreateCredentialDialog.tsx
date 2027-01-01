@@ -115,14 +115,16 @@ export function CreateCredentialDialog({ open, onOpenChange, onCreated, defaultT
 										{oauthProviders[type].label} OAuth
 									</SelectItem>
 								))}
-								{schemas.map((s) => (
-									<SelectItem
-										key={s.properties.type?.const as string}
-										value={s.properties.type?.const as string}
-									>
-										{s.title}
-									</SelectItem>
-								))}
+								{schemas.map((s) => {
+									const type = s.properties.type?.const as string;
+									return (
+										<SelectItem key={type} value={type}>
+											{type === 'openai_credential'
+												? t('dialog-credential-create.openaiCompatible')
+												: s.title}
+										</SelectItem>
+									);
+								})}
 							</SelectContent>
 						</Select>
 					</Field>

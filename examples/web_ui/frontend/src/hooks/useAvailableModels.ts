@@ -33,7 +33,12 @@ async function fetchGroups(): Promise<Record<string, CredentialWithModels[]>> {
 				return;
 			}
 			try {
-				const { models } = await modelApi.list(type);
+				const { models } =
+					type === 'openai_credential'
+						? await modelApi
+								.remote(credential.id)
+								.catch(() => modelApi.list(type))
+						: await modelApi.list(type);
 				// Newest releases first; unknown dates last, then model name.
 				result[type].push({
 					credential,

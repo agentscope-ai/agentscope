@@ -400,6 +400,7 @@
 			"description": "该工具需要由宿主应用提供的集成完成。"
 		},
 		"newSession": "新会话",
+		"defaultAgentName": "默认助手",
 		"greeting": "我们从哪儿开始？",
 		"maxItersExceeded": {
 			"title": "已达到最大迭代次数",
@@ -532,7 +533,8 @@
 		"title": "添加凭证",
 		"description": "为模型提供商添加凭证。",
 		"selectType": "提供商",
-		"selectTypePlaceholder": "选择提供商"
+		"selectTypePlaceholder": "选择提供商",
+		"openaiCompatible": "OpenAI 兼容 API（OpenAI API）"
 	},
 	"dialog-credential-edit": {
 		"title": "编辑凭证",
@@ -722,6 +724,12 @@
 			"description": "请先添加凭证。"
 		},
 		"addCredential": "添加凭证",
+		"customModel": "自定义模型",
+		"customModelDescription": "手动输入私有化或 OpenAI 兼容服务的模型名称。",
+		"customModelCredential": "凭证",
+		"customModelCredentialPlaceholder": "选择凭证",
+		"customModelName": "模型名称",
+		"customModelPlaceholder": "输入模型名称，例如 DeepSeek-V4.1-Flash",
 		"clear": "清除选择",
 		"noFallback": "无兜底模型"
 	},

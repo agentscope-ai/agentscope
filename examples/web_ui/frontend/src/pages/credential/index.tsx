@@ -269,8 +269,10 @@ function DetailPanel({ credential, schema, onEdit, onDelete }: DetailPanelProps)
 		if (!type) return;
 		setModelsLoading(true);
 		Promise.all([
-			modelApi
-				.list(type)
+			(type === 'openai_credential'
+				? modelApi.remote(credential.id).catch(() => modelApi.list(type))
+				: modelApi.list(type)
+			)
 				.then((res) => res.models)
 				.catch(() => [] as ModelCard[]),
 			ttsModelApi
