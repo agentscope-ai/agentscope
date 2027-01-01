@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The ReAct agent unittests."""
 from dataclasses import asdict
-from typing import Any
+from typing import Any, AsyncGenerator
 from unittest import IsolatedAsyncioTestCase
 
 from pydantic import BaseModel, Field
@@ -102,24 +102,31 @@ class ReActAgentTest(IsolatedAsyncioTestCase):
         """Preserve the latest reported usage across streaming and storage."""
         usage = ChatUsage(input_tokens=12, output_tokens=3, time=0.5)
 
-        class UsageModel(MyModel):
-            async def __call__(self, _messages, **kwargs):
+        class UsageModel(ChatModelBase):
+            """Report usage before the last chunk in streaming mode."""
+
+            async def __call__(
+                self,
+                _messages: list[dict],
+                **kwargs: Any,
+            ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+                content = [TextBlock(type="text", text="123")]
                 response = ChatResponse(
-                    content=self.fake_content_1, usage=usage
+                    content=content,
+                    usage=usage,
                 )
                 if not self.stream:
                     return response
 
-                async def chunks():
-                    yield ChatResponse(content=self.fake_content_1)
+                async def chunks() -> AsyncGenerator[ChatResponse, None]:
+                    yield ChatResponse(content=content)
                     yield response
-                    yield ChatResponse(content=self.fake_content_1)
+                    yield ChatResponse(content=content)
 
                 return chunks()
 
         for stream in (False, True):
-            model = UsageModel()
-            model.stream = stream
+            model = UsageModel("test_model", stream=stream)
             agent = ReActAgent(
                 name="Friday",
                 sys_prompt="Help the user.",
@@ -131,7 +138,8 @@ class ReActAgentTest(IsolatedAsyncioTestCase):
             reply = await agent(Msg("user", "Hello", "user"))
             self.assertEqual(reply.usage, asdict(usage))
             self.assertEqual(
-                Msg.from_dict(reply.to_dict()).usage, asdict(usage)
+                Msg.from_dict(reply.to_dict()).usage,
+                asdict(usage),
             )
             self.assertIsNone(reply.metadata)
         self.assertIsNone(
