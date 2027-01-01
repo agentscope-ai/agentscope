@@ -41,6 +41,7 @@ from agentscope.message import (
     Msg,
     TextBlock,
     ToolCallBlock,
+    ToolCallState,
     ToolResultBlock,
     ToolResultState,
     URLSource,
@@ -2029,4 +2030,89 @@ class AgentInterruptEventTest(IsolatedAsyncioTestCase):
                     ],
                 },
             ],
+        )
+
+
+class AgentRunningResultRecoveryTest(IsolatedAsyncioTestCase):
+    """A new reply must close tool results left in RUNNING state."""
+
+    async def test_new_reply_closes_running_tool_result(self) -> None:
+        """Running results from an interrupted run become interrupted
+        results before the next reply reaches the model."""
+        model = MockModel(model="mock-model", stream=True)
+        model.set_responses(
+            [
+                ChatResponse(
+                    content=[TextBlock(text="done")],
+                    is_last=True,
+                ),
+            ],
+        )
+        agent = Agent(
+            name="Friday",
+            system_prompt="You are a test agent.",
+            model=model,
+            toolkit=Toolkit(tools=[]),
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        running_call = ToolCallBlock(
+            id="tc-running",
+            name="slow",
+            input="{}",
+            state=ToolCallState.ALLOWED,
+        )
+        running_result = ToolResultBlock(
+            id="tc-running",
+            name="slow",
+            output="partial output",
+            state=ToolResultState.RUNNING,
+        )
+        missing_call = ToolCallBlock(
+            id="tc-missing",
+            name="slow",
+            input="{}",
+            state=ToolCallState.ALLOWED,
+        )
+        old_reply = AssistantMsg(
+            id=agent.state.reply_id,
+            name=agent.name,
+            content=[running_call, running_result, missing_call],
+        )
+        agent.state.context = [
+            UserMsg(name="user", content="start"),
+            old_reply,
+        ]
+
+        reply = await agent.reply(UserMsg(name="user", content="next"))
+
+        self.assertEqual(reply.get_text_content(), "done")
+        self.assertEqual(model.cnt, 1)
+        self.assertEqual(running_call.state, ToolCallState.FINISHED)
+        self.assertEqual(running_result.state, ToolResultState.INTERRUPTED)
+        self.assertEqual(
+            [block.text for block in running_result.output],
+            [
+                "partial output<system-reminder>Tool execution was "
+                "interrupted.</system-reminder>",
+            ],
+        )
+        self.assertEqual(missing_call.state, ToolCallState.FINISHED)
+        tool_results = [
+            block
+            for block in old_reply.content
+            if isinstance(block, ToolResultBlock)
+        ]
+        self.assertEqual(len(tool_results), 2)
+        missing_result = next(
+            block for block in tool_results if block.id == "tc-missing"
+        )
+        self.assertEqual(missing_result.id, "tc-missing")
+        self.assertEqual(missing_result.state, ToolResultState.INTERRUPTED)
+        self.assertEqual(
+            missing_result.output,
+            "Tool execution was interrupted.",
+        )
+        self.assertEqual(
+            agent.state.get_unfinished_tool_calls(agent.name),
+            [],
         )
