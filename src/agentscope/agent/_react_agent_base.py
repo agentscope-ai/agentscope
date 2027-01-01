@@ -53,12 +53,12 @@ class ReActAgentBase(AgentBase, metaclass=_ReActAgentMeta):
                 dict[str, Any],  # kwargs
                 Any,  # output
             ],
-            Msg | None,  # the modified output message or None
+            Msg | dict | None,  # the modified output or None
         ],
     ] = OrderedDict()
     """The class-level post-reasoning hooks, taking `self` object, the input
-    arguments and the output message as input, and return the modified output
-    message or None if no modification is needed."""
+    arguments and the acting result as input, and return the modified result
+    or None if no modification is needed."""
 
     _class_pre_acting_hooks: dict[
         str,

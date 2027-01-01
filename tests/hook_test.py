@@ -146,7 +146,7 @@ class MyReActAgent(ReActAgent):
         """Override _reasoning, delegating to parent via super()."""
         return await super()._reasoning(tool_choice=tool_choice)
 
-    async def _acting(self, tool_call: Any) -> dict | None:
+    async def _acting(self, tool_call: Any) -> Msg | dict | None:
         """Override _acting, delegating to parent via super()."""
         return await super()._acting(tool_call)
 

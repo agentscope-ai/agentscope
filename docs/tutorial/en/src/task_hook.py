@@ -54,7 +54,9 @@ In AgentScope, hooks are implemented around the agent's core functions:
       - ``_acting``
       - | ``pre_acting``
         | ``post_acting``
-      - The hooks before/after the agent's acting process
+      - The hooks before/after the agent's acting process. For ReActAgent,
+        the post-acting hook receives the tool result message, or the
+        validated dictionary for a successful structured response.
 
 .. tip:: Since hooks in AgentScope are implemented using a metaclass, they support inheritance.
 
