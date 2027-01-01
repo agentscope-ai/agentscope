@@ -592,7 +592,7 @@ class ReActAgent(ReActAgentBase):
         try:
             async with tts_context:
                 msg = Msg(name=self.name, content=[], role="assistant")
-                if self.model.stream:
+                if isinstance(res, AsyncGenerator):
                     async for content_chunk in res:
                         _update_model_message(msg, content_chunk)
 
