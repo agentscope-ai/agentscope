@@ -369,7 +369,12 @@ class LocalWorkspace(WorkspaceBase):
             name = content.get("name")
             description = content.get("description")
 
-            if not name or not description:
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or not isinstance(description, str)
+                or not description.strip()
+            ):
                 logger.warning(
                     "Invalid skill at %s: SKILL.md missing required "
                     "fields (name or description)",
@@ -377,7 +382,7 @@ class LocalWorkspace(WorkspaceBase):
                 )
                 return None
 
-            return str(name), str(description), content_str
+            return name, description, content_str
 
         except Exception as e:
             logger.warning(
