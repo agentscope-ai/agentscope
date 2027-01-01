@@ -10,7 +10,16 @@ information for permission rule generation, including:
 - Checking if commands are read-only
 """
 
-from typing import Collection, Iterator, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    Collection,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from collections.abc import Mapping
 from copy import copy
@@ -143,8 +152,21 @@ class _NormWord(NamedTuple):
     node: Optional[Node]
 
 
+class _UnresolvedEnvSplit:
+    """Marker for env -S input that cannot be expanded safely."""
+
+
 # Sentinel for env -S input that cannot be expanded safely.
-_UNRESOLVED_ENV_SPLIT = object()
+_UNRESOLVED_ENV_SPLIT = _UnresolvedEnvSplit()
+
+_EnvSplitScan = Optional[
+    Union[
+        _UnresolvedEnvSplit,
+        Tuple[List[_NormWord], List[_NormWord]],
+    ]
+]
+_EnvScanStep = Union[int, _EnvSplitScan]
+_EnvOptionAdvance = Optional[Union[int, _UnresolvedEnvSplit]]
 
 # Git global options whose value is the following argument.
 _GIT_VALUE_OPTIONS = {
@@ -1692,7 +1714,7 @@ class BashCommandParser:
                     break
                 if program == "env":
                     scanned = self._scan_env_split(current, index + 1)
-                    if scanned is _UNRESOLVED_ENV_SPLIT:
+                    if isinstance(scanned, _UnresolvedEnvSplit):
                         return None
                     if scanned is not None:
                         split_words, rest = scanned
@@ -1719,7 +1741,7 @@ class BashCommandParser:
         self,
         words: List[_NormWord],
         index: int,
-    ) -> object:
+    ) -> _EnvSplitScan:
         """Find the next ``env -S`` value in option position.
 
         Returns ``None`` when this ``env`` invocation has no split string,
@@ -1728,122 +1750,217 @@ class BashCommandParser:
         """
         while index < len(words):
             word = words[index]
-            arg = word.value
-            dynamic = arg is None
-            attached_dynamic = False
-            if dynamic:
-                arg = _literal_env_prefix(word.node)
-                if not arg:
-                    taken = self._dynamic_attached_env_value(words, index + 1)
-                    return taken
-                attached_dynamic = word.text != arg
-            if arg == "--" or arg == "-" or not arg.startswith("-"):
+            spelling = self._env_option_spelling(word)
+            if spelling is None:
+                return self._dynamic_attached_env_value(words, index + 1)
+            arg, dynamic, attached_dynamic = spelling
+            if arg in {"--", "-"} or not arg.startswith("-"):
                 return None
             index += 1
             if arg.startswith("--"):
-                name, equals, attached = arg.partition("=")
-                option = _env_long_option(name)
-                if option != "--split-string":
-                    arity = (
-                        _ENV_LONG_OPTIONS[option]
-                        if option is not None
-                        else "none"
-                    )
-                    if arity == "required" and not equals:
-                        if attached_dynamic:
-                            taken = self._skip_attached_dynamic_value(
-                                word,
-                                words,
-                                index,
-                            )
-                            if taken is not None:
-                                return taken
-                        else:
-                            taken = self._take_env_option_value(words, index)
-                            if taken is _UNRESOLVED_ENV_SPLIT:
-                                return taken
-                            if taken is None:
-                                return None
-                            index = taken
-                    elif dynamic and _word_may_change_boundaries(word.node):
-                        taken = self._dynamic_attached_env_value(
-                            words,
-                            index,
-                        )
-                        if taken is not None:
-                            return taken
-                    continue
-                if dynamic:
-                    return _UNRESOLVED_ENV_SPLIT
-                if equals:
-                    value = attached
-                elif index < len(words) and words[index].value is not None:
-                    value = words[index].value or ""
-                    index += 1
-                else:
-                    return _UNRESOLVED_ENV_SPLIT
-            elif arg == "-S" or (
-                len(arg) > 2
-                and arg[1] != "-"
-                and "S" in arg[1:]
-                and not any(
-                    char in _ENV_SHORT_VALUE_OPTIONS - {"S"}
-                    for char in arg[1 : arg.index("S")]
+                stepped = self._scan_long_env_option(
+                    word,
+                    words,
+                    index,
+                    arg,
+                    dynamic,
+                    attached_dynamic,
                 )
-            ):
-                if dynamic:
-                    return _UNRESOLVED_ENV_SPLIT
-                parsed = self._short_env_split_value(arg, words, index)
-                if parsed is _UNRESOLVED_ENV_SPLIT:
-                    return parsed
-                if parsed is None:
-                    if self._short_env_option_needs_value(arg):
-                        taken = self._take_env_option_value(words, index)
-                        if taken is _UNRESOLVED_ENV_SPLIT:
-                            return taken
-                        if taken is None:
-                            return None
-                        index = taken
-                    continue
-                value, index = parsed
+            elif self._short_env_has_split(arg):
+                stepped = self._scan_short_env_split(
+                    words,
+                    index,
+                    arg,
+                    dynamic,
+                )
             else:
-                if attached_dynamic and (
-                    self._short_env_option_needs_value(arg)
-                    or self._short_env_attached_value(arg)
-                ):
-                    taken = self._skip_attached_dynamic_value(
-                        word,
-                        words,
-                        index,
-                    )
-                    if taken is not None:
-                        return taken
-                elif self._short_env_option_needs_value(arg):
-                    taken = self._take_env_option_value(words, index)
-                    if taken is _UNRESOLVED_ENV_SPLIT:
-                        return taken
-                    if taken is None:
-                        return None
-                    index = taken
-                elif dynamic and _word_may_change_boundaries(word.node):
-                    taken = self._dynamic_attached_env_value(words, index)
-                    if taken is not None:
-                        return taken
+                stepped = self._scan_other_env_option(
+                    word,
+                    words,
+                    index,
+                    arg,
+                    dynamic,
+                    attached_dynamic,
+                )
+            if isinstance(stepped, int):
+                index = stepped
                 continue
-            split = _split_env_string(value)
-            if split is None:
-                return _UNRESOLVED_ENV_SPLIT
-            split_words = [
-                _NormWord(_emit_split_word(item), item, None) for item in split
-            ]
-            return split_words, words[index:]
+            return stepped
         return None
+
+    @staticmethod
+    def _env_option_spelling(
+        word: _NormWord,
+    ) -> Optional[Tuple[str, bool, bool]]:
+        """Return the env option spelling and whether it is dynamic."""
+        if word.value is not None:
+            return word.value, False, False
+        arg = _literal_env_prefix(word.node)
+        if not arg:
+            return None
+        return arg, True, word.text != arg
+
+    @staticmethod
+    def _short_env_has_split(arg: str) -> bool:
+        """Return whether a short env cluster can introduce ``-S``."""
+        if arg == "-S":
+            return True
+        return (
+            len(arg) > 2
+            and arg[1] != "-"
+            and "S" in arg[1:]
+            and not any(
+                char in _ENV_SHORT_VALUE_OPTIONS - {"S"}
+                for char in arg[1 : arg.index("S")]
+            )
+        )
+
+    def _scan_long_env_option(
+        self,
+        word: _NormWord,
+        words: List[_NormWord],
+        index: int,
+        arg: str,
+        dynamic: bool,
+        attached_dynamic: bool,
+    ) -> _EnvScanStep:
+        """Handle one GNU env long option while scanning for ``-S``."""
+        name, equals, attached = arg.partition("=")
+        option = _env_long_option(name)
+        if option != "--split-string":
+            return self._skip_long_env_option(
+                word,
+                words,
+                index,
+                option,
+                equals,
+                dynamic,
+                attached_dynamic,
+            )
+        if dynamic:
+            return _UNRESOLVED_ENV_SPLIT
+        if equals:
+            value = attached
+        elif index < len(words):
+            next_value = words[index].value
+            if next_value is None:
+                return _UNRESOLVED_ENV_SPLIT
+            value = next_value
+            index += 1
+        else:
+            return _UNRESOLVED_ENV_SPLIT
+        return self._split_env_scan_result(value, words, index)
+
+    def _skip_long_env_option(
+        self,
+        word: _NormWord,
+        words: List[_NormWord],
+        index: int,
+        option: Optional[str],
+        equals: str,
+        dynamic: bool,
+        attached_dynamic: bool,
+    ) -> _EnvOptionAdvance:
+        """Advance past a long env option that is not ``--split-string``."""
+        arity = _ENV_LONG_OPTIONS[option] if option is not None else "none"
+        if arity == "required" and not equals:
+            if attached_dynamic:
+                taken = self._skip_attached_dynamic_value(
+                    word,
+                    words,
+                    index,
+                )
+                if taken is not None:
+                    return taken
+                return index
+            return self._consumed_env_option_index(words, index)
+        if dynamic and _word_may_change_boundaries(word.node):
+            taken = self._dynamic_attached_env_value(words, index)
+            if taken is not None:
+                return taken
+        return index
+
+    def _scan_short_env_split(
+        self,
+        words: List[_NormWord],
+        index: int,
+        arg: str,
+        dynamic: bool,
+    ) -> _EnvScanStep:
+        """Handle a short env option cluster that may contain ``-S``."""
+        if dynamic:
+            return _UNRESOLVED_ENV_SPLIT
+        parsed = self._short_env_split_value(arg, words, index)
+        if isinstance(parsed, _UnresolvedEnvSplit):
+            return parsed
+        if parsed is None:
+            if self._short_env_option_needs_value(arg):
+                return self._consumed_env_option_index(words, index)
+            return index
+        value, next_index = parsed
+        return self._split_env_scan_result(value, words, next_index)
+
+    def _scan_other_env_option(
+        self,
+        word: _NormWord,
+        words: List[_NormWord],
+        index: int,
+        arg: str,
+        dynamic: bool,
+        attached_dynamic: bool,
+    ) -> _EnvOptionAdvance:
+        """Advance past a non-split env option."""
+        if attached_dynamic and (
+            self._short_env_option_needs_value(arg)
+            or self._short_env_attached_value(arg)
+        ):
+            taken = self._skip_attached_dynamic_value(
+                word,
+                words,
+                index,
+            )
+            if taken is not None:
+                return taken
+            return index
+        if self._short_env_option_needs_value(arg):
+            return self._consumed_env_option_index(words, index)
+        if dynamic and _word_may_change_boundaries(word.node):
+            taken = self._dynamic_attached_env_value(words, index)
+            if taken is not None:
+                return taken
+        return index
+
+    def _consumed_env_option_index(
+        self,
+        words: List[_NormWord],
+        index: int,
+    ) -> _EnvOptionAdvance:
+        """Return the index after a required env option value."""
+        taken = self._take_env_option_value(words, index)
+        if isinstance(taken, int):
+            return taken
+        return taken
+
+    @staticmethod
+    def _split_env_scan_result(
+        value: str,
+        words: List[_NormWord],
+        index: int,
+    ) -> _EnvSplitScan:
+        """Split an env -S value into the scan result pair."""
+        split = _split_env_string(value)
+        if split is None:
+            return _UNRESOLVED_ENV_SPLIT
+        split_words = [
+            _NormWord(_emit_split_word(item), item, None) for item in split
+        ]
+        return split_words, words[index:]
 
     def _take_env_option_value(
         self,
         words: List[_NormWord],
         index: int,
-    ) -> object:
+    ) -> _EnvOptionAdvance:
         """Consume the next env option value, skipping quoted expansions."""
         if index >= len(words):
             return None
@@ -1859,7 +1976,7 @@ class BashCommandParser:
         word: _NormWord,
         words: List[_NormWord],
         index: int,
-    ) -> object:
+    ) -> Optional[_UnresolvedEnvSplit]:
         """Skip a quoted attached value, or fail closed if it can split."""
         if _word_may_change_boundaries(word.node):
             return self._dynamic_attached_env_value(words, index)
@@ -1869,7 +1986,7 @@ class BashCommandParser:
         self,
         words: List[_NormWord],
         index: int,
-    ) -> object:
+    ) -> Optional[_UnresolvedEnvSplit]:
         """Fail closed when an unquoted value can hide a later ``-S``."""
         if self._remaining_env_split_option(words, index):
             return _UNRESOLVED_ENV_SPLIT
@@ -1885,7 +2002,7 @@ class BashCommandParser:
             spelling = (
                 word.value or _literal_env_prefix(word.node) or word.text
             )
-            if spelling == "--" or spelling == "-":
+            if spelling in {"--", "-"}:
                 return False
             if not spelling.startswith("-"):
                 if word.value is None and _word_may_change_boundaries(
@@ -1941,7 +2058,7 @@ class BashCommandParser:
         arg: str,
         words: List[_NormWord],
         index: int,
-    ) -> object:
+    ) -> Optional[Union[Tuple[str, int], _UnresolvedEnvSplit]]:
         """Return the ``-S`` value from a short option cluster, if present."""
         if arg == "-S":
             if index >= len(words) or words[index].value is None:

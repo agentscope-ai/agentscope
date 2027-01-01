@@ -399,7 +399,7 @@ class PermissionBashNormalizationTest(IsolatedAsyncioTestCase):
             ],
         )
         engine = PermissionEngine(
-            PermissionContext(mode=PermissionMode.BYPASS)
+            PermissionContext(mode=PermissionMode.BYPASS),
         )
         engine.add_rule(
             PermissionRule(
