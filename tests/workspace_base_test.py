@@ -94,6 +94,68 @@ class TestWorkspaceBaseSkillInstall(IsolatedAsyncioTestCase):
                     ["demo"],
                 )
 
+    async def test_add_skill_rejects_non_string_or_blank_frontmatter(
+        self,
+    ) -> None:
+        """List/dict/number or blank fields are refused, not stringified."""
+        manifests = {
+            "list_name": "name: [a, b]\ndescription: A valid skill",
+            "dict_description": "name: demo\ndescription: {x: 1}",
+            "blank_name": 'name: "   "\ndescription: A valid skill',
+            "blank_description": 'name: demo\ndescription: "   "',
+            "number_name": "name: 123\ndescription: A valid skill",
+        }
+        for key, frontmatter in manifests.items():
+            with self.subTest(frontmatter=key):
+                with tempfile.TemporaryDirectory() as workdir:
+                    with tempfile.TemporaryDirectory() as src:
+                        skill_dir = self._write_skill(
+                            src,
+                            f"---\n{frontmatter}\n---\n\nBody.\n",
+                        )
+                        workspace = _BareWorkspace(workdir)
+
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            "missing or malformed",
+                        ):
+                            await workspace.add_skill(skill_dir)
+
+                        self.assertEqual(await workspace.list_skills(), [])
+
+    async def test_list_skills_skips_non_string_or_blank_frontmatter(
+        self,
+    ) -> None:
+        """A hand-written SKILL.md with list/blank fields is not listed."""
+        manifests = {
+            "list_name": "name: [a, b]\ndescription: A valid skill",
+            "blank_name": 'name: "  "\ndescription: A valid skill',
+        }
+        with tempfile.TemporaryDirectory() as workdir:
+            workspace = _BareWorkspace(workdir)
+            partition = await workspace._equip_partition(None)
+            valid_dir = os.path.join(partition, "valid")
+            os.makedirs(valid_dir)
+            with open(
+                os.path.join(valid_dir, "SKILL.md"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write("---\nname: valid\ndescription: d\n---\n\nBody.\n")
+            for key, frontmatter in manifests.items():
+                skill_dir = os.path.join(partition, key)
+                os.makedirs(skill_dir)
+                with open(
+                    os.path.join(skill_dir, "SKILL.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write(f"---\n{frontmatter}\n---\n\nBody.\n")
+
+            skills = await workspace.list_skills()
+
+        self.assertEqual([skill.name for skill in skills], ["valid"])
+
     async def test_add_skill_archive_rejects_missing_frontmatter(
         self,
     ) -> None:

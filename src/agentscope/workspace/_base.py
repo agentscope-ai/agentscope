@@ -296,9 +296,14 @@ def _read_skill_frontmatter(raw: bytes, origin: str) -> tuple[str, str]:
 
     name = doc.get("name")
     description = doc.get("description")
-    if not name or not description:
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or not isinstance(description, str)
+        or not description.strip()
+    ):
         raise ValueError(message)
-    return str(name), str(description)
+    return name, description
 
 
 class WorkspaceBase:
@@ -1842,12 +1847,17 @@ class WorkspaceBase:
                 doc = fm.loads(raw.decode("utf-8-sig"))
                 name = doc.get("name")
                 desc = doc.get("description")
-                if not name or not desc:
+                if (
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or not isinstance(desc, str)
+                    or not desc.strip()
+                ):
                     continue
                 skills.append(
                     Skill(
-                        name=str(name),
-                        description=str(desc),
+                        name=name,
+                        description=desc,
                         dir=skill_dir,
                         markdown=doc.content or "",
                         updated_at=0.0,
