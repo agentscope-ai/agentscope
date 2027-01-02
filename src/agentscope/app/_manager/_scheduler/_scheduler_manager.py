@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Callable, Coroutine
+from contextlib import AsyncExitStack
 from datetime import datetime
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -273,9 +274,12 @@ class SchedulerManager:
 
         async def _fire(registered: ScheduleRecord) -> None:
             # Serialize validation and delivery with PATCH and deletion.
-            async with message_bus.acquire_lock(
-                MessageBusKeys.schedule_lock(registered.id),
-            ):
+            async with AsyncExitStack() as locks:
+                await locks.enter_async_context(
+                    message_bus.acquire_lock(
+                        MessageBusKeys.schedule_lock(registered.id),
+                    ),
+                )
                 record = await storage.get_schedule(
                     registered.user_id,
                     registered.id,
@@ -292,6 +296,15 @@ class SchedulerManager:
 
                 if record.data.stateful:
                     stateful_session_id = f"{record.id}_stateful"
+                    # Deletion purges the inbox under this lock. Keep lookup,
+                    # creation and delivery in the same session lifetime.
+                    await locks.enter_async_context(
+                        message_bus.acquire_lock(
+                            MessageBusKeys.session_config_lock(
+                                stateful_session_id,
+                            ),
+                        ),
+                    )
                     logger.info(
                         "[Schedule:%s(%s)] Stateful mode, "
                         "looking up session %s",
@@ -396,6 +409,9 @@ class SchedulerManager:
                     user_id=record.user_id,
                     session_id=session.id,
                     agent_id=record.agent_id,
+                    session_generation=(
+                        session.generation if record.data.stateful else None
+                    ),
                     payload={
                         **hint.model_dump(mode="json"),
                         SCHEDULE_POLICY_ID: policy_id,
