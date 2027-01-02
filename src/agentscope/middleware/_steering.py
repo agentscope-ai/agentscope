@@ -22,7 +22,6 @@ from ..event import (
 )
 from ..permission._evidence import has_verified_source
 from ..message import (
-    AssistantMsg,
     DataBlock,
     HintBlock,
     Msg,
@@ -324,34 +323,46 @@ class SteeringMiddleware(MiddlewareBase):
         agent: "Agent",
         hints: list[HintBlock],
     ) -> Callable[[], None]:
-        """Append hints synchronously and return an exact rollback callback."""
-        if agent.state.context:
-            last_message = agent.state.context[-1]
-            if (
-                last_message.role == "assistant"
-                and last_message.name == agent.name
-                and last_message.id == agent.state.reply_id
-            ):
-                original_length = len(last_message.content)
-                last_message.content.extend(hints)
+        """Append hints synchronously and return an exact rollback callback.
 
-                def rollback_extension() -> None:
-                    del last_message.content[original_length:]
+        Args:
+            agent (`Agent`):
+                The executing agent whose context receives the hints.
+            hints (`list[HintBlock]`):
+                Validated steering hint blocks to inject.
 
-                return rollback_extension
-
-        injected_message = AssistantMsg(
-            id=agent.state.reply_id,
-            name=agent.name,
-            content=list(hints),
+        Returns:
+            `Callable[[], None]`:
+                Callback that strips only the injected hint blocks and
+                removes a newly created message if nothing else remains on it.
+        """
+        # Hold strong refs keyed by id() so addresses cannot be recycled
+        # across awaits and rollback matches by object identity, not ==.
+        injected = {id(hint): hint for hint in hints}
+        existing_reply = agent.state.get_reply_message(agent.name)
+        agent.state.append_context(agent.name, list(hints))
+        target_message = (
+            existing_reply
+            if existing_reply is not None
+            else agent.state.context[-1]
         )
-        agent.state.context.append(injected_message)
+        created_message = existing_reply is None
 
-        def rollback_message() -> None:
+        def rollback() -> None:
+            target_message.content[:] = [
+                block
+                for block in target_message.content
+                if injected.get(id(block)) is not block
+            ]
             if (
-                agent.state.context
-                and agent.state.context[-1] is injected_message
+                created_message
+                and not target_message.content
+                and target_message.usage is None
+                and not target_message.metadata
             ):
-                agent.state.context.pop()
+                for index in range(len(agent.state.context) - 1, -1, -1):
+                    if agent.state.context[index] is target_message:
+                        agent.state.context.pop(index)
+                        break
 
-        return rollback_message
+        return rollback

@@ -4,7 +4,7 @@ from typing import AsyncGenerator, Callable, TYPE_CHECKING
 
 from ..agent._structured_output_tool import _GenerateStructuredOutput
 from ..event import ModelCallEndEvent, ReplyStartEvent
-from ..message import AssistantMsg, HintBlock
+from ..message import HintBlock
 from ..tool import ToolChoice
 from ._base import MiddlewareBase
 
@@ -203,12 +203,11 @@ class ReplyBudgetControlMiddleware(MiddlewareBase):
         Before forwarding to the next handler, reads the accumulated weighted
         cost for the current reply from ``agent.state.middle_context``. If the
         budget is exhausted, appends a
-        :class:`~agentscope.message.HintBlock` to the last assistant message
-        in context (or creates a new
-        :class:`~agentscope.message.AssistantMsg`) and overrides
-        ``tool_choice`` to ``ToolChoice(mode="none")``, or, while a
-        structured output is still owed, restricts it to the structured
-        output tool.
+        :class:`~agentscope.message.HintBlock` to the agent's current reply
+        message in context (or creates a new assistant message for the current
+        reply) and overrides ``tool_choice`` to ``ToolChoice(mode="none")``,
+        or, while a structured output is still owed, restricts it to the
+        structured output tool.
 
         Args:
             agent (`Agent`):
@@ -247,22 +246,7 @@ class ReplyBudgetControlMiddleware(MiddlewareBase):
                 ),
                 source=_BUDGET_HINT_SOURCE,
             )
-            if (
-                len(agent.state.context) > 0
-                and agent.state.context[-1].role == "assistant"
-                and agent.state.context[-1].name == agent.name
-                and agent.state.context[-1].id == reply_id
-            ):
-                agent.state.context[-1].content.append(hint_block)
-
-            else:
-                agent.state.context.append(
-                    AssistantMsg(
-                        id=agent.state.reply_id,
-                        name=agent.name,
-                        content=[hint_block],
-                    ),
-                )
+            agent.state.append_context(agent.name, [hint_block])
             if structured_output_pending:
                 # Don't force it unless the agent did: providers reject a
                 # forced tool_choice in thinking mode

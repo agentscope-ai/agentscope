@@ -7,13 +7,16 @@ from unittest.mock import MagicMock
 from pydantic import BaseModel
 
 from utils import AnyString, MockModel
-from agentscope.agent import Agent, ReActConfig
+from agentscope.agent import Agent, InjectionConfig, ReActConfig
 from agentscope.message import (
+    AssistantMsg,
     UserMsg,
     TextBlock,
     ToolCallBlock,
+    ToolCallState,
     HintBlock,
     Msg,
+    Usage,
 )
 from agentscope.middleware import MiddlewareBase, ReplyBudgetControlMiddleware
 from agentscope.model import ChatResponse, ChatUsage
@@ -29,6 +32,7 @@ from agentscope.event import (
     UserConfirmResultEvent,
 )
 from agentscope.tool import ToolBase, Toolkit, ToolChoice, ToolChunk
+from agentscope.types import ReplyFinishedReason
 
 
 def _response(
@@ -797,5 +801,420 @@ class TestBudgetControlMiddleware(IsolatedAsyncioTestCase):
                     mode="GenerateStructuredOutput",
                     tools=["GenerateStructuredOutput"],
                 ),
+            ],
+        )
+
+    async def test_hint_attaches_to_active_reply_after_trailing_message(
+        self,
+    ) -> None:
+        """Budget hint joins the active reply even after a trailing msg."""
+        memory_msg = AssistantMsg(
+            id="mem-1",
+            name="memory",
+            content=[HintBlock(hint="remembered", source="reme")],
+        )
+        memory_before = memory_msg.model_dump()
+
+        class TrailingMemoryMiddleware(MiddlewareBase):
+            """Append a trailing memory message before the second step."""
+
+            def __init__(self) -> None:
+                self.injected = False
+
+            async def on_reasoning(
+                self,
+                agent: Agent,
+                input_kwargs: dict,
+                next_handler: Callable[..., AsyncGenerator],
+            ) -> AsyncGenerator:
+                if (
+                    not self.injected
+                    and agent.state.get_reply_message(agent.name) is not None
+                ):
+                    self.injected = True
+                    agent.state.context.append(memory_msg)
+                async for event in next_handler(**input_kwargs):
+                    yield event
+
+        toolkit = Toolkit(tools=[DummyTool()])
+        model = MockModel()
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id="tc_1",
+                                name="dummy",
+                                input="{}",
+                            ),
+                        ],
+                        is_last=True,
+                        usage=ChatUsage(
+                            input_tokens=200,
+                            output_tokens=100,
+                            time=0.0,
+                        ),
+                    ),
+                ],
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="wrap up")],
+                        is_last=True,
+                        usage=ChatUsage(
+                            input_tokens=50,
+                            output_tokens=20,
+                            time=0.0,
+                        ),
+                    ),
+                ],
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="next turn")],
+                        is_last=True,
+                        usage=ChatUsage(
+                            input_tokens=10,
+                            output_tokens=5,
+                            time=0.0,
+                        ),
+                    ),
+                ],
+            ],
+        )
+
+        middleware = ReplyBudgetControlMiddleware(token_budget=300)
+        agent = Agent(
+            name="test_agent",
+            system_prompt="you are helpful",
+            model=model,
+            toolkit=toolkit,
+            middlewares=[TrailingMemoryMiddleware(), middleware],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+        user_msg = UserMsg("user", "hello")
+        res = await agent.reply(user_msg)
+        reply_id = agent.state.reply_id
+
+        expected_reply = {
+            "id": reply_id,
+            "name": "test_agent",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_call",
+                    "id": "tc_1",
+                    "name": "dummy",
+                    "input": "{}",
+                    "state": ToolCallState.FINISHED,
+                    "suggested_rules": [],
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                {
+                    "type": "tool_result",
+                    "id": "tc_1",
+                    "name": "dummy",
+                    "output": [
+                        {
+                            "type": "text",
+                            "text": "ok",
+                            "id": AnyString(),
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                        },
+                    ],
+                    "state": "success",
+                    "metadata": {},
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                {
+                    "type": "hint",
+                    "hint": middleware.hint_message,
+                    "id": AnyString(),
+                    "source": '{"label": "System", "sublabel": '
+                    '"Reply Budget Exhausted"}',
+                    "created_at": AnyString(),
+                    "finished_at": AnyString(),
+                },
+                {
+                    "type": "text",
+                    "text": "wrap up",
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+            "metadata": {},
+            "created_at": AnyString(),
+            "finished_at": None,
+            "usage": Usage(
+                input_tokens=250,
+                output_tokens=120,
+            ).model_dump(),
+            "finished_reason": None,
+            "structured_output": None,
+            "error": None,
+        }
+        self.assertDictEqual(
+            res.model_dump(),
+            {
+                "id": reply_id,
+                "name": "test_agent",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "wrap up",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+                "metadata": {},
+                "created_at": AnyString(),
+                "finished_at": None,
+                "usage": Usage(
+                    input_tokens=250,
+                    output_tokens=120,
+                ).model_dump(),
+                "finished_reason": ReplyFinishedReason.COMPLETED,
+                "structured_output": None,
+                "error": None,
+            },
+        )
+        self.assertEqual(
+            [message.model_dump() for message in agent.state.context],
+            [
+                user_msg.model_dump(),
+                expected_reply,
+                memory_before,
+            ],
+        )
+
+        # Next reply retires only the budget hint while preserving earlier
+        # reply blocks/usage and the trailing memory HintBlock.
+        follow_up = UserMsg("user", "again")
+        await agent.reply(follow_up)
+        retired_reply = {
+            **expected_reply,
+            "content": [
+                block
+                for block in expected_reply["content"]
+                if block["type"] != "hint"
+            ],
+        }
+        next_reply = {
+            "id": agent.state.reply_id,
+            "name": "test_agent",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "next turn",
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+            "metadata": {},
+            "created_at": AnyString(),
+            "finished_at": None,
+            "usage": Usage(
+                input_tokens=10,
+                output_tokens=5,
+            ).model_dump(),
+            "finished_reason": None,
+            "structured_output": None,
+            "error": None,
+        }
+        self.assertEqual(
+            [message.model_dump() for message in agent.state.context],
+            [
+                user_msg.model_dump(),
+                retired_reply,
+                memory_before,
+                follow_up.model_dump(),
+                next_reply,
+            ],
+        )
+
+    async def test_hint_attaches_to_active_reply_after_observed_hitl_message(
+        self,
+    ) -> None:
+        """Observed messages during HITL pause do not split the reply."""
+        tool_call_id = "tc_hitl"
+        toolkit = Toolkit(tools=[ConfirmRequiredTool()])
+        model = MockModel()
+        model.set_responses(
+            [
+                [
+                    ChatResponse(
+                        content=[
+                            ToolCallBlock(
+                                id=tool_call_id,
+                                name="confirm_required",
+                                input="{}",
+                            ),
+                        ],
+                        is_last=True,
+                        usage=ChatUsage(
+                            input_tokens=200,
+                            output_tokens=100,
+                            time=0.0,
+                        ),
+                    ),
+                ],
+                [
+                    ChatResponse(
+                        content=[TextBlock(text="wrap up")],
+                        is_last=True,
+                        usage=ChatUsage(
+                            input_tokens=50,
+                            output_tokens=20,
+                            time=0.0,
+                        ),
+                    ),
+                ],
+            ],
+        )
+
+        middleware = ReplyBudgetControlMiddleware(token_budget=300)
+        agent = Agent(
+            name="test_agent",
+            system_prompt="you are helpful",
+            model=model,
+            toolkit=toolkit,
+            middlewares=[middleware],
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+
+        user_msg = UserMsg("user", "hello")
+        async for _ in agent.reply_stream(user_msg):
+            pass
+
+        reply_id = agent.state.reply_id
+        observed = UserMsg(id="obs-1", name="observer", content="note")
+        await agent.observe(observed)
+
+        confirm_event = UserConfirmResultEvent(
+            reply_id=reply_id,
+            confirm_results=[
+                ConfirmResult(
+                    request_id=agent.state.confirmation_request(
+                        agent.name,
+                        tool_call_id,
+                    ),
+                    confirmed=True,
+                    tool_call=agent.state.get_awaiting_tool_calls(
+                        agent.name,
+                    )[0],
+                ),
+            ],
+        )
+        res = await agent.reply(inputs=confirm_event)
+
+        expected_reply = {
+            "id": reply_id,
+            "name": "test_agent",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_call",
+                    "id": tool_call_id,
+                    "name": "confirm_required",
+                    "input": "{}",
+                    "state": ToolCallState.FINISHED,
+                    "suggested_rules": [
+                        {
+                            "behavior": PermissionBehavior.ALLOW,
+                            "rule_content": None,
+                            "source": "suggested",
+                            "tool_name": "confirm_required",
+                        },
+                    ],
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                {
+                    "type": "tool_result",
+                    "id": tool_call_id,
+                    "name": "confirm_required",
+                    "output": [
+                        {
+                            "type": "text",
+                            "text": "confirmed result",
+                            "id": AnyString(),
+                            "created_at": AnyString(),
+                            "finished_at": None,
+                        },
+                    ],
+                    "state": "success",
+                    "metadata": {},
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+                {
+                    "type": "hint",
+                    "hint": middleware.hint_message,
+                    "id": AnyString(),
+                    "source": '{"label": "System", "sublabel": '
+                    '"Reply Budget Exhausted"}',
+                    "created_at": AnyString(),
+                    "finished_at": AnyString(),
+                },
+                {
+                    "type": "text",
+                    "text": "wrap up",
+                    "id": AnyString(),
+                    "created_at": AnyString(),
+                    "finished_at": None,
+                },
+            ],
+            "metadata": {},
+            "created_at": AnyString(),
+            "finished_at": None,
+            "usage": Usage(
+                input_tokens=250,
+                output_tokens=120,
+            ).model_dump(),
+            "finished_reason": None,
+            "structured_output": None,
+            "error": None,
+        }
+        self.assertDictEqual(
+            res.model_dump(),
+            {
+                "id": reply_id,
+                "name": "test_agent",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "wrap up",
+                        "id": AnyString(),
+                        "created_at": AnyString(),
+                        "finished_at": None,
+                    },
+                ],
+                "metadata": {},
+                "created_at": AnyString(),
+                "finished_at": None,
+                "usage": Usage(
+                    input_tokens=250,
+                    output_tokens=120,
+                ).model_dump(),
+                "finished_reason": ReplyFinishedReason.COMPLETED,
+                "structured_output": None,
+                "error": None,
+            },
+        )
+        self.assertEqual(
+            [message.model_dump() for message in agent.state.context],
+            [
+                user_msg.model_dump(),
+                expected_reply,
+                observed.model_dump(),
             ],
         )
