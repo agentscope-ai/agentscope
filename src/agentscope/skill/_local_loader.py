@@ -101,6 +101,7 @@ class LocalSkillLoader(SkillLoaderBase):
                 or not isinstance(description, str)
                 or not description.strip()
             ):
+                self._cache.pop(skill_md_path, None)
                 logger.warning(
                     "SKILL.md in %s is missing required fields "
                     "(name or description). Skipping.",
@@ -122,6 +123,7 @@ class LocalSkillLoader(SkillLoaderBase):
             return skill
 
         except Exception as e:
+            self._cache.pop(skill_md_path, None)
             logger.warning(
                 "Failed to load skill from %s: %s",
                 skill_root,
@@ -143,6 +145,7 @@ class LocalSkillLoader(SkillLoaderBase):
         try:
             # Check if directory exists
             if not await aiofiles.ospath.isdir(self.directory):
+                self._cache.clear()
                 logger.warning(
                     "Skill directory %s does not exist.",
                     self.directory,
@@ -165,6 +168,11 @@ class LocalSkillLoader(SkillLoaderBase):
                 return paths
 
             manifests = await asyncio.to_thread(_find_manifests)
+
+            active_manifests = set(manifests)
+            for stale_path in list(self._cache):
+                if stale_path not in active_manifests:
+                    self._cache.pop(stale_path, None)
 
             if not manifests:
                 logger.info(
