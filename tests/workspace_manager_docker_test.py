@@ -327,3 +327,31 @@ class TestDockerWorkspaceManager(IsolatedAsyncioTestCase):
 
         self.assertIs(ws_a, ws_b)
         self.assertEqual(len(_FakeWorkspace.created), 1)
+
+    async def test_close_all_includes_uncached_build(self) -> None:
+        """Shutdown waits for a start and closes the workspace it produces."""
+        manager = DockerWorkspaceManager(self.basedir)
+        building, release, closing = (asyncio.Event() for _ in range(3))
+
+        async def initialize(_ws: _FakeWorkspace) -> None:
+            building.set()
+            await release.wait()
+
+        async def close_all() -> None:
+            closing.set()
+            await manager.close_all()
+
+        with patch.object(_FakeWorkspace, "initialize", initialize):
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                lookup = group.create_task(
+                    manager.get_workspace("u", "a", "s", "wid"),
+                )
+                await building.wait()
+                self.assertNotIn("wid", manager._cache)
+                shutdown = group.create_task(close_all())
+                await closing.wait()
+                self.assertFalse(shutdown.done())
+                release.set()
+
+        self.assertEqual(manager._cache, {})
+        self.assertTrue(lookup.result().closed)

@@ -405,15 +405,19 @@ class DockerWorkspaceManager(
 
         Docker ``kill + delete`` is slow per container; doing it
         sequentially on app shutdown produces a noticeable stall, so
-        we fan the calls out with :func:`asyncio.gather`.
+        we fan the calls out with :func:`asyncio.gather`. Include
+        workspaces with in-flight operations.
         """
         async with self._lock:
-            entries = list(self._cache.values())
-            self._cache.clear()
-        if not entries:
+            workspace_ids = list(
+                dict.fromkeys(
+                    list(self._cache) + list(self._workspace_locks),
+                ),
+            )
+        if not workspace_ids:
             return
         await asyncio.gather(
-            *(self._safe_close(ws) for ws, _ in entries),
+            *(self.close(workspace_id) for workspace_id in workspace_ids),
             return_exceptions=True,
         )
 
