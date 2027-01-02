@@ -877,8 +877,9 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
         )
 
     async def test_configured_parameters_reach_sdk_and_cache(self) -> None:
-        """Instance ``parameters`` are forwarded to the SDK, isolated in
-        ``FileEmbeddingCache``, and overridden by per-call ``kwargs``."""
+        """Instance ``parameters`` (both flat non-SDK keys from KB configs
+        and explicit ``extra_body``) reach the wire body, stay isolated in
+        ``FileEmbeddingCache``, and are overridden by per-call ``kwargs``."""
         seen_payloads: list[dict[str, Any]] = []
 
         def handle_request(request: httpx.Request) -> httpx.Response:
@@ -915,17 +916,25 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
             api_key="local-test-key",
             base_url="https://embedding.invalid/v1",
         )
+        query_params = OpenAIEmbeddingModel.Parameters(
+            **{
+                "user": "svc-a",
+                "input_type": "query",
+                "truncate": "END",
+            },
+        )
+        params_before = query_params.model_dump()
+        caller_extra_body = {"truncate": "NONE"}
         with TemporaryDirectory() as cache_dir:
             cache = FileEmbeddingCache(cache_dir)
             with patch("openai.AsyncClient", side_effect=create_client):
+                # Flat body-level keys as constructed from
+                # EmbeddingModelConfig.parameters via Parameters(**config).
                 query_model = OpenAIEmbeddingModel(
                     credential=credential,
                     model="compatible-embedding",
                     dimensions=2,
-                    parameters=OpenAIEmbeddingModel.Parameters(
-                        user="svc-a",
-                        extra_body={"input_type": "query"},
-                    ),
+                    parameters=query_params,
                     embedding_cache=cache,
                 )
                 passage_model = OpenAIEmbeddingModel(
@@ -933,20 +942,66 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                     model="compatible-embedding",
                     dimensions=2,
                     parameters=OpenAIEmbeddingModel.Parameters(
-                        user="svc-a",
-                        extra_body={"input_type": "passage"},
+                        **{
+                            "user": "svc-a",
+                            "input_type": "passage",
+                            "truncate": "END",
+                        },
                     ),
                     embedding_cache=cache,
                 )
-                async with query_model.client, passage_model.client:
+                nested_query_model = OpenAIEmbeddingModel(
+                    credential=credential,
+                    model="compatible-embedding",
+                    dimensions=2,
+                    parameters=OpenAIEmbeddingModel.Parameters(
+                        user="svc-a",
+                        extra_body={
+                            "input_type": "query",
+                            "truncate": "END",
+                        },
+                    ),
+                    embedding_cache=cache,
+                )
+                async with (
+                    query_model.client,
+                    passage_model.client,
+                    nested_query_model.client,
+                ):
                     first_query = await query_model(["hello"])
                     first_passage = await passage_model(["hello"])
                     cached_query = await query_model(["hello"])
+                    equivalent_cached = await nested_query_model(["hello"])
+                    timeout_cached = await query_model(
+                        ["hello"],
+                        timeout=httpx.Timeout(5.0),
+                        extra_headers=openai.NOT_GIVEN,
+                    )
                     overridden = await query_model(
                         ["hello"],
                         user="svc-override",
+                        input_type="passage",
+                        extra_body=caller_extra_body,
                     )
+                    unset_single_keys = await query_model(
+                        ["hello"],
+                        user=None,
+                        input_type=None,
+                        dimensions=None,
+                        encoding_format=None,
+                    )
+                    cleared_extra = await query_model(
+                        ["hello"],
+                        extra_body=None,
+                    )
+                    with self.assertRaises(TypeError):
+                        await query_model(
+                            ["hello"],
+                            extra_body=["not-a-mapping"],
+                        )
 
+        self.assertEqual(query_params.model_dump(), params_before)
+        self.assertEqual(caller_extra_body, {"truncate": "NONE"})
         self.assertEqual(
             seen_payloads,
             [
@@ -957,6 +1012,7 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                     "dimensions": 2,
                     "user": "svc-a",
                     "input_type": "query",
+                    "truncate": "END",
                 },
                 {
                     "input": ["hello"],
@@ -965,6 +1021,7 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                     "dimensions": 2,
                     "user": "svc-a",
                     "input_type": "passage",
+                    "truncate": "END",
                 },
                 {
                     "input": ["hello"],
@@ -972,7 +1029,22 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
                     "encoding_format": "float",
                     "dimensions": 2,
                     "user": "svc-override",
-                    "input_type": "query",
+                    "input_type": "passage",
+                    "truncate": "NONE",
+                },
+                {
+                    "input": ["hello"],
+                    "model": "compatible-embedding",
+                    "encoding_format": "float",
+                    "dimensions": 2,
+                    "truncate": "END",
+                },
+                {
+                    "input": ["hello"],
+                    "model": "compatible-embedding",
+                    "encoding_format": "float",
+                    "dimensions": 2,
+                    "user": "svc-a",
                 },
             ],
         )
@@ -989,6 +1061,105 @@ class OpenAIEmbeddingCallTest(IsolatedAsyncioTestCase):
             ("cache", [[1.0, 0.0]]),
         )
         self.assertEqual(
-            (overridden.source, overridden.embeddings),
-            ("api", [[1.0, 0.0]]),
+            (equivalent_cached.source, equivalent_cached.embeddings),
+            ("cache", [[1.0, 0.0]]),
         )
+        self.assertEqual(
+            (timeout_cached.source, timeout_cached.embeddings),
+            ("cache", [[1.0, 0.0]]),
+        )
+        self.assertEqual(
+            (overridden.source, overridden.embeddings),
+            ("api", [[0.0, 1.0]]),
+        )
+        self.assertEqual(
+            (unset_single_keys.source, unset_single_keys.embeddings),
+            ("api", [[0.0, 1.0]]),
+        )
+        self.assertEqual(
+            (cleared_extra.source, cleared_extra.embeddings),
+            ("api", [[0.0, 1.0]]),
+        )
+
+    async def test_build_embedding_model_forwards_flat_kb_parameters(
+        self,
+    ) -> None:
+        """``build_embedding_model`` forwards flat ``EmbeddingModelConfig``
+        parameters into the wire body without raising ``TypeError``."""
+        try:
+            from agentscope.app._service._embedding import (
+                build_embedding_model,
+            )
+            from agentscope.app.storage import (
+                CredentialRecord,
+                EmbeddingModelConfig,
+            )
+        except ImportError:
+            self.skipTest("App service dependencies are not installed")
+
+        seen_payloads: list[dict[str, Any]] = []
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            seen_payloads.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "model": "compatible-embedding",
+                    "data": [
+                        {
+                            "object": "embedding",
+                            "index": 0,
+                            "embedding": [0.25, 0.75],
+                        },
+                    ],
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+
+        def create_client(**kwargs: Any) -> openai.AsyncOpenAI:
+            return openai.AsyncOpenAI(
+                http_client=httpx.AsyncClient(
+                    transport=httpx.MockTransport(handle_request),
+                ),
+                **kwargs,
+            )
+
+        record = CredentialRecord(
+            id="cred-1",
+            user_id="user-1",
+            name="OpenAI Compatible",
+            type="openai_credential",
+            data={
+                "type": "openai_credential",
+                "api_key": "local-test-key",
+                "base_url": "https://embedding.invalid/v1",
+            },
+        )
+        config = EmbeddingModelConfig(
+            type="openai_credential",
+            credential_id="cred-1",
+            model="compatible-embedding",
+            dimensions=2,
+            parameters={"input_type": "query", "user": "kb-worker"},
+        )
+        with patch("openai.AsyncClient", side_effect=create_client):
+            model = build_embedding_model(record, config)
+            assert isinstance(model, OpenAIEmbeddingModel)
+            async with model.client:
+                result = await model(["kb query"])
+
+        self.assertEqual(
+            seen_payloads,
+            [
+                {
+                    "input": ["kb query"],
+                    "model": "compatible-embedding",
+                    "encoding_format": "float",
+                    "dimensions": 2,
+                    "user": "kb-worker",
+                    "input_type": "query",
+                },
+            ],
+        )
+        self.assertEqual(result.embeddings, [[0.25, 0.75]])
