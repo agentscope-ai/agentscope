@@ -275,7 +275,7 @@ class MarkdownHeaderChunker(ChunkerBase):
         source = "".join(lines[offset:]) if offset else text
         tokens = MarkdownIt("commonmark").disable("inline").parse(source)
         start = 0
-        heading = ""
+        pending: tuple[str, dict[int, str]] | None = None
         path: dict[int, str] = {}
         for index, token in enumerate(tokens):
             if token.type != "heading_open" or token.level or not token.map:
@@ -285,23 +285,27 @@ class MarkdownHeaderChunker(ChunkerBase):
                 continue
             first, end = token.map
             body = "".join(lines[start : offset + first]).strip("\r\n")
-            # A parent without its own body is represented by its children.
-            if heading and not body.strip() and level <= max(path):
-                yield heading, path, True
+            # A named parent is represented by a named child or body text,
+            # but empty descendants alone must not discard the pending parent.
+            if pending and not body.strip() and level <= max(pending[1]):
+                yield *pending, True
+                pending = None
             else:
                 yield body, path, False
+                if body.strip():
+                    pending = None
             path = {key: value for key, value in path.items() if key < level}
             title = tokens[index + 1].content
             path[level] = title
             start = offset + end
-            heading = (
-                "".join(lines[offset + first : start]).rstrip("\r\n")
-                if title.strip()
-                else ""
-            )
+            if title.strip():
+                pending = (
+                    "".join(lines[offset + first : start]).rstrip("\r\n"),
+                    path,
+                )
         body = "".join(lines[start:]).strip("\r\n") if path else text
-        if heading and not body.strip():
-            yield heading, path, True
+        if pending and not body.strip():
+            yield *pending, True
         else:
             yield body, path, False
 

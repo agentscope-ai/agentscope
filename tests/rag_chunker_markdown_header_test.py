@@ -277,13 +277,54 @@ class MarkdownHeaderChunkerTest(IsolatedAsyncioTestCase):
                 self.assertEqual(texts, ["## B\n\nx"] * 256)
 
     async def test_heading_only_fallback(self) -> None:
-        """Preserve heading-only text and keep blank sections empty."""
+        """Preserve heading-only text and named leaves in mixed sections."""
         for intro in ("", "FAQ\n\n", "---\ntitle: FAQ\n---\n"):
             with self.subTest(intro=intro):
                 text = f"{intro}# Installation\n## Linux\n## Windows"
                 await self._check(text, [(text, {})])
                 await self._check(text, [(text, {})], include_headers=False)
         await self._check(" \r\n\t", [])
+
+        # Keep a named leaf if its only descendants are empty headings.
+        beta = ("# Beta\n\nother", {"markdown_header_1": "Beta"})
+        alpha = ("# Alpha", {"markdown_header_1": "Alpha"})
+        for suffix in ("", "\n##", "\n##\n###", "\n##\n##"):
+            with self.subTest(suffix=suffix):
+                await self._check(
+                    "# Beta\nother\n# Alpha" + suffix,
+                    [beta, alpha],
+                )
+        await self._check("# Alpha\n##\n# Beta\nother", [alpha, beta])
+        await self._check(
+            "# Beta\nother\n# Alpha\n##",
+            [("other", beta[1]), alpha],
+            include_headers=False,
+        )
+
+        # Do not duplicate a parent represented by a later child or body.
+        await self._check(
+            "# Beta\nother\n# Alpha\n##\n## Child",
+            [
+                beta,
+                (
+                    "# Alpha\n\n## Child",
+                    {
+                        "markdown_header_1": "Alpha",
+                        "markdown_header_2": "Child",
+                    },
+                ),
+            ],
+        )
+        await self._check(
+            "# Beta\nother\n# Alpha\n##\nbody",
+            [
+                beta,
+                (
+                    "# Alpha\n\nbody",
+                    {"markdown_header_1": "Alpha", "markdown_header_2": ""},
+                ),
+            ],
+        )
 
     async def test_multibyte_prefix_limit(self) -> None:
         """Count heading markers and newlines without splitting UTF-8."""
