@@ -21,7 +21,7 @@ being called in-process.
 import asyncio
 import json
 import tempfile
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from typing import Any, AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase, TestCase
@@ -34,7 +34,8 @@ from utils import AnyString, FakeWorkspaceManager
 
 from agentscope.app import create_app
 from agentscope.app._manager import SchedulerManager
-from agentscope.app.message_bus import RedisMessageBus
+from agentscope.app._service import SessionService
+from agentscope.app.message_bus import MessageBusKeys, RedisMessageBus
 from agentscope.app.storage import (
     ChatModelConfig,
     RedisStorage,
@@ -244,6 +245,7 @@ class TestSchedulerFireStatefulMode(_SchedulerFireTestBase):
             [
                 {
                     "session_id": sessions[0].id,
+                    "session_generation": sessions[0].generation,
                     "agent_id": record.agent_id,
                     "user_id": record.user_id,
                     "kind": "wake",
@@ -251,12 +253,78 @@ class TestSchedulerFireStatefulMode(_SchedulerFireTestBase):
                 },
                 {
                     "session_id": sessions[0].id,
+                    "session_generation": sessions[0].generation,
                     "agent_id": record.agent_id,
                     "user_id": record.user_id,
                     "kind": "wake",
                     "input": None,
                 },
             ],
+        )
+
+    async def test_delete_during_stateful_fire_does_not_replay_prompt(
+        self,
+    ) -> None:
+        """Deleting a session must also purge a racing fire's delivery."""
+        record = _make_record(stateful=True)
+        await self.storage.upsert_schedule(record.user_id, record)
+        trigger = self.manager._build_trigger(record)
+        await trigger()
+        sid = f"{record.id}_stateful"
+        inbox = MessageBusKeys.inbox(sid)
+        await self.bus.queue_drain(inbox, max_count=10)
+
+        service = SessionService(self.storage, self.bus)
+        lookup_done = asyncio.Event()
+        resume_fire = asyncio.Event()
+        get_session = self.storage.get_session
+
+        async def pause_first_lookup(*args: Any, **kwargs: Any) -> Any:
+            session = await get_session(*args, **kwargs)
+            if not lookup_done.is_set():
+                lookup_done.set()
+                await resume_fire.wait()
+            return session
+
+        acquire = self.bus.acquire_lock_bounded
+        config_key = MessageBusKeys.session_config_lock(sid)
+
+        @asynccontextmanager
+        async def observe_delete(
+            key: str,
+            **kwargs: Any,
+        ) -> AsyncGenerator[None, None]:
+            if key == config_key and await self.bus.is_locked(key):
+                # The fire owns the lock; let it finish before deletion.
+                resume_fire.set()
+            async with acquire(key, **kwargs):
+                yield
+
+        with (
+            patch.object(self.storage, "get_session", pause_first_lookup),
+            patch.object(self.bus, "acquire_lock_bounded", observe_delete),
+        ):
+            async with asyncio.timeout(5):
+                fire = asyncio.create_task(trigger())
+                try:
+                    await lookup_done.wait()
+                    self.assertTrue(
+                        await service.delete_session(
+                            record.user_id,
+                            record.agent_id,
+                            sid,
+                        ),
+                    )
+                finally:
+                    # Without serialization, deletion finishes first.
+                    resume_fire.set()
+                    await fire
+
+        # The next fire reuses the ID, not the deleted session's work.
+        await trigger()
+        self.assertEqual(
+            len(await self.bus.queue_drain(inbox, max_count=10)),
+            1,
         )
 
 
