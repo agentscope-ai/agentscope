@@ -730,3 +730,25 @@ class MessageTest(IsolatedAsyncioTestCase):
                 },
             },
         )
+
+    async def test_clear_confirmation_request_does_not_mutate_shallow_copy(
+        self,
+    ) -> None:
+        """Clearing a confirmation request must not mutate a shallow copy."""
+        msg = AssistantMsg(name="agent_a", content=[])
+        msg.set_confirmation_request("call_1", "req_1")
+        msg.set_confirmation_request("call_2", "req_2")
+
+        snapshot_two = msg.model_copy()
+        msg.set_confirmation_request("call_1", None)
+
+        self.assertIsNone(msg.confirmation_request("call_1"))
+        self.assertEqual(msg.confirmation_request("call_2"), "req_2")
+        self.assertEqual(snapshot_two.confirmation_request("call_1"), "req_1")
+        self.assertEqual(snapshot_two.confirmation_request("call_2"), "req_2")
+
+        snapshot_one = msg.model_copy()
+        msg.set_confirmation_request("call_2", None)
+
+        self.assertNotIn("pending_confirmations", msg.metadata)
+        self.assertEqual(snapshot_one.confirmation_request("call_2"), "req_2")

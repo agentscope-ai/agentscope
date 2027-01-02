@@ -202,9 +202,20 @@ class Msg(BaseModel):
                 "pending_confirmations": requests,
             }
         elif requests := self.metadata.get("pending_confirmations"):
-            requests.pop(call_id, None)
-            if not requests:
-                self.metadata.pop("pending_confirmations")
+            if call_id not in requests:
+                return
+            remaining = {k: v for k, v in requests.items() if k != call_id}
+            if remaining:
+                self.metadata = {
+                    **self.metadata,
+                    "pending_confirmations": remaining,
+                }
+            else:
+                self.metadata = {
+                    k: v
+                    for k, v in self.metadata.items()
+                    if k != "pending_confirmations"
+                }
 
     def get_text_content(self, separator: str = "\n") -> str:
         """Join all top-level TextBlocks, returning "" if none are present.
