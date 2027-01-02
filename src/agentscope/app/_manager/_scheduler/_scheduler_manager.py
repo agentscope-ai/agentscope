@@ -127,9 +127,7 @@ class SchedulerManager:
         self._workspace_manager = workspace_manager
         self._enabled = enabled
         self._scheduler = AsyncIOScheduler()
-        # Two edits can share a stored updated_at. Compare the same
-        # snapshot the callback uses to reject stale deliveries.
-        self._registered: dict[str, ScheduleRecord] = {}
+        self._registered: dict[str, tuple[str, ...]] = {}
         # Serialises reconcile. The periodic loop and the lifecycle listener
         # both call it, and a slow read must not apply its stale snapshot
         # after a newer reconcile has already changed the job set.
@@ -546,7 +544,7 @@ class SchedulerManager:
         """Drive the local job set to match the enabled records.
 
         Adds jobs that are missing, drops jobs whose record is gone or
-        no longer enabled, and re-registers changed records. Repeated
+        no longer enabled, and replaces stale registrations. Repeated
         calls recover changes missed when a notification was dropped.
 
         Both the periodic loop and the lifecycle listener call this
@@ -573,10 +571,6 @@ class SchedulerManager:
             self._remove_job(schedule_id)
 
         for schedule_id, record in desired.items():
-            if self._registered.get(schedule_id) == record:
-                continue
-            if schedule_id in self._registered:
-                self._remove_job(schedule_id)
             try:
                 self._add_job(record)
             except Exception:  # pylint: disable=broad-except
@@ -640,12 +634,26 @@ class SchedulerManager:
     # -- Job set --
 
     def _add_job(self, record: ScheduleRecord) -> None:
-        """Add one APScheduler job from its record.
+        """Register a job if its timer, label or callback has changed.
 
         Args:
             record (`ScheduleRecord`):
                 An enabled schedule record.
         """
+        # Use the same identities checked at fire time. Equal datetimes
+        # can serialize with different offsets, and updated_at can tie.
+        # The callback reads session settings from storage on each fire.
+        revision = (
+            record.user_id,
+            record.agent_id,
+            record.data.name,
+            record.trigger_id(),
+            record.policy_id(),
+        )
+        if self._registered.get(record.id) == revision:
+            return
+        if record.id in self._registered:
+            self._remove_job(record.id)
         logger.info(
             "Registering schedule %s(%s) cron=%s tz=%s",
             record.id,
@@ -662,7 +670,7 @@ class SchedulerManager:
             name=record.data.name,
             misfire_grace_time=300,
         )
-        self._registered[record.id] = record
+        self._registered[record.id] = revision
         logger.info(
             "Schedule %s(%s) registered, next_run=%s",
             record.id,

@@ -22,7 +22,7 @@ import asyncio
 import json
 import tempfile
 from contextlib import AsyncExitStack
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncGenerator, Callable
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
@@ -424,6 +424,91 @@ class TestSchedulerReconcile(_SchedulerOwnershipTestBase):
         await current.func()
         self.assertEqual(len(await self.bus.queue_drain(queue)), 1)
 
+    async def test_reconcile_offset_change_at_same_instant(self) -> None:
+        """Equal instants can serialize to different trigger IDs."""
+        scheduler = self.manager._scheduler
+        scheduler.start(paused=True)
+        self.addCleanup(scheduler.shutdown, wait=False)
+        record = _make_record()
+        record.data.started_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        await self.storage.upsert_schedule("u", record)
+        await self.manager.reconcile()
+        previous = scheduler.get_job(record.id)
+
+        start = record.data.started_at
+        record.data.started_at = start.astimezone(timezone(timedelta(hours=8)))
+        self.assertEqual(record.data.started_at, start)
+        await self.storage.upsert_schedule("u", record)
+        await self.manager.reconcile()
+        current = scheduler.get_job(record.id)
+
+        queue = MessageBusKeys.wakeup_queue()
+        await previous.func()
+        self.assertEqual(await self.bus.queue_drain(queue), [])
+        await current.func()
+        [(_, wake)] = await self.bus.queue_drain(queue)
+        inbox = MessageBusKeys.inbox(wake["session_id"])
+        [(_, hint)] = await self.bus.queue_drain(inbox)
+        self.assertEqual(hint["_schedule_trigger_id"], record.trigger_id())
+
+    async def test_reconcile_metadata_and_live_config(self) -> None:
+        """Reusing the timer still picks up the current session settings."""
+        scheduler = self.manager._scheduler
+        scheduler.start(paused=True)
+        self.addCleanup(scheduler.shutdown, wait=False)
+        record = _make_record()
+        await self.storage.upsert_schedule("u", record)
+        await self.manager.reconcile()
+        job = scheduler.get_job(record.id)
+
+        record.data.source_session_id = "another-source"
+        await self.storage.upsert_schedule("u", record)
+        await self.manager.reconcile()
+        self.assertIs(scheduler.get_job(record.id), job)
+
+        record.updated_at += timedelta(seconds=1)
+        record.data.chat_model_config.model = "new-model"
+        await self.storage.upsert_schedule("u", record)
+        await self.manager.reconcile()
+        self.assertIs(scheduler.get_job(record.id), job)
+        await job.func()
+        (session,) = await self.storage.list_sessions("u", "a")
+        self.assertEqual(session.config.chat_model_config.model, "new-model")
+
+        record.data.name = "renamed"
+        await self.storage.upsert_schedule("u", record)
+        await self.manager.reconcile()
+        self.assertEqual(scheduler.get_job(record.id).name, "renamed")
+
+    async def test_reconcile_rebinds_the_callback(self) -> None:
+        """A changed agent, owner or policy must retire the old callback."""
+        scheduler = self.manager._scheduler
+        scheduler.start(paused=True)
+        self.addCleanup(scheduler.shutdown, wait=False)
+        queue = MessageBusKeys.wakeup_queue()
+        for field in ("agent_id", "user_id", "description"):
+            with self.subTest(field=field):
+                record = _make_record()
+                await self.storage.upsert_schedule("u", record)
+                await self.manager.reconcile()
+                old = scheduler.get_job(record.id)
+
+                if field == "user_id":
+                    await self.storage.delete_schedule("u", record.id)
+                    record.user_id = "another-user"
+                elif field == "agent_id":
+                    record.agent_id = "another-agent"
+                else:
+                    record.data.description = "new task"
+                await self.storage.upsert_schedule(record.user_id, record)
+                await self.manager.reconcile()
+                await old.func()
+                self.assertEqual(await self.bus.queue_drain(queue), [])
+                await scheduler.get_job(record.id).func()
+                [(_, wake)] = await self.bus.queue_drain(queue)
+                self.assertEqual(wake["user_id"], record.user_id)
+                self.assertEqual(wake["agent_id"], record.agent_id)
+
     async def test_reconcile_survives_an_unparseable_cron(self) -> None:
         """One bad record must not cost every schedule after it."""
         broken = _make_record()
@@ -524,7 +609,8 @@ class TestSchedulerReconcile(_SchedulerOwnershipTestBase):
         record = await self._race_stale_and_fresh_reconcile("edit")
 
         self.assertListEqual(self.job_ids(), [record.id])
-        self.assertEqual(self.manager._registered[record.id], record)
+        job = self.manager._scheduler.get_job(record.id)
+        self.assertEqual(job.next_run_time.strftime("%H:%M"), "03:30")
 
 
 class TestSchedulerOwnership(_SchedulerOwnershipTestBase):
