@@ -272,3 +272,86 @@ class TestDockerWorkspaceManager(IsolatedAsyncioTestCase):
             [ws.closed for ws in _FakeWorkspace.created],
             [True, True, True],
         )
+
+    async def test_a_slow_start_does_not_hold_up_other_workspaces(
+        self,
+    ) -> None:
+        """While one workspace's container starts, another workspace is
+        built and a cached one is returned."""
+        manager = DockerWorkspaceManager(self.basedir)
+        cached = await manager.get_workspace("u0", "a0", "s0", "cached-id")
+        gate = asyncio.Event()
+
+        async def initialize(ws: _FakeWorkspace) -> None:
+            if ws.workspace_id == "slow-id":
+                await gate.wait()
+
+        with patch.object(_FakeWorkspace, "initialize", initialize):
+            slow = asyncio.create_task(
+                manager.get_workspace("u1", "a1", "s1", "slow-id"),
+            )
+            await asyncio.sleep(0)
+            other = await asyncio.wait_for(
+                manager.get_workspace("u2", "a2", "s2", "other-id"),
+                timeout=1,
+            )
+            hit = await asyncio.wait_for(
+                manager.get_workspace("u0", "a0", "s0", "cached-id"),
+                timeout=1,
+            )
+            self.assertFalse(slow.done())
+            gate.set()
+            await slow
+
+        self.assertEqual(other.workspace_id, "other-id")
+        self.assertIs(hit, cached)
+
+    async def test_concurrent_misses_for_one_id_build_once(self) -> None:
+        """Two requests racing on a missing workspace share one start."""
+        manager = DockerWorkspaceManager(self.basedir)
+        gate = asyncio.Event()
+
+        async def initialize(_ws: _FakeWorkspace) -> None:
+            await gate.wait()
+
+        with patch.object(_FakeWorkspace, "initialize", initialize):
+            first = asyncio.create_task(
+                manager.get_workspace("u1", "a1", "s1", "shared-id"),
+            )
+            second = asyncio.create_task(
+                manager.get_workspace("u1", "a1", "s2", "shared-id"),
+            )
+            await asyncio.sleep(0)
+            gate.set()
+            ws_a, ws_b = await asyncio.gather(first, second)
+
+        self.assertIs(ws_a, ws_b)
+        self.assertEqual(len(_FakeWorkspace.created), 1)
+
+    async def test_close_all_includes_uncached_build(self) -> None:
+        """Shutdown waits for a start and closes the workspace it produces."""
+        manager = DockerWorkspaceManager(self.basedir)
+        building, release, closing = (asyncio.Event() for _ in range(3))
+
+        async def initialize(_ws: _FakeWorkspace) -> None:
+            building.set()
+            await release.wait()
+
+        async def close_all() -> None:
+            closing.set()
+            await manager.close_all()
+
+        with patch.object(_FakeWorkspace, "initialize", initialize):
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                lookup = group.create_task(
+                    manager.get_workspace("u", "a", "s", "wid"),
+                )
+                await building.wait()
+                self.assertNotIn("wid", manager._cache)
+                shutdown = group.create_task(close_all())
+                await closing.wait()
+                self.assertFalse(shutdown.done())
+                release.set()
+
+        self.assertEqual(manager._cache, {})
+        self.assertTrue(lookup.result().closed)
