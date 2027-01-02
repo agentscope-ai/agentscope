@@ -362,6 +362,26 @@ class TestCheckoutWheelBuild(unittest.TestCase):
             self.assertNotEqual(tags[0], tags[1])
             self.assertEqual(tags[1], tags[2])
 
+    def test_wheel_replaces_a_pinned_install(self) -> None:
+        """A release build's pinned install is replaced by the wheel too."""
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "agentscope.workspace._docker._make_dockerfile.__version__",
+                "2.0.13",
+            ),
+        ):
+            wheel = Path(directory) / "agentscope-1.0-py3-none-any.whl"
+            wheel.write_bytes(b"wheel")
+            context, _, _ = support.wheel_build_context(
+                prepare_build_context,
+                wheel,
+            )
+            self.addCleanup(support.shutil.rmtree, context)
+            dockerfile = (context / "Dockerfile").read_text(encoding="utf-8")
+        self.assertNotIn('"agentscope==2.0.13"', dockerfile)
+        self.assertIn(f"--no-deps --reinstall /tmp/{wheel.name}", dockerfile)
+
     def test_installed_bytes_must_match(self) -> None:
         """A same-version package with stale files fails verification."""
         with tempfile.TemporaryDirectory() as directory:

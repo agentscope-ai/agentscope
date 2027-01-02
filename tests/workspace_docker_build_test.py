@@ -33,7 +33,11 @@ class DockerGatewayInstallTest(unittest.TestCase):
 
     def test_pip_install_lines(self) -> None:
         """Only requirements.txt is installed with dependencies."""
-        ctx_dir, _, _ = prepare_build_context()
+        with patch(
+            "agentscope.workspace._docker._make_dockerfile.__version__",
+            "2.0.13dev",
+        ):
+            ctx_dir, _, _ = prepare_build_context()
         dockerfile = (ctx_dir / "Dockerfile").read_text(encoding="utf-8")
         shutil.rmtree(ctx_dir, ignore_errors=True)
         self.assertListEqual(
@@ -46,6 +50,19 @@ class DockerGatewayInstallTest(unittest.TestCase):
                 "RUN uv pip install -r /root/.agentscope/requirements.txt",
                 'RUN uv pip install --no-deps "agentscope"',
             ],
+        )
+
+    def test_release_pins_the_host_version(self) -> None:
+        """A released host installs the same agentscope version."""
+        with patch(
+            "agentscope.workspace._docker._make_dockerfile.__version__",
+            "2.0.13",
+        ):
+            ctx_dir, _, _ = prepare_build_context()
+        self.addCleanup(shutil.rmtree, ctx_dir)
+        self.assertIn(
+            'RUN uv pip install --no-deps "agentscope==2.0.13"\n',
+            (ctx_dir / "Dockerfile").read_text(encoding="utf-8"),
         )
 
     def test_certificate_requirements(self) -> None:

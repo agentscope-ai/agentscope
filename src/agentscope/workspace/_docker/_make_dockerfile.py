@@ -24,6 +24,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from ..._version import __version__
 from .._utils import (
     UV_VERSION,
     _GATEWAY_BASE_REQUIREMENTS,
@@ -164,7 +165,10 @@ def prepare_build_context(
     extra_pip_list = list(extra_pip or [])
 
     # requirements.txt covers the gateway's imports, so skip agentscope's deps
-    install_block = 'RUN uv pip install --no-deps "agentscope"'
+    requirement = (
+        "agentscope" if "dev" in __version__ else f"agentscope=={__version__}"
+    )
+    install_block = f'RUN uv pip install --no-deps "{requirement}"'
 
     dockerfile_text = render_dockerfile(
         base_image=base_image,
