@@ -182,7 +182,7 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
                         content_blocks.append(formatted)
 
                 elif isinstance(block, HintBlock):
-                    if content_blocks or tool_calls or reasoning_parts:
+                    if content_blocks or tool_calls:
                         msg_moonshot = {
                             "role": msg.role,
                             **_format_message_name(msg.name),
@@ -244,7 +244,7 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
                     )
 
                 elif isinstance(block, ToolResultBlock):
-                    if content_blocks or tool_calls or reasoning_parts:
+                    if content_blocks or tool_calls:
                         msg_flush = {
                             "role": msg.role,
                             **_format_message_name(msg.name),
@@ -327,11 +327,10 @@ class MoonshotChatFormatter(_OpenAIFormatterBase):
             if tool_calls:
                 msg_moonshot["tool_calls"] = tool_calls
 
-            if (
-                msg_moonshot["content"]
-                or msg_moonshot.get("tool_calls")
-                or reasoning_parts
-            ):
+            # Moonshot rejects an assistant message without content and tool
+            # calls, even with reasoning_content. An interrupted reply can
+            # leave one in the history.
+            if msg_moonshot["content"] or msg_moonshot.get("tool_calls"):
                 messages.append(msg_moonshot)
 
             i += 1

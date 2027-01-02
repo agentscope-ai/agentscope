@@ -400,12 +400,44 @@ class TestMoonshotFormatter(IsolatedAsyncioTestCase):
             res,
         )
 
-    async def test_empty_thinking_only_yields_no_message(self) -> None:
-        """An empty ThinkingBlock alone must not be sent."""
+    async def test_thinking_only_yields_no_message(self) -> None:
+        """Thinking alone, empty or not, must not be sent."""
+        for thinking in ("", "Let me think..."):
+            res = await MoonshotChatFormatter().format(
+                [AssistantMsg("a", [ThinkingBlock(thinking=thinking)])],
+            )
+            self.assertListEqual(res, [])
+
+    async def test_thinking_before_hint_joins_the_next_message(self) -> None:
+        """Thinking without an answer waits for the next assistant message."""
         res = await MoonshotChatFormatter().format(
-            [AssistantMsg("a", [ThinkingBlock(thinking="")])],
+            [
+                AssistantMsg(
+                    "a",
+                    [
+                        ThinkingBlock(thinking="thinking_1"),
+                        HintBlock(hint="Be concise."),
+                        ThinkingBlock(thinking="thinking_2"),
+                        TextBlock(text="Answer"),
+                    ],
+                ),
+            ],
         )
-        self.assertListEqual(res, [])
+        self.assertListEqual(
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Be concise."}],
+                },
+                {
+                    "role": "assistant",
+                    "name": "a",
+                    "content": [{"type": "text", "text": "Answer"}],
+                    "reasoning_content": "thinking_1\nthinking_2",
+                },
+            ],
+            res,
+        )
 
     async def test_chat_formatter_assistant_always_has_reasoning_content(
         self,
