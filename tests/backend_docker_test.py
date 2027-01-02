@@ -18,6 +18,7 @@ and reusing its already-wired :class:`DockerBackend` (``ws._backend``),
 which avoids duplicating the container bring-up logic here.
 """
 
+import asyncio
 import shutil
 import subprocess
 import sys
@@ -200,6 +201,17 @@ class TestDockerBackend(CheckoutWheelTestCase):
                 f"{CONTAINER_WORKDIR}/missing",
             ),
         )
+
+    async def test_write_updates_mtime(self) -> None:
+        """A written file carries the time of the write, not the epoch."""
+        path = f"{CONTAINER_WORKDIR}/mtime.txt"
+        await self.backend.write_file(path, b"one")
+        first = await self.backend.stat_mtime(path)
+        await asyncio.sleep(0.05)
+        await self.backend.write_file(path, b"two")
+        second = await self.backend.stat_mtime(path)
+        self.assertGreater(first, 0)
+        self.assertGreater(second, first)
 
     async def test_delete_path(self) -> None:
         """``delete_path`` removes files and trees; missing is a no-op."""

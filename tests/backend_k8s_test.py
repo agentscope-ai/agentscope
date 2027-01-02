@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import tarfile
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from typing import Iterator
@@ -321,6 +322,21 @@ class TestK8sExecShellStatus(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await Write(backend=pod).call("/work/doc", "new", AgentState())
             write.assert_not_awaited()
+
+    async def test_write_archive_carries_current_mtime(self) -> None:
+        """The epoch would make build tools and read caches skip the edit."""
+        pod = K8sBackend(MagicMock(), "ns", "pod", "container", "/work")
+        before = time.time()
+        with (
+            patch.object(pod, "exec_shell", AsyncMock()),
+            patch.object(pod, "_exec_ws_stdin", AsyncMock()) as send,
+        ):
+            await pod.write_file("/work/main.c", b"int main() {}")
+        payload = b"".join(send.await_args.args[1])
+        with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+            mtime = tar.getmember("main.c").mtime
+        self.assertGreaterEqual(mtime, before - 1)
+        self.assertLessEqual(mtime, time.time() + 1)
 
     async def test_offload_requires_confirmed_read(self) -> None:
         """Keep history intact when the tar arrives without a status."""

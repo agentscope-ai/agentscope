@@ -22,6 +22,7 @@ import json
 import posixpath
 import shlex
 import tarfile
+import time
 from typing import Any, AsyncIterator
 
 from .._overwrite import WriteUnconfirmedError, overwrite_command
@@ -320,6 +321,9 @@ class K8sBackend(BackendBase):
         with tarfile.open(fileobj=buf, mode="w") as tf:
             info = tarfile.TarInfo(name=name)
             info.size = len(data)
+            # TarInfo defaults to mtime=0: build tools and the read cache
+            # would then take the new content for unchanged.
+            info.mtime = time.time()
             tf.addfile(info, io.BytesIO(data))
 
         await self._exec_ws_stdin(
