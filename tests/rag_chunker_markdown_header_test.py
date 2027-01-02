@@ -720,3 +720,40 @@ class MarkdownHeaderResourceLimitsTest(IsolatedAsyncioTestCase):
                 [(c.content.text, c.metadata) for c in chunks],
                 [(oversized, {"page": 7})],
             )
+
+    async def test_named_parent_kept_when_only_child_is_empty_heading(
+        self,
+    ) -> None:
+        """Keep a named parent heading when its only child is an empty heading (#5395)."""
+        chunker = MarkdownHeaderChunker(MarkdownHeaderChunker.Parameters())
+
+        # Trailing empty child heading
+        chunks = await chunker.chunk([_section("# Beta\nother\n# Alpha\n##")])
+        self.assertEqual(
+            [c.content.text for c in chunks],
+            ["# Beta\n\nother", "# Alpha"],
+        )
+        self.assertEqual(
+            [c.metadata["markdown_header_1"] for c in chunks],
+            ["Beta", "Alpha"],
+        )
+
+        # Leading parent with empty child followed by sibling section
+        chunks2 = await chunker.chunk([_section("# Alpha\n##\n# Beta\nother")])
+        self.assertEqual(
+            [c.content.text for c in chunks2],
+            ["# Alpha", "# Beta\n\nother"],
+        )
+        self.assertEqual(
+            [c.metadata["markdown_header_1"] for c in chunks2],
+            ["Alpha", "Beta"],
+        )
+
+        # Named child still represents the parent normally
+        chunks3 = await chunker.chunk(
+            [_section("# Beta\nother\n# Alpha\n## Child")],
+        )
+        self.assertEqual(
+            [c.content.text for c in chunks3],
+            ["# Beta\n\nother", "# Alpha\n\n## Child"],
+        )

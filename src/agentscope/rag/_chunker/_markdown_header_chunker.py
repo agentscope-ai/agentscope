@@ -275,7 +275,7 @@ class MarkdownHeaderChunker(ChunkerBase):
         source = "".join(lines[offset:]) if offset else text
         tokens = MarkdownIt("commonmark").disable("inline").parse(source)
         start = 0
-        heading = ""
+        pending: tuple[str, dict[int, str], int] | None = None
         path: dict[int, str] = {}
         for index, token in enumerate(tokens):
             if token.type != "heading_open" or token.level or not token.map:
@@ -285,23 +285,28 @@ class MarkdownHeaderChunker(ChunkerBase):
                 continue
             first, end = token.map
             body = "".join(lines[start : offset + first]).strip("\r\n")
-            # A parent without its own body is represented by its children.
-            if heading and not body.strip() and level <= max(path):
-                yield heading, path, True
-            else:
+            if body.strip():
+                yield body, path, False
+                pending = None
+            elif pending is not None and level <= pending[2]:
+                # A parent without its own body is only represented by a named
+                # child or descendant body, not by empty subheadings.
+                yield pending[0], pending[1], True
+                pending = None
+            elif not path:
                 yield body, path, False
             path = {key: value for key, value in path.items() if key < level}
             title = tokens[index + 1].content
             path[level] = title
             start = offset + end
-            heading = (
-                "".join(lines[offset + first : start]).rstrip("\r\n")
-                if title.strip()
-                else ""
-            )
+            if title.strip():
+                heading = "".join(lines[offset + first : start]).rstrip("\r\n")
+                pending = (heading, path, level)
         body = "".join(lines[start:]).strip("\r\n") if path else text
-        if heading and not body.strip():
-            yield heading, path, True
+        if body.strip():
+            yield body, path, False
+        elif pending is not None:
+            yield pending[0], pending[1], True
         else:
             yield body, path, False
 
