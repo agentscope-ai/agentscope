@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
+import inspect
 import struct
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -67,8 +69,11 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 persisted ``dimensions`` inside ``parameters``.
             parameters (`OpenAIEmbeddingModel.Parameters | None`, \
             defaults to ``None``):
-                Provider-specific non-dimensional parameters.  Currently
-                empty for OpenAI.
+                Provider-specific non-dimensional request parameters
+                forwarded to the OpenAI embeddings API (and overridden by
+                per-call keyword arguments). Non-SDK fields are routed
+                into ``extra_body`` so custom OpenAI-compatible body
+                parameters reach the request payload.
             pass_dimensions (`bool`, defaults to `True`):
                 Whether to pass the ``dimensions`` parameter to the API.
                 Some OpenAI-compatible providers do not support it.
@@ -173,18 +178,25 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
         Raises:
             `ValueError`: An input has no non-empty embedding vector.
         """
-        api_kwargs: dict[str, Any] = {
-            "input": inputs,
-            "model": self.model,
-            "encoding_format": "float",
-            **kwargs,
-        }
-        if self.pass_dimensions:
-            api_kwargs.setdefault("dimensions", self.dimensions)
+        api_kwargs = _build_api_kwargs(
+            inputs=inputs,
+            model=self.model,
+            default_dimensions=(
+                self.dimensions if self.pass_dimensions else None
+            ),
+            parameters=self.parameters.model_dump(exclude_none=True),
+            call_kwargs=kwargs,
+        )
 
+        # Transport timeouts do not affect embedding vectors and may carry
+        # non-JSON-serializable ``httpx.Timeout`` instances.
         cache_identifier: dict[str, Any] = {
             "base_url": str(self.client.base_url),
-            "api_kwargs": api_kwargs,
+            "api_kwargs": {
+                key: value
+                for key, value in api_kwargs.items()
+                if key != "timeout"
+            },
         }
         if self.embedding_cache:
             cached = await self.embedding_cache.retrieve(
@@ -240,6 +252,127 @@ class OpenAIEmbeddingModel(EmbeddingModelBase[str | TextBlock]):
                 time=time,
             ),
         )
+
+
+@lru_cache(maxsize=1)
+def _sdk_create_kwargs() -> frozenset[str]:
+    """Keyword arguments accepted by ``AsyncEmbeddings.create``."""
+    import openai
+
+    sig = inspect.signature(
+        openai.resources.embeddings.AsyncEmbeddings.create,
+    )
+    return frozenset(
+        name
+        for name, param in sig.parameters.items()
+        if name != "self"
+        and param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    )
+
+
+@lru_cache(maxsize=1)
+def _sdk_sentinel_types() -> tuple[tuple[type, ...], tuple[type, ...]]:
+    """Return ``(not_given_types, omit_types)`` from the installed SDK."""
+    import openai
+
+    not_given_cls = getattr(openai, "NotGiven", None)
+    omit_cls = getattr(openai, "Omit", None)
+    not_given = (not_given_cls,) if isinstance(not_given_cls, type) else ()
+    omit = (omit_cls,) if isinstance(omit_cls, type) else ()
+    return not_given, omit
+
+
+def _build_api_kwargs(
+    inputs: list[str],
+    model: str,
+    default_dimensions: int | None,
+    parameters: Mapping[str, Any],
+    call_kwargs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build ``embeddings.create`` kwargs, routing non-SDK keys into
+    ``extra_body`` without mutating caller mappings."""
+    accepted = _sdk_create_kwargs()
+    not_given_types, omit_types = _sdk_sentinel_types()
+    defaults: dict[str, Any] = {
+        "input": inputs,
+        "model": model,
+        "encoding_format": "float",
+    }
+    if default_dimensions is not None:
+        defaults["dimensions"] = default_dimensions
+
+    api_kwargs = dict(defaults)
+    extra_body: dict[str, Any] = {}
+
+    for source, protect_input in ((parameters, True), (call_kwargs, False)):
+        has_extra = "extra_body" in source
+        source_extra = source.get("extra_body")
+        if has_extra and not isinstance(source_extra, not_given_types):
+            if source_extra is None or isinstance(source_extra, omit_types):
+                extra_body.clear()
+            elif not isinstance(source_extra, Mapping):
+                raise TypeError(
+                    "extra_body must be a mapping or None, got "
+                    f"{type(source_extra).__name__}.",
+                )
+
+        for key, value in source.items():
+            if key == "extra_body" or (protect_input and key == "input"):
+                continue
+            if isinstance(value, not_given_types):
+                continue
+            if isinstance(value, omit_types):
+                if key not in ("input", "model"):
+                    api_kwargs.pop(key, None)
+                    extra_body.pop(key, None)
+                continue
+            if key in accepted:
+                if value is None:
+                    if key == "timeout":
+                        api_kwargs[key] = None
+                    elif key in defaults:
+                        api_kwargs[key] = defaults[key]
+                    else:
+                        api_kwargs.pop(key, None)
+                elif key in ("extra_headers", "extra_query") and isinstance(
+                    value,
+                    Mapping,
+                ):
+                    cleaned = {
+                        k: v
+                        for k, v in value.items()
+                        if not isinstance(v, (*not_given_types, *omit_types))
+                    }
+                    if cleaned:
+                        api_kwargs[key] = cleaned
+                    else:
+                        api_kwargs.pop(key, None)
+                else:
+                    api_kwargs[key] = value
+            elif value is None:
+                extra_body.pop(key, None)
+            else:
+                extra_body[key] = value
+
+        if has_extra and isinstance(source_extra, Mapping):
+            for key, value in source_extra.items():
+                if protect_input and key == "input":
+                    continue
+                if isinstance(value, not_given_types):
+                    continue
+                if isinstance(value, omit_types):
+                    extra_body.pop(key, None)
+                else:
+                    extra_body[key] = value
+
+    if extra_body:
+        api_kwargs["extra_body"] = extra_body
+
+    return api_kwargs
 
 
 def _retry_after(headers: Mapping[str, str]) -> float | None:
