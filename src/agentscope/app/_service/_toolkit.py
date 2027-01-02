@@ -30,6 +30,7 @@ from ..workspace_manager import WorkspaceManagerBase
 from ...middleware import MiddlewareBase
 from ...tool import (
     AskUser,
+    Read,
     TaskCreate,
     TaskGet,
     TaskList,
@@ -65,6 +66,7 @@ async def get_toolkit(
     client_external_tools: list[ClientExternalToolDefinition] | None = None,
     sop_dispatch: str | None = None,
     client_builtin_tools: list[ClientBuiltinToolName] | None = None,
+    model_input_types: list[str] | None = None,
 ) -> Toolkit:
     """Assemble the complete :class:`Toolkit` for one chat turn.
 
@@ -154,6 +156,11 @@ optional):
         client_builtin_tools (`list[ClientBuiltinToolName] | None`):
             Native external tools enabled by the active client for this run.
             Unattended callers leave this empty.
+        model_input_types (`list[str] | None`, optional):
+            The media types the session's chat model accepts as input,
+            i.e. its model card's ``input_types``. Set on the workspace's
+            :class:`Read` tool so it returns those files (e.g. PDF pages)
+            to the model natively. ``None`` keeps :class:`Read`'s default.
 
     Returns:
         `Toolkit`: Fully populated toolkit (tools + skills + MCPs).
@@ -163,6 +170,10 @@ optional):
 
     # The general tools running in the workspace
     tools = await workspace.list_tools()
+    if model_input_types is not None:
+        for tool in tools:
+            if isinstance(tool, Read):
+                tool.model_input_types = list(model_input_types)
 
     # Planning tools — always on.
     tools += [TaskCreate(), TaskList(), TaskGet(), TaskUpdate()]

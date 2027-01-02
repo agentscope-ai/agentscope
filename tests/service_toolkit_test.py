@@ -13,7 +13,8 @@ Verifies the assembly rules:
 - the four ``Schedule*`` tools only when ``session.config.chat_model_config``
   is set (they need a model to fire new runs with);
 - team tools are role-gated by the caller-resolved ``team_role``;
-- caller-supplied ``extra_factory`` results land at the end.
+- caller-supplied ``extra_factory`` results land at the end;
+- the workspace's :class:`Read` takes the model's ``model_input_types``.
 """
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -36,7 +37,7 @@ from agentscope.app.storage import (
     SessionConfig,
     SessionRecord,
 )
-from agentscope.tool import AskUser, ToolBase
+from agentscope.tool import AskUser, Read, ToolBase
 
 
 class _FakeWorkspace:
@@ -549,3 +550,51 @@ class TestGetToolkitExtraFactory(IsolatedAsyncioTestCase):
             resource_access_service=_make_access(_NoOpStorage()),
         )
         self.assertIn("my-extra", _tool_names(toolkit))
+
+
+class TestGetToolkitReadInputTypes(IsolatedAsyncioTestCase):
+    """The workspace's :class:`Read` takes the model's input types."""
+
+    async def _read_input_types(self, **kwargs: Any) -> list[str]:
+        read = Read()
+        agent = _make_agent()
+        session = _make_session(
+            user_id="u",
+            agent_id=agent.id,
+            with_model=False,
+        )
+        await get_toolkit(
+            storage=_NoOpStorage(),  # type: ignore[arg-type]
+            workspace=_FakeWorkspace(tools=[read]),  # type: ignore[arg-type]
+            workspace_manager=FakeWorkspaceManager(),
+            scheduler_manager=SchedulerManager(
+                storage=_NoOpStorage(),  # type: ignore[arg-type]
+                message_bus=_NullBus(),  # type: ignore[arg-type]
+                workspace_manager=FakeWorkspaceManager(),
+            ),
+            background_task_manager=BackgroundTaskManager(
+                message_bus=_NullBus(),  # type: ignore[arg-type]
+            ),
+            message_bus=_NullBus(),  # type: ignore[arg-type]
+            user_id="u",
+            agent_record=agent,
+            session_record=session,
+            middlewares=[],
+            resource_access_service=_make_access(_NoOpStorage()),
+            **kwargs,
+        )
+        return read.model_input_types
+
+    async def test_model_input_types_are_set_on_read(self) -> None:
+        """Types given for the session's model replace Read's default."""
+        types = await self._read_input_types(
+            model_input_types=["image/png", "application/pdf"],
+        )
+        self.assertEqual(types, ["image/png", "application/pdf"])
+
+    async def test_read_keeps_its_default_without_model_input_types(
+        self,
+    ) -> None:
+        """Without model input types Read keeps its own default."""
+        types = await self._read_input_types()
+        self.assertEqual(types, Read().model_input_types)
