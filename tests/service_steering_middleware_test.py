@@ -39,6 +39,7 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.middleware import SteeringAcknowledgementUncertainError
+from agentscope.state import AgentState
 
 _STEERING_HINT_SOURCE = "chat_input_steering"
 
@@ -47,7 +48,7 @@ def _make_agent() -> SimpleNamespace:
     """Build the state shape used by SteeringMiddleware."""
     return SimpleNamespace(
         name="agent",
-        state=SimpleNamespace(
+        state=AgentState(
             session_id="session",
             reply_id="reply",
             cur_iter=0,
@@ -1660,4 +1661,177 @@ class TestSteeringMiddleware(IsolatedAsyncioTestCase):
                     },
                 },
             ],
+        )
+
+    async def test_extends_active_reply_behind_trailing_message(self) -> None:
+        """Service steering reuses the active reply before a trailing msg."""
+        for backend in ("memory", "redis"):
+            with self.subTest(backend=backend):
+                await self._check_extends_active_reply_behind_trailing(backend)
+
+    async def _check_extends_active_reply_behind_trailing(
+        self,
+        backend: str,
+    ) -> None:
+        """Verify active-reply reuse behind a trailing message on a backend."""
+        agent = _make_agent()
+        initial_before = _message_structures([agent.state.context[0]])[0]
+        active_reply = AssistantMsg(
+            id="reply",
+            name="agent",
+            content=[
+                ToolCallBlock(id="tool", name="work", input="{}"),
+            ],
+        )
+        trailing = AssistantMsg(
+            id="mem-1",
+            name="memory",
+            content="remembered",
+        )
+        trailing_before = _message_structures([trailing])[0]
+        agent.state.context.extend([active_reply, trailing])
+        guide = UserMsg(name="user", content="focus")
+
+        async def model_call(**_kwargs: object) -> AsyncGenerator:
+            yield active_reply
+
+        async with (
+            _cancellation_bus(backend) as bus,
+            bus.acquire_lock(
+                MessageBusKeys.session_lock("session"),
+                ttl_secs=60,
+            ),
+        ):
+            item = await enqueue_chat_input(
+                bus,
+                "user",
+                "session",
+                "agent",
+                guide,
+            )
+            await register_active_chat_reply(bus, "session", "reply")
+            await steer_chat_input(
+                bus,
+                "user",
+                "session",
+                "agent",
+                item["id"],
+                "reply",
+            )
+            events = await _collect(
+                SteeringMiddleware(bus).on_reasoning(
+                    agent,
+                    {},
+                    model_call,
+                ),
+            )
+            remaining = await list_chat_inputs(bus, "session")
+
+        expected_reply = AssistantMsg(
+            id="reply",
+            name="agent",
+            content=[
+                ToolCallBlock(id="tool", name="work", input="{}"),
+                _expected_hint_message(item["id"], guide).content[0],
+            ],
+        )
+        self.assertEqual(
+            _message_structures(agent.state.context),
+            [
+                initial_before,
+                _message_structures([expected_reply])[0],
+                trailing_before,
+            ],
+        )
+        self.assertEqual(
+            [
+                _hint_event_structure(event)
+                if isinstance(event, HintBlockEvent)
+                else event
+                for event in events
+            ],
+            [_expected_hint_event(item["id"], guide), active_reply],
+        )
+        self.assertEqual(remaining, [])
+
+    async def test_rollback_removes_injected_message_behind_trailing_message(
+        self,
+    ) -> None:
+        """Failed service ack drops injected msg past a trailing message."""
+        for backend in ("memory", "redis"):
+            with self.subTest(backend=backend):
+                await self._check_rollback_behind_trailing(backend)
+
+    async def _check_rollback_behind_trailing(self, backend: str) -> None:
+        """Verify failed-ack rollback when another message trails on a bus."""
+        agent = _make_agent()
+        initial_before = _message_structures([agent.state.context[0]])[0]
+        observed = UserMsg(
+            id="obs-1",
+            name="observer",
+            content="concurrent",
+        )
+        observed_before = _message_structures([observed])[0]
+        guide = UserMsg(name="user", content="focus")
+        events: list[Any] = []
+
+        async def model_call(**_kwargs: object) -> AsyncGenerator:
+            yield AssistantMsg(
+                id="reply",
+                name="agent",
+                content="unused",
+            )
+
+        async with (
+            _cancellation_bus(backend) as bus,
+            bus.acquire_lock(
+                MessageBusKeys.session_lock("session"),
+                ttl_secs=60,
+            ),
+        ):
+            item = await enqueue_chat_input(
+                bus,
+                "user",
+                "session",
+                "agent",
+                guide,
+            )
+            await register_active_chat_reply(bus, "session", "reply")
+            await steer_chat_input(
+                bus,
+                "user",
+                "session",
+                "agent",
+                item["id"],
+                "reply",
+            )
+
+            async def failing_ack(*_args: Any, **_kwargs: Any) -> Any:
+                agent.state.context.append(observed)
+                raise ConnectionError("ack failed")
+
+            with patch.object(
+                _steering_adapter,
+                "acknowledge_steering_chat_inputs",
+                failing_ack,
+            ):
+                with self.assertRaisesRegex(
+                    ConnectionError,
+                    "ack failed",
+                ):
+                    async for event in SteeringMiddleware(
+                        bus,
+                    ).on_reasoning(agent, {}, model_call):
+                        events.append(event)
+
+            queued = await list_chat_inputs(bus, "session")
+
+        self.assertEqual(events, [])
+        self.assertEqual(
+            _message_structures(agent.state.context),
+            [initial_before, observed_before],
+        )
+        self.assertEqual(
+            queued,
+            [{**item, "state": "steering"}],
         )
