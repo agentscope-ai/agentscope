@@ -337,6 +337,7 @@ async def _execute_async_or_sync_func(
 def _get_bytes_from_web_url(
     url: str,
     max_retries: int = 3,
+    timeout: float = 30.0,
 ) -> str:
     """Get the bytes from a given URL.
 
@@ -345,12 +346,14 @@ def _get_bytes_from_web_url(
             The URL to fetch the bytes from.
         max_retries (`int`, defaults to `3`):
             The maximum number of retries.
+        timeout (`float`, defaults to `30.0`):
+            The request timeout in seconds for each attempt.
     """
     import requests
 
     for _ in range(max_retries):
         try:
-            response = requests.get(url)
+            response = requests.get(url, timeout=timeout)
             response.raise_for_status()
             content = response.content
         except Exception as e:
