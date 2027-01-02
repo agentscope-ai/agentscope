@@ -1533,6 +1533,35 @@ class OAuthCatalogTest(_OAuthTestCase):
             self.assertEqual(discover.await_count, 4)
             self.assertEqual(self.client.get(url).status_code, 409)
 
+    async def test_catalog_card_input_types(self) -> None:
+        """A catalog model's card sets the formatter's input types."""
+        self.setup_app()
+        self.begin()
+        await self.authorize()
+        card = OpenAIOAuthCredential.get_chat_model_class().list_models()[0]
+        card = card.model_copy(update={"input_types": ["text/plain"]})
+        config = ChatModelConfig(
+            type=OAUTH,
+            credential_id=self.cid,
+            model=card.name,
+            model_class="openai_response",
+            parameters={},
+        )
+        with patch.object(
+            OpenAIOAuthCredential,
+            "fetch_models",
+            new=AsyncMock(return_value=[OAuthModel(card.name, "Test", card)]),
+        ):
+            async with AsyncExitStack() as stack:
+                model = await get_oauth_model(
+                    "owner",
+                    config,
+                    None,
+                    self.app.state.resource_access_service,
+                    stack,
+                )
+        self.assertEqual(model.formatter.input_types, ["text/plain"])
+
     async def test_catalog_shared_failure(self) -> None:
         """Concurrent callers share one failure and may retry afterwards."""
         self.setup_app()

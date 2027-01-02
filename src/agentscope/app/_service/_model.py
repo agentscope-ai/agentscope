@@ -219,6 +219,8 @@ async def get_oauth_model(
         model.context_size = item.context_size
     elif item.card:
         model.context_size = item.card.context_size
+    if item.card:
+        model.formatter.input_types = item.card.input_types
     return model
 
 
