@@ -59,19 +59,19 @@ def _receiver_binding(receiver: object) -> str | None:
     """Identify a live receiver without relying on its hash or equality."""
     key = id(receiver)
     binding = _METHOD_RECEIVERS.get(key)
-    if binding is None:
+    if binding is None or binding[0]() is None:
+        def _cleanup(dead_ref: ref[object]) -> None:
+            current = _METHOD_RECEIVERS.get(key)
+            if current is not None and current[0] is dead_ref:
+                _METHOD_RECEIVERS.pop(key, None)
+
         try:
-            reference = ref(
-                receiver,
-                lambda _: _METHOD_RECEIVERS.pop(key, None),
-            )
+            reference = ref(receiver, _cleanup)
         except TypeError:
             # Non-weakrefable objects must keep the original wrapper.
             return None
-        binding = _METHOD_RECEIVERS.setdefault(
-            key,
-            (reference, uuid.uuid4().hex),
-        )
+        binding = (reference, uuid.uuid4().hex)
+        _METHOD_RECEIVERS[key] = binding
     # An address may be reused after the original receiver is gone.
     return binding[1] if binding[0]() is receiver else None
 
