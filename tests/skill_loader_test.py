@@ -426,3 +426,42 @@ This is the modified content.
             loader._cache[manifest].name,
             "modified_root_skill",
         )
+
+    async def test_cache_evicts_deleted_manifests_and_missing_directory(
+        self,
+    ) -> None:
+        """Deleted skill manifests and removed roots must not stay cached."""
+        loader = LocalSkillLoader(self.test_dir, scan_subdir=True)
+        skills = await loader.list_skills()
+        self.assertEqual(len(skills), 3)
+        subdir1_manifest = os.path.join(self.subdir1, "SKILL.md")
+        self.assertIn(subdir1_manifest, loader._cache)
+
+        os.remove(subdir1_manifest)
+        skills_after_delete = await loader.list_skills()
+        self.assertEqual(len(skills_after_delete), 2)
+        self.assertNotIn(subdir1_manifest, loader._cache)
+
+        shutil.rmtree(self.test_dir)
+        skills_missing_root = await loader.list_skills()
+        self.assertEqual(skills_missing_root, [])
+        self.assertEqual(loader._cache, {})
+
+    async def test_cache_evicts_entry_when_reloaded_manifest_becomes_invalid(
+        self,
+    ) -> None:
+        """An invalid edit must evict the previously cached skill entry."""
+        loader = LocalSkillLoader(self.test_dir, scan_subdir=False)
+        manifest = os.path.join(self.test_dir, "SKILL.md")
+
+        skills = await loader.list_skills()
+        self.assertEqual(len(skills), 1)
+        self.assertIn(manifest, loader._cache)
+
+        time.sleep(0.01)
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write("---\ndescription: missing name\n---\nbody\n")
+
+        reloaded = await loader.list_skills()
+        self.assertEqual(reloaded, [])
+        self.assertNotIn(manifest, loader._cache)
