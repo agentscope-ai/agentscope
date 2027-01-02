@@ -1019,9 +1019,9 @@ class LocalWorkspace(WorkspaceBase):
         """Remove a skill from the workspace by its agent-facing name.
 
         The skill directory is deleted from the agent's partition and
-        that partition's ``.index`` is updated. If no skill with the given
-        name is found, a warning is logged and the method returns without
-        error.
+        that partition's ``.index`` is updated after reconciling it with
+        the partition directory. If no skill with the given name is found,
+        a warning is logged and the method returns without error.
 
         Args:
             name (`str`):
@@ -1035,6 +1035,15 @@ class LocalWorkspace(WorkspaceBase):
         async with self._skill_lock:
             self._refuse_purged(agent_id)
             skills_file = await self._load_skills_file(skills_dir)
+            current_mtime = await self._backend.stat_mtime(skills_dir)
+            if current_mtime is None:
+                current_mtime = 0.0
+            if current_mtime != skills_file["skills_dir_mtime"]:
+                skills_file = await self._reconcile_skills_dir(
+                    skills_dir,
+                    skills_file,
+                    current_mtime,
+                )
             existing: dict[str, _SkillEntry] = skills_file["skills"]
 
             target_dir: str | None = None

@@ -1287,6 +1287,39 @@ This skill is added through a tilde path.
             ],
         )
 
+    async def test_remove_skill_reconciles_manual_additions(self) -> None:
+        """A manually added skill can be removed before it is listed."""
+        workspace = LocalWorkspace(workdir=self.temp_dir.name)
+        await workspace.initialize()
+        self.assertEqual(await workspace.list_skills(), [])
+
+        skill_dir = os.path.join(
+            self.temp_dir.name,
+            "skills",
+            "default",
+            "manual_skill",
+        )
+        os.makedirs(skill_dir)
+        with open(
+            os.path.join(skill_dir, "SKILL.md"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write(
+                "---\n"
+                "name: manual_skill\n"
+                "description: Added by hand\n"
+                "---\n\nBody.\n",
+            )
+        partition = os.path.dirname(skill_dir)
+        mtime = os.path.getmtime(partition)
+        os.utime(partition, (mtime + 5, mtime + 5))
+
+        await workspace.remove_skill("manual_skill")
+
+        self.assertFalse(os.path.exists(skill_dir))
+        self.assertEqual(await workspace.list_skills(), [])
+
 
 class _UnindexedWorkspace(WorkspaceBase):  # pylint: disable=abstract-method
     """Use a local backend to test the base skill listing implementation."""
