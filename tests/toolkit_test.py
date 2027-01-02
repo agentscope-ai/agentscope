@@ -3199,3 +3199,89 @@ class RemoveTitleFieldTest(TestCase):
         }
         self.fn(schema)
         self.assertEqual(schema["$defs"]["AlwaysTrue"], True)
+
+
+class ReceiverBindingTest(TestCase):
+    """Tests for weakref-backed receiver identity tracking."""
+
+    def test_replaces_stale_dead_weakref_entry_at_reused_id(self) -> None:
+        """A dead weakref left at a reused address must be replaced."""
+        import gc
+        from weakref import ref
+
+        from agentscope.tool._adapters import (
+            _METHOD_RECEIVERS,
+            _receiver_binding,
+        )
+
+        class _Receiver:
+            pass
+
+        temp = _Receiver()
+        dead_ref = ref(temp)
+        del temp
+        gc.collect()
+        self.assertIsNone(dead_ref())
+
+        receiver = _Receiver()
+        key = id(receiver)
+        _METHOD_RECEIVERS[key] = (dead_ref, "stale-token")
+        try:
+            token = _receiver_binding(receiver)
+            self.assertIsNotNone(token)
+            self.assertNotEqual(token, "stale-token")
+            self.assertEqual(_receiver_binding(receiver), token)
+        finally:
+            _METHOD_RECEIVERS.pop(key, None)
+
+    def test_stale_weakref_callback_does_not_evict_replacement_binding(
+        self,
+    ) -> None:
+        """An old receiver's finalizer must not remove a newer entry."""
+        import gc
+        from weakref import ref
+
+        from agentscope.tool._adapters import (
+            _METHOD_RECEIVERS,
+            _receiver_binding,
+        )
+
+        class _Receiver:
+            pass
+
+        old_receiver = _Receiver()
+        key = id(old_receiver)
+        _receiver_binding(old_receiver)
+        old_ref = _METHOD_RECEIVERS[key][0]
+
+        replacement = _Receiver()
+        replacement_entry = (ref(replacement), "replacement-token")
+        _METHOD_RECEIVERS[key] = replacement_entry
+        try:
+            del old_receiver
+            gc.collect()
+            self.assertIsNone(old_ref())
+            self.assertIs(_METHOD_RECEIVERS.get(key), replacement_entry)
+        finally:
+            _METHOD_RECEIVERS.pop(key, None)
+
+    def test_cleans_up_own_entry_when_receiver_collected(self) -> None:
+        """Collecting a bound receiver removes its own registry entry."""
+        import gc
+
+        from agentscope.tool._adapters import (
+            _METHOD_RECEIVERS,
+            _receiver_binding,
+        )
+
+        class _Receiver:
+            pass
+
+        receiver = _Receiver()
+        key = id(receiver)
+        self.assertIsNotNone(_receiver_binding(receiver))
+        self.assertIn(key, _METHOD_RECEIVERS)
+
+        del receiver
+        gc.collect()
+        self.assertNotIn(key, _METHOD_RECEIVERS)
